@@ -1,0 +1,1349 @@
+use crate::company::CompanySupervisor;
+use crate::lastdb::{LastDbClient, LastDbError};
+use crate::probes::{
+    probe_github_pr_diff, probe_github_prs, probe_papercut_detail, probe_papercuts, RepoPrItem,
+};
+use crate::schemas::{SCHEMA_AGENT_DOC, SCHEMA_AGENT_STATE, SCHEMA_COMPANY_CONFIG, SCHEMA_WORK_ITEM};
+use crate::time_util::{now_epoch_secs, now_rfc3339, today_ymd};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::time::Duration;
+use tokio::process::Command;
+use uuid::Uuid;
+
+const AUTONOMY_OWNER: &str = "SYSTEM";
+const AUTONOMY_SLUG: &str = "autonomy-state";
+/// Finished WorkItems (newest first) whose last-corp titles go into the self-improve prompt.
+const SELF_IMPROVE_PRIOR_DONE: usize = 200;
+const DIGEST_APPROVAL_ESCALATION_ITEM_LIMIT: usize = 3;
+
+fn default_true_bool() -> bool {
+    true
+}
+
+fn default_rsi_interval() -> u32 {
+    10
+}
+
+/// Build the compact, copy-ready approval escalation shown in the Digest.
+/// The overview supplies only current human-gated approvals, so this remains a
+/// read-only projection of live state and has a stable empty result.
+pub fn digest_approval_escalation(approvals: &[Value]) -> Value {
+    let mut items: Vec<Value> = approvals.to_vec();
+    items.sort_by(|left, right| {
+        let left_requested = left.get("requested_at").and_then(Value::as_str).unwrap_or("");
+        let right_requested = right.get("requested_at").and_then(Value::as_str).unwrap_or("");
+        left_requested
+            .is_empty()
+            .cmp(&right_requested.is_empty())
+            .then_with(|| left_requested.cmp(right_requested))
+            .then_with(|| {
+                left.get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .cmp(right.get("title").and_then(Value::as_str).unwrap_or(""))
+            })
+            .then_with(|| {
+                left.get("item_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .cmp(right.get("item_id").and_then(Value::as_str).unwrap_or(""))
+            })
+    });
+
+    let highest_priority_items: Vec<Value> = items
+        .iter()
+        .take(DIGEST_APPROVAL_ESCALATION_ITEM_LIMIT)
+        .enumerate()
+        .map(|(index, item)| {
+            let title = item
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("Approval required");
+            let owner = item
+                .get("owner_agent")
+                .and_then(Value::as_str)
+                .filter(|owner| !owner.trim().is_empty())
+                .unwrap_or("Unassigned");
+            let blocker = item
+                .get("blocker_reason")
+                .and_then(Value::as_str)
+                .filter(|blocker| !blocker.trim().is_empty())
+                .unwrap_or("Human approval is required before work can proceed.");
+            json!({
+                "priority_rank": index + 1,
+                "item_id": item.get("item_id").cloned().unwrap_or(Value::Null),
+                "title": title,
+                "owner": owner,
+                "blocker": blocker,
+                "requested_at": item.get("requested_at").cloned().unwrap_or(Value::Null),
+                "action": item.get("action").cloned().unwrap_or(Value::Null),
+            })
+        })
+        .collect();
+
+    let owners: Vec<String> = highest_priority_items
+        .iter()
+        .filter_map(|item| item.get("owner").and_then(Value::as_str))
+        .fold(Vec::new(), |mut owners, owner| {
+            if !owners.iter().any(|existing| existing == owner) {
+                owners.push(owner.to_string());
+            }
+            owners
+        });
+    let blockers: Vec<String> = highest_priority_items
+        .iter()
+        .filter_map(|item| item.get("blocker").and_then(Value::as_str))
+        .fold(Vec::new(), |mut blockers, blocker| {
+            if !blockers.iter().any(|existing| existing == blocker) {
+                blockers.push(blocker.to_string());
+            }
+            blockers
+        });
+
+    let mut summary = vec![format!("Human-gated approvals: {}", approvals.len())];
+    if highest_priority_items.is_empty() {
+        summary.push("No human approval is currently required.".to_string());
+    } else {
+        summary.push("Highest-priority approvals:".to_string());
+        summary.extend(highest_priority_items.iter().map(|item| {
+            format!(
+                "- P{}: {} | Owner: {} | Blocker: {}",
+                item.get("priority_rank").and_then(Value::as_u64).unwrap_or(0),
+                item.get("title").and_then(Value::as_str).unwrap_or("Approval required"),
+                item.get("owner").and_then(Value::as_str).unwrap_or("Unassigned"),
+                item.get("blocker").and_then(Value::as_str).unwrap_or("Human approval is required before work can proceed."),
+            )
+        }));
+        if approvals.len() > highest_priority_items.len() {
+            summary.push(format!(
+                "+ {} additional approval(s) pending.",
+                approvals.len() - highest_priority_items.len()
+            ));
+        }
+    }
+
+    json!({
+        "human_gated_count": approvals.len(),
+        "highest_priority_items": highest_priority_items,
+        "owners": owners,
+        "blockers": blockers,
+        "copy_ready_summary": summary.join("\n"),
+    })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutonomyState {
+    pub autonomy_enabled: bool,
+    pub daily_llm_cap: u32,
+    pub budget_date: String,
+    pub calls_today: u32,
+    pub auto_review_prs: bool,
+    pub auto_triage_papercuts: bool,
+    pub auto_dispatch_workers: bool,
+    #[serde(default = "default_true_bool")]
+    pub recursive_self_improve: bool,
+    #[serde(default = "default_rsi_interval")]
+    pub self_improve_interval_mins: u32,
+    #[serde(default)]
+    pub last_self_improve_epoch: u64,
+    #[serde(default)]
+    pub last_self_improve_at: String,
+    #[serde(default)]
+    pub self_improve_ships: u32,
+    #[serde(default)]
+    pub last_shipped_commit: String,
+    #[serde(default)]
+    pub last_shipped_title: String,
+    #[serde(default)]
+    pub last_external_dispatch_epoch: u64,
+    pub reviewed_pr_keys: Vec<String>,
+    pub triaged_papercuts: Vec<String>,
+}
+
+impl Default for AutonomyState {
+    fn default() -> Self {
+        Self {
+            autonomy_enabled: true,
+            daily_llm_cap: 0, // 0 = Unlimited (governed by event dedupe + AgentRouter live credits)
+            budget_date: today_ymd(),
+            calls_today: 0,
+            auto_review_prs: true,
+            auto_triage_papercuts: true,
+            auto_dispatch_workers: true,
+            recursive_self_improve: true,
+            self_improve_interval_mins: 10,
+            last_self_improve_epoch: 0,
+            last_self_improve_at: String::new(),
+            self_improve_ships: 0,
+            last_shipped_commit: String::new(),
+            last_shipped_title: String::new(),
+            last_external_dispatch_epoch: 0,
+            reviewed_pr_keys: Vec::new(),
+            triaged_papercuts: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct AutonomyUpdateReq {
+    pub autonomy_enabled: Option<bool>,
+    pub daily_llm_cap: Option<u32>,
+    pub auto_review_prs: Option<bool>,
+    pub auto_triage_papercuts: Option<bool>,
+    pub auto_dispatch_workers: Option<bool>,
+    pub recursive_self_improve: Option<bool>,
+    pub self_improve_interval_mins: Option<u32>,
+    pub reset_today: Option<bool>,
+}
+
+fn parse_autonomy_doc(raw: Option<&str>) -> AutonomyState {
+    let today = today_ymd();
+    let mut st = raw
+        .and_then(|s| serde_json::from_str::<AutonomyState>(s).ok())
+        .unwrap_or_default();
+    if st.budget_date != today {
+        st.budget_date = today;
+        st.calls_today = 0;
+    }
+    st
+}
+
+pub async fn ensure_autonomy_state(db: &LastDbClient) -> Result<AutonomyState, LastDbError> {
+    let now = now_rfc3339();
+    let (stored, _) = db
+        .upsert_with(SCHEMA_AGENT_DOC, AUTONOMY_OWNER, Some(AUTONOMY_SLUG), |existing| {
+            let st = parse_autonomy_doc(
+                existing.and_then(|e| e.record.get("body_markdown").and_then(|v| v.as_str())),
+            );
+            let body = serde_json::to_string_pretty(&st).unwrap_or_else(|_| "{}".to_string());
+            (
+                json!({
+                    "owner_id": AUTONOMY_OWNER,
+                    "doc_slug": AUTONOMY_SLUG,
+                    "title": "Autonomous Guardian Budget & Guardrails",
+                    "doc_kind": "config",
+                    "body_markdown": body,
+                    "updated_by_agent": "COO",
+                    "updated_at": now,
+                }),
+                None,
+            )
+        })
+        .await?;
+
+    Ok(parse_autonomy_doc(
+        stored.record.get("body_markdown").and_then(|v| v.as_str()),
+    ))
+}
+
+pub async fn read_autonomy_state(db: &LastDbClient) -> AutonomyState {
+    let rec = db
+        .read_one(SCHEMA_AGENT_DOC, AUTONOMY_OWNER, Some(AUTONOMY_SLUG))
+        .await
+        .ok()
+        .flatten();
+    parse_autonomy_doc(
+        rec.as_ref()
+            .and_then(|r| r.record.get("body_markdown"))
+            .and_then(|v| v.as_str()),
+    )
+}
+
+pub async fn update_autonomy_state(
+    sup: &CompanySupervisor,
+    req: AutonomyUpdateReq,
+) -> Result<AutonomyState, LastDbError> {
+    let now = now_rfc3339();
+    let (stored, _) = sup
+        .db
+        .upsert_with(SCHEMA_AGENT_DOC, AUTONOMY_OWNER, Some(AUTONOMY_SLUG), |existing| {
+            let mut st = parse_autonomy_doc(
+                existing.and_then(|e| e.record.get("body_markdown").and_then(|v| v.as_str())),
+            );
+            if let Some(en) = req.autonomy_enabled {
+                st.autonomy_enabled = en;
+            }
+            if let Some(cap) = req.daily_llm_cap {
+                st.daily_llm_cap = cap;
+            }
+            if let Some(pr) = req.auto_review_prs {
+                st.auto_review_prs = pr;
+            }
+            if let Some(pc) = req.auto_triage_papercuts {
+                st.auto_triage_papercuts = pc;
+            }
+            if let Some(dw) = req.auto_dispatch_workers {
+                st.auto_dispatch_workers = dw;
+            }
+            if let Some(rsi) = req.recursive_self_improve {
+                st.recursive_self_improve = rsi;
+            }
+            if let Some(mins) = req.self_improve_interval_mins {
+                st.self_improve_interval_mins = mins.clamp(2, 1440);
+            }
+            if req.reset_today == Some(true) {
+                st.calls_today = 0;
+                st.budget_date = today_ymd();
+            }
+            let body = serde_json::to_string_pretty(&st).unwrap_or_else(|_| "{}".to_string());
+            (
+                json!({
+                    "owner_id": AUTONOMY_OWNER,
+                    "doc_slug": AUTONOMY_SLUG,
+                    "title": "Autonomous Guardian Budget & Guardrails",
+                    "doc_kind": "config",
+                    "body_markdown": body,
+                    "updated_by_agent": "FOUNDER",
+                    "updated_at": now,
+                }),
+                None,
+            )
+        })
+        .await?;
+
+    let st = parse_autonomy_doc(stored.record.get("body_markdown").and_then(|v| v.as_str()));
+    let _ = sup
+        .log_ledger(
+            "FOUNDER",
+            "AUTONOMY_CONFIG_UPDATED",
+            "autonomy-state",
+            "info",
+            &format!(
+                "Autonomy enabled={}, cap={}/day (used {}), review_prs={}, triage_papercuts={}, auto_dispatch={}",
+                st.autonomy_enabled,
+                st.daily_llm_cap,
+                st.calls_today,
+                st.auto_review_prs,
+                st.auto_triage_papercuts,
+                st.auto_dispatch_workers
+            ),
+            json!(st),
+        )
+        .await;
+    Ok(st)
+}
+
+async fn read_credit_mode(db: &LastDbClient) -> String {
+    db.read_one(SCHEMA_COMPANY_CONFIG, "settings", None)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|r| {
+            r.record
+                .get("credit_mode")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+        })
+        .unwrap_or_else(|| "balanced".to_string())
+}
+
+/// Atomically claim `calls_needed` from today's autonomous LLM cap AND mark a dedupe key
+/// (`pr_key` or `papercut_slug`) so concurrent Tokio Guardians never exceed the daily cap or duplicate work.
+async fn try_claim_pr_review_slot(
+    db: &LastDbClient,
+    credit_mode: &str,
+    pr_key: &str,
+) -> Result<bool, LastDbError> {
+    if credit_mode == "lean" {
+        return Ok(false);
+    }
+    let now = now_rfc3339();
+    let mut claimed = false;
+
+    db.upsert_with(SCHEMA_AGENT_DOC, AUTONOMY_OWNER, Some(AUTONOMY_SLUG), |existing| {
+        claimed = false;
+        let mut st = parse_autonomy_doc(
+            existing.and_then(|e| e.record.get("body_markdown").and_then(|v| v.as_str())),
+        );
+        if st.autonomy_enabled
+            && st.auto_review_prs
+            && !st.reviewed_pr_keys.iter().any(|k| k == pr_key)
+            && (st.daily_llm_cap == 0 || st.calls_today + 1 <= st.daily_llm_cap)
+        {
+            st.calls_today += 1;
+            st.reviewed_pr_keys.push(pr_key.to_string());
+            if st.reviewed_pr_keys.len() > 200 {
+                let drain_n = st.reviewed_pr_keys.len() - 200;
+                st.reviewed_pr_keys.drain(0..drain_n);
+            }
+            claimed = true;
+        }
+        let body = serde_json::to_string_pretty(&st).unwrap_or_else(|_| "{}".to_string());
+        (
+            json!({
+                "owner_id": AUTONOMY_OWNER,
+                "doc_slug": AUTONOMY_SLUG,
+                "title": "Autonomous Guardian Budget & Guardrails",
+                "doc_kind": "config",
+                "body_markdown": body,
+                "updated_by_agent": "COO",
+                "updated_at": now,
+            }),
+            None,
+        )
+    })
+    .await?;
+
+    Ok(claimed)
+}
+
+async fn try_claim_papercut_slot(
+    db: &LastDbClient,
+    credit_mode: &str,
+    slug: &str,
+) -> Result<Option<bool>, LastDbError> {
+    if credit_mode == "lean" {
+        return Ok(None);
+    }
+    let now = now_rfc3339();
+    let mut dispatch_worker: Option<bool> = None;
+
+    db.upsert_with(SCHEMA_AGENT_DOC, AUTONOMY_OWNER, Some(AUTONOMY_SLUG), |existing| {
+        dispatch_worker = None;
+        let mut st = parse_autonomy_doc(
+            existing.and_then(|e| e.record.get("body_markdown").and_then(|v| v.as_str())),
+        );
+        let cost = if st.auto_dispatch_workers { 3 } else { 2 };
+        if st.autonomy_enabled
+            && st.auto_triage_papercuts
+            && !st.triaged_papercuts.iter().any(|s| s == slug)
+            && (st.daily_llm_cap == 0 || st.calls_today + cost <= st.daily_llm_cap)
+        {
+            st.calls_today += cost;
+            st.triaged_papercuts.push(slug.to_string());
+            if st.triaged_papercuts.len() > 200 {
+                let drain_n = st.triaged_papercuts.len() - 200;
+                st.triaged_papercuts.drain(0..drain_n);
+            }
+            dispatch_worker = Some(st.auto_dispatch_workers);
+        }
+        let body = serde_json::to_string_pretty(&st).unwrap_or_else(|_| "{}".to_string());
+        (
+            json!({
+                "owner_id": AUTONOMY_OWNER,
+                "doc_slug": AUTONOMY_SLUG,
+                "title": "Autonomous Guardian Budget & Guardrails",
+                "doc_kind": "config",
+                "body_markdown": body,
+                "updated_by_agent": "COO",
+                "updated_at": now,
+            }),
+            None,
+        )
+    })
+    .await?;
+
+    Ok(dispatch_worker)
+}
+
+fn is_bot_pr(pr: &RepoPrItem) -> bool {
+    let b = pr.branch.to_ascii_lowercase();
+    b.starts_with("dependabot/") || b.starts_with("renovate/")
+}
+
+/// Inspect at most 1 unreviewed non-draft, non-bot open PR across the Guardian's owned repos per cycle.
+pub async fn run_guardian_autonomous_pr_review(
+    sup: &CompanySupervisor,
+    guardian_id: &str,
+    repo_prs: &[(String, Vec<RepoPrItem>)],
+) -> Option<String> {
+    let credit_mode = read_credit_mode(&sup.db).await;
+    if credit_mode == "lean" {
+        return None;
+    }
+    let st = read_autonomy_state(&sup.db).await;
+    if !st.autonomy_enabled
+        || !st.auto_review_prs
+        || (st.daily_llm_cap > 0 && st.calls_today >= st.daily_llm_cap)
+    {
+        return None;
+    }
+
+    for (repo, prs) in repo_prs {
+        for pr in prs {
+            if pr.is_draft || is_bot_pr(pr) {
+                continue;
+            }
+            let rev_token = if !pr.head_sha.is_empty() {
+                &pr.head_sha
+            } else {
+                &pr.updated_at
+            };
+            let pr_key = format!("{}#{}@{}", repo, pr.number, rev_token);
+            if st.reviewed_pr_keys.iter().any(|k| k == &pr_key) {
+                continue;
+            }
+
+            // Atomically reserve 1 budget slot + mark pr_key
+            let Ok(true) = try_claim_pr_review_slot(&sup.db, &credit_mode, &pr_key).await else {
+                return None;
+            };
+
+            let Some(snap) = probe_github_pr_diff(repo, pr.number).await else {
+                return None;
+            };
+
+            // Deterministic contract pre-scan (0 tokens)
+            let mut det_flags: Vec<String> = Vec::new();
+            for f in &snap.files {
+                let lf = f.to_ascii_lowercase();
+                if lf.starts_with("tests/")
+                    || lf.ends_with("_test.rs")
+                    || lf.contains(".test.")
+                    || lf.contains(".spec.")
+                {
+                    det_flags.push(format!("prohibited test file `{}` (`contract-proof-by-signal`)", f));
+                }
+                if lf.ends_with(".log") {
+                    det_flags.push(format!("raw `.log` artifact `{}` (`contract-ci-and-evidence`)", f));
+                }
+            }
+            if snap.diff_excerpt.contains("/api/query") || snap.diff_excerpt.contains("/api/list") {
+                det_flags.push("diff references retired `/api/query` or `/api/list` route".to_string());
+            }
+
+            let ci_line = if !snap.failed_checks.is_empty() {
+                format!(
+                    "FAILED ({}) · {} green · {} pending",
+                    snap.failed_checks.join(", "),
+                    snap.green_checks,
+                    snap.pending_checks
+                )
+            } else if snap.pending_checks > 0 {
+                format!("PENDING ({} pending · {} green)", snap.pending_checks, snap.green_checks)
+            } else {
+                format!("GREEN ({} checks passed)", snap.green_checks)
+            };
+
+            let det_line = if det_flags.is_empty() {
+                "None — clean on deterministic contract checks.".to_string()
+            } else {
+                det_flags.join("; ")
+            };
+
+            let prompt = format!(
+                "You are `{}` in LastCorp auditing open GitHub PR `{}#{}`.\n\
+                 Start your first line with EXACTLY `VERDICT: READY` or `VERDICT: ATTENTION`.\n\
+                 Follow with 3 concise technical bullets: (1) what the PR changes, (2) correctness / edge-case risks, (3) architectural contract & CI status.\n\n\
+                 PR: {}#{} — {}\n\
+                 BRANCH: {}\n\
+                 CI STATUS: {}\n\
+                 DETERMINISTIC CONTRACT FLAGS: {}\n\
+                 CHANGED FILES ({}): {}\n\
+                 PR DESCRIPTION:\n{}\n\n\
+                 DIFF EXCERPT:\n{}",
+                guardian_id,
+                repo,
+                pr.number,
+                repo,
+                pr.number,
+                snap.title,
+                snap.branch,
+                ci_line,
+                det_line,
+                snap.files.len(),
+                snap.files.join(", "),
+                snap.body,
+                snap.diff_excerpt
+            );
+
+            let Ok(route_res) = sup.router.dispatch(guardian_id, "fast", &prompt, 55_000).await else {
+                return None;
+            };
+            let reply = route_res.reply.trim().to_string();
+            let route_tag = format!("{}/{}", route_res.selected_provider, route_res.selected_model);
+            let needs_attention = reply.to_ascii_uppercase().starts_with("VERDICT: ATTENTION")
+                || !snap.failed_checks.is_empty()
+                || !det_flags.is_empty();
+
+            let now = now_rfc3339();
+            let entry_md = format!(
+                "### `{}#{}` — {} ({})\n- **Route**: `{}` · **CI**: {} · **Branch**: `{}`\n\n{}",
+                repo, pr.number, snap.title, now, route_tag, ci_line, snap.branch, reply
+            );
+
+            // Prepend to Guardian's `pr-reviews` AgentDoc (retaining top 12 sections)
+            let prev_doc = sup
+                .db
+                .read_one(SCHEMA_AGENT_DOC, guardian_id, Some("pr-reviews"))
+                .await
+                .ok()
+                .flatten()
+                .and_then(|r| {
+                    r.record
+                        .get("body_markdown")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string())
+                })
+                .unwrap_or_default();
+
+            let mut sections: Vec<String> = vec![entry_md.clone()];
+            for chunk in prev_doc.split("\n### `").skip(if prev_doc.starts_with("### `") { 0 } else { 1 }) {
+                let clean = if chunk.starts_with("### `") {
+                    chunk.to_string()
+                } else {
+                    format!("### `{}", chunk)
+                };
+                if !clean.trim().is_empty() && sections.len() < 12 {
+                    sections.push(clean);
+                }
+            }
+            let new_doc_body = sections.join("\n\n---\n\n");
+            let _ = sup
+                .db
+                .upsert_with(SCHEMA_AGENT_DOC, guardian_id, Some("pr-reviews"), |_| {
+                    (
+                        json!({
+                            "owner_id": guardian_id,
+                            "doc_slug": "pr-reviews",
+                            "title": format!("{} — Autonomous PR Reviews", guardian_id),
+                            "doc_kind": "review",
+                            "body_markdown": new_doc_body,
+                            "updated_by_agent": guardian_id,
+                            "updated_at": now,
+                        }),
+                        None,
+                    )
+                })
+                .await;
+
+            let verdict = if needs_attention { "attention" } else { "approved" };
+            let first_line = reply.lines().next().unwrap_or("VERDICT: REVIEWED");
+            let summary = format!(
+                "Reviewed `{}#{}` ({}) via `{}` -> {} (CI: {})",
+                repo, pr.number, snap.title, route_tag, first_line, ci_line
+            );
+
+            let _ = sup
+                .log_ledger(
+                    guardian_id,
+                    "PR_AUTONOMOUS_REVIEW",
+                    &format!("{}#{}", repo, pr.number),
+                    verdict,
+                    &summary,
+                    json!({
+                        "repo": repo,
+                        "pr_number": pr.number,
+                        "title": snap.title,
+                        "ci": ci_line,
+                        "route": route_tag,
+                        "review": reply,
+                    }),
+                )
+                .await;
+
+            if needs_attention {
+                let _ = sup
+                    .post_message(
+                        "CTO",
+                        &format!("pr--{}--{}", repo.replace('/', "-"), pr.number),
+                        guardian_id,
+                        "CTO",
+                        "escalation",
+                        &format!("PR Attention: {}#{} ({})", repo, pr.number, snap.title),
+                        &entry_md,
+                        "unread",
+                        "",
+                    )
+                    .await;
+            }
+
+            return Some(summary);
+        }
+    }
+    None
+}
+
+pub fn stable_papercut_item_id(slug: &str) -> String {
+    let trimmed = slug.strip_prefix("papercut-").unwrap_or(slug);
+    let clean: String = trimmed
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+        .collect::<String>()
+        .split('-')
+        .filter(|s| !s.is_empty())
+        .take(4)
+        .collect::<Vec<_>>()
+        .join("-");
+    // Deterministic 6-hex suffix from slug bytes so duplicates are impossible
+    let mut hash: u32 = 2166136261;
+    for b in slug.as_bytes() {
+        hash ^= *b as u32;
+        hash = hash.wrapping_mul(16777619);
+    }
+    format!("pc-{}-{:06x}", if clean.is_empty() { "defect" } else { &clean }, hash & 0x00ff_ffff)
+}
+
+fn guardian_for_papercut(repo: &str, component: &str) -> String {
+    let combined = format!("{} {}", repo, component).to_ascii_lowercase();
+    if combined.contains("exemem") || combined.contains("schema-infra") || combined.contains("relay") {
+        "ExememInfraGuardian".to_string()
+    } else if combined.contains("people") {
+        "PeopleGuardian".to_string()
+    } else if combined.contains("website") {
+        "WebsiteGuardian".to_string()
+    } else if combined.contains("/lastdb") && !combined.contains("browser") && !combined.contains("app") {
+        "LastDBGuardian".to_string()
+    } else {
+        "AppEcosystemGuardian".to_string()
+    }
+}
+
+/// Autonomous P0/P1 Papercut Intake: pulls 1 untriaged open P0/P1 papercut per cycle within the daily LLM cap,
+/// routes it to the accountable Domain Guardian, runs CEO LLM Scope + CTO Contract Gate (and optionally dispatches
+/// the worktree coding worker when `auto_dispatch_workers` is enabled).
+///
+/// `cycle_probe` is the papercuts probe the calling Guardian cycle already ran; `None` probes
+/// (through the in-process cache).
+pub async fn run_autonomous_papercut_intake(
+    sup: &CompanySupervisor,
+    cycle_probe: Option<&crate::probes::PapercutSignal>,
+) -> Option<String> {
+    let credit_mode = read_credit_mode(&sup.db).await;
+    if credit_mode == "lean" {
+        return None;
+    }
+    let st = read_autonomy_state(&sup.db).await;
+    let min_cost = if st.auto_dispatch_workers { 3 } else { 2 };
+    if !st.autonomy_enabled
+        || !st.auto_triage_papercuts
+        || (st.daily_llm_cap > 0 && st.calls_today + min_cost > st.daily_llm_cap)
+    {
+        return None;
+    }
+
+    let pc_sig = match cycle_probe {
+        Some(sig) => sig.clone(),
+        None => probe_papercuts().await,
+    };
+    // Untriaged papercuts and their fixed WorkItem ids; one batched read by key tells which
+    // already have a WorkItem.
+    let candidates: Vec<(&str, String)> = pc_sig
+        .high_sev_items
+        .iter()
+        .filter_map(|line| line.split_whitespace().next())
+        .filter(|slug| !st.triaged_papercuts.iter().any(|s| s == slug))
+        .map(|slug| (slug, stable_papercut_item_id(slug)))
+        .collect();
+    let candidate_keys: Vec<(&str, &str, Option<&str>)> = candidates
+        .iter()
+        .map(|(_, id)| (SCHEMA_WORK_ITEM, id.as_str(), None))
+        .collect();
+    let Ok(existing) = sup.db.read_keys(&candidate_keys).await else {
+        return None;
+    };
+
+    for ((slug, item_id), existing) in candidates.iter().zip(existing) {
+        let (slug, item_id) = (*slug, item_id.clone());
+        if existing.is_some() {
+            continue;
+        }
+
+        let Ok(Some(run_worker)) = try_claim_papercut_slot(&sup.db, &credit_mode, slug).await else {
+            return None;
+        };
+
+        let Some(detail) = probe_papercut_detail(slug).await else {
+            return None;
+        };
+
+        let target_repo = detail.repo.trim().to_string();
+        if target_repo.is_empty() {
+            return None;
+        }
+        let owner = guardian_for_papercut(&target_repo, &detail.component);
+        let validation_signal = if target_repo.to_ascii_lowercase().ends_with("/lastdb") {
+            format!("GitHub Actions CI green on PR + live symptom verification for `{}`", slug)
+        } else {
+            format!("GitHub Actions ci-required green on PR + live CLI/app verification for `{}`", slug)
+        };
+
+        let summary = format!(
+            "Auto-ingested `{}` (`{}` · component `{}`). Symptom: {}{}",
+            detail.severity.to_uppercase(),
+            slug,
+            detail.component,
+            detail.symptom,
+            if detail.sightings.is_empty() {
+                String::new()
+            } else {
+                format!("\n\nLatest Sighting:\n{}", detail.sightings.lines().take(6).collect::<Vec<_>>().join("\n"))
+            }
+        );
+
+        let now = now_rfc3339();
+        let title = format!("[{}] {}", detail.severity.to_uppercase(), detail.title);
+        let record = json!({
+            "item_id": item_id,
+            "title": title,
+            "work_kind": "papercut_fix",
+            "owner_agent": owner,
+            "requested_by": "AppEcosystemGuardian",
+            "work_status": "cto_review",
+            "domain": target_repo,
+            "summary": summary,
+            "validation_signal": validation_signal,
+            "cto_verdict": "pending",
+            "cto_notes": "Autonomous P0/P1 papercut intake queued for CEO scope & CTO contract gate.",
+            "created_at": now,
+            "updated_at": now,
+        });
+
+        if sup
+            .db
+            .create_record(SCHEMA_WORK_ITEM, &item_id, None, record.clone(), None)
+            .await
+            .is_err()
+        {
+            return None;
+        }
+
+        let msg = format!(
+            "Auto-triaged `{}` ({}) -> `{}` in `{}` (auto_dispatch={})",
+            slug, detail.severity, owner, target_repo, run_worker
+        );
+        let _ = sup
+            .log_ledger(
+                "AppEcosystemGuardian",
+                "PAPERCUT_AUTO_TRIAGED",
+                &item_id,
+                "attention",
+                &msg,
+                json!({
+                    "papercut_slug": slug,
+                    "item_id": item_id,
+                    "owner_agent": owner,
+                    "repo": target_repo,
+                    "auto_dispatch_workers": run_worker,
+                }),
+            )
+            .await;
+
+        sup.workers
+            .kick_off_background(sup.clone(), item_id, run_worker)
+            .await;
+
+        return Some(msg);
+    }
+
+    None
+}
+
+/// Run one immediate bounded autonomous pass (1 P0/P1 papercut intake + up to 1 unreviewed PR review).
+pub async fn run_manual_autonomy_pass(sup: &CompanySupervisor) -> Result<Value, LastDbError> {
+    let papercut_action = run_autonomous_papercut_intake(sup, None).await;
+
+    let mut pr_action: Option<String> = None;
+    let states = sup.db.read_all_in_schema(SCHEMA_AGENT_STATE).await?;
+    for st in states {
+        let aid = st
+            .record
+            .get("agent_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let tier = st
+            .record
+            .get("tier")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if tier != "guardian" {
+            continue;
+        }
+        let repos: Vec<String> = st
+            .record
+            .get("owned_repos_json")
+            .and_then(|v| v.as_str())
+            .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+            .unwrap_or_default();
+        let mut pairs = Vec::new();
+        for r in repos {
+            if !r.contains('*') && r.contains('/') {
+                let prs = probe_github_prs(&r).await;
+                if !prs.is_empty() {
+                    pairs.push((r, prs));
+                }
+            }
+        }
+        if !pairs.is_empty() {
+            if let Some(rev_msg) = run_guardian_autonomous_pr_review(sup, aid, &pairs).await {
+                pr_action = Some(rev_msg);
+                break;
+            }
+        }
+    }
+
+    let updated = read_autonomy_state(&sup.db).await;
+    Ok(json!({
+        "papercut_action": papercut_action,
+        "pr_review_action": pr_action,
+        "autonomy": updated,
+    }))
+}
+
+/// 24/7 Queued Approved Work Dispatcher:
+/// When `auto_dispatch_workers` is ON, Guardians automatically pick up approved `active` work items in their domain
+/// (1 item every 6 minutes globally, single-flight per target repo so two workers never collide on the same repo)
+/// and drive Stage 3 (`Worktree Worker`) -> Stage 4 (`gh pr create --auto --squash`) unattended!
+pub async fn run_autonomous_approved_work_dispatcher(
+    sup: &CompanySupervisor,
+    guardian_id: &str,
+) -> Option<String> {
+    let credit_mode = read_credit_mode(&sup.db).await;
+    if credit_mode == "lean" {
+        return None;
+    }
+    let st = read_autonomy_state(&sup.db).await;
+    if !st.autonomy_enabled
+        || !st.auto_dispatch_workers
+        || (st.daily_llm_cap > 0 && st.calls_today + 1 > st.daily_llm_cap)
+    {
+        return None;
+    }
+    let now_s = now_epoch_secs();
+    if st.last_external_dispatch_epoch > 0 && now_s < st.last_external_dispatch_epoch + 180 {
+        return None;
+    }
+
+    let Ok(all_work) = crate::work_index::open_items(&sup.db).await else {
+        return None;
+    };
+
+    // Only treat a domain as actively busy when a local worktree worker is mid-execution (`executing` / `is_running`).
+    // Already-pushed `pr_open` items live on their own GitHub branches, so allow up to 3 open PRs per repo without freezing the queue!
+    let mut busy_domains: Vec<String> = Vec::new();
+    let mut open_prs_by_domain: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for w in &all_work {
+        let status = w.record.get("work_status").and_then(|v| v.as_str()).unwrap_or("");
+        let wid = w.record.get("item_id").and_then(|v| v.as_str()).unwrap_or(&w.key.hash);
+        if let Some(d) = w.record.get("domain").and_then(|v| v.as_str()) {
+            let dl = d.to_ascii_lowercase();
+            if status == "executing" || sup.workers.is_running(wid).await {
+                busy_domains.push(dl);
+            } else if status == "pr_open" {
+                *open_prs_by_domain.entry(dl).or_insert(0) += 1;
+            }
+        }
+    }
+
+    for w in &all_work {
+        if w.record.get("owner_agent").and_then(|v| v.as_str()) != Some(guardian_id) {
+            continue;
+        }
+        if w.record.get("work_status").and_then(|v| v.as_str()) != Some("active") {
+            continue;
+        }
+        if w.record.get("cto_verdict").and_then(|v| v.as_str()) != Some("approved") {
+            continue;
+        }
+        let domain = w.record.get("domain").and_then(|v| v.as_str()).unwrap_or("");
+        let dom_lower = domain.to_ascii_lowercase();
+        if domain.is_empty()
+            || is_last_corp_domain(domain)
+            || busy_domains.contains(&dom_lower)
+            || open_prs_by_domain.get(&dom_lower).copied().unwrap_or(0) >= 3
+        {
+            continue;
+        }
+        let item_id = w
+            .record
+            .get("item_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&w.key.hash)
+            .to_string();
+
+        // Atomically claim the 3-minute external dispatch slot
+        let now_iso = now_rfc3339();
+        let mut claimed = false;
+        let _ = sup
+            .db
+            .upsert_with(SCHEMA_AGENT_DOC, AUTONOMY_OWNER, Some(AUTONOMY_SLUG), |existing| {
+                claimed = false;
+                let mut cur = parse_autonomy_doc(
+                    existing.and_then(|e| e.record.get("body_markdown").and_then(|v| v.as_str())),
+                );
+                let time_ok = cur.last_external_dispatch_epoch == 0 || now_s >= cur.last_external_dispatch_epoch + 180;
+                let cap_ok = cur.daily_llm_cap == 0 || cur.calls_today + 1 <= cur.daily_llm_cap;
+                if cur.autonomy_enabled && cur.auto_dispatch_workers && time_ok && cap_ok {
+                    cur.last_external_dispatch_epoch = now_s;
+                    cur.calls_today += 1;
+                    claimed = true;
+                }
+                let body = serde_json::to_string_pretty(&cur).unwrap_or_else(|_| "{}".to_string());
+                (
+                    json!({
+                        "owner_id": AUTONOMY_OWNER,
+                        "doc_slug": AUTONOMY_SLUG,
+                        "title": "Autonomous Guardian Budget & Guardrails",
+                        "doc_kind": "config",
+                        "body_markdown": body,
+                        "updated_by_agent": guardian_id,
+                        "updated_at": now_iso,
+                    }),
+                    None,
+                )
+            })
+            .await;
+
+        if !claimed {
+            return None;
+        }
+
+        let _ = sup
+            .db
+            .upsert_with(SCHEMA_WORK_ITEM, &item_id, None, |cur| {
+                let mut r = cur.map(|c| c.record.clone()).unwrap_or_else(|| json!({}));
+                r["work_status"] = json!("executing");
+                r["updated_at"] = json!(now_iso);
+                (r, None)
+            })
+            .await;
+
+        sup.workers
+            .kick_off_background(sup.clone(), item_id.clone(), true)
+            .await;
+        return Some(item_id);
+    }
+
+    None
+}
+
+pub async fn record_self_improve_ship(db: &LastDbClient, commit_sha: &str, title: &str) {
+    let now = now_rfc3339();
+    let now_s = now_epoch_secs();
+    let _ = db
+        .upsert_with(SCHEMA_AGENT_DOC, AUTONOMY_OWNER, Some(AUTONOMY_SLUG), |existing| {
+            let mut st = parse_autonomy_doc(
+                existing.and_then(|e| e.record.get("body_markdown").and_then(|v| v.as_str())),
+            );
+            st.self_improve_ships += 1;
+            st.last_self_improve_epoch = now_s;
+            st.last_self_improve_at = now.clone();
+            st.last_shipped_commit = commit_sha.to_string();
+            st.last_shipped_title = title.to_string();
+            let body = serde_json::to_string_pretty(&st).unwrap_or_else(|_| "{}".to_string());
+            (
+                json!({
+                    "owner_id": AUTONOMY_OWNER,
+                    "doc_slug": AUTONOMY_SLUG,
+                    "title": "Autonomous Guardian Budget & Guardrails",
+                    "doc_kind": "config",
+                    "body_markdown": body,
+                    "updated_by_agent": "LastCorpGuardian",
+                    "updated_at": now,
+                }),
+                None,
+            )
+        })
+        .await;
+}
+
+pub async fn current_repo_head_commit() -> String {
+    let repo_dir = crate::config_env::app_source_root();
+    let mut cmd = Command::new("/usr/bin/git");
+    cmd.arg("-C").arg(&repo_dir).args(["log", "-1", "--format=%h · %s"]);
+    cmd.kill_on_drop(true);
+    if let Ok(Ok(out)) = tokio::time::timeout(Duration::from_millis(2000), cmd.output()).await {
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !s.is_empty() {
+            return s;
+        }
+    }
+    String::new()
+}
+
+async fn recent_self_git_log() -> String {
+    let repo_dir = crate::config_env::app_source_root();
+    let mut cmd = Command::new("/usr/bin/git");
+    cmd.arg("-C").arg(&repo_dir).args(["log", "-n", "16", "--oneline"]);
+    cmd.kill_on_drop(true);
+    if let Ok(Ok(out)) = tokio::time::timeout(Duration::from_millis(3000), cmd.output()).await {
+        return String::from_utf8_lossy(&out.stdout).trim().to_string();
+    }
+    String::new()
+}
+
+fn is_last_corp_domain(domain: &str) -> bool {
+    let d = domain.trim().to_ascii_lowercase();
+    d == "lastcorp" || d == "last-corp" || d == "last-corp-rust" || d == "lastcorporation" || d.ends_with("/lastcorp") || d.ends_with("/last-corp")
+}
+
+/// CEO-driven Recursive Self-Improvement Loop:
+/// Inspects `last-corp-rust`'s own git log, past work items, Founder goals, and module structure,
+/// then scopes one surgical UI or capability upgrade and dispatches `LastCorpGuardian` end-to-end!
+pub async fn run_ceo_recursive_self_improvement(
+    sup: &CompanySupervisor,
+    force_now: bool,
+) -> Result<Option<Value>, LastDbError> {
+    let credit_mode = read_credit_mode(&sup.db).await;
+    if !force_now && credit_mode == "lean" {
+        return Ok(None);
+    }
+
+    let st = read_autonomy_state(&sup.db).await;
+    if !force_now && (!st.autonomy_enabled || !st.recursive_self_improve) {
+        return Ok(None);
+    }
+    if !force_now && st.daily_llm_cap > 0 && st.calls_today + 4 > st.daily_llm_cap {
+        return Ok(None);
+    }
+
+    let now_s = now_epoch_secs();
+    let interval_secs = (st.self_improve_interval_mins.max(2) as u64) * 60;
+    if !force_now && st.last_self_improve_epoch > 0 && now_s < st.last_self_improve_epoch + interval_secs {
+        return Ok(None);
+    }
+
+    // Single-flight check: never run two self-modifications on `last-corp-rust` concurrently!
+    // Open items decide the single-flight check; the newest finished items add prior titles
+    // for the ideation prompt.
+    let open_work = crate::work_index::open_items(&sup.db).await?;
+    let mut prior_self_titles: Vec<String> = Vec::new();
+    for w in &open_work {
+        let dom = w.record.get("domain").and_then(|v| v.as_str()).unwrap_or("");
+        if !is_last_corp_domain(dom) {
+            continue;
+        }
+        let wid = w
+            .record
+            .get("item_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&w.key.hash);
+        let status = w.record.get("work_status").and_then(|v| v.as_str()).unwrap_or("");
+        let title = w.record.get("title").and_then(|v| v.as_str()).unwrap_or("");
+        prior_self_titles.push(format!("- [{}] {}", status, title));
+
+        if matches!(status, "proposed" | "cto_review" | "executing" | "pr_open")
+            || sup.workers.is_running(wid).await
+        {
+            return Ok(None);
+        }
+    }
+    for w in crate::work_index::done_items(&sup.db, Some(SELF_IMPROVE_PRIOR_DONE)).await? {
+        let dom = w.record.get("domain").and_then(|v| v.as_str()).unwrap_or("");
+        if !is_last_corp_domain(dom) {
+            continue;
+        }
+        let status = w.record.get("work_status").and_then(|v| v.as_str()).unwrap_or("");
+        let title = w.record.get("title").and_then(|v| v.as_str()).unwrap_or("");
+        prior_self_titles.push(format!("- [{}] {}", status, title));
+    }
+
+    // Atomically claim the RSI window + 4 LLM calls (CEO Ideation + CEO Brief + CTO Gate + LastCorpGuardian Worker)
+    let now_iso = now_rfc3339();
+    let mut claimed = false;
+    sup.db
+        .upsert_with(SCHEMA_AGENT_DOC, AUTONOMY_OWNER, Some(AUTONOMY_SLUG), |existing| {
+            claimed = false;
+            let mut cur = parse_autonomy_doc(
+                existing.and_then(|e| e.record.get("body_markdown").and_then(|v| v.as_str())),
+            );
+            let time_ok = force_now || cur.last_self_improve_epoch == 0 || now_s >= cur.last_self_improve_epoch + interval_secs;
+            let cap_ok = force_now || cur.daily_llm_cap == 0 || cur.calls_today + 4 <= cur.daily_llm_cap;
+            if time_ok && cap_ok && (force_now || (cur.autonomy_enabled && cur.recursive_self_improve)) {
+                cur.last_self_improve_epoch = now_s;
+                cur.last_self_improve_at = now_iso.clone();
+                cur.calls_today += 4;
+                claimed = true;
+            }
+            let body = serde_json::to_string_pretty(&cur).unwrap_or_else(|_| "{}".to_string());
+            (
+                json!({
+                    "owner_id": AUTONOMY_OWNER,
+                    "doc_slug": AUTONOMY_SLUG,
+                    "title": "Autonomous Guardian Budget & Guardrails",
+                    "doc_kind": "config",
+                    "body_markdown": body,
+                    "updated_by_agent": "CEO",
+                    "updated_at": now_iso,
+                }),
+                None,
+            )
+        })
+        .await?;
+
+    if !claimed {
+        return Ok(None);
+    }
+
+    let git_log = recent_self_git_log().await;
+    let ceo_goals = sup
+        .db
+        .read_one(SCHEMA_AGENT_DOC, "CEO", Some("goals"))
+        .await
+        .ok()
+        .flatten()
+        .and_then(|r| r.record.get("body_markdown").and_then(|v| v.as_str()).map(String::from))
+        .unwrap_or_default();
+    let lcg_goals = sup
+        .db
+        .read_one(SCHEMA_AGENT_DOC, "LastCorpGuardian", Some("goals"))
+        .await
+        .ok()
+        .flatten()
+        .and_then(|r| r.record.get("body_markdown").and_then(|v| v.as_str()).map(String::from))
+        .unwrap_or_default();
+    let latest_dogfood = sup
+        .db
+        .read_one(SCHEMA_AGENT_DOC, "LastCorpDogfooder", Some("dogfood-log"))
+        .await
+        .ok()
+        .flatten()
+        .and_then(|r| {
+            r.record
+                .get("body_markdown")
+                .and_then(|v| v.as_str())
+                .map(|s| s.chars().take(1200).collect::<String>())
+        })
+        .unwrap_or_default();
+
+    let next_track = if st.self_improve_ships % 2 == 0 {
+        "Backend Rust intelligence & reliability in `src/*.rs` (e.g. sharper Guardian PR review accuracy, faster papercut root-cause scoping, better CEO/CTO peer consultation context in `src/company.rs`, CLI subcommand polish in `src/main.rs`, or cleaner Diagnostics JSON telemetry in `src/router.rs` / `src/shipped.rs` — WITHOUT touching the primary UI layout)"
+    } else {
+        "Diagnostics-only or backend operational capability in `src/*.rs` (and ONLY inside `#diagnostics-backdrop` if `src/ui.html` is touched at all — NEVER add buttons, filter bars, chips, badges, or summary strips to `.sidebar`, `.agent-header`, `#stage-agent`, `#stage-shipped`, or `#stage-digest`!)"
+    };
+
+    let ideation_prompt = format!(
+        "You are the CEO of The Last Corporation (`last-corp-rust`) driving RECURSIVE SELF-IMPROVEMENT.\n\
+         Propose ONE high-value, surgical, self-contained improvement for `LastCorpGuardian` to build and ship right now.\n\n\
+         RECOMMENDED FOCUS FOR ITERATION #{}: {}\n\n\
+         ARCHITECTURE SUMMARY OF `last-corp-rust`:\n\
+         - `src/ui.html`: Minimal Grokbot-style Agent-First workspace (~1,200 lines). Left `.sidebar` lists teammates (avatar + name + 3-word live status ONLY); `#stage-agent` shows Conversation, Work, and Docs & Inbox; `#diagnostics-backdrop` (`⌘D`) tucks away Router, ActionLedger, Contracts, and Dogfooder.\n\
+         - `src/web.rs`: Axum REST routes (`/`, `/api/overview`, `/api/shipped`, `/api/changes`, `/api/agents/*`, `/api/work/*`, `/api/router/*`, `/api/autonomy/*`).\n\
+         - `src/company.rs`, `src/autonomy.rs`, `src/router.rs`, `src/worker.rs`, `src/probes.rs`, `src/main.rs`.\n\n\
+         RECENT GIT COMMITS (DO NOT REPEAT THESE):\n{}\n\n\
+         PRIOR `last-corp` WORK ITEMS (DO NOT DUPLICATE):\n{}\n\n\
+         FOUNDER GOALS (`CEO/goals` & `LastCorpGuardian/goals`):\n{}\n{}\n\n\
+         LATEST HEADLESS DOGFOODER UX LOG (`LastCorpDogfooder/dogfood-log`):\n{}\n\n\
+         STRICT CONSTRAINTS:\n\
+         1. NO TESTS (`cargo test`, `#[test]`, `tests/` are strictly forbidden; Stage 4 verifies via `node --check` on `src/ui.html` + `cargo build`).\n\
+         2. LOCKED MINIMAL GROKBOT UI SURFACE: Founder locked the Agent-First UI against feature bloat! NEVER add new buttons, pills, chips, filter bars, matrices, or banners into `.sidebar`, `.teammate-btn`, `.agent-header`, `#stage-agent`, `#stage-shipped`, or `#stage-digest`, and keep `src/ui.html` under 3,800 lines total. Focus improvements on backend Rust intelligence (`src/company.rs`, `src/probes.rs`, `src/worker.rs`, `src/shipped.rs`, `src/main.rs`), or strictly inside `#diagnostics-backdrop` if surfacing operator plumbing.\n\
+         3. Keep the scope crisp (~20-90 lines changed) so the coding worker completes cleanly in one pass with zero regressions.\n\
+         4. Do NOT modify `src/schemas.rs` field lists on existing LastDB schemas.\n\
+         5. LASTDB READS: last-corp keeps no copy of LastDB records and memoizes no LastDB reads (LastDB's warm set is the only cache). Read by key (`read_one`, `read_keys` for several keys in one call) or by range (`read_range`/`read_range_page`, `read_range_pages` for several pages in one call) and filter the result on the client. Never re-read a whole schema per request, poll or loop iteration when a key or range read would do, never read one record per call in a loop, and never add per-tab LastDB polling (the UI learns about changes only from `/api/changes` page versions). WorkItems: read them only through `crate::work_index` (`open_items`, `owner_open_items` for one owner, `done_items` with a limit, newest first; `all_items` only for a page that lists every item) or by key, and WorkerRuns by key with `work_index::worker_runs_for` for the items you hold; never read the whole WorkItem or WorkerRun schema. Do not edit `src/lastdb.rs`, `src/change_watch.rs`, `src/read_gate.rs` or `src/work_index.rs`, and do not raise `lastdb-read-allowlist.txt`. Stage 4 rejects a change that breaks this.\n\
+         6. Respond in EXACTLY these 4 labeled lines (no markdown fences):\n\
+         FOCUS: <ui_ux or capability>\n\
+         TITLE: <imperative title under 70 chars>\n\
+         SIGNAL: cargo build + node --check green and <concrete observable UI/API behavior>\n\
+         SCOPE: <2-4 sentences naming exact files, functions/DOM elements to add or refine, and preserving input-focus / theme compatibility>",
+        st.self_improve_ships + 1,
+        next_track,
+        git_log,
+        if prior_self_titles.is_empty() {
+            "- None yet".to_string()
+        } else {
+            prior_self_titles.join("\n")
+        },
+        ceo_goals,
+        lcg_goals,
+        if latest_dogfood.is_empty() {
+            "(no dogfood log yet)"
+        } else {
+            &latest_dogfood
+        }
+    );
+
+    let route_res = match sup.router.dispatch("CEO", "normal", &ideation_prompt, 75_000).await {
+        Ok(r) => r,
+        Err(_) => return Ok(None),
+    };
+
+    let mut title = String::new();
+    let mut signal = String::new();
+    let mut scope_lines: Vec<String> = Vec::new();
+    let mut in_scope = false;
+
+    for raw_line in route_res.reply.lines() {
+        let line = raw_line.trim().trim_start_matches('-').trim();
+        if let Some(rest) = line.strip_prefix("TITLE:") {
+            title = rest.trim().trim_matches('`').trim_matches('"').to_string();
+            in_scope = false;
+        } else if let Some(rest) = line.strip_prefix("SIGNAL:") {
+            signal = rest.trim().to_string();
+            in_scope = false;
+        } else if let Some(rest) = line.strip_prefix("SCOPE:") {
+            scope_lines.push(rest.trim().to_string());
+            in_scope = true;
+        } else if line.starts_with("FOCUS:") {
+            in_scope = false;
+        } else if in_scope && !line.is_empty() {
+            scope_lines.push(line.to_string());
+        }
+    }
+
+    if title.is_empty() {
+        title = "Improve Guardian domain probe signal clarity in backend telemetry".to_string();
+    }
+    if signal.len() < 8 || signal.to_ascii_lowercase().contains("test") {
+        signal = "cargo build + node --check green and verified live UI render on /".to_string();
+    }
+    let summary = if scope_lines.is_empty() {
+        route_res.reply.trim().to_string()
+    } else {
+        scope_lines.join(" ")
+    };
+
+    let slug_part: String = title
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect::<String>()
+        .split('-')
+        .filter(|s| !s.is_empty())
+        .take(4)
+        .collect::<Vec<_>>()
+        .join("-");
+    let short = &Uuid::new_v4().to_string()[..6];
+    let item_id = format!("rsi-{}-{}", if slug_part.is_empty() { "upgrade" } else { &slug_part }, short);
+    let now = now_rfc3339();
+    let route_tag = format!("{}/{}", route_res.selected_provider, route_res.selected_model);
+
+    let record = json!({
+        "item_id": item_id,
+        "title": format!("[Self-Improve #{}] {}", st.self_improve_ships + 1, title),
+        "work_kind": "self_improvement",
+        "owner_agent": "LastCorpGuardian",
+        "requested_by": "CEO",
+        "work_status": "cto_review",
+        "domain": "last-corp",
+        "summary": summary,
+        "validation_signal": signal,
+        "cto_verdict": "pending",
+        "cto_notes": format!("CEO recursive self-improvement proposal via `{}`", route_tag),
+        "created_at": now,
+        "updated_at": now,
+    });
+
+    sup.db
+        .create_record(SCHEMA_WORK_ITEM, &item_id, None, record.clone(), None)
+        .await?;
+
+    let _ = sup
+        .log_ledger(
+            "CEO",
+            "SELF_IMPROVEMENT_INITIATED",
+            &item_id,
+            "approved",
+            &format!(
+                "CEO (`{}`) initiated Recursive Self-Improvement #{}: '{}' -> `LastCorpGuardian`",
+                route_tag,
+                st.self_improve_ships + 1,
+                title
+            ),
+            json!({
+                "item_id": item_id,
+                "iteration": st.self_improve_ships + 1,
+                "title": title,
+                "scope": summary,
+                "route": route_tag,
+            }),
+        )
+        .await;
+
+    sup.workers
+        .kick_off_background(sup.clone(), item_id, true)
+        .await;
+
+    Ok(Some(record))
+}

@@ -1,0 +1,673 @@
+mod autonomy;
+mod change_watch;
+mod company;
+mod config_env;
+mod dogfood;
+mod lastdb;
+mod probes;
+mod read_gate;
+mod router;
+mod schemas;
+mod shipped;
+mod time_util;
+mod web;
+mod work_index;
+mod worker;
+
+use company::{default_guardian_spec_for_domain, CompanySupervisor, NewWorkRequest};
+use lastdb::LastDbClient;
+use schemas::*;
+use std::env;
+use std::net::SocketAddr;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let subcmd = args.first().map(|s| s.as_str()).unwrap_or("serve");
+
+    if matches!(subcmd, "-V" | "--version" | "version") {
+        println!("lastcorp {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    if subcmd == "schemas" {
+        println!("{}", serde_json::to_string_pretty(&schemas::all())?);
+        return Ok(());
+    }
+
+    let db = LastDbClient::from_env();
+    let sup = CompanySupervisor::new(db.clone());
+
+    match subcmd {
+        "-h" | "--help" | "help" => {
+            print_help();
+            Ok(())
+        }
+        "serve" => {
+            let home = config_env::home_dir();
+            let pid_file = format!("{}/.lastdb/lastcorp-serve.pid", home);
+            if let Ok(raw_pid) = std::fs::read_to_string(&pid_file) {
+                if let Ok(old_pid) = raw_pid.trim().parse::<u32>() {
+                    if old_pid != std::process::id() {
+                        let alive = std::process::Command::new("/bin/kill")
+                            .args(["-0", &old_pid.to_string()])
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .status()
+                            .map(|s| s.success())
+                            .unwrap_or(false);
+                        if alive {
+                            eprintln!(
+                                "error: another last-corp serve daemon (PID {}) is already running; refusing duplicate launch",
+                                old_pid
+                            );
+                            std::process::exit(1);
+                        }
+                    }
+                }
+            }
+
+            let port = parse_flag(&args, "--port")
+                .or_else(|| env::var("LAST_CORP_PORT").ok())
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(3000);
+
+            // Bind TCP port BEFORE starting background loops so duplicate launches exit cleanly instead of leaving orphans.
+            let addr = SocketAddr::from(([127, 0, 0, 1], port));
+            let listener = match tokio::net::TcpListener::bind(addr).await {
+                Ok(l) => l,
+                Err(e) => {
+                    eprintln!(
+                        "error: failed to bind Last Corporation Command Center on http://{}: {}",
+                        addr, e
+                    );
+                    std::process::exit(1);
+                }
+            };
+            let _ = std::fs::write(&pid_file, format!("{}\n", std::process::id()));
+
+            println!("Bootstrapping LastCorporation schemas & roster on {} ...", db.socket_path());
+            sup.bootstrap().await?;
+            sup.start_all_loops().await?;
+            println!("The Last Corporation is live at http://{}", addr);
+
+            let router = web::build_router(sup);
+            axum::serve(listener, router).await?;
+            Ok(())
+        }
+        "status" => {
+            sup.bootstrap().await?;
+            let agents = db.read_all_in_schema(SCHEMA_AGENT_STATE).await?;
+            let work = work_index::open_items(&db).await?;
+            let changes = db.changes(0, Some(ALL_CORP_SCHEMAS), 0).await?;
+            let cfg = db.read_one(SCHEMA_COMPANY_CONFIG, "settings", None).await?;
+
+            let waiting = work
+                .iter()
+                .filter(|w| w.record.get("work_status").and_then(|v| v.as_str()) == Some("waiting_on_founder"))
+                .count();
+            let active = work
+                .iter()
+                .filter(|w| w.record.get("work_status").and_then(|v| v.as_str()) == Some("active"))
+                .count();
+
+            println!("The Last Corporation — Status");
+            println!("  LastDB socket : {}", db.socket_path());
+            println!("  Change seq    : #{}", changes.head);
+            println!(
+                "  Credit mode   : {}",
+                cfg.and_then(|c| c.record.get("credit_mode").and_then(|v| v.as_str()).map(String::from))
+                    .unwrap_or_else(|| "lean".to_string())
+            );
+            println!("  Agents        : {}", agents.len());
+            println!("  Active work   : {} ({} waiting on Founder)", active, waiting);
+            Ok(())
+        }
+        "agents" => {
+            sup.bootstrap().await?;
+            let states = db.read_all_in_schema(SCHEMA_AGENT_STATE).await?;
+            println!(
+                "{:<22} {:<10} {:<10} {:<8} {}",
+                "AGENT", "TIER", "SIGNAL", "CYCLES", "CURRENT FOCUS"
+            );
+            for s in states {
+                let id = s.record.get("agent_id").and_then(|v| v.as_str()).unwrap_or("");
+                let tier = s.record.get("tier").and_then(|v| v.as_str()).unwrap_or("");
+                let sig = s.record.get("health_signal").and_then(|v| v.as_str()).unwrap_or("");
+                let cyc = s.record.get("cycle_count").and_then(|v| v.as_str()).unwrap_or("0");
+                let foc = s.record.get("current_focus").and_then(|v| v.as_str()).unwrap_or("");
+                println!("{:<22} {:<10} {:<10} {:<8} {}", id, tier, sig, cyc, foc);
+            }
+            Ok(())
+        }
+        "inspect" => {
+            let Some(agent_id) = args.get(1) else {
+                eprintln!("usage: last-corp inspect <AGENT_ID>");
+                std::process::exit(2);
+            };
+            sup.bootstrap().await?;
+            let Some(st) = db.read_one(SCHEMA_AGENT_STATE, agent_id, None).await? else {
+                eprintln!("error: agent '{}' not found", agent_id);
+                std::process::exit(1);
+            };
+            let docs = db.read_range(SCHEMA_AGENT_DOC, agent_id, None, None, 20).await?;
+            let ledger = db
+                .read_range(SCHEMA_ACTION_LEDGER, agent_id, None, Some("by_actor"), 15)
+                .await?;
+
+            println!("=== {} ({}) ===", agent_id, st.record.get("title").and_then(|v| v.as_str()).unwrap_or(""));
+            println!("Mission : {}", st.record.get("mission").and_then(|v| v.as_str()).unwrap_or(""));
+            println!("Focus   : {}", st.record.get("current_focus").and_then(|v| v.as_str()).unwrap_or(""));
+            println!("Signal  : {} — {}",
+                st.record.get("health_signal").and_then(|v| v.as_str()).unwrap_or(""),
+                st.record.get("last_signal_summary").and_then(|v| v.as_str()).unwrap_or("")
+            );
+            println!("\n--- Documents ({}) ---", docs.len());
+            for d in docs {
+                println!(
+                    "[{}] {} (updated {})",
+                    d.record.get("doc_slug").and_then(|v| v.as_str()).unwrap_or(""),
+                    d.record.get("title").and_then(|v| v.as_str()).unwrap_or(""),
+                    d.record.get("updated_at").and_then(|v| v.as_str()).unwrap_or("")
+                );
+            }
+            println!("\n--- Recent Ledger Entries ({}) ---", ledger.len());
+            for l in ledger.into_iter().take(10) {
+                println!(
+                    "  {}  {:<20} {}",
+                    l.record.get("created_at").and_then(|v| v.as_str()).unwrap_or(""),
+                    l.record.get("action_type").and_then(|v| v.as_str()).unwrap_or(""),
+                    l.record.get("summary").and_then(|v| v.as_str()).unwrap_or("")
+                );
+            }
+            Ok(())
+        }
+        "ask" | "chat" => {
+            if args.len() < 3 {
+                eprintln!("usage: last-corp ask <AGENT_ID> \"<MESSAGE>\" [--llm]");
+                std::process::exit(2);
+            }
+            let agent_id = &args[1];
+            let use_llm = args.iter().any(|a| a == "--llm");
+            let msg_parts: Vec<&str> = args[2..]
+                .iter()
+                .filter(|a| a.as_str() != "--llm")
+                .map(|s| s.as_str())
+                .collect();
+            let message = msg_parts.join(" ");
+
+            sup.bootstrap().await?;
+            let reply = sup.talk_to_agent(agent_id, &message, use_llm).await?;
+            println!(
+                "{}",
+                reply.get("reply").and_then(|v| v.as_str()).unwrap_or("")
+            );
+            Ok(())
+        }
+        "hire" => {
+            let Some(domain) = parse_flag(&args, "--domain").or_else(|| args.get(1).cloned()) else {
+                eprintln!("usage: last-corp hire --domain <REPO_OR_DOMAIN> [--id <AGENT_ID>] [--title <TITLE>]");
+                std::process::exit(2);
+            };
+            sup.bootstrap().await?;
+            let mut spec = default_guardian_spec_for_domain(&domain);
+            if let Some(id) = parse_flag(&args, "--id") {
+                spec.agent_id = id;
+            }
+            if let Some(title) = parse_flag(&args, "--title") {
+                spec.title = title;
+            }
+            let out = sup.hire_agent(spec, "FOUNDER").await?;
+            println!("{}", serde_json::to_string_pretty(&out)?);
+            Ok(())
+        }
+        "propose" => {
+            let Some(title) = parse_flag(&args, "--title") else {
+                eprintln!("usage: lastcorp propose --title \"...\" --domain \"owner/repo\" --signal \"...\" [--summary \"...\"]");
+                std::process::exit(2);
+            };
+            let domain = parse_flag(&args, "--domain").unwrap_or_else(|| "lastcorp".to_string());
+            let signal = parse_flag(&args, "--signal").unwrap_or_default();
+            let summary = parse_flag(&args, "--summary").unwrap_or_else(|| title.clone());
+
+            sup.bootstrap().await?;
+            let out = sup
+                .create_work_item(NewWorkRequest {
+                    title,
+                    work_kind: "feature".to_string(),
+                    domain,
+                    summary,
+                    validation_signal: signal,
+                    requested_by: "FOUNDER".to_string(),
+                    owner_agent: None,
+                    auto_execute: false,
+                })
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&out)?);
+            Ok(())
+        }
+        "execute" => {
+            let Some(item_id) = args.get(1) else {
+                eprintln!("usage: last-corp execute <WORK_ITEM_ID>");
+                std::process::exit(2);
+            };
+            sup.bootstrap().await?;
+            println!("Driving autonomous pipeline for {} ...", item_id);
+            worker::drive_work_item_pipeline(&sup, item_id, true)
+                .await
+                .map_err(|e| -> Box<dyn std::error::Error> { e.to_string().into() })?;
+            if let Some(run) = db.read_one(SCHEMA_WORKER_RUN, item_id, None).await? {
+                println!("{}", serde_json::to_string_pretty(&run.record)?);
+            }
+            Ok(())
+        }
+        "digest" => {
+            sup.bootstrap().await?;
+            let force = args.iter().any(|a| a == "--compile");
+            let rec = if force {
+                sup.compile_daily_digest("FOUNDER").await?
+            } else if let Some(existing) = db.read_one(SCHEMA_DAILY_DIGEST, "LATEST", None).await? {
+                existing.record
+            } else {
+                sup.compile_daily_digest("COO").await?
+            };
+            println!(
+                "{}",
+                rec.get("body_markdown").and_then(|v| v.as_str()).unwrap_or("")
+            );
+            Ok(())
+        }
+        "ledger" => {
+            sup.bootstrap().await?;
+            let actor = parse_flag(&args, "--actor");
+            let limit = parse_flag(&args, "--limit")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(25);
+            let rows = if let Some(a) = actor {
+                db.read_range(SCHEMA_ACTION_LEDGER, &a, None, Some("by_actor"), limit)
+                    .await?
+            } else {
+                db.read_range(SCHEMA_ACTION_LEDGER, "GLOBAL", None, None, limit)
+                    .await?
+            };
+            for r in rows {
+                println!(
+                    "{}  {:<18} {:<20} [{}] {}",
+                    r.record.get("created_at").and_then(|v| v.as_str()).unwrap_or(""),
+                    r.record.get("actor_id").and_then(|v| v.as_str()).unwrap_or(""),
+                    r.record.get("action_type").and_then(|v| v.as_str()).unwrap_or(""),
+                    r.record.get("verdict").and_then(|v| v.as_str()).unwrap_or(""),
+                    r.record.get("summary").and_then(|v| v.as_str()).unwrap_or("")
+                );
+            }
+            Ok(())
+        }
+        "router" => {
+            sup.bootstrap().await?;
+            let action = args.get(1).map(|s| s.as_str()).unwrap_or("status");
+            match action {
+                "status" => {
+                    let providers = sup.router.list_providers().await?;
+                    println!(
+                        "{:<5} {:<10} {:<14} {:<8} {:<10} {:<24} {:<8} {}",
+                        "RANK", "PROVIDER", "CREDITS", "ENABLED", "FALLBACK", "NORMAL MODEL", "CALLS", "NOTE"
+                    );
+                    for p in providers {
+                        println!(
+                            "#{:<4} {:<10} {:<14} {:<8} {:<10} {:<24} {:<8} {}",
+                            p.get("priority_rank").and_then(|v| v.as_str()).unwrap_or(""),
+                            p.get("provider_id").and_then(|v| v.as_str()).unwrap_or(""),
+                            p.get("credit_status").and_then(|v| v.as_str()).unwrap_or(""),
+                            p.get("enabled").and_then(|v| v.as_str()).unwrap_or(""),
+                            if p.get("fallback_ready").and_then(|v| v.as_bool()) == Some(true) {
+                                "ready"
+                            } else {
+                                "none"
+                            },
+                            p.get("normal_model").and_then(|v| v.as_str()).unwrap_or(""),
+                            format!(
+                                "{}/{}",
+                                p.get("success_calls").and_then(|v| v.as_str()).unwrap_or("0"),
+                                p.get("total_calls").and_then(|v| v.as_str()).unwrap_or("0")
+                            ),
+                            p.get("remaining_note").and_then(|v| v.as_str()).unwrap_or("")
+                        );
+                    }
+                }
+                "probe" => {
+                    let target = args.get(2).map(|s| s.as_str()).unwrap_or("all");
+                    if target == "all" {
+                        println!("Probing live credit availability across all enabled LLM CLIs...");
+                        let providers = sup.router.probe_all().await?;
+                        for p in providers {
+                            println!(
+                                "#{:<2} {:<8} -> {:<14} ({}ms) {}",
+                                p.get("priority_rank").and_then(|v| v.as_str()).unwrap_or(""),
+                                p.get("provider_id").and_then(|v| v.as_str()).unwrap_or(""),
+                                p.get("credit_status").and_then(|v| v.as_str()).unwrap_or(""),
+                                p.get("last_latency_ms").and_then(|v| v.as_str()).unwrap_or("0"),
+                                p.get("remaining_note").and_then(|v| v.as_str()).unwrap_or("")
+                            );
+                        }
+                    } else {
+                        let p = sup.router.probe_provider(target).await?;
+                        println!("{}", serde_json::to_string_pretty(&p)?);
+                    }
+                }
+                "order" => {
+                    let Some(csv) = args.get(2) else {
+                        eprintln!("usage: last-corp router order codex,claude,agy,grok");
+                        std::process::exit(2);
+                    };
+                    let order: Vec<String> = csv.split(',').map(|s| s.trim().to_string()).collect();
+                    let providers = sup.router.reorder(&order).await?;
+                    let names: Vec<&str> = providers
+                        .iter()
+                        .filter_map(|p| p.get("provider_id").and_then(|v| v.as_str()))
+                        .collect();
+                    println!("Updated sequence: {}", names.join(" -> "));
+                }
+                "mark" => {
+                    if args.len() < 4 {
+                        eprintln!("usage: last-corp router mark <codex|claude|agy|grok> <mark_has_credits|mark_exhausted|enable|disable>");
+                        std::process::exit(2);
+                    };
+                    let updated = sup
+                        .router
+                        .update_provider(&args[2], &args[3], None, None, None, None)
+                        .await?;
+                    println!("{}", serde_json::to_string_pretty(&updated)?);
+                }
+                "run" => {
+                    let Some(prompt) = args.get(2) else {
+                        eprintln!("usage: last-corp router run \"<PROMPT>\" [--tier fast|normal|hard]");
+                        std::process::exit(2);
+                    };
+                    let tier = parse_flag(&args, "--tier").unwrap_or_else(|| "normal".to_string());
+                    let res = sup.router.dispatch("CLI", &tier, prompt, 55_000).await?;
+                    println!(
+                        "[{}/{} · {} · {}ms]\n{}",
+                        res.selected_provider, res.selected_model, res.outcome, res.latency_ms, res.reply
+                    );
+                }
+                _ => {
+                    eprintln!("unknown router subcommand '{}'. Use status|probe|order|mark|run", action);
+                    std::process::exit(2);
+                }
+            }
+            Ok(())
+        }
+        "autonomy" => {
+            sup.bootstrap().await?;
+            let action = args.get(1).map(|s| s.as_str()).unwrap_or("status");
+            match action {
+                "status" => {
+                    let st = autonomy::read_autonomy_state(&db).await;
+                    println!("{}", serde_json::to_string_pretty(&st)?);
+                }
+                "cap" => {
+                    let Some(n) = args.get(2).and_then(|s| s.parse::<u32>().ok()) else {
+                        eprintln!("usage: last-corp autonomy cap <DAILY_LLM_CALLS>");
+                        std::process::exit(2);
+                    };
+                    let st = autonomy::update_autonomy_state(
+                        &sup,
+                        autonomy::AutonomyUpdateReq {
+                            daily_llm_cap: Some(n),
+                            ..Default::default()
+                        },
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string_pretty(&st)?);
+                }
+                "reset" => {
+                    let st = autonomy::update_autonomy_state(
+                        &sup,
+                        autonomy::AutonomyUpdateReq {
+                            reset_today: Some(true),
+                            ..Default::default()
+                        },
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string_pretty(&st)?);
+                }
+                "enable" | "disable" => {
+                    let st = autonomy::update_autonomy_state(
+                        &sup,
+                        autonomy::AutonomyUpdateReq {
+                            autonomy_enabled: Some(action == "enable"),
+                            ..Default::default()
+                        },
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string_pretty(&st)?);
+                }
+                "auto-dispatch" => {
+                    let on = matches!(args.get(2).map(|s| s.as_str()), Some("on" | "true" | "1"));
+                    let st = autonomy::update_autonomy_state(
+                        &sup,
+                        autonomy::AutonomyUpdateReq {
+                            auto_dispatch_workers: Some(on),
+                            ..Default::default()
+                        },
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string_pretty(&st)?);
+                }
+                "tick" => {
+                    println!("Running 1 bounded autonomous pass (papercut intake + open PR review)...");
+                    let res = autonomy::run_manual_autonomy_pass(&sup).await?;
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                }
+                "self-improve" => {
+                    println!("Triggering CEO -> LastCorpGuardian Recursive Self-Improvement cycle...");
+                    match autonomy::run_ceo_recursive_self_improvement(&sup, true).await? {
+                        Some(w) => println!("{}", serde_json::to_string_pretty(&w)?),
+                        None => println!("Skipped: a last-corp self-improvement work item is already in flight."),
+                    }
+                }
+                _ => {
+                    eprintln!("unknown autonomy subcommand '{}'. Use status|cap|reset|enable|disable|auto-dispatch|tick|self-improve", action);
+                    std::process::exit(2);
+                }
+            }
+            Ok(())
+        }
+        "shipped" => {
+            sup.bootstrap().await?;
+            let limit = parse_flag(&args, "--limit")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(30);
+            let kind_filter = parse_flag(&args, "--kind").unwrap_or_else(|| "all".to_string());
+            let as_json = args.iter().any(|a| a == "--json");
+            let watch = args.iter().any(|a| a == "--watch");
+
+            let matches_kind = |d: &serde_json::Value| -> bool {
+                let cat = d.get("category").and_then(|v| v.as_str()).unwrap_or("");
+                let is_pc = d.get("is_papercut").and_then(|v| v.as_bool()).unwrap_or(false);
+                match kind_filter.as_str() {
+                    "prs" | "external_pr" => cat == "external_pr",
+                    "upgrades" | "self_upgrade" => cat == "self_upgrade",
+                    "reviews" | "pr_review" => cat == "pr_review",
+                    "papercuts" | "papercut" => cat == "papercut" || is_pc,
+                    _ => true,
+                }
+            };
+
+            let report = shipped::collect_shipped_report(&db).await?;
+            if as_json && !watch {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+                return Ok(());
+            }
+
+            let sum = &report["summary"];
+            println!("The Last Corporation — Autonomous Delivery Log");
+            println!(
+                "  Self-Upgrades Merged : {} (latest: {} {})",
+                sum["self_upgrades_merged"].as_u64().unwrap_or(0),
+                sum["last_shipped_commit"].as_str().unwrap_or("-"),
+                sum["last_shipped_title"].as_str().unwrap_or("")
+            );
+            println!(
+                "  External GitHub PRs  : {} merged · {} open",
+                sum["external_prs_merged"].as_u64().unwrap_or(0),
+                sum["external_prs_open"].as_u64().unwrap_or(0)
+            );
+            println!(
+                "  PR Revisions Audited : {} ({} detailed in feed)",
+                sum["pr_revisions_audited"].as_u64().unwrap_or(0),
+                sum["pr_reviews_in_feed"].as_u64().unwrap_or(0)
+            );
+            println!(
+                "  P0/P1 Papercuts      : {} triaged & scoped",
+                sum["papercuts_triaged"].as_u64().unwrap_or(0)
+            );
+            println!(
+                "  Last 24h Deliveries  : {} items · {} LLM calls today (seq #{})\n",
+                sum["deliveries_last_24h"].as_u64().unwrap_or(0),
+                sum["calls_today"].as_u64().unwrap_or(0),
+                report["changes_head"].as_u64().unwrap_or(0)
+            );
+
+            let mut seen_ids = std::collections::HashSet::new();
+            if let Some(items) = report["deliveries"].as_array() {
+                for d in items {
+                    if let Some(id) = d.get("id").and_then(|v| v.as_str()) {
+                        seen_ids.insert(id.to_string());
+                    }
+                }
+                for d in items.iter().filter(|d| matches_kind(d)).take(limit) {
+                    print_shipped_row(d);
+                }
+            }
+
+            if watch {
+                let mut last_head = report["changes_head"].as_u64().unwrap_or(0);
+                println!(
+                    "\n--- Watching live completions over {} (seq #{}, Ctrl-C to exit) ---",
+                    db.socket_path(),
+                    last_head
+                );
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    let Ok(ch) = db.changes(last_head, Some(ALL_CORP_SCHEMAS), 0).await else {
+                        continue;
+                    };
+                    if ch.head > last_head {
+                        last_head = ch.head;
+                        if let Ok(fresh) = shipped::collect_shipped_report(&db).await {
+                            if let Some(items) = fresh["deliveries"].as_array() {
+                                let mut new_items: Vec<&serde_json::Value> = items
+                                    .iter()
+                                    .filter(|d| {
+                                        let id = d.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                                        !id.is_empty() && !seen_ids.contains(id)
+                                    })
+                                    .collect();
+                                new_items.reverse();
+                                for d in new_items {
+                                    if let Some(id) = d.get("id").and_then(|v| v.as_str()) {
+                                        seen_ids.insert(id.to_string());
+                                    }
+                                    if matches_kind(d) {
+                                        print!("[LIVE seq #{}] ", last_head);
+                                        print_shipped_row(d);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+        "work-index" => {
+            // One-time WorkItem `by_state` fill (decision-2026-11-28-lastdb-allows-adding-alternate-keys).
+            // Declares the schemas first so `by_state` exists, then rewrites and checks.
+            let action = args.get(1).map(|s| s.as_str()).unwrap_or("status");
+            match action {
+                "fill" => {
+                    schemas::declare_all_schemas(&db).await?;
+                    let passed = work_index::fill(&db).await?;
+                    if !passed {
+                        std::process::exit(1);
+                    }
+                }
+                "status" => work_index::status(&db).await?,
+                other => {
+                    eprintln!("unknown work-index action '{}'. Use fill|status", other);
+                    std::process::exit(2);
+                }
+            }
+            Ok(())
+        }
+        "dogfood" => {
+            sup.bootstrap().await?;
+            let res = dogfood::run_dogfooder_guardian_cycle(&sup, true).await?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+            Ok(())
+        }
+        other => {
+            eprintln!("unknown subcommand '{}'. Run `lastcorp --help`.", other);
+            std::process::exit(2);
+        }
+    }
+}
+
+fn parse_flag(args: &[String], flag: &str) -> Option<String> {
+    args.windows(2)
+        .find(|w| w[0] == flag)
+        .map(|w| w[1].clone())
+}
+
+fn print_shipped_row(d: &serde_json::Value) {
+    let ts = d.get("timestamp").and_then(|v| v.as_str()).unwrap_or("");
+    let badge = d.get("badge").and_then(|v| v.as_str()).unwrap_or("DONE");
+    let actor = d.get("actor").and_then(|v| v.as_str()).unwrap_or("");
+    let domain = d.get("domain").and_then(|v| v.as_str()).unwrap_or("");
+    let title = d.get("title").and_then(|v| v.as_str()).unwrap_or("");
+    let pr_url = d.get("pr_url").and_then(|v| v.as_str()).unwrap_or("");
+    let sha = d.get("commit_sha").and_then(|v| v.as_str()).unwrap_or("");
+    let route = d.get("route").and_then(|v| v.as_str()).unwrap_or("");
+
+    let ref_tag = if !pr_url.is_empty() {
+        pr_url.to_string()
+    } else if !sha.is_empty() {
+        format!("commit {}", sha)
+    } else {
+        domain.to_string()
+    };
+    let route_suffix = if route.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", route)
+    };
+    println!(
+        "{:<20}  {:<21}  {:<22}  {} ({}){}",
+        ts, badge, actor, title, ref_tag, route_suffix
+    );
+}
+
+fn print_help() {
+    println!(
+        "lastcorp — Agent-First Autonomous Software Company on LastDB\n\n\
+         USAGE:\n\
+           lastcorp serve [--port 3000]          Start autonomous loops + Agent-First Web UI\n\
+           lastcorp status                       Show live LastDB company vitals\n\
+           lastcorp shipped [--limit N] [--watch] Live log of autonomous PRs, upgrades & audits\n\
+           lastcorp dogfood                      Run headless Chromium UX/layout dogfood audit\n\
+           lastcorp schemas                      Print typed LastDB schema declarations as JSON\n\
+           lastcorp work-index fill|status       WorkItem by_state index fill and membership check\n\
+           lastcorp agents                       List all registered leadership & teammates\n\
+           lastcorp inspect <AGENT_ID>           Inspect a teammate's charter, docs & ledger\n\
+           lastcorp ask <AGENT_ID> \"<MSG>\"       Talk directly to any teammate (--llm for CLI model)\n\
+           lastcorp hire --domain <OWNER/REPO>   Register & spawn a new Domain Teammate\n\
+           lastcorp propose --title ...          Submit a task through CEO -> CTO gate\n\
+           lastcorp digest [--compile]           Print or compile today's COO Daily Briefing\n\
+           lastcorp ledger [--actor <ID>]        Query immutable ActionLedger newest-first\n\
+           lastcorp router status                Show LLM harnesses, credit status & sequence\n\
+           lastcorp router probe [all|<ID>]      Run live credit probes across CLIs\n\
+           lastcorp router order <p1,p2,p3,p4>   Reorder active LLM failover sequence\n\
+           lastcorp router run \"<PROMPT>\"        Dispatch a prompt via the credit-aware router\n\
+           lastcorp autonomy [status|cap|tick]   Inspect or tune daily autonomy guardrails"
+    );
+}

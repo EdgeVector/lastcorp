@@ -1,0 +1,104 @@
+name: ci-required
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-required-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    name: gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Gate (scripts/ci.sh)
+        run: bash scripts/ci.sh
+
+  build-macos:
+    name: build-macos
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Release build for darwin-arm64
+        run: |
+          set -euo pipefail
+          test "$(uname -s)-$(uname -m)" = "Darwin-arm64"
+          cargo build --locked --release
+          mkdir -p "$RUNNER_TEMP/release"
+          cp target/release/lastcorp "$RUNNER_TEMP/release/lastcorp-darwin-arm64"
+          (cd "$RUNNER_TEMP/release" && shasum -a 256 lastcorp-darwin-arm64 > SHA256SUMS && cat SHA256SUMS)
+          "$RUNNER_TEMP/release/lastcorp-darwin-arm64" --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lastcorp-darwin-arm64-${{ github.sha }}
+          path: ${{ runner.temp }}/release
+          if-no-files-found: error
+          retention-days: 14
+
+  ci-required:
+    name: ci-required
+    if: ${{ always() }}
+    needs: [gate, build-macos]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require every needed job to succeed
+        env:
+          GATE_RESULT: ${{ needs.gate.result }}
+          MACOS_RESULT: ${{ needs.build-macos.result }}
+        run: |
+          test "$GATE_RESULT" = "success" || { echo "gate: $GATE_RESULT" >&2; exit 1; }
+          test "$MACOS_RESULT" = "success" || { echo "build-macos: $MACOS_RESULT" >&2; exit 1; }
+
+  release:
+    name: release
+    needs: [ci-required]
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: lastcorp-darwin-arm64-${{ github.sha }}
+          path: ${{ runner.temp }}/release
+      - name: Publish release asset build-<commit>
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/release"
+          sha256sum -c SHA256SUMS
+          tag="build-$GITHUB_SHA"
+          if gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$tag" -R "$GITHUB_REPOSITORY" --clobber lastcorp-darwin-arm64 SHA256SUMS
+          else
+            gh release create "$tag" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+              --title "lastcorp build ${GITHUB_SHA:0:9}" \
+              --notes "darwin-arm64 binary built by ci-required run $GITHUB_RUN_ID from commit $GITHUB_SHA." \
+              lastcorp-darwin-arm64 SHA256SUMS
+          fi
+          {
+            echo "Published release asset \`$tag\` from commit $GITHUB_SHA."
+            echo "Checksum: \`$(cut -d' ' -f1 SHA256SUMS)\`"
+          } >> "$GITHUB_STEP_SUMMARY"

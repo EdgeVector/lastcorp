@@ -1,0 +1,12 @@
+/target/
+/dist/
+.DS_Store
+.env
+*.local
+
+# Generated operational output stays outside Git.
+/.evidence/
+*.log
+*.log.gz
+*.stdout
+*.stderr

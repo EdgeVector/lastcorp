@@ -1,0 +1,669 @@
+use crate::lastdb::LastDbClient;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::env;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+use tokio::process::Command;
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct NodeSignal {
+    pub serving: bool,
+    pub build: String,
+    pub uptime_secs: u64,
+    pub cloud_sync: String,
+    pub layout: String,
+    pub total_requests: u64,
+    pub refused_requests: u64,
+    pub slowest_ms: f64,
+    pub retired_route_hits: Vec<String>,
+    pub top_callers: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AppsSignal {
+    pub active_healthy: Vec<String>,
+    pub intentionally_inactive: Vec<String>,
+    pub degraded: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct PapercutSignal {
+    pub open_total: u64,
+    pub fixed_or_verified: u64,
+    pub high_sev_items: Vec<String>,
+    /// Set when `papercut census` or `papercut list` failed or timed out. A failed probe is
+    /// a health problem: it is never cached and it marks the Guardian `attention`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct RepoPrItem {
+    pub number: u64,
+    pub title: String,
+    pub branch: String,
+    pub head_sha: String,
+    pub is_draft: bool,
+    pub updated_at: String,
+    pub review_decision: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct PapercutDetail {
+    pub slug: String,
+    pub title: String,
+    pub symptom: String,
+    pub component: String,
+    pub repo: String,
+    pub severity: String,
+    pub sightings: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct PrDiffSnapshot {
+    pub number: u64,
+    pub title: String,
+    pub body: String,
+    pub branch: String,
+    pub files: Vec<String>,
+    pub green_checks: usize,
+    pub pending_checks: usize,
+    pub failed_checks: Vec<String>,
+    pub diff_excerpt: String,
+}
+
+async fn run_cmd_timeout(program: &str, args: &[&str], clear_gh_tokens: bool, timeout_ms: u64) -> Option<String> {
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    // Ensure ~/.local/bin and /opt/homebrew/bin are always reachable.
+    let home = crate::config_env::home_dir();
+    let base_path = env::var("PATH").unwrap_or_default();
+    cmd.env(
+        "PATH",
+        format!("{}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:{}", home, base_path),
+    );
+    if clear_gh_tokens {
+        cmd.env_remove("GH_TOKEN");
+        cmd.env_remove("GITHUB_TOKEN");
+    }
+    cmd.kill_on_drop(true);
+
+    let fut = cmd.output();
+    let Ok(Ok(out)) = tokio::time::timeout(Duration::from_millis(timeout_ms), fut).await else {
+        return None;
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if stdout.is_empty() && !out.status.success() {
+        return None;
+    }
+    Some(stdout)
+}
+
+pub async fn probe_lastdb_node(client: &LastDbClient) -> NodeSignal {
+    let mut sig = NodeSignal::default();
+
+    if let Ok(status_json) = client.owner_get("/api/status").await {
+        sig.serving = true;
+        sig.build = status_json
+            .get("build")
+            .or_else(|| status_json.pointer("/status/build"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("serving")
+            .to_string();
+        sig.uptime_secs = status_json
+            .get("uptime_seconds")
+            .or_else(|| status_json.get("uptime_secs"))
+            .or_else(|| status_json.pointer("/status/uptime_seconds"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        sig.cloud_sync = status_json
+            .pointer("/cloud_sync/state")
+            .or_else(|| status_json.get("cloud_sync"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("connected")
+            .to_string();
+        sig.layout = status_json
+            .get("layout")
+            .and_then(|v| v.as_str())
+            .unwrap_or("format 15 record home")
+            .to_string();
+    }
+
+    // Supplement human-readable status fields from `lastdb status` if `/api/status` uses nested keys.
+    if let Some(txt) = run_cmd_timeout("lastdb", &["status"], false, 3000).await {
+        for line in txt.lines() {
+            if let Some(rest) = line.strip_prefix("Build:") {
+                sig.build = rest.trim().to_string();
+                sig.serving = true;
+            } else if let Some(rest) = line.strip_prefix("Uptime:") {
+                let digits: String = rest.chars().filter(|c| c.is_ascii_digit()).collect();
+                if let Ok(n) = digits.parse::<u64>() {
+                    sig.uptime_secs = n;
+                }
+            } else if let Some(rest) = line.strip_prefix("Cloud sync:") {
+                sig.cloud_sync = rest.trim().to_string();
+            } else if let Some(rest) = line.strip_prefix("Layout:") {
+                sig.layout = rest.trim().to_string();
+            }
+        }
+    }
+
+    if let Ok(ops_json) = client.owner_get("/api/ops").await {
+        if let Some(calls) = ops_json.get("calls").and_then(|v| v.as_array()) {
+            let mut caller_totals: Vec<(u64, String)> = Vec::new();
+            for row in calls {
+                let count = row
+                    .get("requests")
+                    .or_else(|| row.get("count"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                sig.total_requests += count;
+
+                let slowest = row
+                    .get("slowest_ns")
+                    .and_then(|v| v.as_f64())
+                    .map(|ns| ns / 1_000_000.0)
+                    .or_else(|| row.get("slowest_ms").and_then(|v| v.as_f64()))
+                    .or_else(|| {
+                        row.get("slowest_us")
+                            .and_then(|v| v.as_f64())
+                            .map(|us| us / 1000.0)
+                    })
+                    .unwrap_or(0.0);
+                if slowest > sig.slowest_ms {
+                    sig.slowest_ms = slowest;
+                }
+
+                if let Some(refused) = row.get("refused").and_then(|v| v.as_object()) {
+                    for val in refused.values() {
+                        sig.refused_requests += val.as_u64().unwrap_or(0);
+                    }
+                }
+
+                let route = row
+                    .get("call")
+                    .or_else(|| row.get("route"))
+                    .or_else(|| row.get("path"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if route.starts_with("/api/query")
+                    || route.starts_with("/api/list")
+                    || route.starts_with("/api/db/list")
+                    || route.starts_with("/api/changes")
+                {
+                    let caller = row
+                        .get("client")
+                        .or_else(|| row.get("caller"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("unknown");
+                    let entry = format!("{} -> {} ({}x)", caller, route, count);
+                    if !sig.retired_route_hits.contains(&entry) {
+                        sig.retired_route_hits.push(entry);
+                    }
+                }
+
+                let label = row
+                    .get("client")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| row.get("caller").and_then(|v| v.as_str()))
+                    .unwrap_or("owner");
+                caller_totals.push((count, format!("{} {} ({})", label, route, count)));
+            }
+            caller_totals.sort_by(|a, b| b.0.cmp(&a.0));
+            sig.top_callers = caller_totals.into_iter().take(5).map(|(_, s)| s).collect();
+        }
+    }
+
+    sig
+}
+
+pub async fn probe_lastdb_apps() -> AppsSignal {
+    let mut sig = AppsSignal::default();
+    // Note: `lastdb app status` exits non-zero when kanban/situations are inactive,
+    // while still printing the complete JSON array on stdout.
+    let Some(stdout) = run_cmd_timeout("lastdb", &["app", "status"], false, 4000).await else {
+        return sig;
+    };
+    let json_slice = match (stdout.find('['), stdout.rfind(']')) {
+        (Some(s), Some(e)) if e >= s => &stdout[s..=e],
+        _ => return sig,
+    };
+    let Ok(Value::Array(apps)) = serde_json::from_str::<Value>(json_slice) else {
+        return sig;
+    };
+
+    for item in apps {
+        let name = item
+            .get("app")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown")
+            .to_string();
+        let state = item
+            .get("state")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown");
+        // Per Tom's rule (2026-11-07): kanban and situations intentionally stay off.
+        // Per decision-2026-11-15-deprecate-last-stack-for-app-registry: last-stack is deprecated.
+        if ((name == "kanban" || name == "situations") && state == "inactive")
+            || name == "last-stack"
+        {
+            sig.intentionally_inactive.push(format!("{} ({})", name, state));
+        } else if state == "current" {
+            sig.active_healthy.push(name);
+        } else {
+            sig.degraded.push(format!("{} ({})", name, state));
+        }
+    }
+    sig.active_healthy.sort();
+    sig.intentionally_inactive.sort();
+    sig.degraded.sort();
+    sig
+}
+
+/// How long a successful papercuts probe is reused. The 55 s AppEcosystemGuardian cycle and the
+/// daily digest used to shell out to `papercut census` + `papercut list` on every call, which was
+/// most of the papercuts app's read time on the primary. Papercuts change a few times an hour.
+const PAPERCUT_PROBE_TTL: Duration = Duration::from_secs(300);
+
+/// Bumped by `invalidate_papercut_probe_cache` whenever last-corp itself files, sees or closes a
+/// papercut. A probe that started before the bump is not stored, so no caller reuses a result
+/// that predates last-corp's own write.
+static PAPERCUT_PROBE_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+fn papercut_probe_cache() -> &'static Mutex<Option<(Instant, u64, PapercutSignal)>> {
+    static CACHE: OnceLock<Mutex<Option<(Instant, u64, PapercutSignal)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+/// Drop the cached papercuts probe. Call after any `papercut file|see|close` that last-corp runs.
+pub fn invalidate_papercut_probe_cache() {
+    PAPERCUT_PROBE_GENERATION.fetch_add(1, Ordering::SeqCst);
+    if let Ok(mut guard) = papercut_probe_cache().lock() {
+        *guard = None;
+    }
+}
+
+/// Papercuts probe with a short in-process cache (see `PAPERCUT_PROBE_TTL`). Errors are not cached.
+pub async fn probe_papercuts() -> PapercutSignal {
+    let generation = PAPERCUT_PROBE_GENERATION.load(Ordering::SeqCst);
+    if let Ok(guard) = papercut_probe_cache().lock() {
+        if let Some((at, cached_gen, sig)) = guard.as_ref() {
+            if *cached_gen == generation && at.elapsed() < PAPERCUT_PROBE_TTL {
+                return sig.clone();
+            }
+        }
+    }
+    let sig = probe_papercuts_uncached().await;
+    if sig.probe_error.is_none() {
+        if let Ok(mut guard) = papercut_probe_cache().lock() {
+            if PAPERCUT_PROBE_GENERATION.load(Ordering::SeqCst) == generation {
+                *guard = Some((Instant::now(), generation, sig.clone()));
+            }
+        }
+    }
+    sig
+}
+
+async fn probe_papercuts_uncached() -> PapercutSignal {
+    let mut sig = PapercutSignal::default();
+    let mut errors: Vec<&str> = Vec::new();
+    if let Some(census) = run_cmd_timeout("papercut", &["census"], false, 3500).await {
+        for line in census.lines() {
+            let mut parts = line.split_whitespace();
+            let k = parts.next().unwrap_or("");
+            let n = parts
+                .next()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            match k {
+                "open" | "partial" => sig.open_total += n,
+                "fixed" | "verified" => sig.fixed_or_verified += n,
+                _ => {}
+            }
+        }
+    } else {
+        errors.push("`papercut census` failed or timed out");
+    }
+    if let Some(list) = run_cmd_timeout(
+        "papercut",
+        &["list", "--state", "open", "--severity", "p0,p1"],
+        false,
+        3500,
+    )
+    .await
+    {
+        for line in list.lines().take(25) {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                sig.high_sev_items.push(trimmed.to_string());
+            }
+        }
+    } else {
+        errors.push("`papercut list --state open --severity p0,p1` failed or timed out");
+    }
+    if !errors.is_empty() {
+        sig.probe_error = Some(errors.join("; "));
+    }
+    sig
+}
+
+pub async fn probe_github_prs(repo: &str) -> Vec<RepoPrItem> {
+    let Some(stdout) = run_cmd_timeout(
+        "gh",
+        &[
+            "pr",
+            "list",
+            "-R",
+            repo,
+            "--state",
+            "open",
+            "--limit",
+            "8",
+            "--json",
+            "number,title,headRefName,headRefOid,isDraft,updatedAt,reviewDecision",
+        ],
+        true,
+        6000,
+    )
+    .await
+    else {
+        return Vec::new();
+    };
+
+    let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&stdout) else {
+        return Vec::new();
+    };
+
+    items
+        .into_iter()
+        .filter_map(|v| {
+            Some(RepoPrItem {
+                number: v.get("number")?.as_u64()?,
+                title: v.get("title")?.as_str()?.to_string(),
+                branch: v
+                    .get("headRefName")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                head_sha: v
+                    .get("headRefOid")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                is_draft: v.get("isDraft").and_then(|x| x.as_bool()).unwrap_or(false),
+                updated_at: v
+                    .get("updatedAt")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                review_decision: v
+                    .get("reviewDecision")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+            })
+        })
+        .collect()
+}
+
+pub async fn probe_papercut_detail(slug: &str) -> Option<PapercutDetail> {
+    let show_txt = run_cmd_timeout("papercut", &["show", slug], false, 4000).await?;
+    let mut detail = PapercutDetail {
+        slug: slug.to_string(),
+        severity: "p1".to_string(),
+        ..Default::default()
+    };
+    for line in show_txt.lines() {
+        if let Some((k, v)) = line.split_once(':') {
+            let val = v.trim().to_string();
+            match k.trim() {
+                "title" => detail.title = val,
+                "symptom" => detail.symptom = val,
+                "component" => detail.component = val,
+                "repo" => detail.repo = val,
+                "severity" => detail.severity = val,
+                _ => {}
+            }
+        }
+    }
+    if detail.title.is_empty() {
+        return None;
+    }
+    if let Some(sightings) = run_cmd_timeout("papercut", &["sightings", slug], false, 4000).await {
+        detail.sightings = sightings.chars().take(2400).collect();
+    }
+    Some(detail)
+}
+
+pub async fn probe_github_pr_diff(repo: &str, pr_number: u64) -> Option<PrDiffSnapshot> {
+    let num_str = pr_number.to_string();
+    let meta_raw = run_cmd_timeout(
+        "gh",
+        &[
+            "pr",
+            "view",
+            &num_str,
+            "-R",
+            repo,
+            "--json",
+            "number,title,body,headRefName,statusCheckRollup,files",
+        ],
+        true,
+        10_000,
+    )
+    .await?;
+    let meta: Value = serde_json::from_str(&meta_raw).ok()?;
+
+    let mut files = Vec::new();
+    if let Some(arr) = meta.get("files").and_then(|v| v.as_array()) {
+        for f in arr.iter().take(40) {
+            if let Some(p) = f.get("path").and_then(|x| x.as_str()) {
+                files.push(p.to_string());
+            }
+        }
+    }
+
+    let mut green_checks = 0usize;
+    let mut pending_checks = 0usize;
+    let mut failed_checks = Vec::new();
+    if let Some(checks) = meta.get("statusCheckRollup").and_then(|v| v.as_array()) {
+        for c in checks {
+            let name = c
+                .get("name")
+                .or_else(|| c.get("context"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("check");
+            let status = c
+                .get("status")
+                .or_else(|| c.get("state"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let conclusion = c.get("conclusion").and_then(|v| v.as_str()).unwrap_or("");
+
+            if conclusion.eq_ignore_ascii_case("SUCCESS")
+                || conclusion.eq_ignore_ascii_case("SKIPPED")
+                || conclusion.eq_ignore_ascii_case("NEUTRAL")
+                || status.eq_ignore_ascii_case("SUCCESS")
+            {
+                green_checks += 1;
+            } else if conclusion.eq_ignore_ascii_case("FAILURE")
+                || conclusion.eq_ignore_ascii_case("TIMED_OUT")
+                || conclusion.eq_ignore_ascii_case("CANCELLED")
+                || status.eq_ignore_ascii_case("FAILURE")
+                || status.eq_ignore_ascii_case("ERROR")
+            {
+                failed_checks.push(format!("{} ({})", name, if conclusion.is_empty() { status } else { conclusion }));
+            } else {
+                pending_checks += 1;
+            }
+        }
+    }
+
+    let diff_raw = run_cmd_timeout(
+        "gh",
+        &["pr", "diff", &num_str, "-R", repo],
+        true,
+        12_000,
+    )
+    .await
+    .unwrap_or_default();
+    let diff_excerpt: String = diff_raw.chars().take(8500).collect();
+    let body: String = meta
+        .get("body")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .chars()
+        .take(1800)
+        .collect();
+
+    Some(PrDiffSnapshot {
+        number: pr_number,
+        title: meta
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        body,
+        branch: meta
+            .get("headRefName")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        files,
+        green_checks,
+        pending_checks,
+        failed_checks,
+        diff_excerpt,
+    })
+}
+
+pub fn probe_failure_review_scopes() -> (bool, usize) {
+    let Some(cfg_path) = env::var("LASTCORP_FAILURE_REVIEW_CONFIG")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return (false, 0);
+    };
+    let path = Path::new(cfg_path.trim());
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return (false, 0);
+    };
+    let count = content
+        .lines()
+        .filter(|l| {
+            let t = l.trim();
+            t.starts_with("[[") && t.ends_with("]]")
+        })
+        .count();
+    (true, count)
+}
+
+/// Bounded, deterministic root-cause categories for a failed or incomplete Work run.
+/// These mirror signals the WorkerRun record already carries (`exec_stage`,
+/// `last_error`) and the aging check `worker::current_stage_duration` already
+/// computes; no new schema field and no extra LastDB read.
+pub const WORK_RUN_CAUSE_MISSING_RUN: &str = "missing_worker_run";
+pub const WORK_RUN_CAUSE_BUILD_FAILURE: &str = "build_or_compile_failure";
+pub const WORK_RUN_CAUSE_TEST_FAILURE: &str = "test_failure";
+pub const WORK_RUN_CAUSE_PR_FAILURE: &str = "pr_or_review_failure";
+pub const WORK_RUN_CAUSE_LASTDB_FAILURE: &str = "lastdb_or_read_gate_failure";
+pub const WORK_RUN_CAUSE_TIMEOUT: &str = "timeout_or_hang";
+pub const WORK_RUN_CAUSE_STALLED_STAGE: &str = "stalled_stage";
+pub const WORK_RUN_CAUSE_UNCLASSIFIED: &str = "unclassified_failure";
+
+/// Classify a WorkerRun's terminal `last_error` text into one of the bounded
+/// categories above by matching known failure signals (case-insensitive). Anything
+/// that does not match a known signal falls back to `WORK_RUN_CAUSE_UNCLASSIFIED`.
+fn classify_worker_run_failure(last_error: &str) -> &'static str {
+    let err = last_error.trim().to_ascii_lowercase();
+    if err.is_empty() {
+        WORK_RUN_CAUSE_UNCLASSIFIED
+    } else if err.contains("timed out") || err.contains("timeout") {
+        WORK_RUN_CAUSE_TIMEOUT
+    } else if err.contains("cargo build")
+        || err.contains("cargo check")
+        || err.contains("compile")
+        || err.contains("error[e")
+    {
+        WORK_RUN_CAUSE_BUILD_FAILURE
+    } else if err.contains("cargo test") || err.contains("test failed") || err.contains("assertion") {
+        WORK_RUN_CAUSE_TEST_FAILURE
+    } else if err.contains("lastdb") || err.contains("read_gate") || err.contains("read gate") || err.contains("read-allowlist") {
+        WORK_RUN_CAUSE_LASTDB_FAILURE
+    } else if err.contains("gh pr") || err.contains("github") || err.contains("pull request") || err.contains("push rejected") {
+        WORK_RUN_CAUSE_PR_FAILURE
+    } else {
+        WORK_RUN_CAUSE_UNCLASSIFIED
+    }
+}
+
+/// A bounded, human-readable likely-cause summary for one failed or incomplete Work
+/// run, or `None` when the run is healthy (verified, or still progressing within the
+/// normal aging window). `exec_stage` is `None` when the open WorkItem has no current
+/// WorkerRun record at all; `is_stalled` is the aging/overdue flag the caller already
+/// derives from `worker::current_stage_duration`.
+pub fn work_run_root_cause(
+    exec_stage: Option<&str>,
+    last_error: &str,
+    is_stalled: bool,
+) -> Option<(&'static str, String)> {
+    match exec_stage {
+        None => Some((
+            WORK_RUN_CAUSE_MISSING_RUN,
+            "No WorkerRun record exists yet for this open WorkItem; execution has not started or its run record is missing.".to_string(),
+        )),
+        Some("verified") => None,
+        Some("failed") => {
+            let cause = classify_worker_run_failure(last_error);
+            let detail: String = if last_error.trim().is_empty() {
+                "failed with no recorded error".to_string()
+            } else {
+                last_error.trim().chars().take(160).collect()
+            };
+            Some((cause, format!("Run failed ({}): {}", cause, detail)))
+        }
+        Some(stage) if is_stalled => Some((
+            WORK_RUN_CAUSE_STALLED_STAGE,
+            format!("Run has been stuck in `{}` past the normal aging window without failing or completing.", stage),
+        )),
+        Some(_) => None,
+    }
+}
+
+pub fn metrics_summary_json(
+    node: &NodeSignal,
+    apps: &AppsSignal,
+    papercuts: &PapercutSignal,
+    pr_counts: &[(&str, usize)],
+    ufr_scopes: usize,
+) -> Value {
+    let pr_map: serde_json::Map<String, Value> = pr_counts
+        .iter()
+        .map(|(r, c)| ((*r).to_string(), json!(*c)))
+        .collect();
+    let total_open_prs: usize = pr_counts.iter().map(|(_, c)| *c).sum();
+
+    json!({
+        "node_serving": node.serving,
+        "node_build": node.build,
+        "node_uptime_secs": node.uptime_secs,
+        "cloud_sync": node.cloud_sync,
+        "total_requests": node.total_requests,
+        "refused_requests": node.refused_requests,
+        "slowest_ms": (node.slowest_ms * 100.0).round() / 100.0,
+        "retired_route_hits": node.retired_route_hits.len(),
+        "active_healthy_apps": apps.active_healthy.len(),
+        "intentionally_inactive_apps": apps.intentionally_inactive,
+        "degraded_apps": apps.degraded,
+        "open_papercuts": papercuts.open_total,
+        "resolved_papercuts": papercuts.fixed_or_verified,
+        "high_sev_papercuts": papercuts.high_sev_items.len(),
+        "total_open_prs": total_open_prs,
+        "open_prs_by_repo": pr_map,
+        "ufr_monitored_scopes": ufr_scopes,
+    })
+}

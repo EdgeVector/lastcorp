@@ -1,0 +1,39 @@
+[package]
+autotests = false
+name = "lastcorp"
+version = "0.1.0"
+edition = "2021"
+description = "Agent-first autonomous software company over LastDB"
+publish = false
+
+[[bin]]
+bench = false
+test = false
+name = "lastcorp"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1.0", features = ["full"] }
+uuid = { version = "1.0", features = ["v4"] }
+axum = "0.8"
+tower-http = { version = "0.6", features = ["fs"] }
+socket2 = "0.6"
+
+[profile.release]
+lto = "thin"
+strip = true
+
+[lints.clippy]
+int_plus_one = "allow"
+manual_checked_ops = "allow"
+manual_split_once = "allow"
+print_literal = "allow"
+question_mark = "allow"
+too_many_arguments = "allow"
+unnecessary_lazy_evaluations = "allow"
+unnecessary_map_or = "allow"
+unnecessary_sort_by = "allow"
+unnecessary_unwrap = "allow"
+
