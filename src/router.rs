@@ -2128,10 +2128,9 @@ impl AgentRouter {
                         if !bin_path.is_empty() {
                             rec["binary_path"] = json!(bin_path);
                         }
-                        return (rec, None);
+                        return rec;
                     }
-                    (
-                        json!({
+                    json!({
                             "provider_id": p.id,
                             "display_name": p.display_name,
                             "binary_path": bin_path,
@@ -2154,9 +2153,7 @@ impl AgentRouter {
                             "last_latency_ms": "0",
                             "last_checked_at": now,
                             "last_error": "",
-                        }),
-                        None,
-                    )
+                        })
                 })
                 .await?;
         }
@@ -2212,7 +2209,7 @@ impl AgentRouter {
                         rec["cooldown_until"] = json!("");
                         rec["remaining_note"] = json!(auth_note);
                     }
-                    (rec, None)
+                    rec
                 })
                 .await?;
         }
@@ -2632,7 +2629,7 @@ impl AgentRouter {
                 .upsert_with(SCHEMA_PROVIDER_CREDIT, id, None, |existing| {
                     let mut rec = existing.map(|e| e.record.clone()).unwrap_or_else(|| json!({}));
                     rec["priority_rank"] = json!(rank);
-                    (rec, None)
+                    rec
                 })
                 .await?;
         }
@@ -2710,7 +2707,7 @@ impl AgentRouter {
                     }
                 }
                 rec["last_checked_at"] = json!(now);
-                (rec, None)
+                rec
             })
             .await?;
 
@@ -2746,7 +2743,7 @@ impl AgentRouter {
                 rec["success_calls"] = json!(succ.to_string());
                 rec["last_latency_ms"] = json!(latency_ms.to_string());
                 rec["last_checked_at"] = json!(now);
-                (rec, None)
+                rec
             })
             .await?;
         Ok(())
@@ -2792,7 +2789,7 @@ impl AgentRouter {
                 rec["failover_count"] = json!(fails.to_string());
                 rec["last_latency_ms"] = json!(latency_ms.to_string());
                 rec["last_checked_at"] = json!(now);
-                (rec, None)
+                rec
             })
             .await?;
 
@@ -2833,7 +2830,7 @@ impl AgentRouter {
         });
 
         self.db
-            .create_record(SCHEMA_ROUTE_LOG, "ROUTES", Some(&range_key), rec, None)
+            .create_record(SCHEMA_ROUTE_LOG, "ROUTES", Some(&range_key), rec)
             .await?;
         Ok(route_id)
     }
@@ -2850,7 +2847,6 @@ impl AgentRouter {
         let short = Uuid::new_v4().to_string()[..8].to_string();
         let entry_id = format!("{}-{}", epoch_ms, short);
         let range_key = inv_ts_range_key(epoch_ms, &format!("COO#{}", short));
-        let actor_range = inv_ts_range_key(epoch_ms, &short);
         let now = now_rfc3339();
 
         let record = json!({
@@ -2863,10 +2859,9 @@ impl AgentRouter {
             "payload_json": serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string()),
             "created_at": now,
         });
-        let alts = json!({ "by_actor": { "hash": "COO", "range": actor_range } });
         let _ = self
             .db
-            .create_record(SCHEMA_ACTION_LEDGER, "GLOBAL", Some(&range_key), record, Some(alts))
+            .create_record(SCHEMA_ACTION_LEDGER, "GLOBAL", Some(&range_key), record)
             .await;
     }
 }

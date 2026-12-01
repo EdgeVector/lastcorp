@@ -127,7 +127,7 @@ fn normalize_upgrade_title(raw: &str) -> String {
 }
 
 pub async fn collect_shipped_report(db: &LastDbClient) -> Result<Value, LastDbError> {
-    // Open WorkItems plus the newest finished ones (`by_state`), and their WorkerRuns by key.
+    // Open WorkItems plus the newest finished ones (`finished_at`), and their WorkerRuns by key.
     let (open_res, done_res, ledger_records, autonomy, commits) = tokio::join!(
         crate::work_index::open_items(db),
         crate::work_index::done_items(db, Some(SHIPPED_DONE_LIMIT)),

@@ -11,9 +11,8 @@
 //! the gate also rejects any change to itself, to `lastdb.rs`, to `change_watch.rs` and to
 //! `work_index.rs`.
 //!
-//! WorkItem and WorkerRun (decision `decision-2026-11-28-lastdb-allows-adding-alternate-keys`):
-//! only `work_index.rs` reads them as a whole (the one-time `by_state` fill, and the
-//! pre-fill fallback). Everything else reads WorkItems through `work_index` (`open_items`,
+//! WorkItem and WorkerRun: only `work_index.rs` and `lastdb.rs` may read them as a whole.
+//! Everything else reads WorkItems through `work_index` (`open_items`,
 //! `owner_open_items`, `done_items`, `all_items`) or by key, and WorkerRuns by key
 //! (`work_index::worker_runs_for`). A whole-schema read must name a schema constant other
 //! than those two.

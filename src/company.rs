@@ -6,7 +6,7 @@ use crate::probes::{
 use crate::router::AgentRouter;
 use crate::schemas::*;
 use crate::time_util::{
-    inv_ts_range_key, now_epoch_ms, now_rfc3339, parse_rfc3339_secs, today_ymd,
+    format_rfc3339_millis, inv_ts_range_key, now_epoch_ms, now_rfc3339, parse_rfc3339_secs, today_ymd,
 };
 use crate::worker::WorkerCoordinator;
 use serde::{Deserialize, Serialize};
@@ -102,19 +102,16 @@ impl CompanySupervisor {
         self.db
             .upsert_with(SCHEMA_COMPANY_CONFIG, "settings", None, |existing| {
                 if let Some(cur) = existing {
-                    return (cur.record.clone(), None);
+                    return cur.record.clone();
                 }
-                (
-                    json!({
+                json!({
                         "config_key": "settings",
                         "credit_mode": "lean",
                         "active_provider": "deterministic-local",
                         "model_chain_json": "[\"gemini\",\"claude\",\"codex\",\"deterministic-local\"]",
                         "auto_hire_guardians": "false",
                         "updated_at": now,
-                    }),
-                    None,
-                )
+                    })
             })
             .await?;
         Ok(())
@@ -155,11 +152,10 @@ impl CompanySupervisor {
                             .and_then(|v| v.as_str())
                             .unwrap_or("CTO");
                         if author != "CTO" {
-                            return (cur.record.clone(), None);
+                            return cur.record.clone();
                         }
                     }
-                    (
-                        json!({
+                    json!({
                             "owner_id": "GLOBAL",
                             "doc_slug": slug,
                             "title": title,
@@ -167,9 +163,7 @@ impl CompanySupervisor {
                             "body_markdown": body,
                             "updated_by_agent": "CTO",
                             "updated_at": now,
-                        }),
-                        None,
-                    )
+                        })
                 })
                 .await?;
         }
@@ -337,7 +331,7 @@ impl CompanySupervisor {
             .upsert_with(SCHEMA_AGENT_REGISTRY, id, None, |existing| {
                 if let Some(cur) = existing {
                     if !overwrite_state_meta {
-                        return (cur.record.clone(), None);
+                        return cur.record.clone();
                     }
                     let created_at = cur
                         .record
@@ -345,29 +339,23 @@ impl CompanySupervisor {
                         .and_then(|v| v.as_str())
                         .unwrap_or(&now)
                         .to_string();
-                    return (
-                        json!({
+                    return json!({
                             "AgentID": id,
                             "Role": spec.title,
                             "Capabilities": spec.capabilities,
                             "DomainOwnership": [spec.domain],
                             "Status": "ACTIVE",
                             "CreatedAt": created_at,
-                        }),
-                        None,
-                    );
+                        });
                 }
-                (
-                    json!({
+                json!({
                         "AgentID": id,
                         "Role": spec.title,
                         "Capabilities": spec.capabilities,
                         "DomainOwnership": [spec.domain],
                         "Status": "ACTIVE",
                         "CreatedAt": now,
-                    }),
-                    None,
-                )
+                    })
             })
             .await?;
 
@@ -379,7 +367,7 @@ impl CompanySupervisor {
             .upsert_with(SCHEMA_AGENT_STATE, id, None, |existing| {
                 if let Some(cur) = existing {
                     if !overwrite_state_meta {
-                        return (cur.record.clone(), None);
+                        return cur.record.clone();
                     }
                     let mut next = cur.record.clone();
                     next["title"] = json!(spec.title);
@@ -389,10 +377,9 @@ impl CompanySupervisor {
                     next["cadence_seconds"] = json!(spec.cadence_seconds.to_string());
                     next["peers_json"] = json!(peers_str);
                     next["owned_repos_json"] = json!(repos_str);
-                    return (next, None);
+                    return next;
                 }
-                (
-                    json!({
+                json!({
                         "agent_id": id,
                         "title": spec.title,
                         "tier": spec.tier,
@@ -407,9 +394,7 @@ impl CompanySupervisor {
                         "owned_repos_json": repos_str,
                         "last_heartbeat_at": now,
                         "cycle_count": "0",
-                    }),
-                    None,
-                )
+                    })
             })
             .await?;
 
@@ -458,10 +443,9 @@ impl CompanySupervisor {
             self.db
                 .upsert_with(SCHEMA_AGENT_DOC, id, Some(slug), |existing| {
                     if let Some(cur) = existing {
-                        return (cur.record.clone(), None);
+                        return cur.record.clone();
                     }
-                    (
-                        json!({
+                    json!({
                             "owner_id": id,
                             "doc_slug": slug,
                             "title": title,
@@ -469,9 +453,7 @@ impl CompanySupervisor {
                             "body_markdown": body,
                             "updated_by_agent": id,
                             "updated_at": ts,
-                        }),
-                        None,
-                    )
+                        })
                 })
                 .await?;
         }
@@ -575,7 +557,7 @@ impl CompanySupervisor {
                     .map(|e| e.record.clone())
                     .unwrap_or_else(|| json!({ "AgentID": agent_id, "CreatedAt": now }));
                 rec["Status"] = json!(status_label);
-                (rec, None)
+                rec
             })
             .await?;
 
@@ -586,7 +568,7 @@ impl CompanySupervisor {
                     .unwrap_or_else(|| json!({ "agent_id": agent_id }));
                 rec["health_signal"] = json!(health_label);
                 rec["last_heartbeat_at"] = json!(now);
-                (rec, None)
+                rec
             })
             .await?;
 
@@ -620,7 +602,6 @@ impl CompanySupervisor {
         let short_id = Uuid::new_v4().to_string()[..8].to_string();
         let entry_id = format!("{}-{}", epoch_ms, short_id);
         let range_key = inv_ts_range_key(epoch_ms, &format!("{}#{}", actor_id, short_id));
-        let actor_range = inv_ts_range_key(epoch_ms, &short_id);
         let now = now_rfc3339();
 
         let record = json!({
@@ -634,20 +615,12 @@ impl CompanySupervisor {
             "created_at": now,
         });
 
-        let alternates = json!({
-            "by_actor": {
-                "hash": actor_id,
-                "range": actor_range,
-            }
-        });
-
         self.db
             .create_record(
                 SCHEMA_ACTION_LEDGER,
                 "GLOBAL",
                 Some(&range_key),
                 record,
-                Some(alternates),
             )
             .await?;
         Ok(entry_id)
@@ -683,13 +656,7 @@ impl CompanySupervisor {
             "msg_status": msg_status,
             "related_work_id": related_work_id,
             "created_at": now,
-        });
-
-        let alternates = json!({
-            "by_thread": {
-                "hash": thread_id,
-                "range": range_key,
-            }
+            "sent_at": format_rfc3339_millis(epoch_ms),
         });
 
         self.db
@@ -698,7 +665,6 @@ impl CompanySupervisor {
                 inbox_id,
                 Some(&range_key),
                 record,
-                Some(alternates),
             )
             .await?;
         Ok(msg_id)
@@ -767,7 +733,7 @@ impl CompanySupervisor {
                 rec["last_signal_summary"] = json!(summary);
                 rec["last_heartbeat_at"] = json!(now);
                 rec["cycle_count"] = json!(next_cycle.to_string());
-                (rec, None)
+                rec
             })
             .await?;
 
@@ -777,8 +743,7 @@ impl CompanySupervisor {
                     .and_then(|e| e.record.get("title").and_then(|v| v.as_str()))
                     .map(|s| s.to_string())
                     .unwrap_or_else(|| format!("{} — Live Working Memory", agent_id));
-                (
-                    json!({
+                json!({
                         "owner_id": agent_id,
                         "doc_slug": "working-memory",
                         "title": title,
@@ -786,9 +751,7 @@ impl CompanySupervisor {
                         "body_markdown": memory_md,
                         "updated_by_agent": agent_id,
                         "updated_at": now,
-                    }),
-                    None,
-                )
+                    })
             })
             .await?;
 
@@ -885,7 +848,7 @@ impl CompanySupervisor {
                         rec["owner_agent"] = json!(assigned_guardian);
                         rec["work_status"] = json!("cto_review");
                         rec["updated_at"] = json!(now);
-                        (rec, None)
+                        rec
                     })
                     .await?;
 
@@ -1074,7 +1037,7 @@ impl CompanySupervisor {
                         rec["cto_verdict"] = json!("approved");
                         rec["cto_notes"] = json!(notes);
                         rec["updated_at"] = json!(now);
-                        (rec, None)
+                        rec
                     })
                     .await?;
 
@@ -1113,7 +1076,7 @@ impl CompanySupervisor {
                         rec["cto_verdict"] = json!("rejected");
                         rec["cto_notes"] = json!(notes);
                         rec["updated_at"] = json!(now);
-                        (rec, None)
+                        rec
                     })
                     .await?;
 
@@ -1243,7 +1206,7 @@ impl CompanySupervisor {
         let Some(state_rec) = self.db.read_one(SCHEMA_AGENT_STATE, agent_id, None).await? else {
             return Ok(json!({ "agent": agent_id, "skipped": true }));
         };
-        // This Guardian's open items (range prefix `<agent>#` under `by_state` `open`), one read
+        // This Guardian's open items (owner prefix under `finished` = false), one read
         // per cycle, shared with the PR watcher. The watcher only moves pr_open items to
         // completed, so the "active" list below is the same.
         let all_work = self.active_work_for_guardian(agent_id).await?;
@@ -1519,7 +1482,7 @@ impl CompanySupervisor {
         });
 
         self.db
-            .create_record(SCHEMA_WORK_ITEM, &item_id, None, record.clone(), None)
+            .create_record(SCHEMA_WORK_ITEM, &item_id, None, record.clone())
             .await?;
 
         self.log_ledger(
@@ -1551,7 +1514,7 @@ impl CompanySupervisor {
                     r["cto_verdict"] = json!("rejected");
                     r["cto_notes"] = json!(det_notes);
                     r["updated_at"] = json!(rej_now);
-                    (r, None)
+                    r
                 })
                 .await?;
             let _ = self
@@ -1644,7 +1607,7 @@ impl CompanySupervisor {
                             r["owner_agent"] = json!(sa);
                         }
                         r["updated_at"] = json!(now);
-                        (r, None)
+                        r
                     })
                     .await?;
 
@@ -1673,7 +1636,7 @@ impl CompanySupervisor {
                             proof
                         ));
                         r["updated_at"] = json!(now);
-                        (r, None)
+                        r
                     })
                     .await?;
                 self.log_ledger(
@@ -1699,7 +1662,7 @@ impl CompanySupervisor {
                         r["work_status"] = json!("cto_review");
                         r["cto_verdict"] = json!("pending");
                         r["updated_at"] = json!(now);
-                        (r, None)
+                        r
                     })
                     .await?;
                 let _ = crate::worker::drive_work_item_pipeline(self, item_id, false).await;
@@ -1718,7 +1681,7 @@ impl CompanySupervisor {
                         let mut r = existing.map(|e| e.record.clone()).unwrap_or_else(|| json!({}));
                         r["work_status"] = json!("executing");
                         r["updated_at"] = json!(now);
-                        (r, None)
+                        r
                     })
                     .await?;
                 self.workers
@@ -1733,7 +1696,7 @@ impl CompanySupervisor {
                         let mut r = existing.map(|e| e.record.clone()).unwrap_or_else(|| json!({}));
                         r["work_status"] = json!("rejected");
                         r["updated_at"] = json!(now);
-                        (r, None)
+                        r
                     })
                     .await?;
                 self.log_ledger(
@@ -1770,8 +1733,7 @@ impl CompanySupervisor {
         let (stored, _) = self
             .db
             .upsert_with(SCHEMA_AGENT_DOC, owner_id, Some(doc_slug), |_| {
-                (
-                    json!({
+                json!({
                         "owner_id": owner_id,
                         "doc_slug": doc_slug,
                         "title": title,
@@ -1779,9 +1741,7 @@ impl CompanySupervisor {
                         "body_markdown": body_markdown,
                         "updated_by_agent": actor,
                         "updated_at": now,
-                    }),
-                    None,
-                )
+                    })
             })
             .await?;
 
@@ -1828,7 +1788,7 @@ impl CompanySupervisor {
                     rec["auto_hire_guardians"] = json!(if ah { "true" } else { "false" });
                 }
                 rec["updated_at"] = json!(now);
-                (rec, None)
+                rec
             })
             .await?;
 
@@ -2043,14 +2003,14 @@ impl CompanySupervisor {
         });
 
         self.db
-            .upsert_with(SCHEMA_DAILY_DIGEST, &today, None, |_| (record.clone(), None))
+            .upsert_with(SCHEMA_DAILY_DIGEST, &today, None, |_| record.clone())
             .await?;
 
         let mut latest_rec = record.clone();
         latest_rec["digest_date"] = json!("LATEST");
         self.db
             .upsert_with(SCHEMA_DAILY_DIGEST, "LATEST", None, |_| {
-                (latest_rec.clone(), None)
+                latest_rec.clone()
             })
             .await?;
 
@@ -2164,14 +2124,14 @@ impl CompanySupervisor {
                             let mut r = cur.map(|c| c.record.clone()).unwrap_or_else(|| json!({}));
                             r["work_status"] = json!("active");
                             r["updated_at"] = json!(now_iso);
-                            (r, None)
+                            r
                         }).await;
                         let _ = self.db.upsert_with(SCHEMA_WORKER_RUN, &iid, None, |cur| {
                             let mut r = cur.map(|c| c.record.clone()).unwrap_or_else(|| json!({}));
                             r["exec_stage"] = json!("queued");
                             r["last_error"] = json!("");
                             r["updated_at"] = json!(now_iso);
-                            (r, None)
+                            r
                         }).await;
                         requeued.push(iid);
                     }
@@ -2301,7 +2261,7 @@ impl CompanySupervisor {
                 SCHEMA_ACTION_LEDGER,
                 agent_id,
                 None,
-                Some("by_actor"),
+                Some("actor_id"),
                 8,
             )
             .await?;
@@ -2325,7 +2285,7 @@ impl CompanySupervisor {
             };
             let prior_thread = self
                 .db
-                .read_range(SCHEMA_COMM_MESSAGE, &thread_id, None, Some("by_thread"), 12)
+                .read_range(SCHEMA_COMM_MESSAGE, &thread_id, None, Some("thread_id"), 12)
                 .await
                 .unwrap_or_default();
 
@@ -2440,7 +2400,7 @@ impl CompanySupervisor {
 
         let thread_msgs = self
             .db
-            .read_range(SCHEMA_COMM_MESSAGE, &thread_id, None, Some("by_thread"), 50)
+            .read_range(SCHEMA_COMM_MESSAGE, &thread_id, None, Some("thread_id"), 50)
             .await?;
 
         Ok(json!({
@@ -2488,7 +2448,7 @@ impl CompanySupervisor {
             self.db.read_range(SCHEMA_AGENT_DOC, peer_id, None, None, 20),
             self.db.read_range(SCHEMA_AGENT_DOC, "GLOBAL", None, None, 20),
             self.db
-                .read_range(SCHEMA_ACTION_LEDGER, peer_id, None, Some("by_actor"), 10),
+                .read_range(SCHEMA_ACTION_LEDGER, peer_id, None, Some("actor_id"), 10),
             crate::work_index::owner_open_items(&self.db, peer_id),
         );
 
@@ -3196,7 +3156,7 @@ fn synthesize_grounded_reply(
          **Current Focus**: {}\n\
          **Latest Live Signal**: {}\n\n\
          {}\n\n\
-         ### Recent Ledger Actions (`via: by_actor`)\n{}\n\n\
+         ### Recent Ledger Actions (`via: actor_id`)\n{}\n\n\
          *Query received: \"{}\". {}*",
         title,
         agent_id,

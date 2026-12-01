@@ -41,6 +41,13 @@ pub fn format_rfc3339_secs(secs: u64) -> String {
     format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", year, month, day, hh, mm, ss)
 }
 
+/// UTC instant with milliseconds: `YYYY-MM-DDTHH:MM:SS.mmmZ` (fixed width, always three
+/// fraction digits and a `Z`). The `sent_at` field of a CommMessage.
+pub fn format_rfc3339_millis(epoch_ms: u64) -> String {
+    let secs = format_rfc3339_secs(epoch_ms / 1000);
+    format!("{}.{:03}Z", &secs[..19], epoch_ms % 1000)
+}
+
 pub fn now_rfc3339() -> String {
     format_rfc3339_secs(now_epoch_secs())
 }

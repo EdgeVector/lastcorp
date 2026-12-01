@@ -404,42 +404,6 @@ impl LastDbClient {
         Ok(out)
     }
 
-    /// The primary keys of every record under one hash (through alternate key `via` when
-    /// given), `keys_only` pages of 1000. A `via` listing returns primary keys, not the
-    /// alternate ranges.
-    pub async fn list_range_keys(
-        &self,
-        schema: &str,
-        hash: &str,
-        via: Option<&str>,
-    ) -> Result<Vec<KeyObj>, LastDbError> {
-        crate::change_watch::note_range_dep(schema, hash, via);
-        let mut out = Vec::new();
-        let mut cursor: Option<String> = None;
-        loop {
-            let item = range_read_item(schema, hash, None, via, cursor.as_deref(), 1000, true);
-            let results = self.read_batch(vec![item]).await?;
-            let Some(first) = results.into_iter().next() else {
-                break;
-            };
-            if let Some(e) = item_error(&first, "keys_only range read failed") {
-                return Err(e);
-            }
-            if let Some(keys) = first.get("keys").and_then(|v| v.as_array()) {
-                for k in keys {
-                    if let Ok(parsed) = serde_json::from_value::<KeyObj>(k.clone()) {
-                        out.push(parsed);
-                    }
-                }
-            }
-            match item_next_cursor(&first) {
-                Some(next) => cursor = Some(next),
-                None => break,
-            }
-        }
-        Ok(out)
-    }
-
     /// Every record of a schema, in key-listing order: `keys_only` pages (500 keys a call),
     /// then batched reads by key. Costs about n/64 calls; prefer a key or range read when the
     /// caller needs only some records.
@@ -469,7 +433,10 @@ impl LastDbClient {
     }
 
     /// One bounded range page under a hash (records in the reply, one call) and LastDB's
-    /// opaque cursor for the next page.
+    /// opaque cursor for the next page. With `via`, the read goes through a field marked as
+    /// an alternate key: `hash` is the field's value as text (`"false"` for a Boolean) and
+    /// `prefix` is the value of the first `order_by` part. A read LastDB refuses with
+    /// "alternate key filling" is sent again.
     pub async fn read_range_page(
         &self,
         schema: &str,
@@ -480,12 +447,43 @@ impl LastDbClient {
         limit: usize,
     ) -> Result<RangePage, LastDbError> {
         crate::change_watch::note_range_dep(schema, hash, via);
-        let item = range_read_item(schema, hash, prefix, via, cursor, limit, false);
-        let results = self.read_batch(vec![item]).await?;
-        let Some(first) = results.into_iter().next() else {
-            return Ok(RangePage::default());
-        };
-        parse_range_page_result(&first)
+        let item = range_read_item(schema, Some(hash), prefix, via, cursor, limit, false);
+        self.read_range_item(item).await
+    }
+
+    /// One bounded page through a field marked as sorted: every record in the field's order.
+    /// A sorted field takes no hash.
+    pub async fn read_sorted_page(
+        &self,
+        schema: &str,
+        via: &str,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<RangePage, LastDbError> {
+        crate::change_watch::note_range_dep(schema, "", Some(via));
+        let item = range_read_item(schema, None, None, Some(via), cursor, limit, false);
+        self.read_range_item(item).await
+    }
+
+    async fn read_range_item(&self, item: Value) -> Result<RangePage, LastDbError> {
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let results = self.read_batch(vec![item.clone()]).await;
+            let outcome = match results {
+                Ok(results) => match results.into_iter().next() {
+                    Some(first) => parse_range_page_result(&first),
+                    None => return Ok(RangePage::default()),
+                },
+                Err(e) => Err(e),
+            };
+            match outcome {
+                Err(e) if is_key_filling(&e) && attempt < KEY_FILLING_ATTEMPTS => {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                other => return other,
+            }
+        }
     }
 
     /// Several range pages of one schema in one batched `/v1/read` (records in the reply).
@@ -502,7 +500,7 @@ impl LastDbClient {
                 crate::change_watch::note_range_dep(schema, &s.hash, s.via.as_deref());
                 range_read_item(
                     schema,
-                    &s.hash,
+                    Some(&s.hash),
                     s.prefix.as_deref(),
                     s.via.as_deref(),
                     s.cursor.as_deref(),
@@ -524,10 +522,11 @@ impl LastDbClient {
         }
     }
 
-    /// Core conditional `/v1/write`. Every WorkItem create/replace gets its `by_state`
-    /// alternate here (see `work_index.rs`), so no writer can leave it out.
+    /// Core conditional `/v1/write`. Every WorkItem create/replace gets its `finished` and
+    /// `finished_at` fields here (see `work_index.rs`), so no writer can leave them out. The
+    /// app sends no alternate key values: LastDB computes the entries of marked fields.
     pub async fn write_mutations(&self, mut mutations: Vec<Value>) -> Result<WriteReply, LastDbError> {
-        crate::work_index::complete_alternates(&mut mutations);
+        crate::work_index::complete_work_fields(&mut mutations);
         if mutations.is_empty() {
             return Ok(WriteReply {
                 written: 0,
@@ -557,21 +556,17 @@ impl LastDbClient {
         hash: &str,
         range: Option<&str>,
         record: Value,
-        alternates: Option<Value>,
     ) -> Result<String, LastDbError> {
         let key = match range {
             Some(r) => json!({ "hash": hash, "range": r }),
             None => json!({ "hash": hash }),
         };
-        let mut m = json!({
+        let m = json!({
             "schema": schema,
             "op": "create",
             "key": key,
             "record": record,
         });
-        if let Some(alt) = alternates {
-            m["alternates"] = alt;
-        }
         let reply = self.write_mutations(vec![m]).await?;
         Ok(reply.revisions.into_iter().next().unwrap_or_default())
     }
@@ -583,20 +578,20 @@ impl LastDbClient {
         schema: &str,
         hash: &str,
         range: Option<&str>,
-        mut build_record_and_alts: F,
+        mut build_record: F,
     ) -> Result<(StoredRecord, bool), LastDbError>
     where
-        F: FnMut(Option<&StoredRecord>) -> (Value, Option<Value>),
+        F: FnMut(Option<&StoredRecord>) -> Value,
     {
         for _attempt in 0..4 {
             let existing = self.read_one(schema, hash, range).await?;
-            let (new_record, alternates) = build_record_and_alts(existing.as_ref());
+            let new_record = build_record(existing.as_ref());
             let key = match range {
                 Some(r) => json!({ "hash": hash, "range": r }),
                 None => json!({ "hash": hash }),
             };
 
-            let mut mutation = match &existing {
+            let mutation = match &existing {
                 None => json!({
                     "schema": schema,
                     "op": "create",
@@ -611,9 +606,6 @@ impl LastDbClient {
                     "record": new_record.clone(),
                 }),
             };
-            if let Some(alt) = alternates {
-                mutation["alternates"] = alt;
-            }
 
             match self.write_mutations(vec![mutation]).await {
                 Ok(reply) => {
@@ -687,22 +679,32 @@ fn key_json(hash: &str, range: Option<&str>) -> Value {
 }
 
 /// One `/v1/read` range item under `hash` (optional `prefix`, alternate key `via`, `cursor`).
+/// A range read item. `hash` is left out only in a read through a sorted field. With `via`, the
+/// `prefix` is the value of the first ordered part of the marked field, sent as a one-element
+/// list; without `via` it is a text prefix of the primary range.
 pub(crate) fn range_read_item(
     schema: &str,
-    hash: &str,
+    hash: Option<&str>,
     prefix: Option<&str>,
     via: Option<&str>,
     cursor: Option<&str>,
     limit: usize,
     keys_only: bool,
 ) -> Value {
-    let range = match prefix {
-        Some(p) if !p.is_empty() => json!({ "hash": hash, "prefix": p }),
-        _ => json!({ "hash": hash }),
-    };
+    let mut range = serde_json::Map::new();
+    if let Some(h) = hash {
+        range.insert("hash".to_string(), json!(h));
+    }
+    match prefix {
+        Some(p) if !p.is_empty() => {
+            let value = if via.is_some() { json!([p]) } else { json!(p) };
+            range.insert("prefix".to_string(), value);
+        }
+        _ => {}
+    }
     let mut item = json!({
         "schema": schema,
-        "range": range,
+        "range": Value::Object(range),
         "limit": limit.min(1000),
     });
     if keys_only {
@@ -716,6 +718,14 @@ pub(crate) fn range_read_item(
     }
     item
 }
+
+/// LastDB refused a read through a marked field it is still filling; the read is sent again.
+fn is_key_filling(e: &LastDbError) -> bool {
+    e.message.contains("alternate key filling")
+}
+
+/// Most sends of one read that LastDB refuses with "alternate key filling" (1 s apart).
+const KEY_FILLING_ATTEMPTS: usize = 30;
 
 fn item_error(item: &Value, fallback: &str) -> Option<LastDbError> {
     let err = item.get("error")?;

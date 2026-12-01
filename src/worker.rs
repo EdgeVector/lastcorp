@@ -442,7 +442,7 @@ async fn upsert_worker_run(
                 }
             }
             rec["updated_at"] = json!(now);
-            (rec, None)
+            rec
         })
         .await?;
     Ok(())
@@ -484,7 +484,7 @@ async fn record_worker_failure(
                 r["work_status"] = json!("needs_attention");
             }
             r["updated_at"] = json!(now);
-            (r, None)
+            r
         })
         .await?;
 
@@ -540,7 +540,7 @@ pub async fn drive_work_item_pipeline(
                 r["cto_verdict"] = json!("rejected");
                 r["cto_notes"] = json!(det_notes);
                 r["updated_at"] = json!(now);
-                (r, None)
+                r
             })
             .await?;
         upsert_worker_run(
@@ -739,7 +739,7 @@ pub async fn drive_work_item_pipeline(
                     r["cto_verdict"] = json!("rejected");
                     r["cto_notes"] = json!(format!("[{}] {}", cto_route_label, cto_reply));
                     r["updated_at"] = json!(now);
-                    (r, None)
+                    r
                 })
                 .await?;
             upsert_worker_run(
@@ -771,7 +771,7 @@ pub async fn drive_work_item_pipeline(
                 r["cto_verdict"] = json!("approved");
                 r["cto_notes"] = json!(format!("[{}] {}", cto_route_label, cto_reply));
                 r["updated_at"] = json!(now);
-                (r, None)
+                r
             })
             .await?;
 
@@ -1034,7 +1034,7 @@ pub async fn drive_work_item_pipeline(
                 let mut r = cur.map(|c| c.record.clone()).unwrap_or_else(|| json!({}));
                 r["work_status"] = json!("pr_open");
                 r["updated_at"] = json!(now_fin);
-                (r, None)
+                r
             })
             .await?;
 
@@ -1208,7 +1208,7 @@ pub async fn drive_work_item_pipeline(
                 let mut r = cur.map(|c| c.record.clone()).unwrap_or_else(|| json!({}));
                 r["work_status"] = json!("completed");
                 r["updated_at"] = json!(now_fin);
-                (r, None)
+                r
             })
             .await?;
 
@@ -1284,7 +1284,7 @@ pub async fn reconcile_interrupted_runs(db: &crate::lastdb::LastDbClient) {
                     let mut r = cur.map(|c| c.record.clone()).unwrap_or_else(|| json!({}));
                     r["work_status"] = json!("active");
                     r["updated_at"] = json!(now);
-                    (r, None)
+                    r
                 })
                 .await;
             let _ = db
@@ -1292,7 +1292,7 @@ pub async fn reconcile_interrupted_runs(db: &crate::lastdb::LastDbClient) {
                     let mut r = cur.map(|c| c.record.clone()).unwrap_or_else(|| json!({}));
                     r["exec_stage"] = json!("queued");
                     r["updated_at"] = json!(now);
-                    (r, None)
+                    r
                 })
                 .await;
         }
@@ -1412,7 +1412,7 @@ pub async fn poll_open_worker_prs(
                             let mut r = cur.map(|c| c.record.clone()).unwrap_or_else(|| json!({}));
                             r["work_status"] = json!("completed");
                             r["updated_at"] = json!(now);
-                            (r, None)
+                            r
                         })
                         .await;
 
