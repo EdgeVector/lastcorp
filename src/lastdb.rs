@@ -93,12 +93,33 @@ pub struct RangePage {
     pub next_cursor: Option<String>,
 }
 
+/// The owner socket path as the `lastdb` CLI reports it: `lastdb status --json`, key `socket`.
+/// Both the build before and the build after the home move report it. The inherited socket
+/// variables are removed so the CLI resolves the owner socket from the home, not the app socket.
+fn owner_socket_from_cli() -> Option<String> {
+    let out = std::process::Command::new("lastdb")
+        .args(["status", "--json"])
+        .env_remove("LASTDB_SOCKET_PATH")
+        .env_remove("FOLDDB_SOCKET_PATH")
+        .output()
+        .ok()?;
+    let reply: Value = serde_json::from_slice(&out.stdout).ok()?;
+    reply.get("socket")?.as_str().map(String::from)
+}
+
 impl LastDbClient {
     pub fn from_env() -> Self {
-        let home = crate::config_env::home_dir();
-        let lastdb_home = env::var("LASTDB_HOME").unwrap_or_else(|_| format!("{}/.lastdb", home));
-        let owner_socket_path = format!("{}/data/folddb.sock", lastdb_home);
-        let socket_path = env::var("LASTDB_SOCKET_PATH").unwrap_or_else(|_| owner_socket_path.clone());
+        // The launcher (`lastdb app run`, through the ~/.local/bin link) gives the app socket in
+        // LASTDB_SOCKET_PATH. Without it (a standalone run) ask the `lastdb` CLI where the owner
+        // socket is. This program does not build the socket path: the layout of the home belongs
+        // to the installed LastDB build.
+        let explicit = env::var("LASTDB_SOCKET_PATH").ok().filter(|p| !p.trim().is_empty());
+        let owner_socket_path = match &explicit {
+            Some(path) => path.clone(),
+            None => owner_socket_from_cli()
+                .unwrap_or_else(|| "(`lastdb status --json` reported no socket)".to_string()),
+        };
+        let socket_path = explicit.unwrap_or_else(|| owner_socket_path.clone());
         let app_id = env::var("LASTDB_APP").ok().filter(|s| !s.trim().is_empty());
 
         Self {
@@ -253,11 +274,6 @@ impl LastDbClient {
         });
         self.request_json(true, "POST", "/api/apps/declare-schema", Some(&req), true)
             .await
-    }
-
-    /// Owner-socket GET helper for `/api/status` and `/api/ops`.
-    pub async fn owner_get(&self, path: &str) -> Result<Value, LastDbError> {
-        self.request_json(true, "GET", path, None, true).await
     }
 
     /// Core batched `/v1/read` (chunks of <=64 items, one call per chunk, in order).

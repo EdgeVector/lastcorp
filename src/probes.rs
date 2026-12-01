@@ -1,4 +1,3 @@
-use crate::lastdb::LastDbClient;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::env;
@@ -78,6 +77,12 @@ pub struct PrDiffSnapshot {
 async fn run_cmd_timeout(program: &str, args: &[&str], clear_gh_tokens: bool, timeout_ms: u64) -> Option<String> {
     let mut cmd = Command::new(program);
     cmd.args(args);
+    if program == "lastdb" {
+        // The app launcher gives this process the app socket. The CLI must find the owner socket
+        // (status, ops, app status) from the home, so do not pass the app socket on.
+        cmd.env_remove("LASTDB_SOCKET_PATH");
+        cmd.env_remove("FOLDDB_SOCKET_PATH");
+    }
     // Ensure ~/.local/bin and /opt/homebrew/bin are always reachable.
     let home = crate::config_env::home_dir();
     let base_path = env::var("PATH").unwrap_or_default();
@@ -102,37 +107,10 @@ async fn run_cmd_timeout(program: &str, args: &[&str], clear_gh_tokens: bool, ti
     Some(stdout)
 }
 
-pub async fn probe_lastdb_node(client: &LastDbClient) -> NodeSignal {
+pub async fn probe_lastdb_node() -> NodeSignal {
     let mut sig = NodeSignal::default();
 
-    if let Ok(status_json) = client.owner_get("/api/status").await {
-        sig.serving = true;
-        sig.build = status_json
-            .get("build")
-            .or_else(|| status_json.pointer("/status/build"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("serving")
-            .to_string();
-        sig.uptime_secs = status_json
-            .get("uptime_seconds")
-            .or_else(|| status_json.get("uptime_secs"))
-            .or_else(|| status_json.pointer("/status/uptime_seconds"))
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        sig.cloud_sync = status_json
-            .pointer("/cloud_sync/state")
-            .or_else(|| status_json.get("cloud_sync"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("connected")
-            .to_string();
-        sig.layout = status_json
-            .get("layout")
-            .and_then(|v| v.as_str())
-            .unwrap_or("format 15 record home")
-            .to_string();
-    }
-
-    // Supplement human-readable status fields from `lastdb status` if `/api/status` uses nested keys.
+    // Node facts come from the `lastdb` CLI, which finds the owner socket itself.
     if let Some(txt) = run_cmd_timeout("lastdb", &["status"], false, 3000).await {
         for line in txt.lines() {
             if let Some(rest) = line.strip_prefix("Build:") {
@@ -151,7 +129,8 @@ pub async fn probe_lastdb_node(client: &LastDbClient) -> NodeSignal {
         }
     }
 
-    if let Ok(ops_json) = client.owner_get("/api/ops").await {
+    let ops_text = run_cmd_timeout("lastdb", &["ops", "--json"], false, 5000).await;
+    if let Some(ops_json) = ops_text.and_then(|t| serde_json::from_str::<Value>(&t).ok()) {
         if let Some(calls) = ops_json.get("calls").and_then(|v| v.as_array()) {
             let mut caller_totals: Vec<(u64, String)> = Vec::new();
             for row in calls {

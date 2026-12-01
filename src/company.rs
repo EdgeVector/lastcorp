@@ -973,7 +973,7 @@ impl CompanySupervisor {
     }
 
     async fn run_cto_cycle(&self, explicit_wake: bool) -> Result<Value, LastDbError> {
-        let node = probe_lastdb_node(&self.db).await;
+        let node = probe_lastdb_node().await;
         // Only `cto_review` items are reviewed: open items are enough.
         let work_items = crate::work_index::open_items(&self.db).await?;
 
@@ -1271,7 +1271,7 @@ impl CompanySupervisor {
 
         let (health, focus, summary, extra_md) = match agent_id {
             "LastDBGuardian" => {
-                let node = probe_lastdb_node(&self.db).await;
+                let node = probe_lastdb_node().await;
                 let h = if node.serving && node.cloud_sync.contains("connected") {
                     "healthy"
                 } else {
@@ -1837,7 +1837,7 @@ impl CompanySupervisor {
         tracked_repos.truncate(8);
 
         let (node, apps, papercuts) = tokio::join!(
-            probe_lastdb_node(&self.db),
+            probe_lastdb_node(),
             probe_lastdb_apps(),
             probe_papercuts(),
         );

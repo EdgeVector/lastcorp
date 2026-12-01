@@ -2,7 +2,7 @@
 
 Agent-first autonomous software company over [LastDB](https://github.com/EdgeVector/lastdb).
 
-LastCorp runs a team of persistent AI teammates (`CEO`, `CTO`, `COO`, and domain Guardians) backed by your local LastDB Unix socket (`~/.lastdb/data/folddb.sock`), paired with a minimal Grok-style Agent-First web workspace.
+LastCorp runs a team of persistent AI teammates (`CEO`, `CTO`, `COO`, and domain Guardians) backed by your local LastDB Unix socket (the app socket the launcher gives it), paired with a minimal Grok-style Agent-First web workspace.
 
 ## Install from the LastDB App Registry
 
