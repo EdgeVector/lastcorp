@@ -34,6 +34,13 @@ jq -e --arg version "$want_version" '
   and .audience == "public"
   and (.schemas | length == 11)
   and (.schemas | all(. as $s | $s.owner_app_id == "lastcorp" and ($s.fields | all(. as $f | $s.field_types[$f] != null and $s.field_descriptions[$f] != null))))
+  and (.schemas | all(.record_keys.alternates == {}))
+  and ([.schemas[] | select(has("field_keys")) | {(.name): .field_keys}] | add == {
+        "ActionLedger": {"actor_id": {"alternate_key": true}},
+        "CommMessage": {"thread_id": {"alternate_key": {"order_by": [{"field": "sent_at", "order": "largest_first"}]}}},
+        "WorkItem": {"finished": {"alternate_key": {"order_by": ["owner_agent"]}}, "finished_at": {"sorted": "largest_first"}}})
+  and ([.schemas[] | select(.name == "CommMessage") | .field_types.sent_at] == ["DateTime"])
+  and ([.schemas[] | select(.name == "WorkItem") | .field_types | [.finished, .finished_at]] == [["Boolean", {"OneOf": ["DateTime", "Null"]}]])
   and (.install.links == [{"source": "dist/lastcorp", "command": "lastcorp"}])
   and ([.install.prepare[], .install.probe[], .install.post_install[]] | all(.timeout_s >= 1 and .timeout_s <= 600))
   and (.install.probe | map(.argv) == [["./dist/lastcorp", "--version"]])
@@ -41,7 +48,7 @@ jq -e --arg version "$want_version" '
   and (.access.read | length == 11)
   and (.access.write | length == 11)
 ' lastdb-app.json >/dev/null || {
-  echo "lastdb-app.json failed manifest validation" >&2
+  echo "lastdb-app.json failed manifest validation (shape, a named alternate key, or the marked fields)" >&2
   exit 1
 }
 

@@ -1,6 +1,6 @@
 {
   "app_id": "lastcorp",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "source": "https://github.com/EdgeVector/lastcorp.git",
   "metadata": {
     "display_name": "LastCorp",
@@ -376,12 +376,7 @@
           "kind": "hash_range",
           "range_type": "String"
         },
-        "alternates": {
-          "by_thread": {
-            "kind": "hash_range",
-            "range_type": "String"
-          }
-        }
+        "alternates": {}
       },
       "fields": [
         "msg_id",
@@ -394,7 +389,8 @@
         "body",
         "msg_status",
         "related_work_id",
-        "created_at"
+        "created_at",
+        "sent_at"
       ],
       "field_types": {
         "msg_id": "String",
@@ -407,7 +403,8 @@
         "body": "String",
         "msg_status": "String",
         "related_work_id": "String",
-        "created_at": "String"
+        "created_at": "String",
+        "sent_at": "DateTime"
       },
       "field_descriptions": {
         "msg_id": "Unique message identifier.",
@@ -420,7 +417,8 @@
         "body": "Message markdown body.",
         "msg_status": "Read status: unread, processed, or archived.",
         "related_work_id": "Associated WorkItem identifier when applicable, else empty.",
-        "created_at": "RFC 3339 UTC timestamp when sent."
+        "created_at": "RFC 3339 UTC timestamp when sent.",
+        "sent_at": "UTC instant the message was posted, RFC 3339 with three fraction digits (milliseconds) and a Z, for example 2026-12-01T07:15:02.123Z. Orders a thread's messages."
       },
       "field_classifications": {},
       "field_data_classifications": {
@@ -467,6 +465,10 @@
         "created_at": {
           "sensitivity_level": 0,
           "data_domain": "general"
+        },
+        "sent_at": {
+          "sensitivity_level": 0,
+          "data_domain": "general"
         }
       },
       "field_versions": {
@@ -480,7 +482,20 @@
         "body": 1,
         "msg_status": 1,
         "related_work_id": 1,
-        "created_at": 1
+        "created_at": 1,
+        "sent_at": 1
+      },
+      "field_keys": {
+        "thread_id": {
+          "alternate_key": {
+            "order_by": [
+              {
+                "field": "sent_at",
+                "order": "largest_first"
+              }
+            ]
+          }
+        }
       }
     },
     {
@@ -493,12 +508,7 @@
         "primary": {
           "kind": "hash"
         },
-        "alternates": {
-          "by_state": {
-            "kind": "hash_range",
-            "range_type": "String"
-          }
-        }
+        "alternates": {}
       },
       "fields": [
         "item_id",
@@ -513,7 +523,9 @@
         "cto_verdict",
         "cto_notes",
         "created_at",
-        "updated_at"
+        "updated_at",
+        "finished",
+        "finished_at"
       ],
       "field_types": {
         "item_id": "String",
@@ -528,7 +540,14 @@
         "cto_verdict": "String",
         "cto_notes": "String",
         "created_at": "String",
-        "updated_at": "String"
+        "updated_at": "String",
+        "finished": "Boolean",
+        "finished_at": {
+          "OneOf": [
+            "DateTime",
+            "Null"
+          ]
+        }
       },
       "field_descriptions": {
         "item_id": "Stable work item identifier; primary key.",
@@ -543,7 +562,9 @@
         "cto_verdict": "CTO contract review verdict: pending, approved, or rejected.",
         "cto_notes": "CTO architectural contract verification rationale.",
         "created_at": "RFC 3339 UTC timestamp when created.",
-        "updated_at": "RFC 3339 UTC timestamp when last updated."
+        "updated_at": "RFC 3339 UTC timestamp when last updated.",
+        "finished": "True when work_status is completed or rejected, else false. Written by the app on every WorkItem write.",
+        "finished_at": "The record updated_at (created_at when empty) when finished; null while the item is open."
       },
       "field_classifications": {},
       "field_data_classifications": {
@@ -598,6 +619,14 @@
         "updated_at": {
           "sensitivity_level": 0,
           "data_domain": "general"
+        },
+        "finished": {
+          "sensitivity_level": 0,
+          "data_domain": "general"
+        },
+        "finished_at": {
+          "sensitivity_level": 0,
+          "data_domain": "general"
         }
       },
       "field_versions": {
@@ -613,7 +642,21 @@
         "cto_verdict": 1,
         "cto_notes": 1,
         "created_at": 1,
-        "updated_at": 1
+        "updated_at": 1,
+        "finished": 1,
+        "finished_at": 1
+      },
+      "field_keys": {
+        "finished": {
+          "alternate_key": {
+            "order_by": [
+              "owner_agent"
+            ]
+          }
+        },
+        "finished_at": {
+          "sorted": "largest_first"
+        }
       }
     },
     {
@@ -627,12 +670,7 @@
           "kind": "hash_range",
           "range_type": "String"
         },
-        "alternates": {
-          "by_actor": {
-            "kind": "hash_range",
-            "range_type": "String"
-          }
-        }
+        "alternates": {}
       },
       "fields": [
         "entry_id",
@@ -708,6 +746,11 @@
         "summary": 1,
         "payload_json": 1,
         "created_at": 1
+      },
+      "field_keys": {
+        "actor_id": {
+          "alternate_key": true
+        }
       }
     },
     {

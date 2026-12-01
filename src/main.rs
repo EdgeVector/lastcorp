@@ -151,7 +151,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             let docs = db.read_range(SCHEMA_AGENT_DOC, agent_id, None, None, 20).await?;
             let ledger = db
-                .read_range(SCHEMA_ACTION_LEDGER, agent_id, None, Some("by_actor"), 15)
+                .read_range(SCHEMA_ACTION_LEDGER, agent_id, None, Some("actor_id"), 15)
                 .await?;
 
             println!("=== {} ({}) ===", agent_id, st.record.get("title").and_then(|v| v.as_str()).unwrap_or(""));
@@ -283,7 +283,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(25);
             let rows = if let Some(a) = actor {
-                db.read_range(SCHEMA_ACTION_LEDGER, &a, None, Some("by_actor"), limit)
+                db.read_range(SCHEMA_ACTION_LEDGER, &a, None, Some("actor_id"), limit)
                     .await?
             } else {
                 db.read_range(SCHEMA_ACTION_LEDGER, "GLOBAL", None, None, limit)
@@ -580,26 +580,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             Ok(())
         }
-        "work-index" => {
-            // One-time WorkItem `by_state` fill (decision-2026-11-28-lastdb-allows-adding-alternate-keys).
-            // Declares the schemas first so `by_state` exists, then rewrites and checks.
-            let action = args.get(1).map(|s| s.as_str()).unwrap_or("status");
-            match action {
-                "fill" => {
-                    schemas::declare_all_schemas(&db).await?;
-                    let passed = work_index::fill(&db).await?;
-                    if !passed {
-                        std::process::exit(1);
-                    }
-                }
-                "status" => work_index::status(&db).await?,
-                other => {
-                    eprintln!("unknown work-index action '{}'. Use fill|status", other);
-                    std::process::exit(2);
-                }
-            }
-            Ok(())
-        }
         "dogfood" => {
             sup.bootstrap().await?;
             let res = dogfood::run_dogfooder_guardian_cycle(&sup, true).await?;
@@ -656,7 +636,6 @@ fn print_help() {
            lastcorp shipped [--limit N] [--watch] Live log of autonomous PRs, upgrades & audits\n\
            lastcorp dogfood                      Run headless Chromium UX/layout dogfood audit\n\
            lastcorp schemas                      Print typed LastDB schema declarations as JSON\n\
-           lastcorp work-index fill|status       WorkItem by_state index fill and membership check\n\
            lastcorp agents                       List all registered leadership & teammates\n\
            lastcorp inspect <AGENT_ID>           Inspect a teammate's charter, docs & ledger\n\
            lastcorp ask <AGENT_ID> \"<MSG>\"       Talk directly to any teammate (--llm for CLI model)\n\

@@ -35,3 +35,15 @@ lastcorp dogfood                        # Headless browser UX & layout check
 - `LASTCORP_PORT` / `LAST_CORP_PORT`: Web UI TCP port (defaults to `3000`).
 - `LASTCORP_WORKSPACE`: Local parent folder containing git checkouts for coding workers (defaults to `~/code`).
 - `LASTCORP_GITHUB_ORG`: Default GitHub organization when hiring teammates by short repo name.
+
+## Keys in 0.2.0
+
+Version 0.2.0 moved three schemas from named alternate keys that the app filled to fields that the schema marks as alternate keys (`field_keys` in `lastdb-app.json`). LastDB computes the entries from each record; the app sends no key value.
+
+| Schema | Marked field | Read |
+|---|---|---|
+| `ActionLedger` | `actor_id` | one actor's entries, newest first |
+| `CommMessage` | `thread_id`, ordered by `sent_at` (newest first) | one thread's messages |
+| `WorkItem` | `finished` (ordered by `owner_agent`), `finished_at` (sorted, newest first) | open items (`finished` = false), finished items |
+
+The install removes the named keys and marks the fields in one update, and LastDB fills the `actor_id` key from the existing records. `CommMessage` and `WorkItem` records written before 0.2.0 have no `sent_at`, `finished` or `finished_at`, so they have no entry under the new keys until the records are written again. This version needs a LastDB build that has marked fields and a key change on a schema with records (`main` at `cf41afc71` or later).

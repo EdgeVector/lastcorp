@@ -217,8 +217,7 @@ pub async fn ensure_autonomy_state(db: &LastDbClient) -> Result<AutonomyState, L
                 existing.and_then(|e| e.record.get("body_markdown").and_then(|v| v.as_str())),
             );
             let body = serde_json::to_string_pretty(&st).unwrap_or_else(|_| "{}".to_string());
-            (
-                json!({
+            json!({
                     "owner_id": AUTONOMY_OWNER,
                     "doc_slug": AUTONOMY_SLUG,
                     "title": "Autonomous Guardian Budget & Guardrails",
@@ -226,9 +225,7 @@ pub async fn ensure_autonomy_state(db: &LastDbClient) -> Result<AutonomyState, L
                     "body_markdown": body,
                     "updated_by_agent": "COO",
                     "updated_at": now,
-                }),
-                None,
-            )
+                })
         })
         .await?;
 
@@ -287,8 +284,7 @@ pub async fn update_autonomy_state(
                 st.budget_date = today_ymd();
             }
             let body = serde_json::to_string_pretty(&st).unwrap_or_else(|_| "{}".to_string());
-            (
-                json!({
+            json!({
                     "owner_id": AUTONOMY_OWNER,
                     "doc_slug": AUTONOMY_SLUG,
                     "title": "Autonomous Guardian Budget & Guardrails",
@@ -296,9 +292,7 @@ pub async fn update_autonomy_state(
                     "body_markdown": body,
                     "updated_by_agent": "FOUNDER",
                     "updated_at": now,
-                }),
-                None,
-            )
+                })
         })
         .await?;
 
@@ -370,8 +364,7 @@ async fn try_claim_pr_review_slot(
             claimed = true;
         }
         let body = serde_json::to_string_pretty(&st).unwrap_or_else(|_| "{}".to_string());
-        (
-            json!({
+        json!({
                 "owner_id": AUTONOMY_OWNER,
                 "doc_slug": AUTONOMY_SLUG,
                 "title": "Autonomous Guardian Budget & Guardrails",
@@ -379,9 +372,7 @@ async fn try_claim_pr_review_slot(
                 "body_markdown": body,
                 "updated_by_agent": "COO",
                 "updated_at": now,
-            }),
-            None,
-        )
+            })
     })
     .await?;
 
@@ -419,8 +410,7 @@ async fn try_claim_papercut_slot(
             dispatch_worker = Some(st.auto_dispatch_workers);
         }
         let body = serde_json::to_string_pretty(&st).unwrap_or_else(|_| "{}".to_string());
-        (
-            json!({
+        json!({
                 "owner_id": AUTONOMY_OWNER,
                 "doc_slug": AUTONOMY_SLUG,
                 "title": "Autonomous Guardian Budget & Guardrails",
@@ -428,9 +418,7 @@ async fn try_claim_papercut_slot(
                 "body_markdown": body,
                 "updated_by_agent": "COO",
                 "updated_at": now,
-            }),
-            None,
-        )
+            })
     })
     .await?;
 
@@ -593,8 +581,7 @@ pub async fn run_guardian_autonomous_pr_review(
             let _ = sup
                 .db
                 .upsert_with(SCHEMA_AGENT_DOC, guardian_id, Some("pr-reviews"), |_| {
-                    (
-                        json!({
+                    json!({
                             "owner_id": guardian_id,
                             "doc_slug": "pr-reviews",
                             "title": format!("{} — Autonomous PR Reviews", guardian_id),
@@ -602,9 +589,7 @@ pub async fn run_guardian_autonomous_pr_review(
                             "body_markdown": new_doc_body,
                             "updated_by_agent": guardian_id,
                             "updated_at": now,
-                        }),
-                        None,
-                    )
+                        })
                 })
                 .await;
 
@@ -792,7 +777,7 @@ pub async fn run_autonomous_papercut_intake(
 
         if sup
             .db
-            .create_record(SCHEMA_WORK_ITEM, &item_id, None, record.clone(), None)
+            .create_record(SCHEMA_WORK_ITEM, &item_id, None, record.clone())
             .await
             .is_err()
         {
@@ -971,8 +956,7 @@ pub async fn run_autonomous_approved_work_dispatcher(
                     claimed = true;
                 }
                 let body = serde_json::to_string_pretty(&cur).unwrap_or_else(|_| "{}".to_string());
-                (
-                    json!({
+                json!({
                         "owner_id": AUTONOMY_OWNER,
                         "doc_slug": AUTONOMY_SLUG,
                         "title": "Autonomous Guardian Budget & Guardrails",
@@ -980,9 +964,7 @@ pub async fn run_autonomous_approved_work_dispatcher(
                         "body_markdown": body,
                         "updated_by_agent": guardian_id,
                         "updated_at": now_iso,
-                    }),
-                    None,
-                )
+                    })
             })
             .await;
 
@@ -996,7 +978,7 @@ pub async fn run_autonomous_approved_work_dispatcher(
                 let mut r = cur.map(|c| c.record.clone()).unwrap_or_else(|| json!({}));
                 r["work_status"] = json!("executing");
                 r["updated_at"] = json!(now_iso);
-                (r, None)
+                r
             })
             .await;
 
@@ -1023,8 +1005,7 @@ pub async fn record_self_improve_ship(db: &LastDbClient, commit_sha: &str, title
             st.last_shipped_commit = commit_sha.to_string();
             st.last_shipped_title = title.to_string();
             let body = serde_json::to_string_pretty(&st).unwrap_or_else(|_| "{}".to_string());
-            (
-                json!({
+            json!({
                     "owner_id": AUTONOMY_OWNER,
                     "doc_slug": AUTONOMY_SLUG,
                     "title": "Autonomous Guardian Budget & Guardrails",
@@ -1032,9 +1013,7 @@ pub async fn record_self_improve_ship(db: &LastDbClient, commit_sha: &str, title
                     "body_markdown": body,
                     "updated_by_agent": "LastCorpGuardian",
                     "updated_at": now,
-                }),
-                None,
-            )
+                })
         })
         .await;
 }
@@ -1148,8 +1127,7 @@ pub async fn run_ceo_recursive_self_improvement(
                 claimed = true;
             }
             let body = serde_json::to_string_pretty(&cur).unwrap_or_else(|_| "{}".to_string());
-            (
-                json!({
+            json!({
                     "owner_id": AUTONOMY_OWNER,
                     "doc_slug": AUTONOMY_SLUG,
                     "title": "Autonomous Guardian Budget & Guardrails",
@@ -1157,9 +1135,7 @@ pub async fn run_ceo_recursive_self_improvement(
                     "body_markdown": body,
                     "updated_by_agent": "CEO",
                     "updated_at": now_iso,
-                }),
-                None,
-            )
+                })
         })
         .await?;
 
@@ -1316,7 +1292,7 @@ pub async fn run_ceo_recursive_self_improvement(
     });
 
     sup.db
-        .create_record(SCHEMA_WORK_ITEM, &item_id, None, record.clone(), None)
+        .create_record(SCHEMA_WORK_ITEM, &item_id, None, record.clone())
         .await?;
 
     let _ = sup

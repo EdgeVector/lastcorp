@@ -2715,10 +2715,10 @@ async fn api_agent_detail(
         sup.db.read_keys(&agent_keys),
         sup.db.read_range(SCHEMA_AGENT_DOC, &id, None, None, 30),
         sup.db
-            .read_range(SCHEMA_COMM_MESSAGE, &thread_id, None, Some("by_thread"), 60),
+            .read_range(SCHEMA_COMM_MESSAGE, &thread_id, None, Some("thread_id"), 60),
         sup.db.read_range(SCHEMA_COMM_MESSAGE, &id, None, None, 30),
         sup.db
-            .read_range(SCHEMA_ACTION_LEDGER, &id, None, Some("by_actor"), 45),
+            .read_range(SCHEMA_ACTION_LEDGER, &id, None, Some("actor_id"), 45),
     );
 
     let (reg_res, st_res) = split_two(keyed_res);

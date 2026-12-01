@@ -215,7 +215,7 @@ pub async fn run_dogfooder_guardian_cycle(
 
                 let _ = sup
                     .db
-                    .upsert_with(SCHEMA_WORK_ITEM, &item_id, None, |_| (work_rec.clone(), None))
+                    .upsert_with(SCHEMA_WORK_ITEM, &item_id, None, |_| work_rec.clone())
                     .await;
                 sup.workers
                     .kick_off_background(sup.clone(), item_id.clone(), true)
@@ -301,8 +301,7 @@ pub async fn run_dogfooder_guardian_cycle(
             DOGFOOD_AGENT_ID,
             Some(DOGFOOD_LOG_SLUG),
             |_| {
-                (
-                    json!({
+                json!({
                         "owner_id": DOGFOOD_AGENT_ID,
                         "doc_slug": DOGFOOD_LOG_SLUG,
                         "title": "LastCorpDogfooder — Continuous Headless Browser UX Audit Log",
@@ -310,9 +309,7 @@ pub async fn run_dogfooder_guardian_cycle(
                         "body_markdown": updated_log,
                         "updated_by_agent": DOGFOOD_AGENT_ID,
                         "updated_at": now,
-                    }),
-                    None,
-                )
+                    })
             },
         )
         .await;
