@@ -490,6 +490,9 @@ pub async fn run_guardian_autonomous_pr_review(
             if snap.diff_excerpt.contains("/api/query") || snap.diff_excerpt.contains("/api/list") {
                 det_flags.push("diff references retired `/api/query` or `/api/list` route".to_string());
             }
+            if snap.diff_excerpt.contains("/v1/x/alternate-keys") {
+                det_flags.push("diff references retired `/v1/x/alternate-keys` sidecar route (mark a schema field in `field_keys` instead)".to_string());
+            }
 
             let ci_line = if !snap.failed_checks.is_empty() {
                 format!(

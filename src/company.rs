@@ -122,7 +122,7 @@ impl CompanySupervisor {
             (
                 "contract-app-api-v1",
                 "LastDB App API v1 Data Access Contract",
-                "## Scope\nApplies to every app and agent reading or writing LastDB.\n\n## Rules\n1. All record access uses `POST /v1/read` and `POST /v1/write` (plus `/v1/x/changes` and `/v1/x/databases`).\n2. Retired `/api/query`, `/api/list`, file-byte upload, and `GET /api/changes` paths are forbidden.\n3. Collect keys first (`keys_only` or `range`) and batch up to 64 reads per request; never loop single-record HTTP calls.\n4. Every write is conditional (`create`, `replace` with `revision`, `delete` with `revision`). Resolve `409 conflict` by reading the current revision.\n5. Inside `last-corp-rust`, keep no copy of LastDB records and memoize no LastDB reads: LastDB's warm set is the only cache. Read by key or by range in batches (`read_keys`, `read_range_pages`), never re-read a whole schema per request, poll or loop iteration when a key or range read would do, never read one record per call in a loop, and never poll LastDB per browser tab (the dashboard uses `/api/changes` page versions). WorkItems: read them only through `crate::work_index` (`open_items`, `owner_open_items` for one owner, `done_items` with a limit, newest first; `all_items` only for a page that lists every item) or by key, and WorkerRuns by key with `work_index::worker_runs_for` for the items you hold; never read the whole WorkItem or WorkerRun schema. Stage 4 rejects a change that breaks this rule.",
+                "## Scope\nApplies to every app and agent reading or writing LastDB.\n\n## Rules\n1. All record access uses `POST /v1/read` and `POST /v1/write` (plus `/v1/x/changes` and `/v1/x/databases`).\n2. Retired `/api/query`, `/api/list`, file-byte upload, `GET /api/changes`, and `/v1/x/alternate-keys` paths are forbidden.\n3. Alternate keys must mark declared schema fields (`field_keys` with `alternate_key` or `sorted`); LastDB computes the entries from record fields. Named `record_keys.alternates` and app-sent `alternates` on `/v1/write` are retired (`NAMED_KEYS_REMOVED`).\n4. Collect keys first (`keys_only` or `range`) and batch up to 64 reads per request; never loop single-record HTTP calls.\n5. Every write is conditional (`create`, `replace` with `revision`, `delete` with `revision`). Resolve `409 conflict` by reading the current revision.\n6. Inside `lastcorp`, keep no copy of LastDB records and memoize no LastDB reads: LastDB's warm set is the only cache. Read by key or by range in batches (`read_keys`, `read_range_pages`), never re-read a whole schema per request, poll or loop iteration when a key or range read would do, never read one record per call in a loop, and never poll LastDB per browser tab (the dashboard uses `/api/changes` page versions). WorkItems: read them only through `crate::work_index` (`open_items`, `owner_open_items` for one owner, `done_items` with a limit, newest first; `all_items` only for a page that lists every item) or by key, and WorkerRuns by key with `work_index::worker_runs_for` for the items you hold; never read the whole WorkItem or WorkerRun schema. Stage 4 rejects a change that breaks this rule.",
             ),
             (
                 "contract-proof-by-signal",
@@ -2957,18 +2957,30 @@ pub fn evaluate_cto_contracts(
         );
     }
 
-    // 3. Retired LastDB routes check
-    let retired_routes = ["/api/query", "/api/list", "get /api/changes"];
+    // 3. Retired LastDB routes & named alternate-key check
+    let retired_routes = [
+        "/api/query",
+        "/api/list",
+        "get /api/changes",
+        "/v1/x/alternate-keys",
+    ];
     for route in retired_routes {
         if combined.contains(route) {
             return (
                 false,
                 format!(
-                    "Violates `contract-app-api-v1`: retired route `{}` no longer exists. Use `POST /v1/read`, `POST /v1/write`, or `POST /v1/x/changes`.",
+                    "Violates `contract-app-api-v1`: retired route `{}` no longer exists. Use `POST /v1/read`, `POST /v1/write`, `POST /v1/x/changes`, and schema `field_keys`.",
                     route
                 ),
             );
         }
+    }
+    if combined.contains("record_keys.alternates") && !combined.contains("remove") && !combined.contains("retire") {
+        return (
+            false,
+            "Violates `contract-app-api-v1`: named `record_keys.alternates` are retired (`NAMED_KEYS_REMOVED`); mark a declared schema field in `field_keys` (`alternate_key` or `sorted`) instead."
+                .to_string(),
+        );
     }
 
     // 4. Local LastDB build check
