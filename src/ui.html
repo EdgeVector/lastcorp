@@ -2879,7 +2879,7 @@
           </div>
           <div class="section-card">
             <div class="section-title">LastDB Socket Schemas (${schemas.length})</div>
-            <div class="section-desc">Socket path: <code>${esc(ui.overview?.socket_path || '~/.lastdb/data/folddb.sock')}</code> · Head: <code>${esc(ui.overview?.head_commit || '')}</code></div>
+            <div class="section-desc">Socket path: <code>${esc(ui.overview?.socket_path || '(unknown)')}</code> · Head: <code>${esc(ui.overview?.head_commit || '')}</code></div>
             <div style="display:flex;flex-wrap:wrap;gap:6px;">
               ${schemas.map(s => `<span class="pill neutral">${esc(s)}</span>`).join('')}
             </div>
