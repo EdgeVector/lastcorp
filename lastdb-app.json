@@ -36,8 +36,7 @@
         "command": "lastcorp"
       }
     ],
-    "post_install": [],
-    "requires": []
+    "post_install": []
   },
   "audience": "public",
   "dependencies": [],
