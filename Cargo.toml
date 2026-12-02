@@ -19,7 +19,7 @@ tokio = { version = "1.0", features = ["full"] }
 uuid = { version = "1.0", features = ["v4"] }
 axum = "0.8"
 tower-http = { version = "0.6", features = ["fs"] }
-lastdb_app_client = { git = "https://github.com/EdgeVector/lastdb", rev = "507535325149042811bc95f76f87f83068523745" }
+lastdb_app_client = "=0.26.0"
 
 [profile.release]
 lto = "thin"
