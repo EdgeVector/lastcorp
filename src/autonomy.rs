@@ -395,7 +395,7 @@ async fn try_claim_papercut_slot(
         let mut st = parse_autonomy_doc(
             existing.and_then(|e| e.record.get("body_markdown").and_then(|v| v.as_str())),
         );
-        let cost = if st.auto_dispatch_workers { 3 } else { 2 };
+        let cost = if st.auto_dispatch_workers { 1 } else { 0 };
         if st.autonomy_enabled
             && st.auto_triage_papercuts
             && !st.triaged_papercuts.iter().any(|s| s == slug)
@@ -516,6 +516,10 @@ pub async fn run_guardian_autonomous_pr_review(
             let prompt = format!(
                 "You are `{}` in LastCorp auditing open GitHub PR `{}#{}`.\n\
                  Start your first line with EXACTLY `VERDICT: READY` or `VERDICT: ATTENTION`.\n\
+                 When you choose `VERDICT: ATTENTION`, your second line MUST explicitly tag the reason as EXACTLY ONE of:\n\
+                 - `ACTIONABLE_DEFECT: <1-2 sentence exact bug or contract violation in file:line>` (ONLY when the diff contains a concrete code, build, or architectural contract defect requiring a code fix)\n\
+                 - `WAITING_ON_CI` (when the code/contracts look sound and the PR is merely waiting on pending CI checks)\n\
+                 Never emit `ACTIONABLE_DEFECT:` for pending CI or speculative nitpicks.\n\
                  Follow with 3 concise technical bullets: (1) what the PR changes, (2) correctness / edge-case risks, (3) architectural contract & CI status.\n\n\
                  PR: {}#{} — {}\n\
                  BRANCH: {}\n\
@@ -635,6 +639,19 @@ pub async fn run_guardian_autonomous_pr_review(
                         "",
                     )
                     .await;
+                if let Some(follow_note) = crate::review_actions::handle_pr_review_follow_through(
+                    sup,
+                    guardian_id,
+                    repo,
+                    pr,
+                    &snap,
+                    &reply,
+                    &route_tag,
+                )
+                .await
+                {
+                    return Some(format!("{} · {}", summary, follow_note));
+                }
             }
 
             return Some(summary);
@@ -1158,7 +1175,7 @@ pub async fn run_autonomous_papercut_intake(
         return None;
     }
     let st = read_autonomy_state(&sup.db).await;
-    let min_cost = if st.auto_dispatch_workers { 3 } else { 2 };
+    let min_cost = if st.auto_dispatch_workers { 1 } else { 0 };
     if !st.autonomy_enabled
         || !st.auto_triage_papercuts
         || (st.daily_llm_cap > 0 && st.calls_today + min_cost > st.daily_llm_cap)
