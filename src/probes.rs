@@ -32,6 +32,12 @@ pub struct AppsSignal {
 pub struct PapercutSignal {
     pub open_total: u64,
     pub fixed_or_verified: u64,
+    #[serde(default)]
+    pub fixed_unverified: u64,
+    #[serde(default)]
+    pub open_p0_p1_total: u64,
+    #[serde(default)]
+    pub open_p2_estimate: u64,
     pub high_sev_items: Vec<String>,
     /// Set when `papercut census` or `papercut list` failed or timed out. A failed probe is
     /// a health problem: it is never cached and it marks the Guardian `attention`.
@@ -309,13 +315,18 @@ async fn probe_papercuts_uncached() -> PapercutSignal {
                 .unwrap_or(0);
             match k {
                 "open" | "partial" => sig.open_total += n,
-                "fixed" | "verified" => sig.fixed_or_verified += n,
+                "fixed" => {
+                    sig.fixed_or_verified += n;
+                    sig.fixed_unverified += n;
+                }
+                "verified" => sig.fixed_or_verified += n,
                 _ => {}
             }
         }
     } else {
         errors.push("`papercut census` failed or timed out");
     }
+    let mut open_p0_p1_count = 0u64;
     if let Some(list) = run_cmd_timeout(
         "papercut",
         &["list", "--state", "open", "--severity", "p0,p1"],
@@ -324,15 +335,20 @@ async fn probe_papercuts_uncached() -> PapercutSignal {
     )
     .await
     {
-        for line in list.lines().take(25) {
+        for line in list.lines() {
             let trimmed = line.trim();
             if !trimmed.is_empty() {
-                sig.high_sev_items.push(trimmed.to_string());
+                open_p0_p1_count += 1;
+                if sig.high_sev_items.len() < 25 {
+                    sig.high_sev_items.push(trimmed.to_string());
+                }
             }
         }
     } else {
         errors.push("`papercut list --state open --severity p0,p1` failed or timed out");
     }
+    sig.open_p0_p1_total = open_p0_p1_count;
+    sig.open_p2_estimate = sig.open_total.saturating_sub(open_p0_p1_count);
     if !errors.is_empty() {
         sig.probe_error = Some(errors.join("; "));
     }
@@ -373,12 +389,159 @@ pub async fn count_open_lastcorp_papercuts() -> usize {
         .count()
 }
 
-const GITHUB_PR_PROBE_TTL: Duration = Duration::from_secs(45);
+const GITHUB_PR_PROBE_TTL: Duration = Duration::from_secs(60);
 type PrProbeCacheMap = std::collections::HashMap<String, (Instant, Vec<RepoPrItem>)>;
 
 fn github_pr_probe_cache() -> &'static Mutex<PrProbeCacheMap> {
     static CACHE: OnceLock<Mutex<PrProbeCacheMap>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+fn parse_repo_pr_items(items: &[Value]) -> Vec<RepoPrItem> {
+    items
+        .iter()
+        .filter_map(|v| {
+            Some(RepoPrItem {
+                number: v.get("number")?.as_u64()?,
+                title: v.get("title")?.as_str()?.to_string(),
+                branch: v
+                    .get("headRefName")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                head_sha: v
+                    .get("headRefOid")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                is_draft: v.get("isDraft").and_then(|x| x.as_bool()).unwrap_or(false),
+                updated_at: v
+                    .get("updatedAt")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                review_decision: v
+                    .get("reviewDecision")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+            })
+        })
+        .collect()
+}
+
+fn parse_concrete_github_repo(raw: &str) -> Option<(String, String, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('*') {
+        return None;
+    }
+    let (owner, name) = trimmed.split_once('/')?;
+    if owner.is_empty() || name.is_empty() || name.contains('/') {
+        return None;
+    }
+    let is_safe = |s: &str| {
+        s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+    };
+    if !is_safe(owner) || !is_safe(name) {
+        return None;
+    }
+    Some((trimmed.to_string(), owner.to_string(), name.to_string()))
+}
+
+pub async fn probe_github_prs_batched(
+    repos: &[String],
+) -> std::collections::HashMap<String, Vec<RepoPrItem>> {
+    let mut result = std::collections::HashMap::new();
+    let mut concrete: Vec<(String, String, String)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for raw in repos {
+        if let Some((full, owner, name)) = parse_concrete_github_repo(raw) {
+            if seen.insert(full.clone()) {
+                concrete.push((full, owner, name));
+            }
+        }
+    }
+    if concrete.is_empty() {
+        return result;
+    }
+
+    let mut missing: Vec<(String, String, String)> = Vec::new();
+    if let Ok(guard) = github_pr_probe_cache().lock() {
+        for (full, owner, name) in concrete {
+            if let Some((at, cached)) = guard.get(&full) {
+                if at.elapsed() < GITHUB_PR_PROBE_TTL {
+                    result.insert(full, cached.clone());
+                    continue;
+                }
+            }
+            missing.push((full, owner, name));
+        }
+    } else {
+        missing = concrete;
+    }
+
+    if missing.is_empty() {
+        return result;
+    }
+
+    let mut fragments = Vec::with_capacity(missing.len());
+    for (idx, (_, owner, name)) in missing.iter().enumerate() {
+        fragments.push(format!(
+            "r{}: repository(owner: \"{}\", name: \"{}\") {{ pullRequests(states: OPEN, first: 8, orderBy: {{field: UPDATED_AT, direction: DESC}}) {{ nodes {{ number title headRefName headRefOid isDraft updatedAt reviewDecision }} }} }}",
+            idx, owner, name
+        ));
+    }
+    let query_arg = format!("query=query {{ {} }}", fragments.join(" "));
+
+    if let Some(stdout) =
+        run_cmd_timeout("gh", &["api", "graphql", "-f", &query_arg], true, 8000).await
+    {
+        if let Ok(parsed_root) = serde_json::from_str::<Value>(&stdout) {
+            if let Some(data_obj) = parsed_root.get("data").and_then(Value::as_object) {
+                let all_null_with_non_not_found_err = data_obj.values().all(Value::is_null)
+                    && parsed_root
+                        .get("errors")
+                        .and_then(Value::as_array)
+                        .is_some_and(|errs| {
+                            !errs.is_empty()
+                                && errs.iter().any(|e| {
+                                    e.get("type").and_then(Value::as_str) != Some("NOT_FOUND")
+                                })
+                        });
+                if !all_null_with_non_not_found_err {
+                    let now = Instant::now();
+                    let mut batch_entries: Vec<(String, Vec<RepoPrItem>)> =
+                        Vec::with_capacity(missing.len());
+                    for (idx, (full, _, _)) in missing.iter().enumerate() {
+                        let alias = format!("r{}", idx);
+                        let items = data_obj
+                            .get(&alias)
+                            .and_then(|r| r.pointer("/pullRequests/nodes"))
+                            .and_then(Value::as_array)
+                            .map(|nodes| parse_repo_pr_items(nodes))
+                            .unwrap_or_default();
+                        batch_entries.push((full.clone(), items));
+                    }
+                    if let Ok(mut guard) = github_pr_probe_cache().lock() {
+                        for (full, items) in &batch_entries {
+                            guard.insert(full.clone(), (now, items.clone()));
+                        }
+                    }
+                    for (full, items) in batch_entries {
+                        result.insert(full, items);
+                    }
+                    return result;
+                }
+            }
+        }
+    }
+
+    for (full, _, _) in missing {
+        let prs = probe_github_prs(&full).await;
+        result.insert(full, prs);
+    }
+    result
 }
 
 pub async fn probe_github_prs(repo: &str) -> Vec<RepoPrItem> {
@@ -415,36 +578,7 @@ pub async fn probe_github_prs(repo: &str) -> Vec<RepoPrItem> {
         return Vec::new();
     };
 
-    let parsed: Vec<RepoPrItem> = items
-        .into_iter()
-        .filter_map(|v| {
-            Some(RepoPrItem {
-                number: v.get("number")?.as_u64()?,
-                title: v.get("title")?.as_str()?.to_string(),
-                branch: v
-                    .get("headRefName")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("")
-                    .to_string(),
-                head_sha: v
-                    .get("headRefOid")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("")
-                    .to_string(),
-                is_draft: v.get("isDraft").and_then(|x| x.as_bool()).unwrap_or(false),
-                updated_at: v
-                    .get("updatedAt")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("")
-                    .to_string(),
-                review_decision: v
-                    .get("reviewDecision")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("")
-                    .to_string(),
-            })
-        })
-        .collect();
+    let parsed = parse_repo_pr_items(&items);
 
     if let Ok(mut guard) = github_pr_probe_cache().lock() {
         guard.insert(repo.to_string(), (Instant::now(), parsed.clone()));

@@ -1,7 +1,7 @@
 use crate::lastdb::{LastDbClient, LastDbError, StoredRecord};
 use crate::probes::{
-    metrics_summary_json, probe_failure_review_scopes, probe_github_prs, probe_lastdb_apps,
-    probe_lastdb_node, probe_papercuts, RepoPrItem,
+    metrics_summary_json, probe_failure_review_scopes, probe_github_prs, probe_github_prs_batched,
+    probe_lastdb_apps, probe_lastdb_node, probe_papercuts, RepoPrItem,
 };
 use crate::router::AgentRouter;
 use crate::schemas::*;
@@ -1246,11 +1246,18 @@ impl CompanySupervisor {
         let mut repo_sections = Vec::new();
         let mut repo_pr_pairs: Vec<(String, Vec<RepoPrItem>)> = Vec::new();
         let mut total_prs = 0usize;
+        let batched_prs = probe_github_prs_batched(&repos).await;
         for repo in &repos {
             if repo.contains('*') {
                 continue;
             }
-            let prs = probe_github_prs(repo).await;
+            let prs = if let Some(cached) = batched_prs.get(repo) {
+                cached.clone()
+            } else if repo.contains('/') {
+                probe_github_prs(repo).await
+            } else {
+                Vec::new()
+            };
             total_prs += prs.len();
             repo_sections.push(format_pr_section(repo, &prs));
             if !prs.is_empty() && repo.contains('/') {
@@ -1844,16 +1851,19 @@ impl CompanySupervisor {
         }
         tracked_repos.truncate(8);
 
-        let (node, apps, papercuts) = tokio::join!(
+        let (node, apps, papercuts, batched_prs) = tokio::join!(
             probe_lastdb_node(),
             probe_lastdb_apps(),
             probe_papercuts(),
+            probe_github_prs_batched(&tracked_repos),
         );
-        let mut dynamic_pr_counts: Vec<(String, usize)> = Vec::new();
-        for repo in &tracked_repos {
-            let prs = probe_github_prs(repo).await;
-            dynamic_pr_counts.push((repo.clone(), prs.len()));
-        }
+        let dynamic_pr_counts: Vec<(String, usize)> = tracked_repos
+            .iter()
+            .map(|repo| {
+                let count = batched_prs.get(repo).map(|prs| prs.len()).unwrap_or(0);
+                (repo.clone(), count)
+            })
+            .collect();
         let (_, ufr_scopes) = probe_failure_review_scopes();
 
         // Open items plus every rejected item (the digest lists all CTO rejections).

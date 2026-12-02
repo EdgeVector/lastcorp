@@ -1025,12 +1025,20 @@ async fn execute_single_self_wakeup(
     agent_id: &str,
     wakeup: &SelfWakeupLoop,
 ) -> Value {
-    let doc_keys = [
+    let is_kpi_exec = agent_id == "CEO" || agent_id == "COO";
+    let mut doc_keys = vec![
         (SCHEMA_AGENT_STATE, agent_id, None),
         (SCHEMA_AGENT_DOC, agent_id, Some("goals")),
         (SCHEMA_AGENT_DOC, agent_id, Some("working-memory")),
         (SCHEMA_AGENT_DOC, agent_id, Some(LOOP_JOURNAL_DOC_SLUG)),
     ];
+    if is_kpi_exec {
+        doc_keys.push((
+            SCHEMA_AGENT_DOC,
+            crate::kpi_targets::KPI_TARGETS_OWNER,
+            Some(crate::kpi_targets::KPI_TARGETS_DOC_SLUG),
+        ));
+    }
     let (keyed_res, open_work_res, shipped_res, ledger_res, all_loops) = tokio::join!(
         sup.db.read_keys(&doc_keys),
         crate::work_index::open_items(&sup.db),
@@ -1064,6 +1072,11 @@ async fn execute_single_self_wakeup(
         .and_then(|r| r.record.get("body_markdown"))
         .and_then(Value::as_str)
         .unwrap_or("");
+    let kpi_targets_raw = keyed
+        .get(4)
+        .and_then(|r| r.as_ref())
+        .and_then(|r| r.record.get("body_markdown"))
+        .and_then(Value::as_str);
 
     let (node, apps, papercuts, aut_state) = tokio::join!(
         probe_lastdb_node(),
@@ -1141,6 +1154,18 @@ async fn execute_single_self_wakeup(
 
     let roi_summary =
         crate::autonomy::summarize_subsystem_effectiveness(&open_items, &aut_state);
+    let kpi_scorecard_section = if is_kpi_exec {
+        let targets = crate::kpi_targets::parse_kpi_targets_doc(kpi_targets_raw);
+        let scorecard =
+            crate::kpi_targets::evaluate_kpi_scorecard(&targets, &open_items, &papercuts, &apps);
+        format!(
+            "=== COMPANY KPI SCORECARD (HARD NUMERIC TARGETS VS LIVE ACTUALS) ===\n\
+             Score: `{}/{}` KPIs passing (thresholds from `CEO/kpi-targets`)\n{}\n\n",
+            scorecard.met_count, scorecard.total_count, scorecard.markdown_table
+        )
+    } else {
+        String::new()
+    };
 
     let build_wakeup_prompt = |consulted: &[(String, String, String)]| -> String {
         let consult_block = if consulted.is_empty() {
@@ -1157,6 +1182,7 @@ async fn execute_single_self_wakeup(
             "You are `{}` in LastCorp waking up for your scheduled self-loop `{}` (mode=`{}`, cadence=`{}`, run `#{}`).\n\n\
              === YOUR SELF-AUTHORED WAKEUP PROMPT ===\n{}\n\n\
              === LONGITUDINAL LOOP JOURNAL (PAST WAKEUPS & KPI BASELINES) ===\n{}\n\n\
+             {}\
              === SUBSYSTEM EFFECTIVENESS & SELF-REGULATION SCORECARD ===\n{}\n\n\
              === LIVE INFRASTRUCTURE, KPI & AUTONOMY TELEMETRY ===\n\
              - Primary Node: serving=`{}` · build=`{}` · cloud_sync=`{}` · requests=`{}` · slowest_ms=`{:.1}`\n\
@@ -1187,6 +1213,7 @@ async fn execute_single_self_wakeup(
             } else {
                 prior_journal
             },
+            kpi_scorecard_section,
             roi_summary,
             node.serving,
             node.build,

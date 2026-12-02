@@ -1,8 +1,8 @@
 use crate::company::CompanySupervisor;
 use crate::lastdb::{LastDbClient, LastDbError};
 use crate::probes::{
-    count_open_lastcorp_papercuts, probe_github_pr_diff, probe_github_prs, probe_open_p2_papercuts,
-    probe_papercut_detail, probe_papercuts, RepoPrItem,
+    count_open_lastcorp_papercuts, probe_github_pr_diff, probe_github_prs_batched,
+    probe_open_p2_papercuts, probe_papercut_detail, probe_papercuts, RepoPrItem,
 };
 use crate::schemas::{
     SCHEMA_AGENT_DOC, SCHEMA_AGENT_STATE, SCHEMA_COMPANY_CONFIG, SCHEMA_WORKER_RUN,
@@ -1312,7 +1312,9 @@ pub async fn run_manual_autonomy_pass(sup: &CompanySupervisor) -> Result<Value, 
 
     let mut pr_action: Option<String> = None;
     let states = sup.db.read_all_in_schema(SCHEMA_AGENT_STATE).await?;
-    for st in states {
+    let mut guardian_repos: Vec<(String, Vec<String>)> = Vec::new();
+    let mut all_concrete_repos: Vec<String> = Vec::new();
+    for st in &states {
         let aid = st
             .record
             .get("agent_id")
@@ -1331,18 +1333,27 @@ pub async fn run_manual_autonomy_pass(sup: &CompanySupervisor) -> Result<Value, 
             .get("owned_repos_json")
             .and_then(|v| v.as_str())
             .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|r| !r.contains('*') && r.contains('/'))
+            .collect();
+        for r in &repos {
+            if !all_concrete_repos.contains(r) {
+                all_concrete_repos.push(r.clone());
+            }
+        }
+        guardian_repos.push((aid.to_string(), repos));
+    }
+    let batched_prs = probe_github_prs_batched(&all_concrete_repos).await;
+    for (aid, repos) in guardian_repos {
         let mut pairs = Vec::new();
         for r in repos {
-            if !r.contains('*') && r.contains('/') {
-                let prs = probe_github_prs(&r).await;
-                if !prs.is_empty() {
-                    pairs.push((r, prs));
-                }
+            if let Some(prs) = batched_prs.get(&r).filter(|prs| !prs.is_empty()) {
+                pairs.push((r, prs.clone()));
             }
         }
         if !pairs.is_empty() {
-            if let Some(rev_msg) = run_guardian_autonomous_pr_review(sup, aid, &pairs).await {
+            if let Some(rev_msg) = run_guardian_autonomous_pr_review(sup, &aid, &pairs).await {
                 pr_action = Some(rev_msg);
                 break;
             }
