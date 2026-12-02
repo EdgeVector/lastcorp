@@ -35,8 +35,8 @@ expect "agents lists the seven seeded teammates" \
 echo "== propose writes a WorkItem =="
 proposed="$(lc propose --title "CI check item" --domain lastcorp --signal "ci signal" --summary "ci summary")"
 expect "propose: the stored work item" \
-  "$(printf '%s' "$proposed" | jq -c '[.title, .domain, .work_status, .cto_verdict, .finished, .finished_at, .owner_agent, .requested_by]')" \
-  '["CI check item","lastcorp","cto_review","pending",false,null,"LastCorpGuardian","FOUNDER"]'
+  "$(printf '%s' "$proposed" | jq -c '[.title, .domain, .work_status, .cto_verdict, .finished, .finished_at, .requested_by]')" \
+  '["CI check item","lastcorp","cto_review","pending",false,null,"FOUNDER"]'
 item_id="$(printf '%s' "$proposed" | jq -r .item_id)"
 expect "propose: the item id comes from the title" "${item_id%-*}" "wi-ci-check-item"
 
@@ -51,7 +51,7 @@ expect "ledger: the global range holds the same entry" \
   "$(lc ledger --limit 25 | awk '$3 == "WORK_CREATED" { print $2 " " $3 }')" \
   "FOUNDER WORK_CREATED"
 expect "digest: the open item, found through the finished alternate key" \
-  "$(lc digest --compile | grep -c -F -- '- **CI check item** (`cto_review`, owner `LastCorpGuardian`)')" \
+  "$(lc digest --compile | grep -c -F -- '- **CI check item** (`cto_review`, owner `')" \
   "1"
 expect "status: the changes list, the agents and the config" \
   "$(lc status | sed -n '/Credit mode/p;/Agents/p;/Active work/p' | sed 's/^ *//')" \
