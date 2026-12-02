@@ -1,0 +1,1181 @@
+use crate::autonomy::{read_autonomy_state, update_autonomy_state, AutonomyUpdateReq};
+use crate::company::{CompanySupervisor, NewWorkRequest};
+use crate::lastdb::{LastDbClient, LastDbError, StoredRecord};
+use crate::probes::{probe_lastdb_apps, probe_lastdb_node, probe_papercuts};
+use crate::schemas::{
+    SCHEMA_ACTION_LEDGER, SCHEMA_AGENT_DOC, SCHEMA_AGENT_STATE, SCHEMA_WORKER_RUN, SCHEMA_WORK_ITEM,
+};
+use crate::time_util::{now_epoch_secs, now_rfc3339};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+
+pub const SELF_LOOPS_DOC_SLUG: &str = "self-loops";
+pub const LOOP_JOURNAL_DOC_SLUG: &str = "loop-journal";
+pub const MIN_LOOP_INTERVAL_SECS: u64 = 60;
+pub const MAX_LOOP_INTERVAL_SECS: u64 = 30 * 24 * 60 * 60;
+const MAX_LOOPS_PER_AGENT: usize = 12;
+const MAX_JOURNAL_ENTRIES: usize = 20;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SelfWakeupLoop {
+    pub loop_id: String,
+    /// `"recurring"` or `"once"`
+    pub mode: String,
+    pub interval_secs: u64,
+    pub cadence_label: String,
+    pub next_wake_epoch: u64,
+    pub self_prompt: String,
+    pub enabled: bool,
+    pub created_by: String,
+    pub created_at: String,
+    #[serde(default)]
+    pub last_run_at: Option<String>,
+    #[serde(default)]
+    pub last_route: Option<String>,
+    #[serde(default)]
+    pub last_summary: Option<String>,
+    #[serde(default)]
+    pub run_count: u64,
+}
+
+#[derive(Debug, Clone)]
+pub enum AgentDirective {
+    UpsertLoop {
+        loop_id: String,
+        mode: String,
+        interval_secs: u64,
+        cadence_label: String,
+        self_prompt: String,
+    },
+    CancelLoop {
+        loop_id: String,
+    },
+    SetAutonomy {
+        enabled: bool,
+    },
+    RetryWork {
+        target: String,
+    },
+    DispatchWork {
+        domain: String,
+        owner: Option<String>,
+        title: String,
+        signal: String,
+        summary: String,
+    },
+    NotifyFounder {
+        message: String,
+    },
+}
+
+pub fn sanitize_loop_slug(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect::<String>()
+        .split('-')
+        .filter(|s| !s.is_empty())
+        .take(6)
+        .collect::<Vec<_>>()
+        .join("-");
+    if cleaned.is_empty() {
+        "self-check".to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// Parses human cadence strings such as `"5m"`, `"15m"`, `"1h"`, `"6h"`, `"24h"`, `"1d"`, `"7d"`,
+/// `"hourly"`, `"daily"`, `"weekly"`, or raw seconds (`>= 60`).
+pub fn parse_duration_secs(raw: &str) -> Option<(u64, String)> {
+    let s = raw
+        .trim()
+        .to_ascii_lowercase()
+        .trim_start_matches("every ")
+        .trim_start_matches("in ")
+        .trim()
+        .to_string();
+    if s.is_empty() {
+        return None;
+    }
+    match s.as_str() {
+        "minute" | "minutely" | "1m" | "1min" => return Some((60, "1m".to_string())),
+        "hour" | "hourly" | "1h" | "1hr" => return Some((3600, "1h".to_string())),
+        "day" | "daily" | "1d" | "24h" => return Some((86_400, "24h".to_string())),
+        "week" | "weekly" | "7d" | "1w" => return Some((7 * 86_400, "7d".to_string())),
+        _ => {}
+    }
+
+    let mut digits = String::new();
+    let mut unit = String::new();
+    for ch in s.chars() {
+        if ch.is_ascii_digit() && unit.is_empty() {
+            digits.push(ch);
+        } else if !ch.is_whitespace() {
+            unit.push(ch);
+        }
+    }
+    let n = digits.parse::<u64>().ok()?;
+    if n == 0 {
+        return None;
+    }
+    let (secs, suffix) = match unit.as_str() {
+        "" | "s" | "sec" | "secs" | "second" | "seconds" => (n, "s"),
+        "m" | "min" | "mins" | "minute" | "minutes" => (n.saturating_mul(60), "m"),
+        "h" | "hr" | "hrs" | "hour" | "hours" => (n.saturating_mul(3600), "h"),
+        "d" | "day" | "days" => (n.saturating_mul(86_400), "d"),
+        "w" | "wk" | "wks" | "week" | "weeks" => (n.saturating_mul(7 * 86_400), "w"),
+        _ => return None,
+    };
+    let clamped = secs.clamp(MIN_LOOP_INTERVAL_SECS, MAX_LOOP_INTERVAL_SECS);
+    let label = if clamped != secs {
+        format_duration_compact(clamped)
+    } else if suffix == "s" && clamped.is_multiple_of(3600) {
+        format!("{}h", clamped / 3600)
+    } else if suffix == "s" && clamped.is_multiple_of(60) {
+        format!("{}m", clamped / 60)
+    } else {
+        format!("{}{}", n, suffix)
+    };
+    Some((clamped, label))
+}
+
+pub fn format_duration_compact(secs: u64) -> String {
+    if secs >= 86_400 && secs.is_multiple_of(86_400) {
+        format!("{}d", secs / 86_400)
+    } else if secs >= 3600 && secs.is_multiple_of(3600) {
+        format!("{}h", secs / 3600)
+    } else if secs >= 60 && secs.is_multiple_of(60) {
+        format!("{}m", secs / 60)
+    } else {
+        format!("{}s", secs)
+    }
+}
+
+pub fn parse_loops_json(raw_body: Option<&str>) -> Vec<SelfWakeupLoop> {
+    let Some(txt) = raw_body.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<SelfWakeupLoop>>(txt).unwrap_or_default()
+}
+
+pub fn extract_loops_from_docs(docs: &[StoredRecord]) -> Vec<SelfWakeupLoop> {
+    for d in docs {
+        if d.record.get("doc_slug").and_then(Value::as_str) == Some(SELF_LOOPS_DOC_SLUG) {
+            return parse_loops_json(d.record.get("body_markdown").and_then(Value::as_str));
+        }
+    }
+    Vec::new()
+}
+
+pub async fn read_agent_loops(db: &LastDbClient, agent_id: &str) -> Vec<SelfWakeupLoop> {
+    let keys = [(SCHEMA_AGENT_DOC, agent_id, Some(SELF_LOOPS_DOC_SLUG))];
+    let Ok(mut res) = db.read_keys(&keys).await else {
+        return Vec::new();
+    };
+    let doc = res.pop().flatten();
+    parse_loops_json(
+        doc.as_ref()
+            .and_then(|d| d.record.get("body_markdown"))
+            .and_then(Value::as_str),
+    )
+}
+
+pub async fn read_many_agent_loops(
+    db: &LastDbClient,
+    agent_ids: &[String],
+) -> HashMap<String, Vec<SelfWakeupLoop>> {
+    let keys: Vec<(&str, &str, Option<&str>)> = agent_ids
+        .iter()
+        .map(|id| (SCHEMA_AGENT_DOC, id.as_str(), Some(SELF_LOOPS_DOC_SLUG)))
+        .collect();
+    let mut out = HashMap::new();
+    let Ok(rows) = db.read_keys(&keys).await else {
+        return out;
+    };
+    for (aid, rec_opt) in agent_ids.iter().zip(rows) {
+        let loops = parse_loops_json(
+            rec_opt
+                .as_ref()
+                .and_then(|d| d.record.get("body_markdown"))
+                .and_then(Value::as_str),
+        );
+        out.insert(aid.clone(), loops);
+    }
+    out
+}
+
+pub async fn save_agent_loops(
+    db: &LastDbClient,
+    agent_id: &str,
+    loops: &[SelfWakeupLoop],
+    updated_by: &str,
+) -> Result<(), LastDbError> {
+    let now = now_rfc3339();
+    let body = serde_json::to_string_pretty(loops).unwrap_or_else(|_| "[]".to_string());
+    db.upsert_with(SCHEMA_AGENT_DOC, agent_id, Some(SELF_LOOPS_DOC_SLUG), |_| {
+        json!({
+            "owner_id": agent_id,
+            "doc_slug": SELF_LOOPS_DOC_SLUG,
+            "title": format!("{} — Self-Wakeups & Recurring Loops", agent_id),
+            "doc_kind": "schedule",
+            "body_markdown": body,
+            "updated_by_agent": updated_by,
+            "updated_at": now,
+        })
+    })
+    .await?;
+    Ok(())
+}
+
+pub async fn upsert_agent_loop(
+    sup: &CompanySupervisor,
+    agent_id: &str,
+    loop_id_raw: &str,
+    mode: &str,
+    interval_secs: u64,
+    cadence_label: &str,
+    self_prompt: &str,
+    actor: &str,
+) -> Result<SelfWakeupLoop, LastDbError> {
+    let loop_id = sanitize_loop_slug(loop_id_raw);
+    let clamped_secs = interval_secs.clamp(MIN_LOOP_INTERVAL_SECS, MAX_LOOP_INTERVAL_SECS);
+    let norm_mode = if mode.eq_ignore_ascii_case("once") {
+        "once".to_string()
+    } else {
+        "recurring".to_string()
+    };
+    let clean_label = if cadence_label.trim().is_empty() {
+        format_duration_compact(clamped_secs)
+    } else {
+        cadence_label.trim().to_string()
+    };
+    let now_s = now_epoch_secs();
+    let now_iso = now_rfc3339();
+
+    let mut loops = read_agent_loops(&sup.db, agent_id).await;
+    let updated_entry = if let Some(existing) = loops.iter_mut().find(|l| l.loop_id == loop_id) {
+        existing.mode = norm_mode;
+        existing.interval_secs = clamped_secs;
+        existing.cadence_label = clean_label;
+        existing.next_wake_epoch = now_s + clamped_secs;
+        if !self_prompt.trim().is_empty() {
+            existing.self_prompt = self_prompt.trim().to_string();
+        }
+        existing.enabled = true;
+        existing.clone()
+    } else {
+        if loops.len() >= MAX_LOOPS_PER_AGENT {
+            if let Some(pos) = loops.iter().position(|l| !l.enabled) {
+                loops.remove(pos);
+            } else {
+                loops.remove(0);
+            }
+        }
+        let created = SelfWakeupLoop {
+            loop_id: loop_id.clone(),
+            mode: norm_mode,
+            interval_secs: clamped_secs,
+            cadence_label: clean_label,
+            next_wake_epoch: now_s + clamped_secs,
+            self_prompt: self_prompt.trim().to_string(),
+            enabled: true,
+            created_by: actor.to_string(),
+            created_at: now_iso,
+            last_run_at: None,
+            last_route: None,
+            last_summary: None,
+            run_count: 0,
+        };
+        loops.push(created.clone());
+        created
+    };
+
+    save_agent_loops(&sup.db, agent_id, &loops, actor).await?;
+    let _ = sup
+        .log_ledger(
+            agent_id,
+            "SELF_LOOP_SCHEDULED",
+            &updated_entry.loop_id,
+            "ok",
+            &format!(
+                "Scheduled {} self-wakeup `{}` ({} · every `{}`) by `{}`",
+                updated_entry.mode,
+                updated_entry.loop_id,
+                if updated_entry.mode == "once" {
+                    format!("in {}", updated_entry.cadence_label)
+                } else {
+                    format!("every {}", updated_entry.cadence_label)
+                },
+                updated_entry.interval_secs,
+                actor
+            ),
+            json!({
+                "agent_id": agent_id,
+                "loop_id": updated_entry.loop_id,
+                "mode": updated_entry.mode,
+                "interval_secs": updated_entry.interval_secs,
+                "self_prompt": updated_entry.self_prompt,
+            }),
+        )
+        .await;
+
+    sup.wake_agent(agent_id).await;
+    Ok(updated_entry)
+}
+
+pub async fn toggle_or_delete_agent_loop(
+    sup: &CompanySupervisor,
+    agent_id: &str,
+    loop_id: &str,
+    delete: bool,
+    actor: &str,
+) -> Result<Vec<SelfWakeupLoop>, LastDbError> {
+    let mut loops = read_agent_loops(&sup.db, agent_id).await;
+    if delete {
+        loops.retain(|l| l.loop_id != loop_id);
+    } else if let Some(item) = loops.iter_mut().find(|l| l.loop_id == loop_id) {
+        item.enabled = !item.enabled;
+        if item.enabled {
+            item.next_wake_epoch = now_epoch_secs() + item.interval_secs.max(MIN_LOOP_INTERVAL_SECS);
+        }
+    }
+    save_agent_loops(&sup.db, agent_id, &loops, actor).await?;
+    sup.wake_agent(agent_id).await;
+    Ok(loops)
+}
+
+/// Computes how many seconds the agent's Tokio loop should sleep before either its regular
+/// heartbeat cadence OR its earliest enabled self-wakeup fires.
+pub async fn compute_agent_sleep_secs(
+    db: &LastDbClient,
+    agent_id: &str,
+    base_cadence_secs: u64,
+) -> u64 {
+    let base = base_cadence_secs.max(15);
+    let loops = read_agent_loops(db, agent_id).await;
+    let now_s = now_epoch_secs();
+    let mut best = base;
+    for l in loops {
+        if !l.enabled {
+            continue;
+        }
+        let until = l.next_wake_epoch.saturating_sub(now_s).max(2);
+        if until < best {
+            best = until;
+        }
+    }
+    best
+}
+
+pub fn directive_prompt_instructions(agent_id: &str, existing_loops: &[SelfWakeupLoop]) -> String {
+    let active_summary = if existing_loops.is_empty() {
+        "- None scheduled yet.".to_string()
+    } else {
+        let now_s = now_epoch_secs();
+        existing_loops
+            .iter()
+            .map(|l| {
+                let status = if l.enabled { "ENABLED" } else { "PAUSED" };
+                let due_in = if l.enabled {
+                    if l.next_wake_epoch <= now_s {
+                        "due now".to_string()
+                    } else {
+                        format!("next in {}s", l.next_wake_epoch - now_s)
+                    }
+                } else {
+                    "paused".to_string()
+                };
+                format!(
+                    "- `{}` [{} · {} `{}` · runs={} · {}]\n  Self-prompt: {}",
+                    l.loop_id,
+                    status,
+                    l.mode,
+                    l.cadence_label,
+                    l.run_count,
+                    due_in,
+                    l.self_prompt
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let exec_controls = if agent_id == "CEO" || agent_id == "COO" || agent_id == "CTO" {
+        "\n4. AUTONOMY & WORK ADVANCEMENT DIRECTIVES (emit ONLY when the Founder asks you to restore/enable/pause autonomy, retry stalled work, or dispatch a concrete initiative, OR during an authorized KPI control loop):\n\
+           - Enable or pause autonomous execution: `[[SET_AUTONOMY: enabled=true]]` (or `enabled=false`)\n\
+           - Re-queue stalled `needs_attention` work items (reconciles closed papercuts first): `[[RETRY_WORK: id=all_stalled]]` or `[[RETRY_WORK: id=<item_id>]]`\n\
+           - Create & route a new governed WorkItem: `[[DISPATCH_WORK: domain=<owner/repo> | owner=<Guardian> | title=<title> | signal=<live CI or CLI proof> | summary=<engineering scope>]]`"
+    } else {
+        "\n4. WORK ADVANCEMENT DIRECTIVES (emit when asked to retry or file domain work):\n\
+           - Re-queue a stalled `needs_attention` item you own: `[[RETRY_WORK: id=<item_id>]]`\n\
+           - Propose governed domain work: `[[DISPATCH_WORK: domain=<owner/repo> | owner=<Guardian> | title=<title> | signal=<live CI or CLI proof> | summary=<engineering scope>]]`"
+    };
+
+    format!(
+        "=== SELF-WAKEUPS, RECURRING LOOPS & EXECUTION CONTROLS ===\n\
+         Your Current Self-Loops (`{}/self-loops`):\n{}\n\n\
+         DIRECTIVE SYNTAX (place any needed directive on its own line at the very end of your response; the runtime executes it immediately and strips raw tags before showing your reply):\n\
+         1. CREATE OR UPDATE YOUR OWN RECURRING LOOP (cadence from `1m` up to `7d`, e.g. `5m`, `15m`, `1h`, `6h`, `24h` — write a detailed, self-authored `prompt` telling your future self exactly which KPIs, repos, open PRs, papercuts, and baselines to verify and advance):\n\
+            `[[SELF_LOOP: id=<slug> | every=<duration> | prompt=<your self-authored instructions & KPI targets for future wakeups>]]`\n\
+         2. SCHEDULE A ONE-SHOT SELF-WAKEUP TIMER:\n\
+            `[[WAKE_ME: in=<duration> | id=<slug> | prompt=<your self-authored instructions for when you wake up>]]`\n\
+         3. CANCEL A LOOP:\n\
+            `[[CANCEL_LOOP: id=<slug>]]`{}",
+        agent_id, active_summary, exec_controls
+    )
+}
+
+fn parse_kv_fields(inner: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for part in inner.split('|') {
+        if let Some((k, v)) = part.split_once('=') {
+            map.insert(
+                k.trim().to_ascii_lowercase(),
+                v.trim().to_string(),
+            );
+        }
+    }
+    map
+}
+
+pub fn parse_agent_directives(reply: &str) -> (String, Vec<AgentDirective>) {
+    let mut directives = Vec::new();
+    let mut clean_lines = Vec::new();
+
+    for line in reply.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("[[SELF_LOOP:") {
+            if let Some(inner) = rest.strip_suffix("]]") {
+                let kv = parse_kv_fields(inner);
+                let dur_raw = kv
+                    .get("every")
+                    .or_else(|| kv.get("cadence"))
+                    .or_else(|| kv.get("interval"))
+                    .map(String::as_str)
+                    .unwrap_or("1h");
+                let (secs, label) = parse_duration_secs(dur_raw).unwrap_or((3600, "1h".to_string()));
+                let slug = kv.get("id").map(String::as_str).unwrap_or("kpi-loop");
+                let prompt = kv.get("prompt").cloned().unwrap_or_default();
+                if !prompt.is_empty() {
+                    directives.push(AgentDirective::UpsertLoop {
+                        loop_id: sanitize_loop_slug(slug),
+                        mode: "recurring".to_string(),
+                        interval_secs: secs,
+                        cadence_label: label,
+                        self_prompt: prompt,
+                    });
+                    continue;
+                }
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("[[WAKE_ME:") {
+            if let Some(inner) = rest.strip_suffix("]]") {
+                let kv = parse_kv_fields(inner);
+                let dur_raw = kv
+                    .get("in")
+                    .or_else(|| kv.get("after"))
+                    .or_else(|| kv.get("every"))
+                    .map(String::as_str)
+                    .unwrap_or("30m");
+                let (secs, label) = parse_duration_secs(dur_raw).unwrap_or((1800, "30m".to_string()));
+                let slug = kv.get("id").map(String::as_str).unwrap_or("followup");
+                let prompt = kv.get("prompt").cloned().unwrap_or_default();
+                if !prompt.is_empty() {
+                    directives.push(AgentDirective::UpsertLoop {
+                        loop_id: sanitize_loop_slug(slug),
+                        mode: "once".to_string(),
+                        interval_secs: secs,
+                        cadence_label: label,
+                        self_prompt: prompt,
+                    });
+                    continue;
+                }
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("[[CANCEL_LOOP:") {
+            if let Some(inner) = rest.strip_suffix("]]") {
+                let kv = parse_kv_fields(inner);
+                let slug = kv
+                    .get("id")
+                    .cloned()
+                    .unwrap_or_else(|| inner.trim().to_string());
+                if !slug.is_empty() {
+                    directives.push(AgentDirective::CancelLoop {
+                        loop_id: sanitize_loop_slug(&slug),
+                    });
+                    continue;
+                }
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("[[SET_AUTONOMY:") {
+            if let Some(inner) = rest.strip_suffix("]]") {
+                let kv = parse_kv_fields(inner);
+                if let Some(en) = kv.get("enabled") {
+                    let enabled = matches!(en.to_ascii_lowercase().as_str(), "true" | "1" | "on" | "yes");
+                    directives.push(AgentDirective::SetAutonomy { enabled });
+                    continue;
+                }
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("[[RETRY_WORK:") {
+            if let Some(inner) = rest.strip_suffix("]]") {
+                let kv = parse_kv_fields(inner);
+                let target = kv
+                    .get("id")
+                    .cloned()
+                    .unwrap_or_else(|| inner.trim().to_string());
+                if !target.is_empty() {
+                    directives.push(AgentDirective::RetryWork { target });
+                    continue;
+                }
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("[[DISPATCH_WORK:") {
+            if let Some(inner) = rest.strip_suffix("]]") {
+                let kv = parse_kv_fields(inner);
+                let domain = kv.get("domain").cloned().unwrap_or_default();
+                let title = kv.get("title").cloned().unwrap_or_default();
+                if !domain.is_empty() && !title.is_empty() {
+                    let owner = kv.get("owner").cloned().filter(|s| !s.is_empty());
+                    let signal = kv.get("signal").cloned().unwrap_or_else(|| {
+                        format!("GitHub Actions ci-required green on PR + live verification in {}", domain)
+                    });
+                    let summary = kv.get("summary").cloned().unwrap_or_else(|| title.clone());
+                    directives.push(AgentDirective::DispatchWork {
+                        domain,
+                        owner,
+                        title,
+                        signal,
+                        summary,
+                    });
+                    continue;
+                }
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("[[NOTIFY_FOUNDER:") {
+            if let Some(inner) = rest.strip_suffix("]]") {
+                let msg = inner.trim().to_string();
+                if !msg.is_empty() {
+                    directives.push(AgentDirective::NotifyFounder { message: msg });
+                    continue;
+                }
+            }
+        } else if trimmed.starts_with("[[CONSULT:") && trimmed.ends_with("]]") {
+            continue;
+        }
+        clean_lines.push(line);
+    }
+
+    (clean_lines.join("\n").trim().to_string(), directives)
+}
+
+pub async fn execute_agent_directives(
+    sup: &CompanySupervisor,
+    agent_id: &str,
+    directives: &[AgentDirective],
+    from_background_loop: bool,
+) -> Vec<String> {
+    let mut receipts = Vec::new();
+    for dir in directives {
+        match dir {
+            AgentDirective::UpsertLoop {
+                loop_id,
+                mode,
+                interval_secs,
+                cadence_label,
+                self_prompt,
+            } => {
+                if let Ok(saved) = upsert_agent_loop(
+                    sup,
+                    agent_id,
+                    loop_id,
+                    mode,
+                    *interval_secs,
+                    cadence_label,
+                    self_prompt,
+                    agent_id,
+                )
+                .await
+                {
+                    if saved.mode == "once" {
+                        receipts.push(format!(
+                            "scheduled one-shot self-wakeup `{}` in `{}`",
+                            saved.loop_id, saved.cadence_label
+                        ));
+                    } else {
+                        receipts.push(format!(
+                            "scheduled recurring self-loop `{}` every `{}`",
+                            saved.loop_id, saved.cadence_label
+                        ));
+                    }
+                }
+            }
+            AgentDirective::CancelLoop { loop_id } => {
+                if toggle_or_delete_agent_loop(sup, agent_id, loop_id, true, agent_id)
+                    .await
+                    .is_ok()
+                {
+                    receipts.push(format!("cancelled self-loop `{}`", loop_id));
+                }
+            }
+            AgentDirective::SetAutonomy { enabled } => {
+                let req = AutonomyUpdateReq {
+                    autonomy_enabled: Some(*enabled),
+                    ..Default::default()
+                };
+                if update_autonomy_state(sup, req).await.is_ok() {
+                    receipts.push(format!("set `autonomy_enabled={}`", enabled));
+                }
+            }
+            AgentDirective::RetryWork { target } => {
+                let reconciled = crate::autonomy::reconcile_papercut_work_items(sup).await;
+                let requeued = requeue_stalled_work(sup, target).await;
+                if !reconciled.is_empty() {
+                    receipts.push(format!("reconciled {} already-fixed item(s)", reconciled.len()));
+                }
+                if !requeued.is_empty() {
+                    receipts.push(format!("re-queued `{}`", requeued.join("`, `")));
+                }
+            }
+            AgentDirective::DispatchWork {
+                domain,
+                owner,
+                title,
+                signal,
+                summary,
+            } => {
+                if let Ok(created) = sup
+                    .create_work_item(NewWorkRequest {
+                        title: title.clone(),
+                        work_kind: "feature".to_string(),
+                        domain: domain.clone(),
+                        summary: summary.clone(),
+                        validation_signal: signal.clone(),
+                        requested_by: agent_id.to_string(),
+                        owner_agent: owner.clone(),
+                        auto_execute: true,
+                    })
+                    .await
+                {
+                    let wid = created
+                        .get("item_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("work-item");
+                    receipts.push(format!("dispatched `{}` (`{}`)", wid, domain));
+                }
+            }
+            AgentDirective::NotifyFounder { message } => {
+                if from_background_loop {
+                    let thread_id = format!("founder--{}", agent_id);
+                    let _ = sup
+                        .post_message(
+                            "FOUNDER",
+                            &thread_id,
+                            agent_id,
+                            "FOUNDER",
+                            "loop_update",
+                            &format!("{} Self-Loop Update", agent_id),
+                            message,
+                            "unread",
+                            "",
+                        )
+                        .await;
+                    receipts.push("notified Founder".to_string());
+                }
+            }
+        }
+    }
+    receipts
+}
+
+async fn requeue_stalled_work(sup: &CompanySupervisor, target: &str) -> Vec<String> {
+    let Ok(open) = crate::work_index::open_items(&sup.db).await else {
+        return Vec::new();
+    };
+    let match_all = matches!(
+        target.trim().to_ascii_lowercase().as_str(),
+        "all" | "all_stalled" | "stalled" | "failed" | "*"
+    );
+    let now_iso = now_rfc3339();
+    let mut out = Vec::new();
+    let mut owners_to_wake = Vec::new();
+
+    for w in open {
+        let iid = w
+            .record
+            .get("item_id")
+            .and_then(Value::as_str)
+            .unwrap_or(&w.key.hash)
+            .to_string();
+        let status = w.record.get("work_status").and_then(Value::as_str).unwrap_or("");
+        if status != "needs_attention" {
+            continue;
+        }
+        if !match_all && iid != target.trim() {
+            continue;
+        }
+        let owner = w
+            .record
+            .get("owner_agent")
+            .and_then(Value::as_str)
+            .unwrap_or("LastDBGuardian")
+            .to_string();
+        let _ = sup
+            .db
+            .upsert_with(SCHEMA_WORK_ITEM, &iid, None, |cur| {
+                let mut r = cur.map(|c| c.record.clone()).unwrap_or_else(|| json!({}));
+                r["work_status"] = json!("active");
+                r["updated_at"] = json!(now_iso);
+                r
+            })
+            .await;
+        let _ = sup
+            .db
+            .upsert_with(SCHEMA_WORKER_RUN, &iid, None, |cur| {
+                let mut r = cur.map(|c| c.record.clone()).unwrap_or_else(|| json!({}));
+                r["exec_stage"] = json!("queued");
+                r["last_error"] = json!("");
+                r["updated_at"] = json!(now_iso);
+                r
+            })
+            .await;
+        out.push(iid);
+        if !owners_to_wake.contains(&owner) {
+            owners_to_wake.push(owner);
+        }
+    }
+
+    for owner in owners_to_wake {
+        sup.wake_agent(&owner).await;
+    }
+    out
+}
+
+/// Runs any due self-wakeup loops for `agent_id` (or forces a specific `force_loop_id` right now).
+pub async fn run_due_self_wakeups(
+    sup: &CompanySupervisor,
+    agent_id: &str,
+    force_loop_id: Option<&str>,
+) -> Vec<Value> {
+    let mut loops = read_agent_loops(&sup.db, agent_id).await;
+    if loops.is_empty() {
+        return Vec::new();
+    }
+
+    let now_s = now_epoch_secs();
+    let due_ids: Vec<String> = loops
+        .iter()
+        .filter(|l| {
+            if let Some(fid) = force_loop_id {
+                l.loop_id == fid
+            } else {
+                l.enabled && now_s >= l.next_wake_epoch
+            }
+        })
+        .map(|l| l.loop_id.clone())
+        .collect();
+
+    if due_ids.is_empty() {
+        return Vec::new();
+    }
+
+    // Check daily LLM cap if configured (> 0)
+    let aut_st = read_autonomy_state(&sup.db).await;
+    if force_loop_id.is_none() && aut_st.daily_llm_cap > 0 && aut_st.calls_today >= aut_st.daily_llm_cap {
+        return Vec::new();
+    }
+
+    // Ensure papercut & PR statuses are reconciled before evaluating KPIs!
+    if agent_id == "CEO" || agent_id == "COO" || agent_id == "AppEcosystemGuardian" {
+        let _ = crate::autonomy::reconcile_papercut_work_items(sup).await;
+    }
+
+    let mut results = Vec::new();
+    for lid in due_ids {
+        let Some(idx) = loops.iter().position(|l| l.loop_id == lid) else {
+            continue;
+        };
+        let current_loop = loops[idx].clone();
+
+        // Advance `next_wake_epoch` immediately before LLM call so overlapping wakes cannot double-fire
+        let started_s = now_epoch_secs();
+        loops[idx].next_wake_epoch = started_s + current_loop.interval_secs.max(MIN_LOOP_INTERVAL_SECS);
+        if current_loop.mode == "once" && force_loop_id.is_none() {
+            loops[idx].enabled = false;
+        }
+        let _ = save_agent_loops(&sup.db, agent_id, &loops, agent_id).await;
+
+        let outcome = execute_single_self_wakeup(sup, agent_id, &current_loop).await;
+
+        // Re-read loops in case the agent updated its own `self-loops` prompt/cadence via `[[SELF_LOOP: ...]]`!
+        loops = read_agent_loops(&sup.db, agent_id).await;
+        if let Some(pos) = loops.iter().position(|l| l.loop_id == lid) {
+            loops[pos].run_count = current_loop.run_count + 1;
+            loops[pos].last_run_at = Some(now_rfc3339());
+            loops[pos].last_route = outcome.get("route").and_then(Value::as_str).map(String::from);
+            loops[pos].last_summary = outcome
+                .get("summary")
+                .and_then(Value::as_str)
+                .map(|s| truncate_chars(s, 600));
+            let _ = save_agent_loops(&sup.db, agent_id, &loops, agent_id).await;
+        }
+        results.push(outcome);
+    }
+
+    results
+}
+
+async fn execute_single_self_wakeup(
+    sup: &CompanySupervisor,
+    agent_id: &str,
+    wakeup: &SelfWakeupLoop,
+) -> Value {
+    let doc_keys = [
+        (SCHEMA_AGENT_STATE, agent_id, None),
+        (SCHEMA_AGENT_DOC, agent_id, Some("goals")),
+        (SCHEMA_AGENT_DOC, agent_id, Some("working-memory")),
+        (SCHEMA_AGENT_DOC, agent_id, Some(LOOP_JOURNAL_DOC_SLUG)),
+    ];
+    let (keyed_res, open_work_res, shipped_res, ledger_res, all_loops) = tokio::join!(
+        sup.db.read_keys(&doc_keys),
+        crate::work_index::open_items(&sup.db),
+        crate::shipped::collect_shipped_report(&sup.db),
+        sup.db
+            .read_range(SCHEMA_ACTION_LEDGER, agent_id, None, Some("actor_id"), 8),
+        read_agent_loops(&sup.db, agent_id),
+    );
+
+    let keyed = keyed_res.unwrap_or_default();
+    let state_json = keyed
+        .first()
+        .and_then(|r| r.as_ref())
+        .map(|r| r.record.clone())
+        .unwrap_or_else(|| json!({ "agent_id": agent_id }));
+    let goals_md = keyed
+        .get(1)
+        .and_then(|r| r.as_ref())
+        .and_then(|r| r.record.get("body_markdown"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let memory_md = keyed
+        .get(2)
+        .and_then(|r| r.as_ref())
+        .and_then(|r| r.record.get("body_markdown"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let prior_journal = keyed
+        .get(3)
+        .and_then(|r| r.as_ref())
+        .and_then(|r| r.record.get("body_markdown"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+
+    let (node, apps, papercuts, aut_state) = tokio::join!(
+        probe_lastdb_node(),
+        probe_lastdb_apps(),
+        probe_papercuts(),
+        read_autonomy_state(&sup.db),
+    );
+
+    let open_items = open_work_res.unwrap_or_default();
+    let item_ids: Vec<&str> = open_items.iter().map(crate::work_index::item_id).collect();
+    let runs_map = crate::work_index::worker_runs_for(&sup.db, &item_ids)
+        .await
+        .unwrap_or_default();
+
+    let mut work_lines = Vec::new();
+    for w in open_items.iter().take(20) {
+        let iid = crate::work_index::item_id(w);
+        let st = w.record.get("work_status").and_then(Value::as_str).unwrap_or("");
+        let owner = w.record.get("owner_agent").and_then(Value::as_str).unwrap_or("");
+        let dom = w.record.get("domain").and_then(Value::as_str).unwrap_or("");
+        let title = w.record.get("title").and_then(Value::as_str).unwrap_or("");
+        let run = runs_map.get(iid);
+        let stage = run
+            .and_then(|r| r.record.get("exec_stage"))
+            .and_then(Value::as_str)
+            .unwrap_or("untracked");
+        let pr_url = run
+            .and_then(|r| r.record.get("pr_url"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let err = run
+            .and_then(|r| r.record.get("last_error"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        work_lines.push(format!(
+            "- `{}` [status=`{}` · stage=`{}` · owner=`{}` · repo=`{}`{}{}] {}{}",
+            iid,
+            st,
+            stage,
+            owner,
+            dom,
+            if pr_url.is_empty() {
+                String::new()
+            } else {
+                format!(" · pr={}", pr_url)
+            },
+            "",
+            title,
+            if err.is_empty() {
+                String::new()
+            } else {
+                format!(" (last_error: {})", truncate_chars(err, 140))
+            }
+        ));
+    }
+
+    let shipped_summary = shipped_res
+        .ok()
+        .and_then(|s| serde_json::to_string_pretty(&s["summary"]).ok())
+        .unwrap_or_else(|| "{}".to_string());
+
+    let recent_ledger_txt = ledger_res
+        .unwrap_or_default()
+        .iter()
+        .map(|a| {
+            format!(
+                "- {} `{}`: {}",
+                a.record.get("created_at").and_then(Value::as_str).unwrap_or(""),
+                a.record.get("action_type").and_then(Value::as_str).unwrap_or(""),
+                a.record.get("summary").and_then(Value::as_str).unwrap_or("")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let build_wakeup_prompt = |consulted: &[(String, String, String)]| -> String {
+        let consult_block = if consulted.is_empty() {
+            "If you need live input from a colleague (`CTO`, `COO`, `CEO`, or a Domain Guardian), emit `[[CONSULT: <AGENT_ID> | <specific question>]]` on its own line (up to 2 colleagues).".to_string()
+        } else {
+            consulted
+                .iter()
+                .map(|(p, q, a)| format!("--- CONSULTED `{}` (Q: {}) ---\n{}", p, q, a))
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        };
+
+        format!(
+            "You are `{}` in LastCorp waking up for your scheduled self-loop `{}` (mode=`{}`, cadence=`{}`, run `#{}`).\n\n\
+             === YOUR SELF-AUTHORED WAKEUP PROMPT ===\n{}\n\n\
+             === LONGITUDINAL LOOP JOURNAL (PAST WAKEUPS & KPI BASELINES) ===\n{}\n\n\
+             === LIVE INFRASTRUCTURE, KPI & AUTONOMY TELEMETRY ===\n\
+             - Primary Node: serving=`{}` · build=`{}` · cloud_sync=`{}` · requests=`{}` · slowest_ms=`{:.1}`\n\
+             - Installed Apps: `{}` healthy ({}) · degraded=`{}`\n\
+             - Papercuts KPI: `{}` open total (`{}` open P0/P1) · `{}` fixed/verified\n\
+             - Open P0/P1 Papercuts:\n{}\n\
+             - Autonomy Engine: enabled=`{}` · auto_dispatch_workers=`{}` · auto_triage_papercuts=`{}` · calls_today=`{}`\n\
+             - Shipped Delivery Summary:\n{}\n\n\
+             === OPEN / IN-FLIGHT / STALLED WORK ITEMS ({}) ===\n{}\n\n\
+             === YOUR GOALS & WORKING MEMORY ===\nGoals:\n{}\n\nWorking Memory:\n{}\n\nRecent Actions:\n{}\n\n\
+             === COLLEAGUE CONSULTATION ===\n{}\n\n\
+             {}\n\
+             5. FOUNDER NOTIFICATION (OPTIONAL — ONLY emit when a KPI shifted meaningfully, work shipped/stalled, or Founder attention is needed; omit on quiet steady-state checks):\n\
+                `[[NOTIFY_FOUNDER: <concise 1-3 sentence executive update>]]`\n\n\
+             INSTRUCTIONS FOR THIS WAKEUP:\n\
+             1. Evaluate your self-authored prompt against the live KPIs and longitudinal journal above (compare current numbers vs prior wakeup baselines).\n\
+             2. Take concrete action using directives if stalled work needs `[[RETRY_WORK: ...]]` or a gap needs `[[DISPATCH_WORK: ...]]`.\n\
+             3. If you want to evolve your `self_prompt` with updated KPI baselines/targets or adjust your cadence for the next wakeup, emit `[[SELF_LOOP: id={} | every={} | prompt=<updated self-authored prompt with latest KPI baseline>]]`.\n\
+             4. Write a concise, factual wakeup report (3–8 lines) for `{}/loop-journal`.",
+            agent_id,
+            wakeup.loop_id,
+            wakeup.mode,
+            wakeup.cadence_label,
+            wakeup.run_count + 1,
+            wakeup.self_prompt,
+            if prior_journal.trim().is_empty() {
+                "*(First run of this loop — establish initial KPI baseline.)*"
+            } else {
+                prior_journal
+            },
+            node.serving,
+            node.build,
+            node.cloud_sync,
+            node.total_requests,
+            node.slowest_ms,
+            apps.active_healthy.len(),
+            apps.active_healthy.join(", "),
+            if apps.degraded.is_empty() { "none".to_string() } else { apps.degraded.join(", ") },
+            papercuts.open_total,
+            papercuts.high_sev_items.len(),
+            papercuts.fixed_or_verified,
+            if papercuts.high_sev_items.is_empty() {
+                "  (zero open P0/P1 papercuts)".to_string()
+            } else {
+                papercuts
+                    .high_sev_items
+                    .iter()
+                    .map(|l| format!("  - {}", l))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            },
+            aut_state.autonomy_enabled,
+            aut_state.auto_dispatch_workers,
+            aut_state.auto_triage_papercuts,
+            aut_state.calls_today,
+            shipped_summary,
+            open_items.len(),
+            if work_lines.is_empty() { "- None open.".to_string() } else { work_lines.join("\n") },
+            truncate_chars(goals_md, 1000),
+            truncate_chars(memory_md, 1200),
+            if recent_ledger_txt.is_empty() { "- None." } else { &recent_ledger_txt },
+            consult_block,
+            directive_prompt_instructions(agent_id, &all_loops),
+            wakeup.loop_id,
+            wakeup.cadence_label,
+            agent_id,
+        )
+    };
+
+    let tier = if agent_id == "CEO" || agent_id == "CTO" {
+        "normal"
+    } else {
+        "fast"
+    };
+
+    let first_prompt = build_wakeup_prompt(&[]);
+    let (summary_text, route_label, receipts) = match sup.router.dispatch(agent_id, tier, &first_prompt, 65_000).await {
+        Ok(mut res) => {
+            let consults = extract_consult_pairs(&res.reply, agent_id);
+            if !consults.is_empty() {
+                let mut peers = Vec::new();
+                for (peer_id, q) in consults.into_iter().take(2) {
+                    if let Ok(ans) = sup.consult_peer_agent(agent_id, &peer_id, &q).await {
+                        peers.push((peer_id, q, ans));
+                    }
+                }
+                if !peers.is_empty() {
+                    let second_prompt = build_wakeup_prompt(&peers);
+                    if let Ok(res2) = sup.router.dispatch(agent_id, tier, &second_prompt, 65_000).await {
+                        res = res2;
+                    }
+                }
+            }
+            let (clean, dirs) = parse_agent_directives(&res.reply);
+            let recs = execute_agent_directives(sup, agent_id, &dirs, true).await;
+            let rlabel = format!("{}/{}", res.selected_provider, res.selected_model);
+            (clean, rlabel, recs)
+        }
+        Err(e) => (
+            format!(
+                "Deterministic KPI snapshot (LLM unavailable: {}): node serving={}, open_papercuts={} ({} P0/P1), open_work={}, autonomy_enabled={}",
+                e,
+                node.serving,
+                papercuts.open_total,
+                papercuts.high_sev_items.len(),
+                open_items.len(),
+                aut_state.autonomy_enabled
+            ),
+            "deterministic".to_string(),
+            Vec::new(),
+        ),
+    };
+
+    let now_iso = now_rfc3339();
+    let actions_line = if receipts.is_empty() {
+        String::new()
+    } else {
+        format!("\n- **Directives Executed**: {}", receipts.join(" · "))
+    };
+    let entry_header = format!(
+        "### `{}` · Run #{} ({} via `{}`){}\n{}",
+        wakeup.loop_id,
+        wakeup.run_count + 1,
+        now_iso,
+        route_label,
+        actions_line,
+        summary_text
+    );
+
+    let mut journal_sections: Vec<String> = vec![entry_header];
+    if !prior_journal.trim().is_empty() {
+        for old in prior_journal.split("\n\n---\n\n").take(MAX_JOURNAL_ENTRIES - 1) {
+            let trimmed = old.trim();
+            if !trimmed.is_empty() {
+                journal_sections.push(trimmed.to_string());
+            }
+        }
+    }
+    let updated_journal = journal_sections.join("\n\n---\n\n");
+    let _ = sup
+        .db
+        .upsert_with(SCHEMA_AGENT_DOC, agent_id, Some(LOOP_JOURNAL_DOC_SLUG), |_| {
+            json!({
+                "owner_id": agent_id,
+                "doc_slug": LOOP_JOURNAL_DOC_SLUG,
+                "title": format!("{} — Self-Loop KPI & Execution Journal", agent_id),
+                "doc_kind": "journal",
+                "body_markdown": updated_journal,
+                "updated_by_agent": agent_id,
+                "updated_at": now_iso,
+            })
+        })
+        .await;
+
+    let _ = state_json;
+    let first_line = summary_text.lines().next().unwrap_or("Completed self-wakeup");
+    let _ = sup
+        .log_ledger(
+            agent_id,
+            "SELF_WAKEUP_EXECUTED",
+            &wakeup.loop_id,
+            "ok",
+            &format!(
+                "Ran self-loop `{}` (#{} via `{}`): {}",
+                wakeup.loop_id,
+                wakeup.run_count + 1,
+                route_label,
+                truncate_chars(first_line, 120)
+            ),
+            json!({
+                "agent_id": agent_id,
+                "loop_id": wakeup.loop_id,
+                "run_number": wakeup.run_count + 1,
+                "route": route_label,
+                "directives_executed": receipts,
+            }),
+        )
+        .await;
+
+    json!({
+        "agent_id": agent_id,
+        "loop_id": wakeup.loop_id,
+        "run_number": wakeup.run_count + 1,
+        "route": route_label,
+        "summary": summary_text,
+        "directives_executed": receipts,
+        "executed_at": now_iso,
+    })
+}
+
+fn extract_consult_pairs(reply: &str, self_id: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for line in reply.lines() {
+        if let Some(start) = line.find("[[CONSULT:") {
+            let rest = &line[start + "[[CONSULT:".len()..];
+            if let Some(end) = rest.find("]]") {
+                if let Some((peer, q)) = rest[..end].split_once('|') {
+                    let p = peer.trim();
+                    let q = q.trim();
+                    if !p.is_empty() && !q.is_empty() && p != self_id {
+                        out.push((p.to_string(), q.to_string()));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{}…", prefix)
+    } else {
+        prefix
+    }
+}

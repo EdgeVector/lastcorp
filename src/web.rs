@@ -69,6 +69,7 @@ pub fn build_router(sup: CompanySupervisor) -> Router {
         .route("/api/agents/{id}/wake", post(api_agent_wake))
         .route("/api/agents/{id}/toggle", post(api_agent_toggle))
         .route("/api/agents/{id}/docs", post(api_agent_upsert_doc))
+        .route("/api/agents/{id}/loops", post(api_agent_loops_action))
         .route("/api/work", post(api_create_work))
         .route("/api/work/{id}/action", post(api_work_action))
         .route("/api/digest/compile", post(api_compile_digest))
@@ -2744,8 +2745,9 @@ async fn api_agent_detail(
         .filter(|m| m.get("sender_id").and_then(|v| v.as_str()) != Some("FOUNDER"))
         .collect();
 
-    let docs: Vec<Value> = docs_res
-        .unwrap_or_default()
+    let raw_docs = docs_res.unwrap_or_default();
+    let self_loops = crate::schedules::extract_loops_from_docs(&raw_docs);
+    let docs: Vec<Value> = raw_docs
         .into_iter()
         .map(|d| {
             let mut r = d.record;
@@ -2769,6 +2771,7 @@ async fn api_agent_detail(
         "agent_id": id,
         "registry": reg.record,
         "state": st_res.ok().flatten().map(|s| s.record).unwrap_or_else(|| json!({})),
+        "self_loops": self_loops,
         "docs": docs,
         "thread": thread_chronological,
         "inter_agent_inbox": inter_agent_inbox,
@@ -2819,6 +2822,65 @@ async fn api_agent_toggle(
     match sup.toggle_agent_pause(&id).await {
         Ok(status) => Json(json!({ "agent_id": id, "status": status })).into_response(),
         Err(e) => err_response(e).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct AgentLoopActionReq {
+    action: String,
+    loop_id: String,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    cadence: Option<String>,
+    #[serde(default)]
+    self_prompt: Option<String>,
+}
+
+async fn api_agent_loops_action(
+    State(sup): State<CompanySupervisor>,
+    Path(id): Path<String>,
+    Json(req): Json<AgentLoopActionReq>,
+) -> impl IntoResponse {
+    match req.action.as_str() {
+        "run_now" => {
+            let results = crate::schedules::run_due_self_wakeups(&sup, &id, Some(&req.loop_id)).await;
+            let loops = crate::schedules::read_agent_loops(&sup.db, &id).await;
+            Json(json!({ "ok": true, "results": results, "self_loops": loops })).into_response()
+        }
+        "toggle" => match crate::schedules::toggle_or_delete_agent_loop(&sup, &id, &req.loop_id, false, "FOUNDER").await {
+            Ok(loops) => Json(json!({ "ok": true, "self_loops": loops })).into_response(),
+            Err(e) => err_response(e).into_response(),
+        },
+        "delete" => match crate::schedules::toggle_or_delete_agent_loop(&sup, &id, &req.loop_id, true, "FOUNDER").await {
+            Ok(loops) => Json(json!({ "ok": true, "self_loops": loops })).into_response(),
+            Err(e) => err_response(e).into_response(),
+        },
+        "upsert" => {
+            let raw_cad = req.cadence.as_deref().unwrap_or("1h");
+            let (secs, label) = crate::schedules::parse_duration_secs(raw_cad).unwrap_or((3600, "1h".to_string()));
+            let mode = req.mode.as_deref().unwrap_or("recurring");
+            let prompt = req.self_prompt.as_deref().unwrap_or("");
+            if prompt.trim().is_empty() {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": { "code": "empty_prompt", "message": "self_prompt is required" } })),
+                )
+                    .into_response();
+            }
+            match crate::schedules::upsert_agent_loop(&sup, &id, &req.loop_id, mode, secs, &label, prompt, "FOUNDER").await {
+                Ok(_) => {
+                    let loops = crate::schedules::read_agent_loops(&sup.db, &id).await;
+                    Json(json!({ "ok": true, "self_loops": loops })).into_response()
+                }
+                Err(e) => err_response(e).into_response(),
+            }
+        }
+        other => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": { "code": "bad_action", "message": format!("unknown loop action '{}'", other) } })),
+        )
+            .into_response(),
     }
 }
 

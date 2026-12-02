@@ -58,6 +58,12 @@ pub struct PapercutDetail {
     pub component: String,
     pub repo: String,
     pub severity: String,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub fixed_by: String,
+    #[serde(default)]
+    pub verified_by: String,
     pub sightings: String,
 }
 
@@ -405,6 +411,9 @@ pub async fn probe_papercut_detail(slug: &str) -> Option<PapercutDetail> {
                 "component" => detail.component = val,
                 "repo" => detail.repo = val,
                 "severity" => detail.severity = val,
+                "state" => detail.state = val,
+                "fixed_by" => detail.fixed_by = val,
+                "verified_by" => detail.verified_by = val,
                 _ => {}
             }
         }

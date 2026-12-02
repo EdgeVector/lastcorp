@@ -2473,15 +2473,59 @@
         return;
       }
 
-      const docs = detail.docs || [];
+      const loops = detail.self_loops || [];
+      const docs = (detail.docs || []).filter(d => d.doc_slug !== 'self-loops');
       const inbox = detail.inter_agent_inbox || [];
       if (!ui.selectedDocSlug || !docs.some(d => d.doc_slug === ui.selectedDocSlug)) {
         ui.selectedDocSlug = docs[0]?.doc_slug || '';
       }
       const activeDoc = docs.find(d => d.doc_slug === ui.selectedDocSlug) || null;
       const isEditing = activeDoc && ui.editingDocSlug === activeDoc.doc_slug;
+      const nowSecs = Math.floor(Date.now() / 1000);
 
       container.innerHTML = `
+        <div class="section-card">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:10px;">
+            <div>
+              <div class="section-title">Self-Wakeups &amp; Recurring Loops (${loops.length})</div>
+              <div class="section-desc" style="margin-bottom:0;">Agent-authored prompts &amp; schedules that wake ${esc(friendlyMeta(ui.selectedAgentId).name)} automatically to track KPIs and advance work</div>
+            </div>
+          </div>
+          ${loops.length ? `
+            <div class="card-list">
+              ${loops.map(l => {
+                const remSecs = Math.max(0, (l.next_wake_epoch || 0) - nowSecs);
+                const remLabel = !l.enabled ? 'paused'
+                  : (remSecs <= 5 ? 'waking soon'
+                  : (remSecs >= 3600 ? `next in ${Math.round(remSecs / 3600)}h` : `next in ${Math.ceil(remSecs / 60)}m`));
+                return `
+                  <div style="padding:12px 14px;border-radius:10px;background:var(--bg);border:1px solid var(--border);">
+                    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+                      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                        <span class="pill ${l.enabled ? 'green' : 'neutral'}">${l.enabled ? (l.mode === 'once' ? `ONCE · ${esc(l.cadence_label)}` : `EVERY ${esc(l.cadence_label)}`) : 'PAUSED'}</span>
+                        <strong style="font-size:13px;">${esc(l.loop_id)}</strong>
+                        <span style="font-size:12px;color:var(--text-muted);">· ${l.run_count || 0} run(s) · ${esc(remLabel)}</span>
+                      </div>
+                      <div style="display:flex;gap:6px;">
+                        <button type="button" class="quiet-btn" onclick="actOnAgentLoop('${esc(l.loop_id)}', 'run_now')">Run Now</button>
+                        <button type="button" class="quiet-btn" onclick="actOnAgentLoop('${esc(l.loop_id)}', 'toggle')">${l.enabled ? 'Pause' : 'Resume'}</button>
+                        <button type="button" class="quiet-btn" onclick="actOnAgentLoop('${esc(l.loop_id)}', 'delete')">Delete</button>
+                      </div>
+                    </div>
+                    <div class="mono-box" style="max-height:140px;margin-bottom:${l.last_summary ? '8px' : '0'};">${esc(l.self_prompt || '')}</div>
+                    ${l.last_summary ? `
+                      <div style="font-size:12px;color:var(--text-secondary);">
+                        <strong style="color:var(--text-muted);">Latest wakeup (${esc(relTime(l.last_run_at || ''))}${l.last_route ? ` · ${esc(l.last_route)}` : ''}):</strong>
+                        ${renderMarkdown(l.last_summary)}
+                      </div>
+                    ` : ''}
+                  </div>
+                `;
+              }).join('')}
+            </div>
+          ` : `<div class="empty-box">No self-wakeups scheduled yet — ask ${esc(friendlyMeta(ui.selectedAgentId).name)} in Conversation (e.g. "Check KPIs every hour and drive stalled items forward") to create its own loop.</div>`}
+        </div>
+
         <div class="section-card">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:12px;">
             <div>
@@ -2534,6 +2578,22 @@
           ` : `<div class="empty-box">No peer consultation messages yet.</div>`}
         </div>
       `;
+    }
+
+    async function actOnAgentLoop(loopId, action) {
+      showToast(action === 'run_now' ? `Running loop ${loopId}…` : `Updating loop ${loopId}…`);
+      const resp = await fetch(`/api/agents/${encodeURIComponent(ui.selectedAgentId)}/loops`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action, loop_id: loopId }),
+      });
+      if (resp.ok) {
+        await loadAgentDetail(ui.selectedAgentId);
+        renderAgentDocsPanel();
+        showToast(action === 'run_now' ? `Completed ${loopId} wakeup` : `Updated ${loopId}`);
+      } else {
+        showToast(`Failed loop action (${action})`);
+      }
     }
 
     function selectDocSlug(slug) {
