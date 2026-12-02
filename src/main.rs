@@ -6,6 +6,7 @@ mod dogfood;
 mod lastdb;
 mod probes;
 mod read_gate;
+mod review_actions;
 mod router;
 mod schedules;
 mod schemas;

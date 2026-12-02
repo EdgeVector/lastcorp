@@ -73,11 +73,11 @@ pub struct WorkerCoordinator {
 }
 
 #[derive(Debug, Clone)]
-struct RepoTarget {
-    slug: String,
-    local_dir: PathBuf,
-    github_repo: Option<String>,
-    is_portal: bool,
+pub(crate) struct RepoTarget {
+    pub(crate) slug: String,
+    pub(crate) local_dir: PathBuf,
+    pub(crate) github_repo: Option<String>,
+    pub(crate) is_portal: bool,
 }
 
 impl WorkerCoordinator {
@@ -232,7 +232,7 @@ async fn owner_commit_identity(cwd: &Path) -> Option<(String, String)> {
     })
 }
 
-async fn run_shell_cmd(
+pub(crate) async fn run_shell_cmd(
     bin: &str,
     args: &[&str],
     cwd: Option<&Path>,
@@ -366,7 +366,7 @@ fn resolve_repo_target(domain: &str) -> Result<RepoTarget, String> {
     })
 }
 
-async fn resolve_or_clone_repo_target(domain: &str) -> Result<RepoTarget, String> {
+pub(crate) async fn resolve_or_clone_repo_target(domain: &str) -> Result<RepoTarget, String> {
     if let Ok(found) = resolve_repo_target(domain) {
         return Ok(found);
     }
@@ -609,7 +609,7 @@ async fn read_repo_context_snippet(target: &RepoTarget) -> String {
     parts.join("\n\n")
 }
 
-async fn upsert_worker_run(
+pub(crate) async fn upsert_worker_run(
     sup: &CompanySupervisor,
     item_id: &str,
     patch: Value,
@@ -712,6 +712,12 @@ pub async fn drive_work_item_pipeline(
     };
 
     let title = wi.record.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let work_kind = wi
+        .record
+        .get("work_kind")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
     let domain = wi.record.get("domain").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let summary = wi.record.get("summary").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let signal = wi
@@ -766,27 +772,6 @@ pub async fn drive_work_item_pipeline(
         return Ok(());
     }
 
-    let repo_target = resolve_or_clone_repo_target(&domain).await.ok();
-    let repo_ctx = match &repo_target {
-        Some(t) => read_repo_context_snippet(t).await,
-        None => format!("Domain: {}", domain),
-    };
-    let venue_desc = match &repo_target {
-        Some(t) if t.slug == "lastdb" => {
-            "Core LastDB database engine repository (CI-only builds; NEVER run local cargo check/build)".to_string()
-        }
-        Some(t) if t.github_repo.is_some() => format!(
-            "GitHub repository `{}` (opens PR + GitHub Actions CI)",
-            t.github_repo.as_deref().unwrap_or("")
-        ),
-        Some(t) => format!(
-            "Local standalone Rust crate `{}` ({}) — validated via fast local `cargo check` + live UI/CLI signal",
-            t.slug,
-            t.local_dir.display()
-        ),
-        None => format!("Domain `{}`", domain),
-    };
-
     let existing_run = sup.db.read_one(SCHEMA_WORKER_RUN, item_id, None).await?;
     let prev_ceo_brief = existing_run
         .as_ref()
@@ -832,7 +817,90 @@ pub async fn drive_work_item_pipeline(
         )
         .await?;
         (prev_ceo_brief, prev_ceo_route, prev_cto_notes, prev_cto_route)
+    } else if let Some((fast_brief, fast_cto)) =
+        crate::review_actions::can_fast_track_bugfix(item_id, &work_kind, &domain, &summary)
+    {
+        // ---------------------------------------------------------
+        // FAST-TRACK BUGFIX GATE: 0-LLM Stage 1/2 bypass for `pc-*` / `papercut_fix`
+        // ---------------------------------------------------------
+        let fast_ceo_route = "papercut-fast-track".to_string();
+        let fast_cto_route = "deterministic-fast-track".to_string();
+        let now = now_rfc3339();
+        sup.db
+            .upsert_with(SCHEMA_WORK_ITEM, item_id, None, |cur| {
+                let mut r = cur.map(|c| c.record.clone()).unwrap_or_else(|| json!({}));
+                r["work_status"] = json!(if run_coding_worker { "executing" } else { "active" });
+                r["cto_verdict"] = json!("approved");
+                r["cto_notes"] = json!(format!("[deterministic-fast-track] {}", fast_cto));
+                r["updated_at"] = json!(now);
+                r
+            })
+            .await?;
+
+        upsert_worker_run(
+            sup,
+            item_id,
+            json!({
+                "exec_stage": if run_coding_worker { "worktree_coding" } else { "queued" },
+                "ceo_brief": fast_brief,
+                "ceo_route": fast_ceo_route,
+                "cto_route": fast_cto_route,
+                "worker_route": "",
+                "commit_sha": "",
+                "diff_stat": "",
+                "pr_url": "",
+                "signal_output": "",
+                "last_error": "",
+            }),
+        )
+        .await?;
+
+        sup.log_ledger(
+            "CTO",
+            "FAST_TRACK_APPROVED",
+            item_id,
+            "approved",
+            &format!(
+                "Fast-tracked bugfix '{}' for `{}` (0-LLM Stage 1/2 bypass; run_worker={})",
+                title, owner_agent, run_coding_worker
+            ),
+            json!({
+                "item_id": item_id,
+                "domain": domain,
+                "owner_agent": owner_agent,
+                "ceo_route": fast_ceo_route,
+                "cto_route": fast_cto_route,
+                "run_coding_worker": run_coding_worker,
+            }),
+        )
+        .await?;
+
+        if !run_coding_worker {
+            return Ok(());
+        }
+
+        (fast_brief, fast_ceo_route, fast_cto, fast_cto_route)
     } else {
+        let repo_target = resolve_or_clone_repo_target(&domain).await.ok();
+        let repo_ctx = match &repo_target {
+            Some(t) => read_repo_context_snippet(t).await,
+            None => format!("Domain: {}", domain),
+        };
+        let venue_desc = match &repo_target {
+            Some(t) if t.slug == "lastdb" => {
+                "Core LastDB database engine repository (CI-only builds; NEVER run local cargo check/build)".to_string()
+            }
+            Some(t) if t.github_repo.is_some() => format!(
+                "GitHub repository `{}` (opens PR + GitHub Actions CI)",
+                t.github_repo.as_deref().unwrap_or("")
+            ),
+            Some(t) => format!(
+                "Local standalone Rust crate `{}` ({}) — validated via fast local `cargo check` + live UI/CLI signal",
+                t.slug,
+                t.local_dir.display()
+            ),
+            None => format!("Domain `{}`", domain),
+        };
         // ---------------------------------------------------------
         // STAGE 1: CEO Event-Driven LLM Scoping
         // ---------------------------------------------------------
@@ -1498,7 +1566,7 @@ pub async fn drive_work_item_pipeline(
 
 /// Stage 4 gates for lastcorp's own source (UI JS syntax, UI size cap, LastDB read rules, full
 /// `cargo build`). Runs in the worktree before anything leaves the machine.
-async fn stage4_self_gates(wt_path: &Path, item_id: &str, commit_sha: &str) -> Result<String, String> {
+pub(crate) async fn stage4_self_gates(wt_path: &Path, item_id: &str, commit_sha: &str) -> Result<String, String> {
     let wt_str = wt_path.to_string_lossy().to_string();
     // Gate 1: Verify `<script>` JS syntax in `src/ui.html` via `node --check` so broken UI JS can never merge!
     let ui_file = wt_path.join("src/ui.html");
