@@ -3,11 +3,9 @@
 # gate          scripts/ci.sh on ubuntu: shell and UI syntax, manifest shape,
 #               clippy, release build. The repo has no tests.
 # build-macos   the darwin-arm64 release build, kept as a workflow artifact.
-# app-check     the built binary runs as the installed app on a real node
-#               (`lastdb dev`): the company is seeded, a work item is written
-#               and read back through each key kind, node status and request
-#               counts are read. Then the manifest's own prepare and probe
-#               steps run in the same session.
+# app-check     the manifest prepares and probes the candidate checkout on a real node
+#               (`lastdb dev`). That launcher seeds a company, writes and reads a work
+#               item through each key kind, and checks node status and request counts.
 # package       checks the release asset of the built binary on every run.
 # app-ci-rules  the app CI rules lint, an error for this repo.
 # ci-required   the required check. It fails unless every job above passed.
@@ -75,16 +73,11 @@ jobs:
 
   app-check:
     name: app-check
-    needs: [build-macos]
     runs-on: macos-15
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/download-artifact@v4
-        with:
-          name: lastcorp-darwin-arm64-${{ github.sha }}
-          path: ${{ runner.temp }}/release
       - name: Fetch the LastDB nightly (programs only)
         id: lastdb
         uses: EdgeVector/.github/lastdb-node@9b01d69243aa1dabd02bef12f141fc8230a5a693
