@@ -1,8 +1,8 @@
 use crate::company::CompanySupervisor;
 use crate::lastdb::{LastDbClient, LastDbError};
 use crate::probes::{
-    count_open_lastcorp_papercuts, probe_github_pr_diff, probe_github_prs, probe_open_p2_papercuts,
-    probe_papercut_detail, probe_papercuts, RepoPrItem,
+    count_open_lastcorp_papercuts, probe_github_pr_diff, probe_github_prs_batched,
+    probe_open_p2_papercuts, probe_papercut_detail, probe_papercuts, RepoPrItem,
 };
 use crate::schemas::{
     SCHEMA_AGENT_DOC, SCHEMA_AGENT_STATE, SCHEMA_COMPANY_CONFIG, SCHEMA_WORKER_RUN,
@@ -395,7 +395,7 @@ async fn try_claim_papercut_slot(
         let mut st = parse_autonomy_doc(
             existing.and_then(|e| e.record.get("body_markdown").and_then(|v| v.as_str())),
         );
-        let cost = if st.auto_dispatch_workers { 3 } else { 2 };
+        let cost = if st.auto_dispatch_workers { 1 } else { 0 };
         if st.autonomy_enabled
             && st.auto_triage_papercuts
             && !st.triaged_papercuts.iter().any(|s| s == slug)
@@ -516,6 +516,10 @@ pub async fn run_guardian_autonomous_pr_review(
             let prompt = format!(
                 "You are `{}` in LastCorp auditing open GitHub PR `{}#{}`.\n\
                  Start your first line with EXACTLY `VERDICT: READY` or `VERDICT: ATTENTION`.\n\
+                 When you choose `VERDICT: ATTENTION`, your second line MUST explicitly tag the reason as EXACTLY ONE of:\n\
+                 - `ACTIONABLE_DEFECT: <1-2 sentence exact bug or contract violation in file:line>` (ONLY when the diff contains a concrete code, build, or architectural contract defect requiring a code fix)\n\
+                 - `WAITING_ON_CI` (when the code/contracts look sound and the PR is merely waiting on pending CI checks)\n\
+                 Never emit `ACTIONABLE_DEFECT:` for pending CI or speculative nitpicks.\n\
                  Follow with 3 concise technical bullets: (1) what the PR changes, (2) correctness / edge-case risks, (3) architectural contract & CI status.\n\n\
                  PR: {}#{} — {}\n\
                  BRANCH: {}\n\
@@ -635,6 +639,19 @@ pub async fn run_guardian_autonomous_pr_review(
                         "",
                     )
                     .await;
+                if let Some(follow_note) = crate::review_actions::handle_pr_review_follow_through(
+                    sup,
+                    guardian_id,
+                    repo,
+                    pr,
+                    &snap,
+                    &reply,
+                    &route_tag,
+                )
+                .await
+                {
+                    return Some(format!("{} · {}", summary, follow_note));
+                }
             }
 
             return Some(summary);
@@ -665,13 +682,17 @@ pub fn stable_papercut_item_id(slug: &str) -> String {
 
 fn guardian_for_papercut(repo: &str, component: &str) -> String {
     let combined = format!("{} {}", repo, component).to_ascii_lowercase();
-    if combined.contains("exemem") || combined.contains("schema-infra") || combined.contains("relay") {
+    if combined.contains("lastcorp") || combined.contains("last-corp") {
+        "LastCorpGuardian".to_string()
+    } else if combined.contains("exemem") || combined.contains("relay") {
         "ExememInfraGuardian".to_string()
     } else if combined.contains("people") {
         "PeopleGuardian".to_string()
     } else if combined.contains("website") {
         "WebsiteGuardian".to_string()
-    } else if combined.contains("/lastdb") && !combined.contains("browser") && !combined.contains("app") {
+    } else if combined.contains("homebrew-lastdb")
+        || (combined.contains("/lastdb") && !combined.contains("browser") && !combined.contains("app"))
+    {
         "LastDBGuardian".to_string()
     } else {
         "AppEcosystemGuardian".to_string()
@@ -1158,7 +1179,7 @@ pub async fn run_autonomous_papercut_intake(
         return None;
     }
     let st = read_autonomy_state(&sup.db).await;
-    let min_cost = if st.auto_dispatch_workers { 3 } else { 2 };
+    let min_cost = if st.auto_dispatch_workers { 1 } else { 0 };
     if !st.autonomy_enabled
         || !st.auto_triage_papercuts
         || (st.daily_llm_cap > 0 && st.calls_today + min_cost > st.daily_llm_cap)
@@ -1175,6 +1196,10 @@ pub async fn run_autonomous_papercut_intake(
     let mut slug_pool: Vec<String> = pc_sig
         .high_sev_items
         .iter()
+        .filter(|line| {
+            let comp = line.split('\t').nth(3).unwrap_or("");
+            !crate::failure_intake::is_retired_or_paused_repo_or_component("", comp)
+        })
         .filter_map(|line| line.split_whitespace().next())
         .filter(|slug| !st.triaged_papercuts.iter().any(|s| s == slug))
         .map(String::from)
@@ -1215,8 +1240,10 @@ pub async fn run_autonomous_papercut_intake(
         let Some(detail) = probe_papercut_detail(slug).await else {
             continue;
         };
-        let combined_lower = format!("{} {}", detail.repo, detail.component).to_ascii_lowercase();
-        if combined_lower.contains("kanban") || combined_lower.contains("situation") {
+        if crate::failure_intake::is_retired_or_paused_repo_or_component(
+            &detail.repo,
+            &detail.component,
+        ) {
             continue;
         }
         let target_repo = detail.repo.trim().to_string();
@@ -1312,7 +1339,9 @@ pub async fn run_manual_autonomy_pass(sup: &CompanySupervisor) -> Result<Value, 
 
     let mut pr_action: Option<String> = None;
     let states = sup.db.read_all_in_schema(SCHEMA_AGENT_STATE).await?;
-    for st in states {
+    let mut guardian_repos: Vec<(String, Vec<String>)> = Vec::new();
+    let mut all_concrete_repos: Vec<String> = Vec::new();
+    for st in &states {
         let aid = st
             .record
             .get("agent_id")
@@ -1331,18 +1360,27 @@ pub async fn run_manual_autonomy_pass(sup: &CompanySupervisor) -> Result<Value, 
             .get("owned_repos_json")
             .and_then(|v| v.as_str())
             .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|r| !r.contains('*') && r.contains('/'))
+            .collect();
+        for r in &repos {
+            if !all_concrete_repos.contains(r) {
+                all_concrete_repos.push(r.clone());
+            }
+        }
+        guardian_repos.push((aid.to_string(), repos));
+    }
+    let batched_prs = probe_github_prs_batched(&all_concrete_repos).await;
+    for (aid, repos) in guardian_repos {
         let mut pairs = Vec::new();
         for r in repos {
-            if !r.contains('*') && r.contains('/') {
-                let prs = probe_github_prs(&r).await;
-                if !prs.is_empty() {
-                    pairs.push((r, prs));
-                }
+            if let Some(prs) = batched_prs.get(&r).filter(|prs| !prs.is_empty()) {
+                pairs.push((r, prs.clone()));
             }
         }
         if !pairs.is_empty() {
-            if let Some(rev_msg) = run_guardian_autonomous_pr_review(sup, aid, &pairs).await {
+            if let Some(rev_msg) = run_guardian_autonomous_pr_review(sup, &aid, &pairs).await {
                 pr_action = Some(rev_msg);
                 break;
             }
