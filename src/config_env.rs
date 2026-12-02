@@ -83,3 +83,95 @@ pub fn find_local_repo_checkout(org: Option<&str>, slug: &str) -> Option<PathBuf
         .into_iter()
         .find(|p| is_git_or_portal_checkout(p))
 }
+
+/// Where the LastDB app registry keeps installed app versions. Installed source is published,
+/// verified code: nothing may run `git` writes or a build there.
+pub fn lastdb_apps_root() -> PathBuf {
+    PathBuf::from(format!("{}/.local/share/lastdb-apps", home_dir()))
+}
+
+/// Resolve `path` even when it does not exist yet: canonicalize the nearest existing ancestor
+/// and append the rest, so `/var` vs `/private/var` and symlinks cannot hide an install path.
+fn resolved_path(path: &Path) -> PathBuf {
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = path.to_path_buf();
+    loop {
+        if let Ok(c) = cur.canonicalize() {
+            let mut out = c;
+            for part in tail.iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        match (cur.file_name().map(|n| n.to_os_string()), cur.parent()) {
+            (Some(name), Some(parent)) => {
+                tail.push(name);
+                cur = parent.to_path_buf();
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
+}
+
+/// Install root of the running executable: the nearest ancestor (at most 4 levels) holding
+/// `lastdb-app.json`. For the registry install this is `.../versions/<commit>-<n>/source`.
+fn running_install_root() -> Option<PathBuf> {
+    let exe = env::current_exe().ok()?.canonicalize().ok()?;
+    let mut cur = exe.parent();
+    for _ in 0..4 {
+        let dir = cur?;
+        if dir.join("lastdb-app.json").exists() {
+            return Some(dir.to_path_buf());
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
+/// The install tree `path` lies in (the registry apps directory, or the running executable's
+/// own install root), if any.
+pub fn install_tree_containing(path: &Path) -> Option<PathBuf> {
+    let p = resolved_path(path);
+    let apps = resolved_path(&lastdb_apps_root());
+    if p.starts_with(&apps) {
+        return Some(apps);
+    }
+    if let Some(root) = running_install_root() {
+        if p.starts_with(&root) {
+            return Some(root);
+        }
+    }
+    None
+}
+
+/// Hard refusal: `action` would write to (git write command or build in) an installed copy of
+/// the app. Self-improvement ships only as a pull request from a separate checkout.
+pub fn refuse_install_tree(path: &Path, action: &str) -> Result<(), String> {
+    match install_tree_containing(path) {
+        None => Ok(()),
+        Some(root) => Err(format!(
+            "refused: `{}` in `{}` is inside the installed app tree `{}`. The installed copy is published, verified code; \
+             lastcorp never runs git writes or builds there. Self-improvement works only in a separate checkout under \
+             ~/.fkanban/worktrees and ships as a pull request; a new version reaches this machine only by publish and install.",
+            action,
+            path.display(),
+            root.display()
+        )),
+    }
+}
+
+/// `app_source_root()` is the installed source. Self-improvement must never use it as an edit
+/// target; the checkout it edits is `self_repo_clone_dir()`.
+pub fn self_repo_org() -> String {
+    env::var("LASTCORP_GITHUB_ORG")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "EdgeVector".to_string())
+}
+
+/// Base clone of EdgeVector/lastcorp that self-improvement worktrees hang off. Never the
+/// installed tree and never the owner's portal checkout.
+pub fn self_repo_clone_dir() -> PathBuf {
+    auto_clone_dest(&self_repo_org(), "lastcorp")
+}

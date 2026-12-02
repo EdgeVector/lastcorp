@@ -140,6 +140,98 @@ fn resolve_tool_bin(bin: &str, home: &str) -> String {
     bin.to_string()
 }
 
+/// Read-only `git` subcommands: allowed even against an installed tree (status panels).
+const GIT_READ_ONLY: [&str; 9] = [
+    "log", "rev-parse", "diff", "status", "show", "ls-files", "cat-file", "describe", "rev-list",
+];
+
+/// Split `git [-C dir] [-c k=v] <sub> ...` into the directories named by `-C` and the subcommand.
+fn git_dirs_and_subcommand<'a>(args: &'a [&'a str]) -> (Vec<&'a str>, Option<&'a str>) {
+    let mut dirs = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "-C" if i + 1 < args.len() => {
+                dirs.push(args[i + 1]);
+                i += 2;
+            }
+            "-c" if i + 1 < args.len() => i += 2,
+            a if a.starts_with('-') => i += 1,
+            a => return (dirs, Some(a)),
+        }
+    }
+    (dirs, None)
+}
+
+/// Hard refusal: a git write command or a cargo build whose directory is an installed app tree.
+fn guard_install_tree(bin: &str, args: &[&str], cwd: Option<&Path>) -> Result<(), String> {
+    let name = Path::new(bin)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(bin);
+    let mut dirs: Vec<PathBuf> = cwd.map(|d| vec![d.to_path_buf()]).unwrap_or_default();
+    match name {
+        "git" => {
+            let (c_dirs, sub) = git_dirs_and_subcommand(args);
+            if let Some(sub) = sub {
+                if GIT_READ_ONLY.contains(&sub) {
+                    return Ok(());
+                }
+            }
+            dirs.extend(c_dirs.into_iter().map(PathBuf::from));
+            for d in dirs {
+                crate::config_env::refuse_install_tree(&d, &format!("git {}", args.join(" ")))?;
+            }
+            Ok(())
+        }
+        "cargo" | "rustc" | "make" | "npm" => {
+            for d in dirs {
+                crate::config_env::refuse_install_tree(&d, &format!("{} {}", name, args.join(" ")))?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Owner identity for commits: `LASTCORP_GIT_NAME`/`LASTCORP_GIT_EMAIL`, else the author of the
+/// newest merged commit on `origin/main` that is not the retired `ci <ci@example.invalid>`.
+async fn owner_commit_identity(cwd: &Path) -> Option<(String, String)> {
+    if let (Ok(n), Ok(e)) = (env::var("LASTCORP_GIT_NAME"), env::var("LASTCORP_GIT_EMAIL")) {
+        if !n.trim().is_empty() && !e.trim().is_empty() {
+            return Some((n.trim().to_string(), e.trim().to_string()));
+        }
+    }
+    let mut cmd = Command::new("/usr/bin/git");
+    cmd.arg("-C").arg(cwd).args([
+        "log",
+        "origin/main",
+        "-n",
+        "80",
+        "--no-merges",
+        "--format=%an%x1f%ae",
+    ]);
+    cmd.kill_on_drop(true);
+    let out = tokio::time::timeout(Duration::from_secs(5), cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    String::from_utf8_lossy(&out.stdout).lines().find_map(|l| {
+        let (n, e) = l.split_once('\x1f')?;
+        let (n, e) = (n.trim(), e.trim());
+        let bad = e.is_empty()
+            || e.ends_with(".invalid")
+            || e.starts_with("ci@")
+            || n == "ci"
+            || n.eq_ignore_ascii_case("github-actions[bot]");
+        if bad {
+            None
+        } else {
+            Some((n.to_string(), e.to_string()))
+        }
+    })
+}
+
 async fn run_shell_cmd(
     bin: &str,
     args: &[&str],
@@ -147,6 +239,7 @@ async fn run_shell_cmd(
     scrub_gh_tokens: bool,
     timeout_ms: u64,
 ) -> Result<(bool, String, String), String> {
+    guard_install_tree(bin, args, cwd)?;
     let home = crate::config_env::home_dir();
     let resolved_bin = resolve_tool_bin(bin, &home);
     let mut cmd = Command::new(&resolved_bin);
@@ -156,13 +249,35 @@ async fn run_shell_cmd(
         cmd.current_dir(d);
         let ds = d.to_string_lossy();
         if bin == "cargo" && !ds.contains("/lastdb-lastcorp-") && !ds.ends_with("/lastdb") {
-            let app_root = crate::config_env::app_source_root();
-            let shared_target = if d == app_root.as_path() {
-                app_root.join("target").to_string_lossy().to_string()
-            } else {
-                format!("{}/.cache/lastcorp-cargo-target", home)
-            };
-            cmd.env("CARGO_TARGET_DIR", shared_target);
+            cmd.env("CARGO_TARGET_DIR", format!("{}/.cache/lastcorp-cargo-target", home));
+        }
+        // Commits carry the owner's identity for this repo, never `ci <ci@example.invalid>`.
+        let is_commit = Path::new(bin).file_name().and_then(|n| n.to_str()) == Some("git")
+            && git_dirs_and_subcommand(args).1 == Some("commit");
+        if is_commit {
+            match owner_commit_identity(d).await {
+                Some((n, e)) => {
+                    cmd.env("GIT_AUTHOR_NAME", &n)
+                        .env("GIT_AUTHOR_EMAIL", &e)
+                        .env("GIT_COMMITTER_NAME", &n)
+                        .env("GIT_COMMITTER_EMAIL", &e);
+                }
+                None => {
+                    let mut chk = Command::new("/usr/bin/git");
+                    chk.arg("-C").arg(d).args(["config", "user.email"]);
+                    let cur = chk
+                        .output()
+                        .await
+                        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                        .unwrap_or_default();
+                    if cur.is_empty() || cur.ends_with(".invalid") {
+                        return Err(format!(
+                            "refused: no owner identity for commits in `{}` (set LASTCORP_GIT_NAME and LASTCORP_GIT_EMAIL); never commit as `ci`",
+                            d.display()
+                        ));
+                    }
+                }
+            }
         }
     }
     if scrub_gh_tokens {
@@ -183,22 +298,33 @@ async fn run_shell_cmd(
     ))
 }
 
-fn resolve_repo_target(domain: &str) -> Result<RepoTarget, String> {
-    let trimmed = domain.trim();
-    let lower = trimmed.to_ascii_lowercase();
-
-    if lower == "lastcorp"
+fn is_self_domain(lower: &str) -> bool {
+    lower == "lastcorp"
         || lower == "last-corp"
         || lower == "last-corp-rust"
         || lower == "lastcorporation"
         || lower.ends_with("/lastcorp")
         || lower.ends_with("/last-corp")
-    {
-        let dir = crate::config_env::app_source_root();
+}
+
+fn resolve_repo_target(domain: &str) -> Result<RepoTarget, String> {
+    let trimmed = domain.trim();
+    let lower = trimmed.to_ascii_lowercase();
+
+    if is_self_domain(&lower) {
+        // Self-improvement edits a separate clone of EdgeVector/lastcorp and ships a PR. It
+        // never resolves to the installed source (`app_source_root`).
+        let dir = crate::config_env::self_repo_clone_dir();
+        if !dir.join(".git").exists() {
+            return Err(format!(
+                "self-improvement clone `{}` does not exist yet",
+                dir.display()
+            ));
+        }
         return Ok(RepoTarget {
             slug: "lastcorp".to_string(),
             local_dir: dir,
-            github_repo: None,
+            github_repo: Some(format!("{}/lastcorp", crate::config_env::self_repo_org())),
             is_portal: false,
         });
     }
@@ -246,7 +372,9 @@ async fn resolve_or_clone_repo_target(domain: &str) -> Result<RepoTarget, String
     }
 
     let trimmed = domain.trim();
-    let (org, slug) = if let Some((o, s)) = trimmed.split_once('/') {
+    let (org, slug) = if is_self_domain(&trimmed.to_ascii_lowercase()) {
+        (crate::config_env::self_repo_org(), "lastcorp".to_string())
+    } else if let Some((o, s)) = trimmed.split_once('/') {
         (o.trim().to_string(), s.trim().to_string())
     } else if let Ok(default_org) = env::var("LASTCORP_GITHUB_ORG") {
         let o = default_org.trim().to_string();
@@ -263,6 +391,8 @@ async fn resolve_or_clone_repo_target(domain: &str) -> Result<RepoTarget, String
     }
 
     let dest = crate::config_env::auto_clone_dest(&org, &slug);
+    // The clone destination is a cache path; it must never be an installed app tree.
+    crate::config_env::refuse_install_tree(&dest, "gh repo clone")?;
     if let Some(parent) = dest.parent() {
         let _ = tokio::fs::create_dir_all(parent).await;
     }
@@ -295,6 +425,7 @@ async fn provision_isolated_worktree(
     target: &RepoTarget,
     item_id: &str,
 ) -> Result<(PathBuf, String), String> {
+    crate::config_env::refuse_install_tree(&target.local_dir, "git worktree add")?;
     let home = crate::config_env::home_dir();
     let wt_root = PathBuf::from(format!("{}/.fkanban/worktrees", home));
     let _ = tokio::fs::create_dir_all(&wt_root).await;
@@ -897,7 +1028,7 @@ pub async fn drive_work_item_pipeline(
     let build_constraint = if is_lastdb_core {
         "CRITICAL: For the core LastDB repository, NEVER run `cargo build`, `cargo check`, `cargo clippy`, or benchmarks locally. Only edit source files; GitHub Actions CI runs builds."
     } else {
-        "Keep edits fast and surgical. Note: the Stage 4 supervisor automatically runs `cargo check` with a warm target cache right after you exit, so if you only edited HTML/JS/CSS/docs you do not need to run `cargo build` yourself."
+        "Keep edits fast and surgical. Note: the Stage 4 supervisor automatically runs `cargo build` with a warm target cache right after you exit, so if you only edited HTML/JS/CSS/docs you do not need to run `cargo build` yourself."
     };
 
     let worker_prompt = format!(
@@ -912,7 +1043,7 @@ pub async fn drive_work_item_pipeline(
          1. NO TESTS: Do NOT add, restore, or run any tests (`#[test]`, `tests/`, `*.test.*`, `cargo test`, `npm test` are strictly forbidden).\n\
          2. NO RAW EVIDENCE IN GIT: Do not commit `.log` dumps or generated receipts.\n\
          3. {}\n\
-         4. NEVER start background servers or daemons (NEVER run `last-corp serve` or `cargo run` — Stage 4 handles build & reload automatically).\n\
+         4. NEVER start background servers or daemons (NEVER run `last-corp serve` or `cargo run`). Your change ships as a pull request to the GitHub repository; it reaches the running app only after the owner publishes and installs a new version, so never touch `~/.local/share/lastdb-apps` or any installed copy.\n\
          5. Edit only files inside `{}`. Leave your edits in the worktree (do NOT run `git push` or `gh pr create`; the supervisor commits and opens the PR).\n\
          6. LASTDB READS (`last-corp-rust`): last-corp keeps no copy of LastDB records and memoizes no LastDB reads; LastDB's warm set is the only cache. Read by key (`read_one`, or `read_keys` for several keys in one call) or by range (`read_range`/`read_range_page`, `read_range_pages` for several pages in one call). Do not re-read a whole schema (`read_all_in_schema`) per request, poll or loop iteration when a key or range read would do, never read one record per call in a loop, and never add per-tab LastDB polling (the UI learns about changes only from `/api/changes` page versions). WorkItems: read them only through `crate::work_index` (`open_items`, `owner_open_items` for one owner, `done_items` with a limit, newest first; `all_items` only for a page that lists every item) or by key, and WorkerRuns by key with `work_index::worker_runs_for` for the items you hold; never read the whole WorkItem or WorkerRun schema. Do not edit `src/lastdb.rs`, `src/change_watch.rs`, `src/read_gate.rs` or `src/work_index.rs`, do not raise `lastdb-read-allowlist.txt`, and do not call `read_batch`, the changes list or raw `/v1/read` outside `src/lastdb.rs`. Stage 4 rejects a change that breaks this.\n\
          7. ALREADY-RESOLVED UPSTREAM CHECK: Before making edits, inspect the relevant files and `git log -n 10 --oneline` on `HEAD` (`origin/main`). If the reported defect, workflow bug, or fold-bump adaptation is ALREADY fixed on `origin/main`, do NOT make artificial edits — leave the worktree clean and begin your response with `ALREADY_FIXED: <cite exact commit SHA, PR, or file/line proving it is resolved on main>`.\n\
@@ -1103,6 +1234,14 @@ pub async fn drive_work_item_pipeline(
     .await?;
 
     if let Some(gh_repo) = &target.github_repo {
+        // lastcorp's own source passes the Stage 4 gates in the worktree before anything is pushed.
+        let mut signal = signal;
+        if target.slug == "lastcorp" {
+            let gates = stage4_self_gates(&wt_path, item_id, &commit_sha)
+                .await
+                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
+            signal = format!("{} (Stage 4 gates: {})", signal, gates);
+        }
         // Push branch & create Ready-for-Review GitHub PR + arm auto-merge!
         let (pok, pout, perr) = run_shell_cmd(
             "/usr/bin/git",
@@ -1211,64 +1350,9 @@ pub async fn drive_work_item_pipeline(
         .await?;
     } else {
         // Local-only repository (`last-corp-rust` self-modification):
-        // Gate 1: Verify `<script>` JS syntax in `src/ui.html` via `node --check` so broken UI JS can never merge!
-        let ui_file = wt_path.join("src/ui.html");
-        if ui_file.exists() {
-            if let Ok(ui_html) = tokio::fs::read_to_string(&ui_file).await {
-                let ui_line_count = ui_html.lines().count();
-                if ui_line_count > 3800 {
-                    return Err(format!(
-                        "Stage 4 Minimal-UI Anti-Bloat gate rejected `src/ui.html` ({} lines > 3800 line cap): keep the Grokbot Agent-First UI minimal and implement capabilities in Rust backend or inside `#diagnostics-backdrop` without bloating `src/ui.html`.",
-                        ui_line_count
-                    )
-                    .into());
-                }
-                if let (Some(s_open), Some(s_close)) = (ui_html.rfind("<script>"), ui_html.rfind("</script>")) {
-                    if s_close > s_open + 8 {
-                        let js_code = &ui_html[s_open + 8..s_close];
-                        let tmp_js = std::env::temp_dir().join(format!("lastcorp-ui-gate-{}.js", item_id));
-                        if tokio::fs::write(&tmp_js, js_code).await.is_ok() {
-                            let tmp_str = tmp_js.to_string_lossy().to_string();
-                            let (js_ok, js_out, js_err) =
-                                run_shell_cmd("node", &["--check", &tmp_str], None, false, 8_000).await?;
-                            let _ = tokio::fs::remove_file(&tmp_js).await;
-                            if !js_ok {
-                                return Err(format!(
-                                    "Stage 4 UI JavaScript syntax gate (`node --check`) blocked broken script in `src/ui.html`: {} {}",
-                                    js_out, js_err
-                                )
-                                .into());
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Gate 1b: LastDB read rules (no record copies, batched key/range reads, no per-tab
-        // polling); see `src/read_gate.rs`.
-        if let Err(msg) = crate::read_gate::lastdb_read_gate(&wt_path).await {
-            return Err(msg.into());
-        }
-
-        // Gate 2: Full `cargo build` (reusing warm target cache) so both Rust compilation and `~/.local/bin/last-corp` binary stay green!
-        let mut signal_out = format!("Committed {} in worktree {}", commit_sha, wt_str);
-        if wt_path.join("Cargo.toml").exists() {
-            let (bld_ok, bld_out, bld_err) = run_shell_cmd(
-                "cargo",
-                &["build"],
-                Some(&wt_path),
-                false,
-                90_000,
-            )
-            .await?;
-            if !bld_ok {
-                return Err(format!("Stage 4 `cargo build` gate failed in worktree: {} {}", bld_out, bld_err).into());
-            }
-            signal_out = format!("cargo build + node --check green on commit `{}`", commit_sha);
-        }
-
-        let touched_rust = changed_files.lines().any(|f| f.trim().ends_with(".rs"));
+        let signal_out = stage4_self_gates(&wt_path, item_id, &commit_sha)
+            .await
+            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
 
         // Self-heal local `main` checkout if any stray unstaged file appeared, then fast-forward merge cleanly!
         let (_, main_dirty, _) = run_shell_cmd(
@@ -1299,8 +1383,7 @@ pub async fn drive_work_item_pipeline(
         }
 
         let mut landed_where = format!("branch `{}` ({})", branch_name, commit_sha);
-        let mut merged_to_main = false;
-        let (mok, _, _) = run_shell_cmd(
+                let (mok, _, _) = run_shell_cmd(
             "/usr/bin/git",
             &["merge", "--ff-only", &branch_name],
             Some(&target.local_dir),
@@ -1309,7 +1392,6 @@ pub async fn drive_work_item_pipeline(
         )
         .await?;
         if mok {
-            merged_to_main = true;
             landed_where = format!("merged to local `main` (`{}`)", commit_sha);
             let _ = run_shell_cmd(
                 "/usr/bin/git",
@@ -1335,18 +1417,6 @@ pub async fn drive_work_item_pipeline(
                 5_000,
             )
             .await;
-
-            // Rebuild `~/.local/bin/last-corp` (`target/debug/last-corp`) directly on `main` when `.rs` files changed!
-            if touched_rust {
-                let _ = run_shell_cmd(
-                    "cargo",
-                    &["build"],
-                    Some(&target.local_dir),
-                    false,
-                    90_000,
-                )
-                .await;
-            }
         }
 
         let now_fin = now_rfc3339();
@@ -1374,10 +1444,6 @@ pub async fn drive_work_item_pipeline(
         )
         .await?;
 
-        if merged_to_main {
-            crate::autonomy::record_self_improve_ship(&sup.db, &commit_sha, &title).await;
-        }
-
         sup.log_ledger(
             &owner_agent,
             "WORK_DELIVERED",
@@ -1391,24 +1457,77 @@ pub async fn drive_work_item_pipeline(
                 "commit": commit_sha,
                 "diff_stat": diff_stat,
                 "route": worker_route_label,
-                "touched_rust": touched_rust,
             }),
         )
         .await?;
-
-        // If `.rs` capabilities were upgraded and we are running under the supervisor wrapper, hot-exec the new binary!
-        if merged_to_main && touched_rust && env::var("LAST_CORP_SUPERVISED").as_deref() == Ok("1") {
-            let _ = sup.compile_daily_digest("COO").await;
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(350)).await;
-                std::process::exit(42);
-            });
-            return Ok(());
-        }
     }
 
     let _ = sup.compile_daily_digest("COO").await;
     Ok(())
+}
+
+/// Stage 4 gates for lastcorp's own source (UI JS syntax, UI size cap, LastDB read rules, full
+/// `cargo build`). Runs in the worktree before anything leaves the machine.
+async fn stage4_self_gates(wt_path: &Path, item_id: &str, commit_sha: &str) -> Result<String, String> {
+    let wt_str = wt_path.to_string_lossy().to_string();
+    // Gate 1: Verify `<script>` JS syntax in `src/ui.html` via `node --check` so broken UI JS can never merge!
+    let ui_file = wt_path.join("src/ui.html");
+    if ui_file.exists() {
+        if let Ok(ui_html) = tokio::fs::read_to_string(&ui_file).await {
+            let ui_line_count = ui_html.lines().count();
+            if ui_line_count > 3800 {
+                return Err(format!(
+                    "Stage 4 Minimal-UI Anti-Bloat gate rejected `src/ui.html` ({} lines > 3800 line cap): keep the Grokbot Agent-First UI minimal and implement capabilities in Rust backend or inside `#diagnostics-backdrop` without bloating `src/ui.html`.",
+                    ui_line_count
+                )
+                );
+            }
+            if let (Some(s_open), Some(s_close)) = (ui_html.rfind("<script>"), ui_html.rfind("</script>")) {
+                if s_close > s_open + 8 {
+                    let js_code = &ui_html[s_open + 8..s_close];
+                    let tmp_js = std::env::temp_dir().join(format!("lastcorp-ui-gate-{}.js", item_id));
+                    if tokio::fs::write(&tmp_js, js_code).await.is_ok() {
+                        let tmp_str = tmp_js.to_string_lossy().to_string();
+                        let (js_ok, js_out, js_err) =
+                            run_shell_cmd("node", &["--check", &tmp_str], None, false, 8_000).await?;
+                        let _ = tokio::fs::remove_file(&tmp_js).await;
+                        if !js_ok {
+                            return Err(format!(
+                                "Stage 4 UI JavaScript syntax gate (`node --check`) blocked broken script in `src/ui.html`: {} {}",
+                                js_out, js_err
+                            )
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Gate 1b: LastDB read rules (no record copies, batched key/range reads, no per-tab
+    // polling); see `src/read_gate.rs`.
+    if let Err(msg) = crate::read_gate::lastdb_read_gate(wt_path).await {
+        return Err(msg);
+    }
+
+    // Gate 2: Full `cargo build` (reusing warm target cache) so both Rust compilation and `~/.local/bin/last-corp` binary stay green!
+    let mut signal_out = format!("Committed {} in worktree {}", commit_sha, wt_str);
+    if wt_path.join("Cargo.toml").exists() {
+        let (bld_ok, bld_out, bld_err) = run_shell_cmd(
+            "cargo",
+            &["build"],
+            Some(wt_path),
+            false,
+            90_000,
+        )
+        .await?;
+        if !bld_ok {
+            return Err(format!("Stage 4 `cargo build` gate failed in worktree: {} {}", bld_out, bld_err));
+        }
+        signal_out = format!("cargo build + node --check green on commit `{}`", commit_sha);
+    }
+
+    Ok(signal_out)
 }
 
 /// Startup self-healer: resets any `WorkItem` that was mid-`executing` when a prior daemon process exited/restarted
@@ -1547,7 +1666,7 @@ pub async fn poll_open_worker_prs(
                 "-R",
                 &gh_repo,
                 "--json",
-                "state,url,mergeable,statusCheckRollup",
+                "state,url,mergeable,statusCheckRollup,mergeCommit",
             ],
             None,
             true,
@@ -1580,6 +1699,19 @@ pub async fn poll_open_worker_prs(
                     )
                     .await;
                 } else if state == "MERGED" {
+                    // lastcorp's own change landed on `main` by pull request. It reaches the
+                    // running app only when the owner publishes and installs a new version.
+                    if target.slug == "lastcorp" {
+                        let merge_sha: String = v
+                            .get("mergeCommit")
+                            .and_then(|m| m.get("oid"))
+                            .and_then(|o| o.as_str())
+                            .unwrap_or("")
+                            .chars()
+                            .take(7)
+                            .collect();
+                        crate::autonomy::record_self_improve_ship(&sup.db, &merge_sha, &title).await;
+                    }
                     let now = now_rfc3339();
                     let _ = sup
                         .db

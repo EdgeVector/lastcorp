@@ -382,9 +382,9 @@ pub async fn collect_shipped_report(db: &LastDbClient) -> Result<Value, LastDbEr
             "pr_number": "",
             "route": "codex/claude router",
             "pipeline_routes": "CEO -> CTO -> LastCorpGuardian",
-            "signal": "node --check + cargo build + hot-reload verified",
+            "signal": "node --check + cargo build + merged by pull request (installed only by publish and install)",
             "diff_stat": "",
-            "details": format!("Committed to main as {} ({})", c.short_sha, c.subject),
+            "details": format!("On main as {} ({})", c.short_sha, c.subject),
         }));
     }
 
