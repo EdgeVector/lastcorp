@@ -1,6 +1,7 @@
 use crate::company::{
     default_guardian_spec_for_domain, guardian_attention_score, guardian_heartbeat_is_overdue,
     guardian_pr_merge_readiness, guardian_pr_review_state_totals, guardian_pr_reviews_missing_rationale,
+    shadowed_queued_worker_runs,
     work_attention_reasons, work_item_is_active, work_item_is_blocked, work_item_needs_attention,
     CompanySupervisor, HireSpec, NewWorkRequest,
     GUARDIAN_HEARTBEAT_OVERDUE_CADENCES, GUARDIAN_PR_REVIEW_RESPONSE_WINDOW_SECS,
@@ -127,6 +128,7 @@ struct WorkRunIntegrityResponse {
     missing_current_worker_runs_by_owner: BTreeMap<String, Vec<String>>,
     failed_or_incomplete_run_count: usize,
     likely_root_causes: Vec<WorkRunDiagnostic>,
+    shadowed_queued_runs: Vec<crate::company::ShadowedQueuedWorkerRun>,
 }
 
 /// A recurring root cause across multiple failed or incomplete Work runs.
@@ -153,6 +155,7 @@ async fn work_run_integrity_diagnostics(
     let runs_by_id = crate::work_index::worker_runs_for(&sup.db, &work_ids).await?;
 
     let now_secs = now_epoch_secs();
+    let shadowed_queued_runs = shadowed_queued_worker_runs(&runs_by_id);
     let mut missing_by_owner: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut likely_causes = Vec::new();
     for item in &open_items {
@@ -202,6 +205,7 @@ async fn work_run_integrity_diagnostics(
         missing_current_worker_runs_by_owner: missing_by_owner,
         failed_or_incomplete_run_count: likely_causes.len(),
         likely_root_causes: likely_causes,
+        shadowed_queued_runs,
     })
 }
 

@@ -11,7 +11,7 @@ use crate::time_util::{
 use crate::worker::WorkerCoordinator;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -3629,6 +3629,97 @@ pub fn guardian_pr_reviews_missing_rationale(deliveries: &[Value]) -> Vec<Guardi
         }
     }
     gaps
+}
+
+/// Keep the live queued-run diagnostic actionable without turning it into an
+/// unbounded history report.
+pub const SHADOWED_QUEUED_WORKER_RUN_LIMIT: usize = 20;
+
+/// A queued WorkerRun superseded by a later terminal run for the same WorkItem.
+#[derive(Clone, Debug, Serialize)]
+pub struct ShadowedQueuedWorkerRun {
+    pub item_id: String,
+    pub queued_run_id: String,
+    pub queued_at: String,
+    pub successor_run_id: String,
+    pub successor_stage: String,
+    pub successor_at: String,
+}
+
+/// Correlate WorkerRuns the caller already loaded by key. A queued run is
+/// shadowed only when the same held WorkItem has a strictly newer terminal
+/// (`completed`, `cancelled`, or `failed`) run. This is deliberately pure and
+/// bounded so diagnostics adds no LastDB reads or retained state.
+pub fn shadowed_queued_worker_runs(
+    runs_by_key: &HashMap<String, StoredRecord>,
+) -> Vec<ShadowedQueuedWorkerRun> {
+    let mut runs_by_item: BTreeMap<String, Vec<(&String, &StoredRecord)>> = BTreeMap::new();
+    for (run_id, run) in runs_by_key {
+        let item_id = run
+            .record
+            .get("item_id")
+            .and_then(Value::as_str)
+            .filter(|item_id| !item_id.is_empty())
+            .unwrap_or(&run.key.hash);
+        runs_by_item
+            .entry(item_id.to_string())
+            .or_default()
+            .push((run_id, run));
+    }
+
+    let mut shadowed = Vec::new();
+    for (item_id, runs) in runs_by_item {
+        for (queued_run_id, queued_run) in &runs {
+            if queued_run.record.get("exec_stage").and_then(Value::as_str) != Some("queued") {
+                continue;
+            }
+            let Some((queued_at_secs, queued_at)) = worker_run_timestamp(&queued_run.record) else {
+                continue;
+            };
+            let successor = runs
+                .iter()
+                .filter_map(|(run_id, run)| {
+                    let stage = run.record.get("exec_stage").and_then(Value::as_str)?;
+                    if !matches!(stage, "completed" | "cancelled" | "failed") {
+                        return None;
+                    }
+                    let (successor_at_secs, successor_at) = worker_run_timestamp(&run.record)?;
+                    (successor_at_secs > queued_at_secs)
+                        .then_some((*run_id, stage, successor_at_secs, successor_at))
+                })
+                .max_by_key(|(_, _, successor_at_secs, _)| *successor_at_secs);
+            if let Some((successor_run_id, successor_stage, _, successor_at)) = successor {
+                shadowed.push(ShadowedQueuedWorkerRun {
+                    item_id: item_id.clone(),
+                    queued_run_id: (*queued_run_id).clone(),
+                    queued_at,
+                    successor_run_id: (*successor_run_id).clone(),
+                    successor_stage: successor_stage.to_string(),
+                    successor_at,
+                });
+            }
+        }
+    }
+    shadowed.sort_by(|a, b| {
+        b.successor_at
+            .cmp(&a.successor_at)
+            .then_with(|| a.item_id.cmp(&b.item_id))
+            .then_with(|| a.queued_run_id.cmp(&b.queued_run_id))
+    });
+    shadowed.truncate(SHADOWED_QUEUED_WORKER_RUN_LIMIT);
+    shadowed
+}
+
+fn worker_run_timestamp(run: &Value) -> Option<(u64, String)> {
+    for field in ["updated_at", "completed_at", "cancelled_at", "failed_at", "created_at"] {
+        let Some(timestamp) = run.get(field).and_then(Value::as_str) else {
+            continue;
+        };
+        if let Some(secs) = parse_rfc3339_secs(timestamp) {
+            return Some((secs, timestamp.to_string()));
+        }
+    }
+    None
 }
 
 fn truncate_str(s: &str, max_chars: usize) -> String {
