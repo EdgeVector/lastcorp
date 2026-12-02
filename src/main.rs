@@ -11,6 +11,7 @@ mod schedules;
 mod schemas;
 mod shipped;
 mod time_util;
+mod verify_and_map;
 mod web;
 mod work_index;
 mod worker;

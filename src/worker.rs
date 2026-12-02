@@ -1030,6 +1030,13 @@ pub async fn drive_work_item_pipeline(
     } else {
         "Keep edits fast and surgical. Note: the Stage 4 supervisor automatically runs `cargo build` with a warm target cache right after you exit, so if you only edited HTML/JS/CSS/docs you do not need to run `cargo build` yourself."
     };
+    let repo_map = crate::verify_and_map::ensure_and_format_repo_map(
+        &sup.db,
+        &owner_agent,
+        &target.slug,
+        &wt_path,
+    )
+    .await;
 
     let worker_prompt = format!(
         "You are an autonomous coding worker dispatched by Guardian `{}` inside isolated git worktree `{}`.\n\
@@ -1039,6 +1046,7 @@ pub async fn drive_work_item_pipeline(
          VALIDATION SIGNAL: {}\n\n\
          CEO ENGINEERING BRIEF:\n{}\n\n\
          CTO ARCHITECTURAL CONTRACT GUIDANCE:\n{}\n\n\
+         REPO CODEBASE & PITFALL MAP:\n{}\n\n\
          MANDATORY RULES:\n\
          1. NO TESTS: Do NOT add, restore, or run any tests (`#[test]`, `tests/`, `*.test.*`, `cargo test`, `npm test` are strictly forbidden).\n\
          2. NO RAW EVIDENCE IN GIT: Do not commit `.log` dumps or generated receipts.\n\
@@ -1048,7 +1056,7 @@ pub async fn drive_work_item_pipeline(
          6. LASTDB READS (`last-corp-rust`): last-corp keeps no copy of LastDB records and memoizes no LastDB reads; LastDB's warm set is the only cache. Read by key (`read_one`, or `read_keys` for several keys in one call) or by range (`read_range`/`read_range_page`, `read_range_pages` for several pages in one call). Do not re-read a whole schema (`read_all_in_schema`) per request, poll or loop iteration when a key or range read would do, never read one record per call in a loop, and never add per-tab LastDB polling (the UI learns about changes only from `/api/changes` page versions). WorkItems: read them only through `crate::work_index` (`open_items`, `owner_open_items` for one owner, `done_items` with a limit, newest first; `all_items` only for a page that lists every item) or by key, and WorkerRuns by key with `work_index::worker_runs_for` for the items you hold; never read the whole WorkItem or WorkerRun schema. Do not edit `src/lastdb.rs`, `src/change_watch.rs`, `src/read_gate.rs` or `src/work_index.rs`, do not raise `lastdb-read-allowlist.txt`, and do not call `read_batch`, the changes list or raw `/v1/read` outside `src/lastdb.rs`. Stage 4 rejects a change that breaks this.\n\
          7. ALREADY-RESOLVED UPSTREAM CHECK: Before making edits, inspect the relevant files and `git log -n 10 --oneline` on `HEAD` (`origin/main`). If the reported defect, workflow bug, or fold-bump adaptation is ALREADY fixed on `origin/main`, do NOT make artificial edits — leave the worktree clean and begin your response with `ALREADY_FIXED: <owner/repo #PR or commit SHA> | <1-2 sentence proof citing exact file/line or commit on main>`.\n\
          8. Otherwise finish with a concise summary of what files you changed and why.",
-        owner_agent, wt_str, title, summary, signal, ceo_brief, cto_reply, build_constraint, wt_str
+        owner_agent, wt_str, title, summary, signal, ceo_brief, cto_reply, repo_map, build_constraint, wt_str
     );
 
     sup.log_ledger(
@@ -1608,6 +1616,7 @@ pub async fn poll_open_worker_prs(
     guardian_id: &str,
     work_items: &[crate::lastdb::StoredRecord],
 ) {
+    crate::verify_and_map::run_post_merge_workflow_verifier(sup, guardian_id, &[]).await;
     let open: Vec<&crate::lastdb::StoredRecord> = work_items
         .iter()
         .filter(|wi| {
@@ -1803,10 +1812,28 @@ pub async fn poll_open_worker_prs(
                                             }),
                                         )
                                         .await;
+                                    crate::verify_and_map::schedule_post_merge_verification(
+                                        sup,
+                                        guardian_id,
+                                        &item_id,
+                                        pc_slug,
+                                        &gh_repo,
+                                        &pr_num,
+                                    )
+                                    .await;
                                 }
                             }
                         }
                     }
+                    crate::verify_and_map::append_repo_map_lesson(
+                        &sup.db,
+                        guardian_id,
+                        &format!(
+                            "Merged PR {}#{} ({}){}",
+                            gh_repo, pr_num, title, closed_pc_note
+                        ),
+                    )
+                    .await;
 
                     let _ = upsert_worker_run(
                         sup,
@@ -1937,6 +1964,18 @@ async fn repair_red_worker_pr(
                 failed_names.join(", ")
             ),
         }),
+    )
+    .await;
+    crate::verify_and_map::append_repo_map_lesson(
+        &sup.db,
+        guardian_id,
+        &format!(
+            "CI failed on {}#{} ({}): checks [{}] — ensure changes satisfy these checks before exit",
+            gh_repo,
+            pr_num,
+            title,
+            failed_names.join(", ")
+        ),
     )
     .await;
 
