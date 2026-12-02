@@ -3029,6 +3029,10 @@ async fn check_provider_auth_zero_token(provider_id: &str) -> (String, bool, Str
 }
 
 async fn reset_dirty_worktree(dir: &str) {
+    if let Err(e) = crate::config_env::refuse_install_tree(Path::new(dir), "git reset --hard / clean") {
+        eprintln!("{}", e);
+        return;
+    }
     let mut r1 = Command::new("/usr/bin/git");
     r1.args(["-C", dir, "reset", "--hard", "HEAD"]);
     let _ = r1.output().await;
@@ -3112,6 +3116,12 @@ async fn invoke_provider_cli(
         )));
     };
 
+    // A coding agent gets write access to its working directory: never an installed app tree.
+    if let Some(dir) = cwd {
+        if let Err(e) = crate::config_env::refuse_install_tree(Path::new(dir), "coding agent run") {
+            return Err(CallFailureKind::Transient(e));
+        }
+    }
     let home = crate::config_env::home_dir();
     let shared_cargo_target = shared_cargo_target_for_cwd(&home, cwd);
     let portal_git_dir = portal_git_add_dir_for_write(write_access, cwd);
