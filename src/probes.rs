@@ -339,7 +339,56 @@ async fn probe_papercuts_uncached() -> PapercutSignal {
     sig
 }
 
+/// Fetches open P2 papercut slugs when all P0/P1 defects are already handled so Domain Guardians
+/// continue driving down real product defects instead of idling.
+pub async fn probe_open_p2_papercuts(limit: usize) -> Vec<String> {
+    let Some(list) = run_cmd_timeout(
+        "papercut",
+        &["list", "--state", "open", "--severity", "p2"],
+        false,
+        3500,
+    )
+    .await
+    else {
+        return Vec::new();
+    };
+    list.lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .filter(|slug| !slug.is_empty())
+        .take(limit)
+        .map(String::from)
+        .collect()
+}
+
+/// Checks if `lastcorp` itself has any open papercut filed against it.
+pub async fn count_open_lastcorp_papercuts() -> usize {
+    let Some(list) = run_cmd_timeout("papercut", &["list", "--state", "open"], false, 3500).await else {
+        return 0;
+    };
+    list.lines()
+        .filter(|line| {
+            let l = line.to_ascii_lowercase();
+            l.contains("lastcorp") || l.contains("last-corp")
+        })
+        .count()
+}
+
+const GITHUB_PR_PROBE_TTL: Duration = Duration::from_secs(45);
+type PrProbeCacheMap = std::collections::HashMap<String, (Instant, Vec<RepoPrItem>)>;
+
+fn github_pr_probe_cache() -> &'static Mutex<PrProbeCacheMap> {
+    static CACHE: OnceLock<Mutex<PrProbeCacheMap>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
 pub async fn probe_github_prs(repo: &str) -> Vec<RepoPrItem> {
+    if let Ok(guard) = github_pr_probe_cache().lock() {
+        if let Some((at, cached)) = guard.get(repo) {
+            if at.elapsed() < GITHUB_PR_PROBE_TTL {
+                return cached.clone();
+            }
+        }
+    }
     let Some(stdout) = run_cmd_timeout(
         "gh",
         &[
@@ -366,7 +415,7 @@ pub async fn probe_github_prs(repo: &str) -> Vec<RepoPrItem> {
         return Vec::new();
     };
 
-    items
+    let parsed: Vec<RepoPrItem> = items
         .into_iter()
         .filter_map(|v| {
             Some(RepoPrItem {
@@ -395,7 +444,12 @@ pub async fn probe_github_prs(repo: &str) -> Vec<RepoPrItem> {
                     .to_string(),
             })
         })
-        .collect()
+        .collect();
+
+    if let Ok(mut guard) = github_pr_probe_cache().lock() {
+        guard.insert(repo.to_string(), (Instant::now(), parsed.clone()));
+    }
+    parsed
 }
 
 pub async fn probe_papercut_detail(slug: &str) -> Option<PapercutDetail> {

@@ -11,7 +11,7 @@ use crate::time_util::{
 use crate::worker::WorkerCoordinator;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -778,6 +778,7 @@ impl CompanySupervisor {
 
     async fn run_ceo_cycle(&self, explicit_wake: bool) -> Result<Value, LastDbError> {
         let _ = crate::autonomy::reconcile_papercut_work_items(self).await;
+        let _ = crate::autonomy::evaluate_guardian_self_sufficiency(self, "CEO").await;
         let all_agents = self.db.read_all_in_schema(SCHEMA_AGENT_STATE).await?;
         let mut owned_repos_all: Vec<String> = Vec::new();
         for a in &all_agents {
@@ -1270,6 +1271,9 @@ impl CompanySupervisor {
         } else {
             None
         };
+        if agent_id == "LastCorpGuardian" {
+            let _ = crate::autonomy::evaluate_guardian_self_sufficiency(self, agent_id).await;
+        }
         // When `auto_dispatch_workers` is ON, Guardians also autonomously execute approved work items in their domain!
         let _ = crate::autonomy::run_autonomous_approved_work_dispatcher(self, agent_id).await;
 
@@ -2813,6 +2817,12 @@ impl CompanySupervisor {
         };
 
         let aut_st = crate::autonomy::read_autonomy_state(&self.db).await;
+        let open_only: Vec<StoredRecord> = all_work
+            .iter()
+            .filter(|w| work_item_is_active(&w.record))
+            .cloned()
+            .collect();
+        let roi_summary = crate::autonomy::summarize_subsystem_effectiveness(&open_only, &aut_st);
         let existing_loops = crate::schedules::extract_loops_from_docs(docs);
         let loop_instructions =
             crate::schedules::directive_prompt_instructions(agent_id, &existing_loops);
@@ -2822,8 +2832,8 @@ impl CompanySupervisor {
              Give a sharp, candid, executive-caliber answer grounded strictly in the real company-wide telemetry below:\n\
              - Name concrete PR URLs, repo names, papercut IDs, Guardians, what code actually shipped, what is open on CI, what is queued, and what failed (and why).\n\
              - Never claim records are missing when they appear in the sections below.\n\n\
-             === AUTONOMY ENGINE POSTURE ===\n\
-             autonomy_enabled=`{}` · auto_dispatch_workers=`{}` · auto_triage_papercuts=`{}` · auto_review_prs=`{}` · calls_today=`{}`\n\n\
+             === AUTONOMY ENGINE & SUBSYSTEM ROI SCORECARD ===\n\
+             {}\n\n\
              {}\n\n\
              === INTER-AGENT COLLABORATION ===\n{}\n\n\
              === COMPANY-WIDE AUTONOMOUS DELIVERY SUMMARY ===\n{}\n\n\
@@ -2837,11 +2847,7 @@ impl CompanySupervisor {
              === RECENT CONVERSATION THREAD ===\n{}\n\n\
              === AGENT-SPECIFIC CONTEXT & FOUNDER QUESTION ===\n{}",
             agent_id,
-            aut_st.autonomy_enabled,
-            aut_st.auto_dispatch_workers,
-            aut_st.auto_triage_papercuts,
-            aut_st.auto_review_prs,
-            aut_st.calls_today,
+            roi_summary,
             loop_instructions,
             consult_section,
             shipped_summary_txt,
@@ -3576,148 +3582,6 @@ pub fn guardian_pending_review_age_summary(
         "response_window_secs": GUARDIAN_PR_REVIEW_RESPONSE_WINDOW_SECS,
         "overdue": overdue,
     })
-}
-
-/// Bounded cap on `guardian_pr_reviews_missing_rationale` findings per call.
-pub const GUARDIAN_PR_REVIEW_RATIONALE_GAP_LIMIT: usize = 20;
-
-/// One Guardian-approved autonomous PR review whose finding/rationale text is
-/// missing, with enough PR and reviewer context to act on it.
-#[derive(Clone, Debug, Default, Serialize)]
-pub struct GuardianPrReviewRationaleGap {
-    pub pr_number: String,
-    pub pr_url: String,
-    pub reviewer: String,
-    pub domain: String,
-    pub summary: String,
-}
-
-/// Scan shipped-report PR-review deliveries (`category: "pr_review"`, as
-/// produced by `shipped::collect_shipped_report`) for Guardian approvals whose
-/// finding/rationale text (`details`) is empty or whitespace-only. Bounded to
-/// `GUARDIAN_PR_REVIEW_RATIONALE_GAP_LIMIT` entries.
-pub fn guardian_pr_reviews_missing_rationale(deliveries: &[Value]) -> Vec<GuardianPrReviewRationaleGap> {
-    let mut gaps = Vec::new();
-    for d in deliveries {
-        if d.get("category").and_then(Value::as_str) != Some("pr_review")
-            || d.get("verdict").and_then(Value::as_str) != Some("approved")
-        {
-            continue;
-        }
-        let rationale = d.get("details").and_then(Value::as_str).unwrap_or("");
-        if !rationale.trim().is_empty() {
-            continue;
-        }
-        let pr_number = d.get("pr_number").and_then(Value::as_str).unwrap_or("").to_string();
-        let pr_url = d.get("pr_url").and_then(Value::as_str).unwrap_or("").to_string();
-        let reviewer = d.get("actor").and_then(Value::as_str).unwrap_or("").to_string();
-        let domain = d.get("domain").and_then(Value::as_str).unwrap_or("").to_string();
-        gaps.push(GuardianPrReviewRationaleGap {
-            summary: format!(
-                "`{}` approved PR #{} in `{}` with no review rationale recorded",
-                reviewer, pr_number, domain
-            ),
-            pr_number,
-            pr_url,
-            reviewer,
-            domain,
-        });
-        if gaps.len() >= GUARDIAN_PR_REVIEW_RATIONALE_GAP_LIMIT {
-            break;
-        }
-    }
-    gaps
-}
-
-/// Keep the live queued-run diagnostic actionable without turning it into an
-/// unbounded history report.
-pub const SHADOWED_QUEUED_WORKER_RUN_LIMIT: usize = 20;
-
-/// A queued WorkerRun superseded by a later terminal run for the same WorkItem.
-#[derive(Clone, Debug, Serialize)]
-pub struct ShadowedQueuedWorkerRun {
-    pub item_id: String,
-    pub queued_run_id: String,
-    pub queued_at: String,
-    pub successor_run_id: String,
-    pub successor_stage: String,
-    pub successor_at: String,
-}
-
-/// Correlate WorkerRuns the caller already loaded by key. A queued run is
-/// shadowed only when the same held WorkItem has a strictly newer terminal
-/// (`completed`, `cancelled`, or `failed`) run. This is deliberately pure and
-/// bounded so diagnostics adds no LastDB reads or retained state.
-pub fn shadowed_queued_worker_runs(
-    runs_by_key: &HashMap<String, StoredRecord>,
-) -> Vec<ShadowedQueuedWorkerRun> {
-    let mut runs_by_item: BTreeMap<String, Vec<(&String, &StoredRecord)>> = BTreeMap::new();
-    for (run_id, run) in runs_by_key {
-        let item_id = run
-            .record
-            .get("item_id")
-            .and_then(Value::as_str)
-            .filter(|item_id| !item_id.is_empty())
-            .unwrap_or(&run.key.hash);
-        runs_by_item
-            .entry(item_id.to_string())
-            .or_default()
-            .push((run_id, run));
-    }
-
-    let mut shadowed = Vec::new();
-    for (item_id, runs) in runs_by_item {
-        for (queued_run_id, queued_run) in &runs {
-            if queued_run.record.get("exec_stage").and_then(Value::as_str) != Some("queued") {
-                continue;
-            }
-            let Some((queued_at_secs, queued_at)) = worker_run_timestamp(&queued_run.record) else {
-                continue;
-            };
-            let successor = runs
-                .iter()
-                .filter_map(|(run_id, run)| {
-                    let stage = run.record.get("exec_stage").and_then(Value::as_str)?;
-                    if !matches!(stage, "completed" | "cancelled" | "failed") {
-                        return None;
-                    }
-                    let (successor_at_secs, successor_at) = worker_run_timestamp(&run.record)?;
-                    (successor_at_secs > queued_at_secs)
-                        .then_some((*run_id, stage, successor_at_secs, successor_at))
-                })
-                .max_by_key(|(_, _, successor_at_secs, _)| *successor_at_secs);
-            if let Some((successor_run_id, successor_stage, _, successor_at)) = successor {
-                shadowed.push(ShadowedQueuedWorkerRun {
-                    item_id: item_id.clone(),
-                    queued_run_id: (*queued_run_id).clone(),
-                    queued_at,
-                    successor_run_id: (*successor_run_id).clone(),
-                    successor_stage: successor_stage.to_string(),
-                    successor_at,
-                });
-            }
-        }
-    }
-    shadowed.sort_by(|a, b| {
-        b.successor_at
-            .cmp(&a.successor_at)
-            .then_with(|| a.item_id.cmp(&b.item_id))
-            .then_with(|| a.queued_run_id.cmp(&b.queued_run_id))
-    });
-    shadowed.truncate(SHADOWED_QUEUED_WORKER_RUN_LIMIT);
-    shadowed
-}
-
-fn worker_run_timestamp(run: &Value) -> Option<(u64, String)> {
-    for field in ["updated_at", "completed_at", "cancelled_at", "failed_at", "created_at"] {
-        let Some(timestamp) = run.get(field).and_then(Value::as_str) else {
-            continue;
-        };
-        if let Some(secs) = parse_rfc3339_secs(timestamp) {
-            return Some((secs, timestamp.to_string()));
-        }
-    }
-    None
 }
 
 fn truncate_str(s: &str, max_chars: usize) -> String {

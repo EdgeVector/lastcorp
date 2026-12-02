@@ -1,7 +1,6 @@
 use crate::company::{
     default_guardian_spec_for_domain, guardian_attention_score, guardian_heartbeat_is_overdue,
-    guardian_pr_merge_readiness, guardian_pr_review_state_totals, guardian_pr_reviews_missing_rationale,
-    shadowed_queued_worker_runs,
+    guardian_pr_merge_readiness, guardian_pr_review_state_totals,
     work_attention_reasons, work_item_is_active, work_item_is_blocked, work_item_needs_attention,
     CompanySupervisor, HireSpec, NewWorkRequest,
     GUARDIAN_HEARTBEAT_OVERDUE_CADENCES, GUARDIAN_PR_REVIEW_RESPONSE_WINDOW_SECS,
@@ -64,10 +63,6 @@ pub fn build_router(sup: CompanySupervisor) -> Router {
             "/api/work/diagnostics/failure-concentrations",
             get(api_work_failure_concentrations),
         )
-        .route(
-            "/api/diagnostics/guardian-pr-review-rationale-gaps",
-            get(api_guardian_pr_review_rationale_gaps),
-        )
         .route("/api/agents/hire", post(api_hire_agent))
         .route("/api/agents/{id}", get(api_agent_detail))
         .route("/api/agents/{id}/chat", post(api_agent_chat))
@@ -128,7 +123,6 @@ struct WorkRunIntegrityResponse {
     missing_current_worker_runs_by_owner: BTreeMap<String, Vec<String>>,
     failed_or_incomplete_run_count: usize,
     likely_root_causes: Vec<WorkRunDiagnostic>,
-    shadowed_queued_runs: Vec<crate::company::ShadowedQueuedWorkerRun>,
 }
 
 /// A recurring root cause across multiple failed or incomplete Work runs.
@@ -155,7 +149,6 @@ async fn work_run_integrity_diagnostics(
     let runs_by_id = crate::work_index::worker_runs_for(&sup.db, &work_ids).await?;
 
     let now_secs = now_epoch_secs();
-    let shadowed_queued_runs = shadowed_queued_worker_runs(&runs_by_id);
     let mut missing_by_owner: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut likely_causes = Vec::new();
     for item in &open_items {
@@ -205,7 +198,6 @@ async fn work_run_integrity_diagnostics(
         missing_current_worker_runs_by_owner: missing_by_owner,
         failed_or_incomplete_run_count: likely_causes.len(),
         likely_root_causes: likely_causes,
-        shadowed_queued_runs,
     })
 }
 
@@ -253,29 +245,6 @@ async fn api_work_failure_concentrations(
 
     Json(WorkFailureConcentrationsResponse {
         failure_concentrations,
-    })
-    .into_response()
-}
-
-#[derive(Serialize)]
-struct GuardianPrReviewRationaleGapsResponse {
-    missing_rationale: Vec<crate::company::GuardianPrReviewRationaleGap>,
-}
-
-/// Report Guardian-approved autonomous PR reviews (from the shipped report's
-/// `pr_review` deliveries) whose recorded finding/rationale text is empty or
-/// whitespace-only.
-async fn api_guardian_pr_review_rationale_gaps(State(sup): State<CompanySupervisor>) -> impl IntoResponse {
-    let deliveries = match crate::shipped::collect_shipped_report(&sup.db).await {
-        Ok(report) => report
-            .get("deliveries")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default(),
-        Err(e) => return err_response(e).into_response(),
-    };
-    Json(GuardianPrReviewRationaleGapsResponse {
-        missing_rationale: guardian_pr_reviews_missing_rationale(&deliveries),
     })
     .into_response()
 }
