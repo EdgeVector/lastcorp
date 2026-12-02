@@ -8,12 +8,12 @@
 //!   first. An open item has no `finished_at`, so it has no entry there.
 //!
 //! The app computes no key value. It writes the two fields on every WorkItem create and
-//! replace (`complete_work_fields`, called by `LastDbClient::write_mutations`, so no writer
+//! replace (`complete_work_fields`, called by `LastDbClient`, so no writer
 //! can leave them out); LastDB computes the entries from the record in the write's transaction.
 //! A WorkItem written before these fields existed has no entry under either key until the
 //! record is written again.
 //!
-//! A read LastDB refuses with "alternate key filling" is sent again (`lastdb.rs`).
+//! A read through a key that is still filling is sent again by the crate (`lastdb.rs`).
 //!
 //! WorkerRun records are read by key, batched, for the items a caller holds.
 //!
@@ -57,23 +57,15 @@ fn finished_fields(record: &Value) -> (bool, Value) {
     (true, json!(format_rfc3339_secs(secs)))
 }
 
-/// Called by `LastDbClient::write_mutations` for every write: each WorkItem create or
-/// replace carries its current `finished` and `finished_at`.
-pub fn complete_work_fields(mutations: &mut [Value]) {
-    for m in mutations.iter_mut() {
-        if m.get("schema").and_then(Value::as_str) != Some(SCHEMA_WORK_ITEM) {
-            continue;
-        }
-        if !matches!(m.get("op").and_then(Value::as_str), Some("create" | "replace")) {
-            continue;
-        }
-        let Some(record) = m.get_mut("record").filter(|r| r.is_object()) else {
-            continue;
-        };
-        let (finished, finished_at) = finished_fields(record);
-        record["finished"] = json!(finished);
-        record["finished_at"] = finished_at;
+/// Called by `LastDbClient` for every record it creates or replaces: a WorkItem carries its
+/// current `finished` and `finished_at`.
+pub fn complete_work_fields(schema: &str, record: &mut Value) {
+    if schema != SCHEMA_WORK_ITEM || !record.is_object() {
+        return;
     }
+    let (finished, finished_at) = finished_fields(record);
+    record["finished"] = json!(finished);
+    record["finished_at"] = finished_at;
 }
 
 // ---------------------------------------------------------------------------------------

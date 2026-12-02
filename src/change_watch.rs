@@ -16,8 +16,8 @@
 //!   dependency there. A page's version is the sum of its dependencies' counters, so a tab
 //!   reloads a page only when data that page shows was written.
 
-use crate::lastdb::{KeyObj, LastDbClient, LastDbError};
-use serde_json::Value;
+use crate::lastdb::{LastDbClient, LastDbError};
+use lastdb_app_client::ChangeEntry;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -93,14 +93,9 @@ impl WatchState {
         self.last_poll_started = Some(started);
     }
 
-    fn count(&mut self, change: &Value) {
-        let Some(schema) = change.get("schema").and_then(Value::as_str) else {
-            return;
-        };
-        let Some(key) = change
-            .get("key")
-            .and_then(|k| serde_json::from_value::<KeyObj>(k.clone()).ok())
-        else {
+    fn count(&mut self, change: &ChangeEntry) {
+        let schema = change.schema.as_str();
+        let Some(hash) = change.key.hash.clone() else {
             return;
         };
         *self.schema_changes.entry(schema.to_string()).or_default() += 1;
@@ -110,7 +105,7 @@ impl WatchState {
         }
         *self
             .hash_changes
-            .entry((schema.to_string(), key.hash))
+            .entry((schema.to_string(), hash))
             .or_default() += 1;
     }
 

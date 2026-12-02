@@ -13,7 +13,7 @@ pub struct NodeSignal {
     pub build: String,
     pub uptime_secs: u64,
     pub cloud_sync: String,
-    pub layout: String,
+    pub databases: String,
     pub total_requests: u64,
     pub refused_requests: u64,
     pub slowest_ms: f64,
@@ -84,8 +84,8 @@ async fn run_cmd_timeout(program: &str, args: &[&str], clear_gh_tokens: bool, ti
     let mut cmd = Command::new(program);
     cmd.args(args);
     if program == "lastdb" {
-        // The app launcher gives this process the app socket. The CLI must find the owner socket
-        // (status, ops, app status) from the home, so do not pass the app socket on.
+        // Only `lastdb app status` runs here (the crate has no call for it). The app launcher
+        // gives this process the app socket; the CLI must find the owner socket from the home.
         cmd.env_remove("LASTDB_SOCKET_PATH");
         cmd.env_remove("FOLDDB_SOCKET_PATH");
     }
@@ -116,27 +116,30 @@ async fn run_cmd_timeout(program: &str, args: &[&str], clear_gh_tokens: bool, ti
 pub async fn probe_lastdb_node() -> NodeSignal {
     let mut sig = NodeSignal::default();
 
-    // Node facts come from the `lastdb` CLI, which finds the owner socket itself.
-    if let Some(txt) = run_cmd_timeout("lastdb", &["status"], false, 3000).await {
-        for line in txt.lines() {
-            if let Some(rest) = line.strip_prefix("Build:") {
-                sig.build = rest.trim().to_string();
-                sig.serving = true;
-            } else if let Some(rest) = line.strip_prefix("Uptime:") {
-                let digits: String = rest.chars().filter(|c| c.is_ascii_digit()).collect();
-                if let Ok(n) = digits.parse::<u64>() {
-                    sig.uptime_secs = n;
-                }
-            } else if let Some(rest) = line.strip_prefix("Cloud sync:") {
-                sig.cloud_sync = rest.trim().to_string();
-            } else if let Some(rest) = line.strip_prefix("Layout:") {
-                sig.layout = rest.trim().to_string();
-            }
-        }
+    // Node facts come from the crate's `node_status` / `node_ops`, which find the owner socket
+    // through the `lastdb` command.
+    if let Ok(status) = crate::lastdb::status_json(Duration::from_secs(3)).await {
+        sig.serving = status.get("daemon_status").and_then(Value::as_str) == Some("serving");
+        sig.build = status
+            .get("daemon_build")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let connected = status
+            .pointer("/cloud_sync/connected")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        sig.cloud_sync = if connected { "connected" } else { "offline" }.to_string();
+        let open = status
+            .pointer("/databases/open")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        sig.databases = format!("{} database(s) open", open);
     }
 
-    let ops_text = run_cmd_timeout("lastdb", &["ops", "--json"], false, 5000).await;
-    if let Some(ops_json) = ops_text.and_then(|t| serde_json::from_str::<Value>(&t).ok()) {
+    let ops_json = crate::lastdb::ops_json(Duration::from_secs(5)).await.ok();
+    if let Some(ops_json) = ops_json {
+        sig.uptime_secs = ops_json.get("uptime_secs").and_then(Value::as_u64).unwrap_or(0);
         if let Some(calls) = ops_json.get("calls").and_then(|v| v.as_array()) {
             let mut caller_totals: Vec<(u64, String)> = Vec::new();
             for row in calls {
@@ -210,7 +213,7 @@ pub async fn probe_lastdb_apps() -> AppsSignal {
     let mut sig = AppsSignal::default();
     // Note: `lastdb app status` exits non-zero when kanban/situations are inactive,
     // while still printing the complete JSON array on stdout.
-    let Some(stdout) = run_cmd_timeout("lastdb", &["app", "status"], false, 4000).await else {
+    let Some(stdout) = run_cmd_timeout("lastdb", &["app", "status", "--json"], false, 4000).await else {
         return sig;
     };
     let json_slice = match (stdout.find('['), stdout.rfind(']')) {

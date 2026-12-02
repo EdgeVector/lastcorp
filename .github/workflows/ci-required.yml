@@ -1,3 +1,21 @@
+# Gate of record for EdgeVector/lastcorp.
+#
+# gate          scripts/ci.sh on ubuntu: shell and UI syntax, manifest shape,
+#               clippy, release build. The repo has no tests.
+# build-macos   the darwin-arm64 release build, kept as a workflow artifact.
+# app-check     the built binary runs as the installed app on a real node
+#               (`lastdb dev`): the company is seeded, a work item is written
+#               and read back through each key kind, node status and request
+#               counts are read. Then the manifest's own prepare and probe
+#               steps run in the same session.
+# package       checks the release asset of the built binary on every run.
+# app-ci-rules  the app CI rules lint, an error for this repo.
+# ci-required   the required check. It fails unless every job above passed.
+# release       push to main only. Uploads the asset that `package` checked as
+#               the release asset build-<commit>. scripts/registry-prepare.sh
+#               downloads and verifies that asset at an app registry install.
+# asset-install after a release, runs the manifest's prepare step and checks
+#               that it installed the release asset, not a source build.
 name: ci-required
 
 on:
@@ -18,7 +36,7 @@ jobs:
   gate:
     name: gate
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -34,7 +52,7 @@ jobs:
   build-macos:
     name: build-macos
     runs-on: macos-15
-    timeout-minutes: 20
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -55,50 +73,144 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  app-check:
+    name: app-check
+    needs: [build-macos]
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/download-artifact@v4
+        with:
+          name: lastcorp-darwin-arm64-${{ github.sha }}
+          path: ${{ runner.temp }}/release
+      - name: Fetch the LastDB nightly (programs only)
+        id: lastdb
+        uses: EdgeVector/.github/lastdb-node@9b01d69243aa1dabd02bef12f141fc8230a5a693
+        with:
+          start: "false"
+      - name: Put lastdb on PATH
+        env:
+          LASTDB_BIN: ${{ steps.lastdb.outputs.bin }}
+        run: echo "$LASTDB_BIN" >> "$GITHUB_PATH"
+      - name: Start a node and install the app
+        run: |
+          set -euo pipefail
+          lastdb dev up --json
+          lastdb dev install owner "$PWD"
+      - name: The real check, as the installed app
+        env:
+          RELEASE_DIR: ${{ runner.temp }}/release
+        run: |
+          set -euo pipefail
+          chmod +x "$RELEASE_DIR/lastcorp-darwin-arm64"
+          LASTCORP_BIN="$RELEASE_DIR/lastcorp-darwin-arm64" \
+            lastdb dev exec --as-app lastcorp owner -- bash scripts/app-check.sh
+      - name: The manifest's prepare and probe steps, as written
+        run: |
+          set -euo pipefail
+          start="$(date +%s)"
+          lastdb dev exec --as-app lastcorp owner -- bash scripts/run-manifest-steps.sh prepare probe
+          echo "Manifest prepare and probe (source build, no release asset yet): $(( $(date +%s) - start )) s." >> "$GITHUB_STEP_SUMMARY"
+      - name: Stop the node and delete its session
+        if: ${{ always() }}
+        run: lastdb dev down --delete
+
+  package:
+    name: package
+    needs: [build-macos]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: lastcorp-darwin-arm64-${{ github.sha }}
+          path: ${{ runner.temp }}/release
+      - name: Check the release asset of this commit
+        run: bash scripts/release-asset.sh "$RUNNER_TEMP/release"
+
+  app-ci-rules:
+    name: app-ci-rules
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EdgeVector/.github/app-ci-rules@9b01d69243aa1dabd02bef12f141fc8230a5a693
+        with:
+          fail-on-findings: "true"
+
   ci-required:
     name: ci-required
     if: ${{ always() }}
-    needs: [gate, build-macos]
+    needs: [gate, build-macos, app-check, package, app-ci-rules]
     runs-on: ubuntu-24.04
     steps:
       - name: Require every needed job to succeed
         env:
           GATE_RESULT: ${{ needs.gate.result }}
           MACOS_RESULT: ${{ needs.build-macos.result }}
+          CHECK_RESULT: ${{ needs.app-check.result }}
+          PACKAGE_RESULT: ${{ needs.package.result }}
+          RULES_RESULT: ${{ needs.app-ci-rules.result }}
         run: |
           test "$GATE_RESULT" = "success" || { echo "gate: $GATE_RESULT" >&2; exit 1; }
           test "$MACOS_RESULT" = "success" || { echo "build-macos: $MACOS_RESULT" >&2; exit 1; }
+          test "$CHECK_RESULT" = "success" || { echo "app-check: $CHECK_RESULT" >&2; exit 1; }
+          test "$PACKAGE_RESULT" = "success" || { echo "package: $PACKAGE_RESULT" >&2; exit 1; }
+          test "$RULES_RESULT" = "success" || { echo "app-ci-rules: $RULES_RESULT" >&2; exit 1; }
 
   release:
     name: release
     needs: [ci-required]
+    # app-ci-rules-ok: only the upload is limited to main; the package job runs the same checks on every pull request
     if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           name: lastcorp-darwin-arm64-${{ github.sha }}
           path: ${{ runner.temp }}/release
-      - name: Publish release asset build-<commit>
+      - name: Publish the release asset build-<commit>
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/release-asset.sh "$RUNNER_TEMP/release" publish
+
+  asset-install:
+    name: asset-install
+    needs: [release]
+    if: ${{ needs.release.result == 'success' }}
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch the LastDB nightly (programs only)
+        id: lastdb
+        uses: EdgeVector/.github/lastdb-node@9b01d69243aa1dabd02bef12f141fc8230a5a693
+        with:
+          start: "false"
+      - name: Put lastdb on PATH
+        env:
+          LASTDB_BIN: ${{ steps.lastdb.outputs.bin }}
+        run: echo "$LASTDB_BIN" >> "$GITHUB_PATH"
+      - name: Start a node and install the app
+        run: |
+          set -euo pipefail
+          lastdb dev up --json
+          lastdb dev install owner "$PWD"
+      - name: The manifest's prepare and probe steps install the release asset
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          cd "$RUNNER_TEMP/release"
-          sha256sum -c SHA256SUMS
-          tag="build-$GITHUB_SHA"
-          if gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$tag" -R "$GITHUB_REPOSITORY" --clobber lastcorp-darwin-arm64 SHA256SUMS
-          else
-            gh release create "$tag" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-              --title "lastcorp build ${GITHUB_SHA:0:9}" \
-              --notes "darwin-arm64 binary built by ci-required run $GITHUB_RUN_ID from commit $GITHUB_SHA." \
-              lastcorp-darwin-arm64 SHA256SUMS
-          fi
-          {
-            echo "Published release asset \`$tag\` from commit $GITHUB_SHA."
-            echo "Checksum: \`$(cut -d' ' -f1 SHA256SUMS)\`"
-          } >> "$GITHUB_STEP_SUMMARY"
+          lastdb dev exec --as-app lastcorp owner -- bash scripts/run-manifest-steps.sh prepare probe | tee "$RUNNER_TEMP/prepare.out"
+          grep -q "dist/lastcorp is the CI release asset build-$GITHUB_SHA" "$RUNNER_TEMP/prepare.out"
+          echo "The manifest's prepare step installed the release asset build-$GITHUB_SHA." >> "$GITHUB_STEP_SUMMARY"
+      - name: Stop the node and delete its session
+        if: ${{ always() }}
+        run: lastdb dev down --delete
