@@ -1506,7 +1506,7 @@ async fn stage4_self_gates(wt_path: &Path, item_id: &str, commit_sha: &str) -> R
 
     // Gate 1b: LastDB read rules (no record copies, batched key/range reads, no per-tab
     // polling); see `src/read_gate.rs`.
-    if let Err(msg) = crate::read_gate::lastdb_read_gate(&wt_path).await {
+    if let Err(msg) = crate::read_gate::lastdb_read_gate(wt_path).await {
         return Err(msg);
     }
 
@@ -1516,7 +1516,7 @@ async fn stage4_self_gates(wt_path: &Path, item_id: &str, commit_sha: &str) -> R
         let (bld_ok, bld_out, bld_err) = run_shell_cmd(
             "cargo",
             &["build"],
-            Some(&wt_path),
+            Some(wt_path),
             false,
             90_000,
         )
