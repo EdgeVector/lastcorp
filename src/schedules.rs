@@ -54,6 +54,25 @@ pub enum AgentDirective {
     SetAutonomy {
         enabled: bool,
     },
+    TuneAutonomy {
+        autonomy_enabled: Option<bool>,
+        recursive_self_improve: Option<bool>,
+        auto_dispatch_workers: Option<bool>,
+        auto_triage_papercuts: Option<bool>,
+        auto_review_prs: Option<bool>,
+        self_improve_interval_mins: Option<u32>,
+        daily_llm_cap: Option<u32>,
+        reason: String,
+    },
+    RetireWork {
+        pattern: String,
+        reason: String,
+    },
+    ClosePapercut {
+        slug: String,
+        fixed_by: String,
+        evidence: String,
+    },
     RetryWork {
         target: String,
     },
@@ -410,12 +429,18 @@ pub fn directive_prompt_instructions(agent_id: &str, existing_loops: &[SelfWakeu
     };
 
     let exec_controls = if agent_id == "CEO" || agent_id == "COO" || agent_id == "CTO" {
-        "\n4. AUTONOMY & WORK ADVANCEMENT DIRECTIVES (emit ONLY when the Founder asks you to restore/enable/pause autonomy, retry stalled work, or dispatch a concrete initiative, OR during an authorized KPI control loop):\n\
-           - Enable or pause autonomous execution: `[[SET_AUTONOMY: enabled=true]]` (or `enabled=false`)\n\
+        "\n4. AUTONOMY, SELF-REGULATION & WORK ADVANCEMENT DIRECTIVES (use whenever you detect low-ROI busywork, need to tune subsystems, retire synthetic backlog, close verified papercuts, or dispatch work):\n\
+           - Surgically tune subsystems (e.g. turn off noisy `recursive_self_improve` while keeping external work & PR reviews live): `[[TUNE_AUTONOMY: recursive_self_improve=false | auto_dispatch_workers=true | auto_triage_papercuts=true | auto_review_prs=true | reason=<why>]]`\n\
+           - Enable or pause global autonomous execution: `[[SET_AUTONOMY: enabled=true]]` (or `enabled=false`)\n\
+           - Retire low-ROI or obsolete WorkItems (exact id or `<prefix>*` like `rsi-*`): `[[RETIRE_WORK: id=rsi-* | reason=<why>]]`\n\
+           - Close an already-fixed papercut once upstream main proof is verified: `[[CLOSE_PAPERCUT: slug=<papercut-slug> | fixed_by=<owner/repo #PR or commit> | evidence=<concrete proof>]]`\n\
            - Re-queue stalled `needs_attention` work items (reconciles closed papercuts first): `[[RETRY_WORK: id=all_stalled]]` or `[[RETRY_WORK: id=<item_id>]]`\n\
            - Create & route a new governed WorkItem: `[[DISPATCH_WORK: domain=<owner/repo> | owner=<Guardian> | title=<title> | signal=<live CI or CLI proof> | summary=<engineering scope>]]`"
     } else {
-        "\n4. WORK ADVANCEMENT DIRECTIVES (emit when asked to retry or file domain work):\n\
+        "\n4. GUARDIAN SELF-SUFFICIENCY & WORK DIRECTIVES (use when you detect low-ROI work in your domain, verify an upstream papercut fix, or need to advance work):\n\
+           - Tune subsystem guardrails (e.g. `LastCorpGuardian` pausing `recursive_self_improve=false` when no live `lastcorp` defect exists): `[[TUNE_AUTONOMY: recursive_self_improve=false | reason=<why>]]`\n\
+           - Retire obsolete or low-ROI items in your domain: `[[RETIRE_WORK: id=<item_id_or_prefix*> | reason=<why>]]`\n\
+           - Close a verified-upstream papercut: `[[CLOSE_PAPERCUT: slug=<papercut-slug> | fixed_by=<owner/repo #PR or commit> | evidence=<concrete proof>]]`\n\
            - Re-queue a stalled `needs_attention` item you own: `[[RETRY_WORK: id=<item_id>]]`\n\
            - Propose governed domain work: `[[DISPATCH_WORK: domain=<owner/repo> | owner=<Guardian> | title=<title> | signal=<live CI or CLI proof> | summary=<engineering scope>]]`"
     };
@@ -509,6 +534,67 @@ pub fn parse_agent_directives(reply: &str) -> (String, Vec<AgentDirective>) {
                 if !slug.is_empty() {
                     directives.push(AgentDirective::CancelLoop {
                         loop_id: sanitize_loop_slug(&slug),
+                    });
+                    continue;
+                }
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("[[TUNE_AUTONOMY:") {
+            if let Some(inner) = rest.strip_suffix("]]") {
+                let kv = parse_kv_fields(inner);
+                let parse_b = |k: &str| -> Option<bool> {
+                    kv.get(k).map(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "on" | "yes"))
+                };
+                directives.push(AgentDirective::TuneAutonomy {
+                    autonomy_enabled: parse_b("autonomy_enabled").or_else(|| parse_b("enabled")),
+                    recursive_self_improve: parse_b("recursive_self_improve").or_else(|| parse_b("rsi")),
+                    auto_dispatch_workers: parse_b("auto_dispatch_workers"),
+                    auto_triage_papercuts: parse_b("auto_triage_papercuts"),
+                    auto_review_prs: parse_b("auto_review_prs"),
+                    self_improve_interval_mins: kv
+                        .get("self_improve_interval_mins")
+                        .and_then(|s| s.parse::<u32>().ok()),
+                    daily_llm_cap: kv.get("daily_llm_cap").and_then(|s| s.parse::<u32>().ok()),
+                    reason: kv
+                        .get("reason")
+                        .cloned()
+                        .unwrap_or_else(|| "ROI self-regulation".to_string()),
+                });
+                continue;
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("[[RETIRE_WORK:") {
+            if let Some(inner) = rest.strip_suffix("]]") {
+                let kv = parse_kv_fields(inner);
+                let pattern = kv
+                    .get("id")
+                    .or_else(|| kv.get("pattern"))
+                    .cloned()
+                    .unwrap_or_else(|| inner.trim().to_string());
+                let reason = kv
+                    .get("reason")
+                    .cloned()
+                    .unwrap_or_else(|| "Retired low-ROI or superseded work".to_string());
+                if !pattern.is_empty() {
+                    directives.push(AgentDirective::RetireWork { pattern, reason });
+                    continue;
+                }
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("[[CLOSE_PAPERCUT:") {
+            if let Some(inner) = rest.strip_suffix("]]") {
+                let kv = parse_kv_fields(inner);
+                let slug = kv.get("slug").cloned().unwrap_or_default();
+                let fixed_by = kv
+                    .get("fixed_by")
+                    .cloned()
+                    .unwrap_or_else(|| "main".to_string());
+                let evidence = kv
+                    .get("evidence")
+                    .cloned()
+                    .unwrap_or_else(|| "Verified fixed on main".to_string());
+                if !slug.is_empty() {
+                    directives.push(AgentDirective::ClosePapercut {
+                        slug,
+                        fixed_by,
+                        evidence,
                     });
                     continue;
                 }
@@ -619,6 +705,109 @@ pub async fn execute_agent_directives(
                     .is_ok()
                 {
                     receipts.push(format!("cancelled self-loop `{}`", loop_id));
+                }
+            }
+            AgentDirective::TuneAutonomy {
+                autonomy_enabled,
+                recursive_self_improve,
+                auto_dispatch_workers,
+                auto_triage_papercuts,
+                auto_review_prs,
+                self_improve_interval_mins,
+                daily_llm_cap,
+                reason,
+            } => {
+                let req = AutonomyUpdateReq {
+                    autonomy_enabled: *autonomy_enabled,
+                    recursive_self_improve: *recursive_self_improve,
+                    auto_dispatch_workers: *auto_dispatch_workers,
+                    auto_triage_papercuts: *auto_triage_papercuts,
+                    auto_review_prs: *auto_review_prs,
+                    self_improve_interval_mins: *self_improve_interval_mins,
+                    daily_llm_cap: *daily_llm_cap,
+                    reset_today: None,
+                };
+                if let Ok(updated) = update_autonomy_state(sup, req).await {
+                    let msg = format!(
+                        "tuned autonomy (enabled={}, rsi={}, dispatch={}): {}",
+                        updated.autonomy_enabled,
+                        updated.recursive_self_improve,
+                        updated.auto_dispatch_workers,
+                        reason
+                    );
+                    let _ = sup
+                        .log_ledger(
+                            agent_id,
+                            "AUTONOMY_SELF_TUNED",
+                            "SYSTEM/autonomy-state",
+                            "ok",
+                            &msg,
+                            json!({
+                                "actor": agent_id,
+                                "reason": reason,
+                                "recursive_self_improve": updated.recursive_self_improve,
+                                "autonomy_enabled": updated.autonomy_enabled,
+                            }),
+                        )
+                        .await;
+                    receipts.push(msg);
+                }
+            }
+            AgentDirective::RetireWork { pattern, reason } => {
+                let retired =
+                    crate::autonomy::retire_work_items_by_pattern(sup, pattern, reason, agent_id)
+                        .await;
+                if !retired.is_empty() {
+                    receipts.push(format!(
+                        "retired {} work item(s) matching `{}`",
+                        retired.len(),
+                        pattern
+                    ));
+                }
+            }
+            AgentDirective::ClosePapercut {
+                slug,
+                fixed_by,
+                evidence,
+            } => {
+                let home = crate::config_env::home_dir();
+                let mut cmd = tokio::process::Command::new("papercut");
+                cmd.args([
+                    "close",
+                    slug,
+                    "--state",
+                    "fixed",
+                    "--evidence",
+                    evidence,
+                    "--fixed-by",
+                    fixed_by,
+                ]);
+                cmd.env(
+                    "PATH",
+                    format!(
+                        "{}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+                        home
+                    ),
+                );
+                cmd.kill_on_drop(true);
+                if let Ok(Ok(out)) =
+                    tokio::time::timeout(std::time::Duration::from_secs(8), cmd.output()).await
+                {
+                    if out.status.success() {
+                        crate::probes::invalidate_papercut_probe_cache();
+                        let _ = crate::autonomy::reconcile_papercut_work_items(sup).await;
+                        let _ = sup
+                            .log_ledger(
+                                agent_id,
+                                "PAPERCUT_CLOSED_FIXED",
+                                slug,
+                                "approved",
+                                &format!("Closed `{}` as fixed (`{}`)", slug, fixed_by),
+                                json!({ "slug": slug, "fixed_by": fixed_by, "evidence": evidence }),
+                            )
+                            .await;
+                        receipts.push(format!("closed papercut `{}` (`{}`)", slug, fixed_by));
+                    }
                 }
             }
             AgentDirective::SetAutonomy { enabled } => {
@@ -788,9 +977,12 @@ pub async fn run_due_self_wakeups(
         return Vec::new();
     }
 
-    // Ensure papercut & PR statuses are reconciled before evaluating KPIs!
+    // Ensure papercut reconciliation & Guardian self-sufficiency checks run before evaluating KPIs!
     if agent_id == "CEO" || agent_id == "COO" || agent_id == "AppEcosystemGuardian" {
         let _ = crate::autonomy::reconcile_papercut_work_items(sup).await;
+    }
+    if agent_id == "CEO" || agent_id == "COO" || agent_id == "LastCorpGuardian" {
+        let _ = crate::autonomy::evaluate_guardian_self_sufficiency(sup, agent_id).await;
     }
 
     let mut results = Vec::new();
@@ -947,6 +1139,9 @@ async fn execute_single_self_wakeup(
         .collect::<Vec<_>>()
         .join("\n");
 
+    let roi_summary =
+        crate::autonomy::summarize_subsystem_effectiveness(&open_items, &aut_state);
+
     let build_wakeup_prompt = |consulted: &[(String, String, String)]| -> String {
         let consult_block = if consulted.is_empty() {
             "If you need live input from a colleague (`CTO`, `COO`, `CEO`, or a Domain Guardian), emit `[[CONSULT: <AGENT_ID> | <specific question>]]` on its own line (up to 2 colleagues).".to_string()
@@ -962,22 +1157,23 @@ async fn execute_single_self_wakeup(
             "You are `{}` in LastCorp waking up for your scheduled self-loop `{}` (mode=`{}`, cadence=`{}`, run `#{}`).\n\n\
              === YOUR SELF-AUTHORED WAKEUP PROMPT ===\n{}\n\n\
              === LONGITUDINAL LOOP JOURNAL (PAST WAKEUPS & KPI BASELINES) ===\n{}\n\n\
+             === SUBSYSTEM EFFECTIVENESS & SELF-REGULATION SCORECARD ===\n{}\n\n\
              === LIVE INFRASTRUCTURE, KPI & AUTONOMY TELEMETRY ===\n\
              - Primary Node: serving=`{}` · build=`{}` · cloud_sync=`{}` · requests=`{}` · slowest_ms=`{:.1}`\n\
              - Installed Apps: `{}` healthy ({}) · degraded=`{}`\n\
              - Papercuts KPI: `{}` open total (`{}` open P0/P1) · `{}` fixed/verified\n\
              - Open P0/P1 Papercuts:\n{}\n\
-             - Autonomy Engine: enabled=`{}` · auto_dispatch_workers=`{}` · auto_triage_papercuts=`{}` · calls_today=`{}`\n\
+             - Autonomy Engine: enabled=`{}` · auto_dispatch_workers=`{}` · auto_triage_papercuts=`{}` · recursive_self_improve=`{}` · calls_today=`{}`\n\
              - Shipped Delivery Summary:\n{}\n\n\
              === OPEN / IN-FLIGHT / STALLED WORK ITEMS ({}) ===\n{}\n\n\
              === YOUR GOALS & WORKING MEMORY ===\nGoals:\n{}\n\nWorking Memory:\n{}\n\nRecent Actions:\n{}\n\n\
              === COLLEAGUE CONSULTATION ===\n{}\n\n\
              {}\n\
-             5. FOUNDER NOTIFICATION (OPTIONAL — ONLY emit when a KPI shifted meaningfully, work shipped/stalled, or Founder attention is needed; omit on quiet steady-state checks):\n\
+             5. FOUNDER NOTIFICATION (OPTIONAL — ONLY emit when a KPI shifted meaningfully, you self-regulated a noisy subsystem, work shipped/stalled, or Founder attention is needed; omit on quiet steady-state checks):\n\
                 `[[NOTIFY_FOUNDER: <concise 1-3 sentence executive update>]]`\n\n\
              INSTRUCTIONS FOR THIS WAKEUP:\n\
-             1. Evaluate your self-authored prompt against the live KPIs and longitudinal journal above (compare current numbers vs prior wakeup baselines).\n\
-             2. Take concrete action using directives if stalled work needs `[[RETRY_WORK: ...]]` or a gap needs `[[DISPATCH_WORK: ...]]`.\n\
+             1. Evaluate your self-authored prompt AND the Subsystem Effectiveness Scorecard above against your longitudinal journal.\n\
+             2. SELF-REGULATE: If any subsystem (such as `recursive_self_improve` or a bloated `rsi-*` queue) is consuming calls without real product KPI progress, immediately tune it (`[[TUNE_AUTONOMY: ...]]`) and retire noisy items (`[[RETIRE_WORK: ...]]`). If an open papercut already has verified `main` proof, close it (`[[CLOSE_PAPERCUT: ...]]`).\n\
              3. If you want to evolve your `self_prompt` with updated KPI baselines/targets or adjust your cadence for the next wakeup, emit `[[SELF_LOOP: id={} | every={} | prompt=<updated self-authored prompt with latest KPI baseline>]]`.\n\
              4. Write a concise, factual wakeup report (3–8 lines) for `{}/loop-journal`.",
             agent_id,
@@ -991,6 +1187,7 @@ async fn execute_single_self_wakeup(
             } else {
                 prior_journal
             },
+            roi_summary,
             node.serving,
             node.build,
             node.cloud_sync,
@@ -1015,6 +1212,7 @@ async fn execute_single_self_wakeup(
             aut_state.autonomy_enabled,
             aut_state.auto_dispatch_workers,
             aut_state.auto_triage_papercuts,
+            aut_state.recursive_self_improve,
             aut_state.calls_today,
             shipped_summary,
             open_items.len(),

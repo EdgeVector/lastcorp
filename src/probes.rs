@@ -339,6 +339,40 @@ async fn probe_papercuts_uncached() -> PapercutSignal {
     sig
 }
 
+/// Fetches open P2 papercut slugs when all P0/P1 defects are already handled so Domain Guardians
+/// continue driving down real product defects instead of idling.
+pub async fn probe_open_p2_papercuts(limit: usize) -> Vec<String> {
+    let Some(list) = run_cmd_timeout(
+        "papercut",
+        &["list", "--state", "open", "--severity", "p2"],
+        false,
+        3500,
+    )
+    .await
+    else {
+        return Vec::new();
+    };
+    list.lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .filter(|slug| !slug.is_empty())
+        .take(limit)
+        .map(String::from)
+        .collect()
+}
+
+/// Checks if `lastcorp` itself has any open papercut filed against it.
+pub async fn count_open_lastcorp_papercuts() -> usize {
+    let Some(list) = run_cmd_timeout("papercut", &["list", "--state", "open"], false, 3500).await else {
+        return 0;
+    };
+    list.lines()
+        .filter(|line| {
+            let l = line.to_ascii_lowercase();
+            l.contains("lastcorp") || l.contains("last-corp")
+        })
+        .count()
+}
+
 pub async fn probe_github_prs(repo: &str) -> Vec<RepoPrItem> {
     let Some(stdout) = run_cmd_timeout(
         "gh",

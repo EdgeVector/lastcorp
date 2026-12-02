@@ -1,7 +1,8 @@
 use crate::company::CompanySupervisor;
 use crate::lastdb::{LastDbClient, LastDbError};
 use crate::probes::{
-    probe_github_pr_diff, probe_github_prs, probe_papercut_detail, probe_papercuts, RepoPrItem,
+    count_open_lastcorp_papercuts, probe_github_pr_diff, probe_github_prs, probe_open_p2_papercuts,
+    probe_papercut_detail, probe_papercuts, RepoPrItem,
 };
 use crate::schemas::{
     SCHEMA_AGENT_DOC, SCHEMA_AGENT_STATE, SCHEMA_COMPANY_CONFIG, SCHEMA_WORKER_RUN,
@@ -20,12 +21,8 @@ const AUTONOMY_SLUG: &str = "autonomy-state";
 const SELF_IMPROVE_PRIOR_DONE: usize = 200;
 const DIGEST_APPROVAL_ESCALATION_ITEM_LIMIT: usize = 3;
 
-fn default_true_bool() -> bool {
-    true
-}
-
 fn default_rsi_interval() -> u32 {
-    10
+    60
 }
 
 /// Build the compact, copy-ready approval escalation shown in the Digest.
@@ -144,7 +141,7 @@ pub struct AutonomyState {
     pub auto_review_prs: bool,
     pub auto_triage_papercuts: bool,
     pub auto_dispatch_workers: bool,
-    #[serde(default = "default_true_bool")]
+    #[serde(default)]
     pub recursive_self_improve: bool,
     #[serde(default = "default_rsi_interval")]
     pub self_improve_interval_mins: u32,
@@ -174,8 +171,8 @@ impl Default for AutonomyState {
             auto_review_prs: true,
             auto_triage_papercuts: true,
             auto_dispatch_workers: true,
-            recursive_self_improve: true,
-            self_improve_interval_mins: 10,
+            recursive_self_improve: false,
+            self_improve_interval_mins: 60,
             last_self_improve_epoch: 0,
             last_self_improve_at: String::new(),
             self_improve_ships: 0,
@@ -808,7 +805,316 @@ pub async fn reconcile_papercut_work_items(sup: &CompanySupervisor) -> Vec<Strin
         resolved_ids.push(item_id);
     }
 
+    // Reverse self-sufficiency sync: if a `pc-*` WorkItem already completed with
+    // `"Verified already fixed upstream"` in its WorkerRun signal, ensure the underlying
+    // `papercut` record is closed (`--state fixed`) instead of dangling open.
+    if let Ok(done) = crate::work_index::done_items(&sup.db, Some(40)).await {
+        let pc_done: Vec<&crate::lastdb::StoredRecord> = done
+            .iter()
+            .filter(|w| {
+                let iid = crate::work_index::item_id(w);
+                iid.starts_with("pc-")
+                    && w.record.get("work_status").and_then(Value::as_str) == Some("completed")
+            })
+            .collect();
+        let done_ids: Vec<&str> = pc_done.iter().map(|w| crate::work_index::item_id(w)).collect();
+        if let Ok(runs_map) = crate::work_index::worker_runs_for(&sup.db, &done_ids).await {
+            for wi in pc_done {
+                let iid = crate::work_index::item_id(wi);
+                let Some(run) = runs_map.get(iid) else {
+                    continue;
+                };
+                let sig = run
+                    .record
+                    .get("signal_output")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if !sig.starts_with("Verified already fixed upstream") || sig.contains(" · closed `") {
+                    continue;
+                }
+                let summary = wi.record.get("summary").and_then(Value::as_str).unwrap_or("");
+                let Some(slug) = extract_papercut_slug(summary, iid, &st.triaged_papercuts) else {
+                    continue;
+                };
+                let Some(detail) = probe_papercut_detail(&slug).await else {
+                    continue;
+                };
+                if detail.state.trim() != "open" {
+                    continue;
+                }
+                let domain = wi.record.get("domain").and_then(Value::as_str).unwrap_or("main");
+                let sha = run.record.get("commit_sha").and_then(Value::as_str).unwrap_or("HEAD");
+                let fixed_by = format!("{} {}", domain, sha);
+                let owner = wi
+                    .record
+                    .get("owner_agent")
+                    .and_then(Value::as_str)
+                    .unwrap_or("AppEcosystemGuardian");
+                let home = crate::config_env::home_dir();
+                let mut cmd = Command::new("papercut");
+                cmd.args([
+                    "close",
+                    &slug,
+                    "--state",
+                    "fixed",
+                    "--evidence",
+                    sig,
+                    "--fixed-by",
+                    &fixed_by,
+                ]);
+                cmd.env(
+                    "PATH",
+                    format!(
+                        "{}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+                        home
+                    ),
+                );
+                cmd.kill_on_drop(true);
+                if let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(8), cmd.output()).await {
+                    if out.status.success() {
+                        crate::probes::invalidate_papercut_probe_cache();
+                        let _ = sup
+                            .log_ledger(
+                                owner,
+                                "PAPERCUT_CLOSED_FIXED",
+                                &slug,
+                                "approved",
+                                &format!(
+                                    "Self-closed dangling open papercut `{}` after upstream main verification (`{}`)",
+                                    slug, fixed_by
+                                ),
+                                json!({ "papercut_slug": slug, "item_id": iid, "fixed_by": fixed_by }),
+                            )
+                            .await;
+                        resolved_ids.push(iid.to_string());
+                    }
+                }
+            }
+        }
+    }
+
     resolved_ids
+}
+
+/// Guardian & CEO Self-Sufficiency Guard:
+/// Detects when timer-driven `recursive_self_improve` is running without any open `lastcorp`
+/// papercut or dogfood issue (or has accumulated >= 2 unshipped `rsi-*` items), automatically
+/// turns `recursive_self_improve=false`, and retires orphaned synthetic `rsi-*` items so
+/// autonomous LLM capacity stays focused on real product defects and open PRs.
+pub async fn evaluate_guardian_self_sufficiency(
+    sup: &CompanySupervisor,
+    actor_id: &str,
+) -> Option<String> {
+    let st = read_autonomy_state(&sup.db).await;
+    let Ok(open_work) = crate::work_index::open_items(&sup.db).await else {
+        return None;
+    };
+
+    let open_rsi_ids: Vec<String> = open_work
+        .iter()
+        .filter_map(|w| {
+            let iid = crate::work_index::item_id(w);
+            let status = w.record.get("work_status").and_then(Value::as_str).unwrap_or("");
+            if iid.starts_with("rsi-") && status != "pr_open" && status != "executing" {
+                Some(iid.to_string())
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    if !st.recursive_self_improve && open_rsi_ids.is_empty() {
+        return None;
+    }
+
+    let open_lastcorp_pcs = count_open_lastcorp_papercuts().await;
+    let dogfood_keys = [(SCHEMA_AGENT_STATE, "LastCorpDogfooder", None)];
+    let dogfood_healthy = sup
+        .db
+        .read_keys(&dogfood_keys)
+        .await
+        .ok()
+        .and_then(|mut v| v.pop().flatten())
+        .and_then(|r| r.record.get("health_signal").and_then(Value::as_str).map(|s| s == "healthy"))
+        .unwrap_or(true);
+
+    let no_live_defect = open_lastcorp_pcs == 0 && dogfood_healthy;
+    let queue_bloated = open_rsi_ids.len() >= 2;
+    if !no_live_defect && !queue_bloated {
+        return None;
+    }
+
+    let mut actions = Vec::new();
+    if st.recursive_self_improve {
+        let _ = update_autonomy_state(
+            sup,
+            AutonomyUpdateReq {
+                recursive_self_improve: Some(false),
+                ..Default::default()
+            },
+        )
+        .await;
+        actions.push("paused `recursive_self_improve=false` (0 open lastcorp papercuts, dogfood healthy)".to_string());
+    }
+
+    if !open_rsi_ids.is_empty() {
+        let retired = retire_work_items_by_pattern(
+            sup,
+            "rsi-*",
+            "Auto-retired by Guardian self-sufficiency guard: low-ROI synthetic self-improve backlog; signal-driven mode active",
+            actor_id,
+        )
+        .await;
+        if !retired.is_empty() {
+            actions.push(format!("retired {} synthetic `rsi-*` item(s)", retired.len()));
+        }
+    }
+
+    if actions.is_empty() {
+        return None;
+    }
+
+    let summary = format!("Self-regulated `{}`: {}", actor_id, actions.join("; "));
+    let _ = sup
+        .log_ledger(
+            actor_id,
+            "GUARDIAN_SELF_REGULATED",
+            "SYSTEM/autonomy-state",
+            "ok",
+            &summary,
+            json!({
+                "actor": actor_id,
+                "open_lastcorp_papercuts": open_lastcorp_pcs,
+                "dogfood_healthy": dogfood_healthy,
+                "retired_rsi_count": open_rsi_ids.len(),
+            }),
+        )
+        .await;
+    Some(summary)
+}
+
+/// Retires open WorkItems matching an exact `item_id` or `<prefix>*` wildcard (skipping `pr_open`
+/// items that already have an open GitHub PR).
+pub async fn retire_work_items_by_pattern(
+    sup: &CompanySupervisor,
+    pattern: &str,
+    reason: &str,
+    actor: &str,
+) -> Vec<String> {
+    let Ok(open) = crate::work_index::open_items(&sup.db).await else {
+        return Vec::new();
+    };
+    let pat = pattern.trim();
+    let prefix = pat.strip_suffix('*');
+    let now_iso = now_rfc3339();
+    let mut retired = Vec::new();
+
+    for w in open {
+        let iid = crate::work_index::item_id(&w).to_string();
+        let status = w.record.get("work_status").and_then(Value::as_str).unwrap_or("");
+        if status == "pr_open" || sup.workers.is_running(&iid).await {
+            continue;
+        }
+        let matches = match prefix {
+            Some(pfx) => iid.starts_with(pfx),
+            None => iid == pat,
+        };
+        if !matches {
+            continue;
+        }
+
+        let _ = sup
+            .db
+            .upsert_with(SCHEMA_WORK_ITEM, &iid, None, |cur| {
+                let mut r = cur.map(|c| c.record.clone()).unwrap_or_else(|| json!({}));
+                r["work_status"] = json!("completed");
+                r["updated_at"] = json!(now_iso);
+                r
+            })
+            .await;
+        let _ = sup
+            .db
+            .upsert_with(SCHEMA_WORKER_RUN, &iid, None, |cur| {
+                let mut r = cur.map(|c| c.record.clone()).unwrap_or_else(|| json!({ "item_id": iid }));
+                r["exec_stage"] = json!("verified");
+                r["last_error"] = json!("");
+                r["signal_output"] = json!(format!("[retired by {}] {}", actor, reason));
+                r["updated_at"] = json!(now_iso);
+                r
+            })
+            .await;
+        retired.push(iid);
+    }
+
+    if !retired.is_empty() {
+        let _ = sup
+            .log_ledger(
+                actor,
+                "WORK_RETIRED_LOW_ROI",
+                pat,
+                "ok",
+                &format!("Retired {} low-ROI/obsolete work item(s) (`{}`): {}", retired.len(), pat, reason),
+                json!({ "pattern": pat, "count": retired.len(), "reason": reason }),
+            )
+            .await;
+    }
+    retired
+}
+
+/// Pure, zero-read summary of Subsystem ROI & Per-Guardian Effectiveness so both CEO and Domain
+/// Guardians can see when a loop or queue is spinning without real product yield.
+pub fn summarize_subsystem_effectiveness(
+    open_items: &[crate::lastdb::StoredRecord],
+    aut_state: &AutonomyState,
+) -> String {
+    let mut by_owner: std::collections::BTreeMap<String, (usize, usize, usize)> =
+        std::collections::BTreeMap::new();
+    let mut rsi_open = 0usize;
+    for w in open_items {
+        let iid = crate::work_index::item_id(w);
+        if iid.starts_with("rsi-") {
+            rsi_open += 1;
+        }
+        let owner = w
+            .record
+            .get("owner_agent")
+            .and_then(Value::as_str)
+            .unwrap_or("unassigned")
+            .to_string();
+        let st = w.record.get("work_status").and_then(Value::as_str).unwrap_or("");
+        let entry = by_owner.entry(owner).or_insert((0, 0, 0));
+        entry.0 += 1;
+        if st == "pr_open" {
+            entry.1 += 1;
+        } else if st == "needs_attention" {
+            entry.2 += 1;
+        }
+    }
+
+    let mut lines = vec![format!(
+        "- Global Switches: `autonomy_enabled={}` · `auto_dispatch_workers={}` · `auto_triage_papercuts={}` · `auto_review_prs={}` · `recursive_self_improve={}` (interval={}m) · `calls_today={}` (cap={})",
+        aut_state.autonomy_enabled,
+        aut_state.auto_dispatch_workers,
+        aut_state.auto_triage_papercuts,
+        aut_state.auto_review_prs,
+        aut_state.recursive_self_improve,
+        aut_state.self_improve_interval_mins,
+        aut_state.calls_today,
+        aut_state.daily_llm_cap
+    )];
+    if aut_state.recursive_self_improve || rsi_open > 0 {
+        lines.push(format!(
+            "- ⚠️ Self-Improve ROI Check: `recursive_self_improve={}` with `{}` open `rsi-*` item(s). Timer-driven self-improvement should stay `false` unless an actual `lastcorp` defect/papercut is open; use `[[TUNE_AUTONOMY: recursive_self_improve=false | reason=...]]` and `[[RETIRE_WORK: id=rsi-* | reason=...]]` if noisy.",
+            aut_state.recursive_self_improve, rsi_open
+        ));
+    }
+    for (owner, (open, prs, stalled)) in by_owner {
+        lines.push(format!(
+            "- `{}` workload: `{}` open (`{}` open PRs, `{}` needs_attention)",
+            owner, open, prs, stalled
+        ));
+    }
+    lines.join("\n")
 }
 
 fn is_recoverable_worker_error(last_error: &str, signal_output: &str) -> bool {
@@ -864,14 +1170,33 @@ pub async fn run_autonomous_papercut_intake(
         Some(sig) => sig.clone(),
         None => probe_papercuts().await,
     };
-    // Untriaged papercuts and their fixed WorkItem ids; one batched read by key tells which
-    // already have a WorkItem.
-    let candidates: Vec<(&str, String)> = pc_sig
+    // First check untriaged P0/P1 papercuts; when P0/P1 is clear, advance to open P2 papercuts
+    // so Guardians continuously reduce real product debt instead of idling.
+    let mut slug_pool: Vec<String> = pc_sig
         .high_sev_items
         .iter()
         .filter_map(|line| line.split_whitespace().next())
         .filter(|slug| !st.triaged_papercuts.iter().any(|s| s == slug))
-        .map(|slug| (slug, stable_papercut_item_id(slug)))
+        .map(String::from)
+        .collect();
+    if slug_pool.is_empty() {
+        slug_pool = probe_open_p2_papercuts(8)
+            .await
+            .into_iter()
+            .filter(|slug| !st.triaged_papercuts.iter().any(|s| s == slug))
+            .collect();
+    }
+    slug_pool.retain(|slug| {
+        let lower = slug.to_ascii_lowercase();
+        !lower.contains("kanban") && !lower.contains("situation")
+    });
+    if slug_pool.is_empty() {
+        return None;
+    }
+
+    let candidates: Vec<(&str, String)> = slug_pool
+        .iter()
+        .map(|slug| (slug.as_str(), stable_papercut_item_id(slug)))
         .collect();
     let candidate_keys: Vec<(&str, &str, Option<&str>)> = candidates
         .iter()
@@ -887,18 +1212,21 @@ pub async fn run_autonomous_papercut_intake(
             continue;
         }
 
+        let Some(detail) = probe_papercut_detail(slug).await else {
+            continue;
+        };
+        let combined_lower = format!("{} {}", detail.repo, detail.component).to_ascii_lowercase();
+        if combined_lower.contains("kanban") || combined_lower.contains("situation") {
+            continue;
+        }
+        let target_repo = detail.repo.trim().to_string();
+        if target_repo.is_empty() || !target_repo.contains('/') {
+            continue;
+        }
+
         let Ok(Some(run_worker)) = try_claim_papercut_slot(&sup.db, &credit_mode, slug).await else {
             return None;
         };
-
-        let Some(detail) = probe_papercut_detail(slug).await else {
-            return None;
-        };
-
-        let target_repo = detail.repo.trim().to_string();
-        if target_repo.is_empty() {
-            return None;
-        }
         let owner = guardian_for_papercut(&target_repo, &detail.component);
         let validation_signal = if target_repo.to_ascii_lowercase().ends_with("/lastdb") {
             format!("GitHub Actions CI green on PR + live symptom verification for `{}`", slug)
@@ -1282,6 +1610,13 @@ pub async fn run_ceo_recursive_self_improvement(
 ) -> Result<Option<Value>, LastDbError> {
     let credit_mode = read_credit_mode(&sup.db).await;
     if !force_now && credit_mode == "lean" {
+        return Ok(None);
+    }
+    if !force_now
+        && evaluate_guardian_self_sufficiency(sup, "LastCorpGuardian")
+            .await
+            .is_some()
+    {
         return Ok(None);
     }
 
