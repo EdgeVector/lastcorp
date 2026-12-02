@@ -373,7 +373,22 @@ pub async fn count_open_lastcorp_papercuts() -> usize {
         .count()
 }
 
+const GITHUB_PR_PROBE_TTL: Duration = Duration::from_secs(45);
+type PrProbeCacheMap = std::collections::HashMap<String, (Instant, Vec<RepoPrItem>)>;
+
+fn github_pr_probe_cache() -> &'static Mutex<PrProbeCacheMap> {
+    static CACHE: OnceLock<Mutex<PrProbeCacheMap>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
 pub async fn probe_github_prs(repo: &str) -> Vec<RepoPrItem> {
+    if let Ok(guard) = github_pr_probe_cache().lock() {
+        if let Some((at, cached)) = guard.get(repo) {
+            if at.elapsed() < GITHUB_PR_PROBE_TTL {
+                return cached.clone();
+            }
+        }
+    }
     let Some(stdout) = run_cmd_timeout(
         "gh",
         &[
@@ -400,7 +415,7 @@ pub async fn probe_github_prs(repo: &str) -> Vec<RepoPrItem> {
         return Vec::new();
     };
 
-    items
+    let parsed: Vec<RepoPrItem> = items
         .into_iter()
         .filter_map(|v| {
             Some(RepoPrItem {
@@ -429,7 +444,12 @@ pub async fn probe_github_prs(repo: &str) -> Vec<RepoPrItem> {
                     .to_string(),
             })
         })
-        .collect()
+        .collect();
+
+    if let Ok(mut guard) = github_pr_probe_cache().lock() {
+        guard.insert(repo.to_string(), (Instant::now(), parsed.clone()));
+    }
+    parsed
 }
 
 pub async fn probe_papercut_detail(slug: &str) -> Option<PapercutDetail> {
