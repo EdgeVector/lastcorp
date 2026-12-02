@@ -506,11 +506,15 @@ impl CompanySupervisor {
                 }
                 if !ctrl.paused.load(Ordering::Relaxed) {
                     let _ = sup.run_single_agent_cycle(&agent_id, false).await;
+                    let _ = crate::schedules::run_due_self_wakeups(&sup, &agent_id, None).await;
                 }
 
                 let cadence_secs = sup.read_agent_cadence(&agent_id).await.unwrap_or(55);
+                let sleep_secs =
+                    crate::schedules::compute_agent_sleep_secs(&sup.db, &agent_id, cadence_secs)
+                        .await;
                 tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(cadence_secs.max(15))) => {}
+                    _ = tokio::time::sleep(Duration::from_secs(sleep_secs)) => {}
                     _ = ctrl.notify.notified() => {}
                 }
             }
@@ -774,6 +778,7 @@ impl CompanySupervisor {
     }
 
     async fn run_ceo_cycle(&self, explicit_wake: bool) -> Result<Value, LastDbError> {
+        let _ = crate::autonomy::reconcile_papercut_work_items(self).await;
         let all_agents = self.db.read_all_in_schema(SCHEMA_AGENT_STATE).await?;
         let mut owned_repos_all: Vec<String> = Vec::new();
         for a in &all_agents {
@@ -2062,24 +2067,37 @@ impl CompanySupervisor {
         )
         .await?;
 
-        // 2. Check for actionable directives first so talking to an agent actually mutates company state when asked!
+        let cfg = self
+            .db
+            .read_one(SCHEMA_COMPANY_CONFIG, "settings", None)
+            .await?;
+        let credit_mode = cfg
+            .as_ref()
+            .and_then(|c| c.record.get("credit_mode").and_then(|v| v.as_str()))
+            .unwrap_or("lean")
+            .to_string();
+        let llm_active = use_llm_override || credit_mode == "balanced" || credit_mode == "full";
+
+        // 2. Check for explicit prefix commands (or deterministic lean-mode shortcuts) first.
+        // When `llm_active` is true, natural-language requests go through the LLM with structured
+        // `[[SELF_LOOP]]` / `[[WAKE_ME]]` / `[[SET_AUTONOMY]]` / `[[RETRY_WORK]]` / `[[DISPATCH_WORK]]` directives!
         let lower = msg_trimmed.to_ascii_lowercase();
         let mut action_taken: Option<String> = None;
 
         if agent_id == "CEO" {
             if lower.starts_with("hire ")
-                || lower.contains("create agent")
-                || lower.contains("add agent")
-                || lower.contains("add guardian")
-                || lower.contains("spin up")
-                || lower.contains("hire guardian")
+                || lower.starts_with("hire guardian")
+                || (!llm_active
+                    && (lower.contains("create agent")
+                        || lower.contains("add agent")
+                        || lower.contains("add guardian")
+                        || lower.contains("spin up")))
             {
                 let domain = extract_domain_from_text(msg_trimmed);
                 let spec = default_guardian_spec_for_domain(&domain);
                 let hired_id = spec.agent_id.clone();
                 let hired_repos = spec.owned_repos.clone();
                 self.hire_agent(spec, "CEO").await?;
-                // If there was a matching hiring proposal, mark it completed.
                 if hired_id == "PeopleGuardian" {
                     let _ = self.act_on_work_item("hire-people-guardian", "complete", Some("Hired via CEO chat".to_string())).await;
                 }
@@ -2090,11 +2108,12 @@ impl CompanySupervisor {
                     hired_repos.join(", "),
                     hired_id
                 ));
-            } else if lower.contains("self-improve")
-                || lower.contains("self improve")
-                || lower.contains("recursive")
-                || lower.contains("improve ui")
-                || lower.contains("improve last-corp")
+            } else if !llm_active
+                && (lower.contains("self-improve")
+                    || lower.contains("self improve")
+                    || lower.contains("recursive")
+                    || lower.contains("improve ui")
+                    || lower.contains("improve last-corp"))
             {
                 match crate::autonomy::run_ceo_recursive_self_improvement(self, true).await? {
                     Some(rec) => {
@@ -2112,7 +2131,10 @@ impl CompanySupervisor {
                         );
                     }
                 }
-            } else if lower.contains("retry") && (lower.contains("papercut") || lower.contains("failed") || lower.contains("blocked")) {
+            } else if !llm_active
+                && lower.contains("retry")
+                && (lower.contains("papercut") || lower.contains("failed") || lower.contains("blocked"))
+            {
                 let all_w = crate::work_index::open_items(&self.db).await?;
                 let mut requeued = Vec::new();
                 let now_iso = now_rfc3339();
@@ -2185,7 +2207,8 @@ impl CompanySupervisor {
                     wi_id, verdict, owner
                 ));
             }
-        } else if agent_id == "COO"
+        } else if !llm_active
+            && agent_id == "COO"
             && (lower.contains("compile") || lower.contains("digest") || lower.contains("report"))
         {
             let digest = self.compile_daily_digest("COO").await?;
@@ -2198,7 +2221,7 @@ impl CompanySupervisor {
                 today_ymd(),
                 headline
             ));
-        } else if agent_id == "CTO" && (lower.contains("audit") || lower.contains("review")) {
+        } else if !llm_active && agent_id == "CTO" && (lower.contains("audit") || lower.contains("review")) {
             let res = self.run_cto_cycle(true).await?;
             let sum = res.get("summary").and_then(|v| v.as_str()).unwrap_or("");
             action_taken = Some(format!("Completed fresh architectural & socket-ops audit:\n\n> {}", sum));
@@ -2239,7 +2262,7 @@ impl CompanySupervisor {
                 agent_id, new_goal
             ));
             let _ = self.run_single_agent_cycle(agent_id, true).await;
-        } else if lower.contains("check now") || lower.contains("run now") || lower.contains("refresh") {
+        } else if !llm_active && (lower.contains("check now") || lower.contains("run now") || lower.contains("refresh")) {
             let res = self.run_single_agent_cycle(agent_id, true).await?;
             let sum = res.get("summary").and_then(|v| v.as_str()).unwrap_or("");
             action_taken = Some(format!("Executed live domain probe:\n\n> {}", sum));
@@ -2266,18 +2289,9 @@ impl CompanySupervisor {
             )
             .await?;
 
-        let cfg = self
-            .db
-            .read_one(SCHEMA_COMPANY_CONFIG, "settings", None)
-            .await?;
-        let credit_mode = cfg
-            .as_ref()
-            .and_then(|c| c.record.get("credit_mode").and_then(|v| v.as_str()))
-            .unwrap_or("lean");
-
         let reply_text = if let Some(direct) = action_taken {
             direct
-        } else if use_llm_override || credit_mode == "balanced" || credit_mode == "full" {
+        } else if llm_active {
             let tier = if agent_id == "CEO" || agent_id == "CTO" {
                 if credit_mode == "full" { "hard" } else { "normal" }
             } else {
@@ -2337,7 +2351,21 @@ impl CompanySupervisor {
                         }
                     }
 
-                    let clean_reply = strip_consult_directives(route_res.reply.trim());
+                    let raw_no_consult = strip_consult_directives(route_res.reply.trim());
+                    let (clean_reply, directives) =
+                        crate::schedules::parse_agent_directives(&raw_no_consult);
+                    let directive_receipts = crate::schedules::execute_agent_directives(
+                        self,
+                        agent_id,
+                        &directives,
+                        false,
+                    )
+                    .await;
+                    let directive_note = if directive_receipts.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{} · ", directive_receipts.join(" · "))
+                    };
                     let consult_note = if consulted_peers.is_empty() {
                         String::new()
                     } else {
@@ -2346,13 +2374,13 @@ impl CompanySupervisor {
                     };
                     let badge = if route_res.failover_occurred {
                         format!(
-                            "{}routed via `{} / {}` · failover · `{}ms`",
-                            consult_note, route_res.selected_provider, route_res.selected_model, route_res.latency_ms
+                            "{}{}routed via `{} / {}` · failover · `{}ms`",
+                            directive_note, consult_note, route_res.selected_provider, route_res.selected_model, route_res.latency_ms
                         )
                     } else {
                         format!(
-                            "{}routed via `{} / {}` · `{}ms`",
-                            consult_note, route_res.selected_provider, route_res.selected_model, route_res.latency_ms
+                            "{}{}routed via `{} / {}` · `{}ms`",
+                            directive_note, consult_note, route_res.selected_provider, route_res.selected_model, route_res.latency_ms
                         )
                     };
                     format!("{}\n\n*({})*", clean_reply, badge)
@@ -2786,12 +2814,19 @@ impl CompanySupervisor {
             )
         };
 
+        let aut_st = crate::autonomy::read_autonomy_state(&self.db).await;
+        let existing_loops = crate::schedules::extract_loops_from_docs(docs);
+        let loop_instructions =
+            crate::schedules::directive_prompt_instructions(agent_id, &existing_loops);
         let base_prompt = build_agent_context_prompt(agent_id, state, &effective_docs, recent_actions, question);
         format!(
             "You are `{}` of The Last Corporation speaking directly with the Founder (Tom).\n\
              Give a sharp, candid, executive-caliber answer grounded strictly in the real company-wide telemetry below:\n\
              - Name concrete PR URLs, repo names, papercut IDs, Guardians, what code actually shipped, what is open on CI, what is queued, and what failed (and why).\n\
              - Never claim records are missing when they appear in the sections below.\n\n\
+             === AUTONOMY ENGINE POSTURE ===\n\
+             autonomy_enabled=`{}` · auto_dispatch_workers=`{}` · auto_triage_papercuts=`{}` · auto_review_prs=`{}` · calls_today=`{}`\n\n\
+             {}\n\n\
              === INTER-AGENT COLLABORATION ===\n{}\n\n\
              === COMPANY-WIDE AUTONOMOUS DELIVERY SUMMARY ===\n{}\n\n\
              === RESOLVED & MERGED EXTERNAL PRS / PAPERCUTS ({}) ===\n{}\n\n\
@@ -2804,6 +2839,12 @@ impl CompanySupervisor {
              === RECENT CONVERSATION THREAD ===\n{}\n\n\
              === AGENT-SPECIFIC CONTEXT & FOUNDER QUESTION ===\n{}",
             agent_id,
+            aut_st.autonomy_enabled,
+            aut_st.auto_dispatch_workers,
+            aut_st.auto_triage_papercuts,
+            aut_st.auto_review_prs,
+            aut_st.calls_today,
+            loop_instructions,
             consult_section,
             shipped_summary_txt,
             resolved_external.len(),

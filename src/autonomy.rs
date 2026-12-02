@@ -3,8 +3,11 @@ use crate::lastdb::{LastDbClient, LastDbError};
 use crate::probes::{
     probe_github_pr_diff, probe_github_prs, probe_papercut_detail, probe_papercuts, RepoPrItem,
 };
-use crate::schemas::{SCHEMA_AGENT_DOC, SCHEMA_AGENT_STATE, SCHEMA_COMPANY_CONFIG, SCHEMA_WORK_ITEM};
-use crate::time_util::{now_epoch_secs, now_rfc3339, today_ymd};
+use crate::schemas::{
+    SCHEMA_AGENT_DOC, SCHEMA_AGENT_STATE, SCHEMA_COMPANY_CONFIG, SCHEMA_WORKER_RUN,
+    SCHEMA_WORK_ITEM,
+};
+use crate::time_util::{now_epoch_secs, now_rfc3339, parse_rfc3339_secs, today_ymd};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -678,6 +681,161 @@ fn guardian_for_papercut(repo: &str, component: &str) -> String {
     }
 }
 
+pub fn extract_papercut_slug(
+    summary: &str,
+    item_id: &str,
+    triaged_papercuts: &[String],
+) -> Option<String> {
+    for token in summary.split(|c: char| {
+        c.is_whitespace() || matches!(c, '`' | '(' | ')' | '[' | ']' | ',' | ';')
+    }) {
+        if token.starts_with("papercut-") && token.len() > 12 {
+            return Some(token.to_string());
+        }
+    }
+    triaged_papercuts
+        .iter()
+        .find(|s| stable_papercut_item_id(s) == item_id)
+        .cloned()
+}
+
+/// Reconciles open/stalled `pc-*` `WorkItem`s against the live `papercut` app so items whose
+/// underlying defect was already fixed, verified, duplicated, or marked wontfix upstream
+/// automatically transition to `completed` instead of stalling in `needs_attention`.
+pub async fn reconcile_papercut_work_items(sup: &CompanySupervisor) -> Vec<String> {
+    let Ok(open_items) = crate::work_index::open_items(&sup.db).await else {
+        return Vec::new();
+    };
+    let st = read_autonomy_state(&sup.db).await;
+    let mut resolved_ids = Vec::new();
+
+    for wi in open_items {
+        let item_id = wi
+            .record
+            .get("item_id")
+            .and_then(Value::as_str)
+            .unwrap_or(&wi.key.hash)
+            .to_string();
+        if !item_id.starts_with("pc-") {
+            continue;
+        }
+        let status = wi
+            .record
+            .get("work_status")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if status == "executing" || sup.workers.is_running(&item_id).await {
+            continue;
+        }
+        let summary = wi
+            .record
+            .get("summary")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let Some(slug) = extract_papercut_slug(summary, &item_id, &st.triaged_papercuts) else {
+            continue;
+        };
+        let Some(detail) = probe_papercut_detail(&slug).await else {
+            continue;
+        };
+        let pc_state = detail.state.trim().to_ascii_lowercase();
+        if !matches!(
+            pc_state.as_str(),
+            "fixed" | "verified" | "duplicate" | "wontfix"
+        ) {
+            continue;
+        }
+
+        let now = now_rfc3339();
+        let owner = wi
+            .record
+            .get("owner_agent")
+            .and_then(Value::as_str)
+            .unwrap_or("AppEcosystemGuardian")
+            .to_string();
+        let credit = if !detail.fixed_by.is_empty() {
+            format!(" · fixed_by `{}`", detail.fixed_by)
+        } else if !detail.verified_by.is_empty() {
+            format!(" · verified_by `{}`", detail.verified_by)
+        } else {
+            String::new()
+        };
+        let note = format!(
+            "Reconciled with `papercut`: `{}` is already `{}`{}",
+            slug, pc_state, credit
+        );
+
+        let _ = sup
+            .db
+            .upsert_with(SCHEMA_WORK_ITEM, &item_id, None, |cur| {
+                let mut r = cur.map(|c| c.record.clone()).unwrap_or_else(|| json!({}));
+                r["work_status"] = json!("completed");
+                r["updated_at"] = json!(now);
+                r
+            })
+            .await;
+
+        let _ = sup
+            .db
+            .upsert_with(SCHEMA_WORKER_RUN, &item_id, None, |cur| {
+                let mut r = cur.map(|c| c.record.clone()).unwrap_or_else(|| {
+                    json!({ "item_id": item_id })
+                });
+                r["exec_stage"] = json!("verified");
+                r["last_error"] = json!("");
+                r["signal_output"] = json!(note);
+                r["updated_at"] = json!(now);
+                r
+            })
+            .await;
+
+        let _ = sup
+            .log_ledger(
+                &owner,
+                "PAPERCUT_RECONCILED_COMPLETE",
+                &item_id,
+                "approved",
+                &note,
+                json!({
+                    "item_id": item_id,
+                    "papercut_slug": slug,
+                    "papercut_state": pc_state,
+                    "fixed_by": detail.fixed_by,
+                }),
+            )
+            .await;
+
+        resolved_ids.push(item_id);
+    }
+
+    resolved_ids
+}
+
+fn is_recoverable_worker_error(last_error: &str, signal_output: &str) -> bool {
+    if signal_output.contains("[auto-retry-2]") {
+        return false;
+    }
+    let lower = last_error.to_ascii_lowercase();
+    if lower.contains("all_providers_exhausted")
+        || lower.contains("providers failed")
+        || lower.contains("out of credits")
+        || lower.contains("rate_limit")
+        || lower.contains("rate limit")
+        || lower.contains("timed out")
+        || lower.contains("local repository checkout not found")
+        || lower.contains("portal wt start failed")
+        || lower.contains("git worktree add failed")
+    {
+        return true;
+    }
+    // Allow one fresh retry on `without modifying any files` so the upgraded ALREADY_FIXED-aware
+    // worker can inspect `origin/main` cleanly and either close as resolved upstream or apply the fix.
+    if lower.contains("without modifying any files") && !signal_output.contains("[auto-retry-1]") {
+        return true;
+    }
+    false
+}
+
 /// Autonomous P0/P1 Papercut Intake: pulls 1 untriaged open P0/P1 papercut per cycle within the daily LLM cap,
 /// routes it to the accountable Domain Guardian, runs CEO LLM Scope + CTO Contract Gate (and optionally dispatches
 /// the worktree coding worker when `auto_dispatch_workers` is enabled).
@@ -688,6 +846,7 @@ pub async fn run_autonomous_papercut_intake(
     sup: &CompanySupervisor,
     cycle_probe: Option<&crate::probes::PapercutSignal>,
 ) -> Option<String> {
+    let _ = reconcile_papercut_work_items(sup).await;
     let credit_mode = read_credit_mode(&sup.db).await;
     if credit_mode == "lean" {
         return None;
@@ -818,8 +977,9 @@ pub async fn run_autonomous_papercut_intake(
     None
 }
 
-/// Run one immediate bounded autonomous pass (1 P0/P1 papercut intake + up to 1 unreviewed PR review).
+/// Run one immediate bounded autonomous pass (reconcile closed papercuts + 1 P0/P1 papercut intake + up to 1 unreviewed PR review).
 pub async fn run_manual_autonomy_pass(sup: &CompanySupervisor) -> Result<Value, LastDbError> {
+    let reconciled = reconcile_papercut_work_items(sup).await;
     let papercut_action = run_autonomous_papercut_intake(sup, None).await;
 
     let mut pr_action: Option<String> = None;
@@ -863,6 +1023,7 @@ pub async fn run_manual_autonomy_pass(sup: &CompanySupervisor) -> Result<Value, 
 
     let updated = read_autonomy_state(&sup.db).await;
     Ok(json!({
+        "reconciled_items": reconciled,
         "papercut_action": papercut_action,
         "pr_review_action": pr_action,
         "autonomy": updated,
@@ -870,9 +1031,9 @@ pub async fn run_manual_autonomy_pass(sup: &CompanySupervisor) -> Result<Value, 
 }
 
 /// 24/7 Queued Approved Work Dispatcher:
-/// When `auto_dispatch_workers` is ON, Guardians automatically pick up approved `active` work items in their domain
-/// (1 item every 6 minutes globally, single-flight per target repo so two workers never collide on the same repo)
-/// and drive Stage 3 (`Worktree Worker`) -> Stage 4 (`gh pr create --auto --squash`) unattended!
+/// When `auto_dispatch_workers` is ON, Guardians automatically pick up approved `active` work items
+/// (and bounded-retry transient `needs_attention` failures once provider credits or repo checkouts recover)
+/// in their domain and drive Stage 3 (`Worktree Worker`) -> Stage 4 (`gh pr create --auto --squash`) unattended!
 pub async fn run_autonomous_approved_work_dispatcher(
     sup: &CompanySupervisor,
     guardian_id: &str,
@@ -897,6 +1058,15 @@ pub async fn run_autonomous_approved_work_dispatcher(
         return None;
     };
 
+    let my_candidate_ids: Vec<&str> = all_work
+        .iter()
+        .filter(|w| w.record.get("owner_agent").and_then(Value::as_str) == Some(guardian_id))
+        .map(crate::work_index::item_id)
+        .collect();
+    let runs_by_id = crate::work_index::worker_runs_for(&sup.db, &my_candidate_ids)
+        .await
+        .unwrap_or_default();
+
     // Only treat a domain as actively busy when a local worktree worker is mid-execution (`executing` / `is_running`).
     // Already-pushed `pr_open` items live on their own GitHub branches, so allow up to 3 open PRs per repo without freezing the queue!
     let mut busy_domains: Vec<String> = Vec::new();
@@ -919,12 +1089,56 @@ pub async fn run_autonomous_approved_work_dispatcher(
         if w.record.get("owner_agent").and_then(|v| v.as_str()) != Some(guardian_id) {
             continue;
         }
-        if w.record.get("work_status").and_then(|v| v.as_str()) != Some("active") {
-            continue;
-        }
+        let work_status = w
+            .record
+            .get("work_status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
         if w.record.get("cto_verdict").and_then(|v| v.as_str()) != Some("approved") {
             continue;
         }
+        let item_id = w
+            .record
+            .get("item_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&w.key.hash)
+            .to_string();
+
+        let mut retry_stamp: Option<String> = None;
+        if work_status == "active" {
+            // Ready immediately
+        } else if work_status == "needs_attention" {
+            let updated_secs = w
+                .record
+                .get("updated_at")
+                .and_then(Value::as_str)
+                .and_then(parse_rfc3339_secs)
+                .unwrap_or(0);
+            if now_s.saturating_sub(updated_secs) < 300 {
+                continue;
+            }
+            let run_rec = runs_by_id.get(&item_id).map(|r| &r.record);
+            let last_err = run_rec
+                .and_then(|r| r.get("last_error"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let sig_out = run_rec
+                .and_then(|r| r.get("signal_output"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if !is_recoverable_worker_error(last_err, sig_out) {
+                continue;
+            }
+            let next_tag = if sig_out.contains("[auto-retry-1]") {
+                "[auto-retry-2]"
+            } else {
+                "[auto-retry-1]"
+            };
+            retry_stamp = Some(format!("{} {}", next_tag, sig_out).trim().to_string());
+        } else {
+            continue;
+        }
+
         let domain = w.record.get("domain").and_then(|v| v.as_str()).unwrap_or("");
         let dom_lower = domain.to_ascii_lowercase();
         if domain.is_empty()
@@ -934,12 +1148,6 @@ pub async fn run_autonomous_approved_work_dispatcher(
         {
             continue;
         }
-        let item_id = w
-            .record
-            .get("item_id")
-            .and_then(|v| v.as_str())
-            .unwrap_or(&w.key.hash)
-            .to_string();
 
         // Atomically claim the 3-minute external dispatch slot
         let now_iso = now_rfc3339();
@@ -984,6 +1192,20 @@ pub async fn run_autonomous_approved_work_dispatcher(
                 r
             })
             .await;
+
+        if let Some(stamp) = retry_stamp {
+            let _ = sup
+                .db
+                .upsert_with(SCHEMA_WORKER_RUN, &item_id, None, |cur| {
+                    let mut r = cur.map(|c| c.record.clone()).unwrap_or_else(|| json!({ "item_id": item_id }));
+                    r["exec_stage"] = json!("queued");
+                    r["last_error"] = json!("");
+                    r["signal_output"] = json!(stamp);
+                    r["updated_at"] = json!(now_iso);
+                    r
+                })
+                .await;
+        }
 
         sup.workers
             .kick_off_background(sup.clone(), item_id.clone(), true)

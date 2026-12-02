@@ -32,12 +32,35 @@ pub fn app_source_root() -> PathBuf {
     env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
+fn safe_repo_dir_name(slug: &str) -> String {
+    if let Some(rest) = slug.strip_prefix('.') {
+        format!("dot-{}", rest)
+    } else {
+        slug.to_string()
+    }
+}
+
+fn is_git_or_portal_checkout(path: &Path) -> bool {
+    path.exists() && (path.join(".git").exists() || path.join("bin/wt").exists())
+}
+
+/// Canonical destination for auto-cloning `<org>/<slug>` when no local checkout exists yet.
+pub fn auto_clone_dest(org: &str, slug: &str) -> PathBuf {
+    PathBuf::from(format!(
+        "{}/.cache/lastcorp-repos/{}/{}",
+        home_dir(),
+        org.trim().to_ascii_lowercase(),
+        safe_repo_dir_name(slug.trim())
+    ))
+}
+
 /// Resolves a local git checkout directory for `<org>/<slug>` or `<slug>`.
 pub fn find_local_repo_checkout(org: Option<&str>, slug: &str) -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(ws) = env::var("LASTCORP_WORKSPACE") {
         let ws_path = PathBuf::from(ws.trim());
         candidates.push(ws_path.join(slug));
+        candidates.push(ws_path.join(safe_repo_dir_name(slug)));
         if let Some(o) = org {
             candidates.push(ws_path.join(o.to_ascii_lowercase()).join(slug));
         }
@@ -52,8 +75,11 @@ pub fn find_local_repo_checkout(org: Option<&str>, slug: &str) -> Option<PathBuf
     if let Some(o) = org {
         candidates.push(code_root.join(o.to_ascii_lowercase()).join(slug));
         candidates.push(code_root.join(o).join(slug));
+        candidates.push(auto_clone_dest(o, slug));
     }
     candidates.push(code_root.join(slug));
 
-    candidates.into_iter().find(|p| p.exists())
+    candidates
+        .into_iter()
+        .find(|p| is_git_or_portal_checkout(p))
 }

@@ -7,6 +7,7 @@ mod lastdb;
 mod probes;
 mod read_gate;
 mod router;
+mod schedules;
 mod schemas;
 mod shipped;
 mod time_util;
@@ -453,6 +454,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .await?;
                     println!("{}", serde_json::to_string_pretty(&st)?);
                 }
+                "reconcile" => {
+                    let resolved = autonomy::reconcile_papercut_work_items(&sup).await;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "reconciled_count": resolved.len(),
+                            "reconciled_items": resolved,
+                        }))?
+                    );
+                }
                 "tick" => {
                     println!("Running 1 bounded autonomous pass (papercut intake + open PR review)...");
                     let res = autonomy::run_manual_autonomy_pass(&sup).await?;
@@ -580,6 +591,90 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             Ok(())
         }
+        "loops" => {
+            sup.bootstrap().await?;
+            let sub = args.get(1).map(|s| s.as_str()).unwrap_or("list");
+            if sub == "run" {
+                let (Some(aid), Some(lid)) = (args.get(2), args.get(3)) else {
+                    eprintln!("usage: lastcorp loops run <AGENT_ID> <LOOP_ID>");
+                    std::process::exit(2);
+                };
+                let res = schedules::run_due_self_wakeups(&sup, aid, Some(lid)).await;
+                println!("{}", serde_json::to_string_pretty(&res)?);
+                return Ok(());
+            }
+            if sub == "cancel" || sub == "delete" {
+                let (Some(aid), Some(lid)) = (args.get(2), args.get(3)) else {
+                    eprintln!("usage: lastcorp loops cancel <AGENT_ID> <LOOP_ID>");
+                    std::process::exit(2);
+                };
+                let left = schedules::toggle_or_delete_agent_loop(&sup, aid, lid, true, "FOUNDER").await?;
+                println!("{}", serde_json::to_string_pretty(&left)?);
+                return Ok(());
+            }
+
+            let filter_agent = if sub == "list" || sub.starts_with("--") {
+                None
+            } else {
+                Some(sub.to_string())
+            };
+            let agent_ids: Vec<String> = if let Some(aid) = filter_agent {
+                vec![aid]
+            } else {
+                db.read_all_in_schema(SCHEMA_AGENT_STATE)
+                    .await?
+                    .into_iter()
+                    .filter_map(|s| {
+                        s.record
+                            .get("agent_id")
+                            .and_then(|v| v.as_str())
+                            .map(String::from)
+                    })
+                    .collect()
+            };
+
+            let loops_by_agent = schedules::read_many_agent_loops(&db, &agent_ids).await;
+            if args.iter().any(|a| a == "--json") {
+                println!("{}", serde_json::to_string_pretty(&loops_by_agent)?);
+                return Ok(());
+            }
+
+            let now_s = time_util::now_epoch_secs();
+            let mut total = 0usize;
+            for aid in &agent_ids {
+                if let Some(list) = loops_by_agent.get(aid) {
+                    for l in list {
+                        total += 1;
+                        let status = if l.enabled { "ENABLED" } else { "PAUSED" };
+                        let next_str = if !l.enabled {
+                            "paused".to_string()
+                        } else if l.next_wake_epoch <= now_s {
+                            "due now".to_string()
+                        } else {
+                            format!(
+                                "in {}",
+                                schedules::format_duration_compact(l.next_wake_epoch - now_s)
+                            )
+                        };
+                        println!(
+                            "{:<20} {:<20} [{} · {} {} · runs={} · {}]",
+                            aid, l.loop_id, status, l.mode, l.cadence_label, l.run_count, next_str
+                        );
+                        println!("  prompt: {}", l.self_prompt);
+                        if let Some(sum) = &l.last_summary {
+                            let one_line = sum.lines().next().unwrap_or("");
+                            if !one_line.is_empty() {
+                                println!("  last  : {}", one_line);
+                            }
+                        }
+                    }
+                }
+            }
+            if total == 0 {
+                println!("No agent self-wakeup loops scheduled yet. Ask any agent in chat (e.g. `lastcorp ask CEO \"Set up an hourly KPI loop\" --llm`) to create one.");
+            }
+            Ok(())
+        }
         "dogfood" => {
             sup.bootstrap().await?;
             let res = dogfood::run_dogfooder_guardian_cycle(&sup, true).await?;
@@ -647,6 +742,7 @@ fn print_help() {
            lastcorp router probe [all|<ID>]      Run live credit probes across CLIs\n\
            lastcorp router order <p1,p2,p3,p4>   Reorder active LLM failover sequence\n\
            lastcorp router run \"<PROMPT>\"        Dispatch a prompt via the credit-aware router\n\
-           lastcorp autonomy [status|cap|tick]   Inspect or tune daily autonomy guardrails"
+           lastcorp loops [<AGENT_ID>|run|cancel] Inspect or run agent-authored self-wakeup loops\n\
+           lastcorp autonomy [status|enable|tick|reconcile] Inspect or tune autonomy guardrails"
     );
 }
