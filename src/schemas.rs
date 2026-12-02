@@ -1,4 +1,3 @@
-use crate::lastdb::{LastDbClient, LastDbError};
 use serde_json::Value;
 use std::sync::OnceLock;
 
@@ -49,25 +48,4 @@ pub fn all() -> Vec<Value> {
         .as_array()
         .expect("lastdb-app.json must contain a schemas array")
         .to_vec()
-}
-
-/// When running via `lastdb app install`, the installer places the schemas from
-/// `lastdb-app.json`. When running directly from a local checkout without `LASTDB_APP`,
-/// declare them on the owner socket so standalone local runs work out of the box.
-pub async fn declare_all_schemas(client: &LastDbClient) -> Result<(), LastDbError> {
-    if std::env::var("LASTDB_APP")
-        .ok()
-        .is_some_and(|v| !v.trim().is_empty())
-    {
-        return Ok(());
-    }
-    for mut schema in all() {
-        if let Some(short_name) = schema.get("name").and_then(Value::as_str).map(String::from) {
-            if !short_name.contains('/') {
-                schema["name"] = serde_json::json!(format!("{}/{}", APP_ID, short_name));
-            }
-        }
-        client.declare_schema(APP_ID, schema).await?;
-    }
-    Ok(())
 }

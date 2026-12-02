@@ -87,7 +87,6 @@ impl CompanySupervisor {
     }
 
     pub async fn bootstrap(&self) -> Result<(), LastDbError> {
-        declare_all_schemas(&self.db).await?;
         self.seed_company_config().await?;
         crate::autonomy::ensure_autonomy_state(&self.db).await?;
         crate::worker::reconcile_interrupted_runs(&self.db).await;
@@ -1144,7 +1143,7 @@ impl CompanySupervisor {
             "## CTO Architectural Audit ({})\n- **Primary Node Build**: `{}` (`{}`)\n- **Completed Requests Audited**: `{}` (refused: `{}`, slowest: `{:.1}ms`)\n- **Contract Reviews This Pass**: `{}` approved, `{}` rejected\n\n### Retired Route Watch\n{}\n\n### Top Socket Callers\n{}",
             now_rfc3339(),
             node.build,
-            node.layout,
+            node.databases,
             node.total_requests,
             node.refused_requests,
             node.slowest_ms,
@@ -2788,7 +2787,6 @@ impl CompanySupervisor {
                         "body_markdown": format!("Active CTO Global Contracts (consult `CTO` for full rule bodies):\n{}", index_body),
                     }),
                     created_by: None,
-                    updated_by: None,
                 });
             }
         }

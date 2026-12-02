@@ -7,6 +7,9 @@ cd "$(dirname "$0")/.."
 echo "== shell syntax =="
 bash -n scripts/ci.sh
 bash -n scripts/registry-prepare.sh
+bash -n scripts/app-check.sh
+bash -n scripts/release-asset.sh
+bash -n scripts/run-manifest-steps.sh
 
 echo "== ui & probe js syntax =="
 node --check scripts/dogfood_probe.mjs

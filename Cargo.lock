@@ -248,15 +248,24 @@ dependencies = [
 
 [[package]]
 name = "lastcorp"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "axum",
+ "lastdb_app_client",
  "serde",
  "serde_json",
- "socket2",
  "tokio",
  "tower-http",
  "uuid",
+]
+
+[[package]]
+name = "lastdb_app_client"
+version = "0.25.0"
+source = "git+https://github.com/EdgeVector/lastdb?rev=507535325149042811bc95f76f87f83068523745#507535325149042811bc95f76f87f83068523745"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
