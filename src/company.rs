@@ -3580,6 +3580,57 @@ pub fn guardian_pending_review_age_summary(
     })
 }
 
+/// Bounded cap on `guardian_pr_reviews_missing_rationale` findings per call.
+pub const GUARDIAN_PR_REVIEW_RATIONALE_GAP_LIMIT: usize = 20;
+
+/// One Guardian-approved autonomous PR review whose finding/rationale text is
+/// missing, with enough PR and reviewer context to act on it.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct GuardianPrReviewRationaleGap {
+    pub pr_number: String,
+    pub pr_url: String,
+    pub reviewer: String,
+    pub domain: String,
+    pub summary: String,
+}
+
+/// Scan shipped-report PR-review deliveries (`category: "pr_review"`, as
+/// produced by `shipped::collect_shipped_report`) for Guardian approvals whose
+/// finding/rationale text (`details`) is empty or whitespace-only. Bounded to
+/// `GUARDIAN_PR_REVIEW_RATIONALE_GAP_LIMIT` entries.
+pub fn guardian_pr_reviews_missing_rationale(deliveries: &[Value]) -> Vec<GuardianPrReviewRationaleGap> {
+    let mut gaps = Vec::new();
+    for d in deliveries {
+        if d.get("category").and_then(Value::as_str) != Some("pr_review")
+            || d.get("verdict").and_then(Value::as_str) != Some("approved")
+        {
+            continue;
+        }
+        let rationale = d.get("details").and_then(Value::as_str).unwrap_or("");
+        if !rationale.trim().is_empty() {
+            continue;
+        }
+        let pr_number = d.get("pr_number").and_then(Value::as_str).unwrap_or("").to_string();
+        let pr_url = d.get("pr_url").and_then(Value::as_str).unwrap_or("").to_string();
+        let reviewer = d.get("actor").and_then(Value::as_str).unwrap_or("").to_string();
+        let domain = d.get("domain").and_then(Value::as_str).unwrap_or("").to_string();
+        gaps.push(GuardianPrReviewRationaleGap {
+            summary: format!(
+                "`{}` approved PR #{} in `{}` with no review rationale recorded",
+                reviewer, pr_number, domain
+            ),
+            pr_number,
+            pr_url,
+            reviewer,
+            domain,
+        });
+        if gaps.len() >= GUARDIAN_PR_REVIEW_RATIONALE_GAP_LIMIT {
+            break;
+        }
+    }
+    gaps
+}
+
 fn truncate_str(s: &str, max_chars: usize) -> String {
     let mut chars = s.chars();
     let prefix: String = chars.by_ref().take(max_chars).collect();
