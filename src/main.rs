@@ -4,6 +4,7 @@ mod company;
 mod config_env;
 mod dogfood;
 mod failure_intake;
+mod kpi_targets;
 mod lastdb;
 mod probes;
 mod read_gate;
@@ -684,6 +685,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("{}", serde_json::to_string_pretty(&res)?);
             Ok(())
         }
+        "kpis" => {
+            sup.bootstrap().await?;
+            let scorecard = kpi_targets::compute_kpi_scorecard(&db).await?;
+            if args.iter().any(|a| a == "--json") {
+                println!("{}", serde_json::to_string_pretty(&scorecard)?);
+            } else {
+                println!(
+                    "The Last Corporation — KPI Scorecard ({}/{} passing · evaluated {})\n\n{}",
+                    scorecard.met_count,
+                    scorecard.total_count,
+                    scorecard.evaluated_at,
+                    scorecard.markdown_table
+                );
+            }
+            Ok(())
+        }
         other => {
             eprintln!("unknown subcommand '{}'. Run `lastcorp --help`.", other);
             std::process::exit(2);
@@ -731,6 +748,7 @@ fn print_help() {
          USAGE:\n\
            lastcorp serve [--port 3000]          Start autonomous loops + Agent-First Web UI\n\
            lastcorp status                       Show live LastDB company vitals\n\
+           lastcorp kpis [--json]                Score live actuals against CEO/kpi-targets\n\
            lastcorp shipped [--limit N] [--watch] Live log of autonomous PRs, upgrades & audits\n\
            lastcorp dogfood                      Run headless Chromium UX/layout dogfood audit\n\
            lastcorp schemas                      Print typed LastDB schema declarations as JSON\n\

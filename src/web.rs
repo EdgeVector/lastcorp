@@ -7,7 +7,7 @@ use crate::company::{
 };
 use crate::change_watch::{PageSpec, ReadCtx, READ_CTX};
 use crate::lastdb::{LastDbError, StoredRecord};
-use crate::probes::probe_github_prs;
+use crate::probes::probe_github_prs_batched;
 use crate::router::{
     provider_health_state, recommend_healthiest_provider, summarize_latency_budget_breaches, summarize_provider_dependents,
     summarize_provider_aggregates, summarize_provider_fallback_coverage_gaps, summarize_provider_health, summarize_route_callers, summarize_recent_failover_decisions,
@@ -79,6 +79,7 @@ pub fn build_router(sup: CompanySupervisor) -> Router {
         .route("/api/router/order", post(api_router_order))
         .route("/api/router/provider/{id}", post(api_router_provider_update))
         .route("/api/router/dispatch", post(api_router_dispatch))
+        .route("/api/kpis", get(api_get_kpis).post(api_update_kpis))
         .route("/api/autonomy", post(api_update_autonomy))
         .route("/api/autonomy/tick", post(api_autonomy_tick))
         .route("/api/autonomy/self-improve", post(api_self_improve_now))
@@ -1311,38 +1312,26 @@ async fn api_overview(
     // hours or more (the response-window breach); PRs without a usable update
     // timestamp remain visible in the unknown bucket.
     let now_secs = now_epoch_secs();
-    let mut review_probes = tokio::task::JoinSet::new();
+    let mut all_guardian_repos: Vec<String> = Vec::new();
     for agent in &merged_agents {
         if agent.get("tier").and_then(Value::as_str) != Some("guardian") {
             continue;
         }
-        let agent_id = agent
-            .get("agent_id")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        let repos: Vec<String> = agent
+        for repo in agent
             .get("owned_repos")
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
             .filter_map(Value::as_str)
             .filter(|repo| repo.contains('/') && !repo.contains('*'))
-            .map(str::to_string)
-            .collect();
-        review_probes.spawn(async move {
-            let mut repo_prs = Vec::new();
-            for repo in repos {
-                repo_prs.extend(
-                    probe_github_prs(&repo)
-                        .await
-                        .into_iter()
-                        .map(|pr| (repo.clone(), pr)),
-                );
+        {
+            if !all_guardian_repos.iter().any(|r| r == repo) {
+                all_guardian_repos.push(repo.to_string());
             }
-            (agent_id, repo_prs)
-        });
+        }
     }
+    let batched_guardian_prs = probe_github_prs_batched(&all_guardian_repos).await;
+
     let mut guardian_review_state_totals = json!({
         "pending": 0_u64,
         "approved": 0_u64,
@@ -1353,7 +1342,25 @@ async fn api_overview(
         "waiting_review": 0_u64,
         "blocked": 0_u64,
     });
-    while let Some(Ok((agent_id, repo_prs))) = review_probes.join_next().await {
+    for agent in &mut merged_agents {
+        if agent.get("tier").and_then(Value::as_str) != Some("guardian") {
+            continue;
+        }
+        let repos: Vec<String> = agent
+            .get("owned_repos")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|repo| repo.contains('/') && !repo.contains('*'))
+            .map(str::to_string)
+            .collect();
+        let mut repo_prs = Vec::new();
+        for repo in &repos {
+            if let Some(prs) = batched_guardian_prs.get(repo) {
+                repo_prs.extend(prs.iter().cloned().map(|pr| (repo.clone(), pr)));
+            }
+        }
         let prs = repo_prs
             .iter()
             .map(|(_, pr)| pr.clone())
@@ -1401,41 +1408,39 @@ async fn api_overview(
                 })
             })
             .max_by_key(|(age_secs, _, _)| *age_secs);
-        if let Some(agent) = merged_agents.iter_mut().find(|agent| {
-            agent.get("agent_id").and_then(Value::as_str) == Some(agent_id.as_str())
-        }) {
-            agent["pr_review_states"] = json!({
-                "pending": totals.pending,
-                "approved": totals.approved,
-                "changes_requested": totals.changes_requested,
-            });
-            agent["pr_merge_readiness"] = json!({
-                "ready": merge_readiness.ready,
-                "waiting_review": merge_readiness.waiting_review,
-                "blocked": merge_readiness.blocked,
-            });
-            let oldest_pending_age_secs = oldest_pending.as_ref().map(|(age_secs, _, _)| *age_secs);
-            let oldest_review = oldest_pending.map(|(age_secs, repo, pr)| {
-                json!({
-                    "age_secs": age_secs,
-                    "updated_at": &pr.updated_at,
-                    "repo": repo,
-                    "pr_number": pr.number,
-                    "pr_title": &pr.title,
-                    "pr_url": format!("https://github.com/{repo}/pull/{}", pr.number),
-                })
-            });
-            agent["pending_review_age"] = json!({
-                "pending_count": totals.pending,
-                "oldest_pending_age_secs": oldest_pending_age_secs,
-                "oldest_pending_review": oldest_review,
-                "response_window_secs": GUARDIAN_PR_REVIEW_RESPONSE_WINDOW_SECS,
-                "age_buckets": review_age_buckets,
-                "overdue": oldest_pending_age_secs.is_some_and(|age_secs| {
-                    age_secs >= GUARDIAN_PR_REVIEW_RESPONSE_WINDOW_SECS
-                }),
-            });
-        }
+
+        agent["pr_review_states"] = json!({
+            "pending": totals.pending,
+            "approved": totals.approved,
+            "changes_requested": totals.changes_requested,
+        });
+        agent["pr_merge_readiness"] = json!({
+            "ready": merge_readiness.ready,
+            "waiting_review": merge_readiness.waiting_review,
+            "blocked": merge_readiness.blocked,
+        });
+        let oldest_pending_age_secs = oldest_pending.as_ref().map(|(age_secs, _, _)| *age_secs);
+        let oldest_review = oldest_pending.map(|(age_secs, repo, pr)| {
+            json!({
+                "age_secs": age_secs,
+                "updated_at": &pr.updated_at,
+                "repo": repo,
+                "pr_number": pr.number,
+                "pr_title": &pr.title,
+                "pr_url": format!("https://github.com/{repo}/pull/{}", pr.number),
+            })
+        });
+        agent["pending_review_age"] = json!({
+            "pending_count": totals.pending,
+            "oldest_pending_age_secs": oldest_pending_age_secs,
+            "oldest_pending_review": oldest_review,
+            "response_window_secs": GUARDIAN_PR_REVIEW_RESPONSE_WINDOW_SECS,
+            "age_buckets": review_age_buckets,
+            "overdue": oldest_pending_age_secs.is_some_and(|age_secs| {
+                age_secs >= GUARDIAN_PR_REVIEW_RESPONSE_WINDOW_SECS
+            }),
+        });
+
         guardian_review_state_totals["pending"] = json!(
             guardian_review_state_totals["pending"].as_u64().unwrap_or(0) + totals.pending
         );
@@ -3199,6 +3204,23 @@ async fn api_update_autonomy(
 async fn api_autonomy_tick(State(sup): State<CompanySupervisor>) -> impl IntoResponse {
     match crate::autonomy::run_manual_autonomy_pass(&sup).await {
         Ok(res) => Json(res).into_response(),
+        Err(e) => err_response(e).into_response(),
+    }
+}
+
+async fn api_get_kpis(State(sup): State<CompanySupervisor>) -> impl IntoResponse {
+    match crate::kpi_targets::compute_kpi_scorecard(&sup.db).await {
+        Ok(scorecard) => Json(json!(scorecard)).into_response(),
+        Err(e) => err_response(e).into_response(),
+    }
+}
+
+async fn api_update_kpis(
+    State(sup): State<CompanySupervisor>,
+    Json(req): Json<crate::kpi_targets::KpiTargetsUpdateReq>,
+) -> impl IntoResponse {
+    match crate::kpi_targets::update_kpi_targets(&sup, req).await {
+        Ok(scorecard) => Json(json!(scorecard)).into_response(),
         Err(e) => err_response(e).into_response(),
     }
 }
