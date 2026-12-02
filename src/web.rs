@@ -1,6 +1,6 @@
 use crate::company::{
     default_guardian_spec_for_domain, guardian_attention_score, guardian_heartbeat_is_overdue,
-    guardian_pr_merge_readiness, guardian_pr_review_state_totals,
+    guardian_pr_merge_readiness, guardian_pr_review_state_totals, guardian_pr_reviews_missing_rationale,
     work_attention_reasons, work_item_is_active, work_item_is_blocked, work_item_needs_attention,
     CompanySupervisor, HireSpec, NewWorkRequest,
     GUARDIAN_HEARTBEAT_OVERDUE_CADENCES, GUARDIAN_PR_REVIEW_RESPONSE_WINDOW_SECS,
@@ -62,6 +62,10 @@ pub fn build_router(sup: CompanySupervisor) -> Router {
         .route(
             "/api/work/diagnostics/failure-concentrations",
             get(api_work_failure_concentrations),
+        )
+        .route(
+            "/api/diagnostics/guardian-pr-review-rationale-gaps",
+            get(api_guardian_pr_review_rationale_gaps),
         )
         .route("/api/agents/hire", post(api_hire_agent))
         .route("/api/agents/{id}", get(api_agent_detail))
@@ -245,6 +249,29 @@ async fn api_work_failure_concentrations(
 
     Json(WorkFailureConcentrationsResponse {
         failure_concentrations,
+    })
+    .into_response()
+}
+
+#[derive(Serialize)]
+struct GuardianPrReviewRationaleGapsResponse {
+    missing_rationale: Vec<crate::company::GuardianPrReviewRationaleGap>,
+}
+
+/// Report Guardian-approved autonomous PR reviews (from the shipped report's
+/// `pr_review` deliveries) whose recorded finding/rationale text is empty or
+/// whitespace-only.
+async fn api_guardian_pr_review_rationale_gaps(State(sup): State<CompanySupervisor>) -> impl IntoResponse {
+    let deliveries = match crate::shipped::collect_shipped_report(&sup.db).await {
+        Ok(report) => report
+            .get("deliveries")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default(),
+        Err(e) => return err_response(e).into_response(),
+    };
+    Json(GuardianPrReviewRationaleGapsResponse {
+        missing_rationale: guardian_pr_reviews_missing_rationale(&deliveries),
     })
     .into_response()
 }
