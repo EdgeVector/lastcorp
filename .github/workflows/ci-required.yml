@@ -92,20 +92,12 @@ jobs:
           set -euo pipefail
           lastdb dev up --json
           lastdb dev install owner "$PWD"
-      - name: The real check, as the installed app
+      - name: Prepare and probe the checkout using the registry manifest
+        run: lastdb dev exec --as-app lastcorp owner -- bash scripts/run-manifest-steps.sh prepare probe
+      - name: Write and reopen a work item with the prepared launcher
         env:
-          RELEASE_DIR: ${{ runner.temp }}/release
-        run: |
-          set -euo pipefail
-          chmod +x "$RELEASE_DIR/lastcorp-darwin-arm64"
-          LASTCORP_BIN="$RELEASE_DIR/lastcorp-darwin-arm64" \
-            lastdb dev exec --as-app lastcorp owner -- bash scripts/app-check.sh
-      - name: The manifest's prepare and probe steps, as written
-        run: |
-          set -euo pipefail
-          start="$(date +%s)"
-          lastdb dev exec --as-app lastcorp owner -- bash scripts/run-manifest-steps.sh prepare probe
-          echo "Manifest prepare and probe (source build, no release asset yet): $(( $(date +%s) - start )) s." >> "$GITHUB_STEP_SUMMARY"
+          LASTCORP_BIN: ${{ github.workspace }}/dist/lastcorp
+        run: lastdb dev exec --as-app lastcorp owner -- bash scripts/app-check.sh
       - name: Stop the node and delete its session
         if: ${{ always() }}
         run: lastdb dev down --delete
