@@ -73,6 +73,11 @@ pub enum AgentDirective {
         fixed_by: String,
         evidence: String,
     },
+    VerifyPapercut {
+        slug: String,
+        verified_by: String,
+        evidence: String,
+    },
     RetryWork {
         target: String,
     },
@@ -434,6 +439,7 @@ pub fn directive_prompt_instructions(agent_id: &str, existing_loops: &[SelfWakeu
            - Enable or pause global autonomous execution: `[[SET_AUTONOMY: enabled=true]]` (or `enabled=false`)\n\
            - Retire low-ROI or obsolete WorkItems (exact id or `<prefix>*` like `rsi-*`): `[[RETIRE_WORK: id=rsi-* | reason=<why>]]`\n\
            - Close an already-fixed papercut once upstream main proof is verified: `[[CLOSE_PAPERCUT: slug=<papercut-slug> | fixed_by=<owner/repo #PR or commit> | evidence=<concrete proof>]]`\n\
+           - Promote a fixed papercut to verified after live post-merge check: `[[VERIFY_PAPERCUT: slug=<papercut-slug> | verified_by=<live check> | evidence=<post-merge proof>]]`\n\
            - Re-queue stalled `needs_attention` work items (reconciles closed papercuts first): `[[RETRY_WORK: id=all_stalled]]` or `[[RETRY_WORK: id=<item_id>]]`\n\
            - Create & route a new governed WorkItem: `[[DISPATCH_WORK: domain=<owner/repo> | owner=<Guardian> | title=<title> | signal=<live CI or CLI proof> | summary=<engineering scope>]]`"
     } else {
@@ -441,6 +447,7 @@ pub fn directive_prompt_instructions(agent_id: &str, existing_loops: &[SelfWakeu
            - Tune subsystem guardrails (e.g. `LastCorpGuardian` pausing `recursive_self_improve=false` when no live `lastcorp` defect exists): `[[TUNE_AUTONOMY: recursive_self_improve=false | reason=<why>]]`\n\
            - Retire obsolete or low-ROI items in your domain: `[[RETIRE_WORK: id=<item_id_or_prefix*> | reason=<why>]]`\n\
            - Close a verified-upstream papercut: `[[CLOSE_PAPERCUT: slug=<papercut-slug> | fixed_by=<owner/repo #PR or commit> | evidence=<concrete proof>]]`\n\
+           - Promote a fixed papercut to verified after live post-merge check: `[[VERIFY_PAPERCUT: slug=<papercut-slug> | verified_by=<live check> | evidence=<post-merge proof>]]`\n\
            - Re-queue a stalled `needs_attention` item you own: `[[RETRY_WORK: id=<item_id>]]`\n\
            - Propose governed domain work: `[[DISPATCH_WORK: domain=<owner/repo> | owner=<Guardian> | title=<title> | signal=<live CI or CLI proof> | summary=<engineering scope>]]`"
     };
@@ -594,6 +601,28 @@ pub fn parse_agent_directives(reply: &str) -> (String, Vec<AgentDirective>) {
                     directives.push(AgentDirective::ClosePapercut {
                         slug,
                         fixed_by,
+                        evidence,
+                    });
+                    continue;
+                }
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("[[VERIFY_PAPERCUT:") {
+            if let Some(inner) = rest.strip_suffix("]]") {
+                let kv = parse_kv_fields(inner);
+                let slug = kv.get("slug").cloned().unwrap_or_default();
+                let verified_by = kv
+                    .get("verified_by")
+                    .or_else(|| kv.get("verified-by"))
+                    .cloned()
+                    .unwrap_or_else(|| "post-merge live verification".to_string());
+                let evidence = kv
+                    .get("evidence")
+                    .cloned()
+                    .unwrap_or_else(|| "Post-merge main/deploy check succeeded".to_string());
+                if !slug.is_empty() {
+                    directives.push(AgentDirective::VerifyPapercut {
+                        slug,
+                        verified_by,
                         evidence,
                     });
                     continue;
@@ -807,6 +836,57 @@ pub async fn execute_agent_directives(
                             )
                             .await;
                         receipts.push(format!("closed papercut `{}` (`{}`)", slug, fixed_by));
+                    }
+                }
+            }
+            AgentDirective::VerifyPapercut {
+                slug,
+                verified_by,
+                evidence,
+            } => {
+                let home = crate::config_env::home_dir();
+                let mut cmd = tokio::process::Command::new("papercut");
+                cmd.args([
+                    "close",
+                    slug,
+                    "--state",
+                    "verified",
+                    "--evidence",
+                    evidence,
+                    "--verified-by",
+                    verified_by,
+                ]);
+                cmd.env(
+                    "PATH",
+                    format!(
+                        "{}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+                        home
+                    ),
+                );
+                cmd.kill_on_drop(true);
+                if let Ok(Ok(out)) =
+                    tokio::time::timeout(std::time::Duration::from_secs(8), cmd.output()).await
+                {
+                    if out.status.success() {
+                        crate::probes::invalidate_papercut_probe_cache();
+                        crate::verify_and_map::remove_pending_verification(&sup.db, agent_id, slug)
+                            .await;
+                        let _ = crate::autonomy::reconcile_papercut_work_items(sup).await;
+                        let _ = sup
+                            .log_ledger(
+                                agent_id,
+                                "PAPERCUT_PROMOTED_VERIFIED",
+                                slug,
+                                "approved",
+                                &format!("Promoted `{}` to verified (`{}`)", slug, verified_by),
+                                json!({
+                                    "slug": slug,
+                                    "verified_by": verified_by,
+                                    "evidence": evidence,
+                                }),
+                            )
+                            .await;
+                        receipts.push(format!("verified papercut `{}` (`{}`)", slug, verified_by));
                     }
                 }
             }
@@ -1025,12 +1105,20 @@ async fn execute_single_self_wakeup(
     agent_id: &str,
     wakeup: &SelfWakeupLoop,
 ) -> Value {
-    let doc_keys = [
+    let is_kpi_exec = agent_id == "CEO" || agent_id == "COO";
+    let mut doc_keys = vec![
         (SCHEMA_AGENT_STATE, agent_id, None),
         (SCHEMA_AGENT_DOC, agent_id, Some("goals")),
         (SCHEMA_AGENT_DOC, agent_id, Some("working-memory")),
         (SCHEMA_AGENT_DOC, agent_id, Some(LOOP_JOURNAL_DOC_SLUG)),
     ];
+    if is_kpi_exec {
+        doc_keys.push((
+            SCHEMA_AGENT_DOC,
+            crate::kpi_targets::KPI_TARGETS_OWNER,
+            Some(crate::kpi_targets::KPI_TARGETS_DOC_SLUG),
+        ));
+    }
     let (keyed_res, open_work_res, shipped_res, ledger_res, all_loops) = tokio::join!(
         sup.db.read_keys(&doc_keys),
         crate::work_index::open_items(&sup.db),
@@ -1064,6 +1152,11 @@ async fn execute_single_self_wakeup(
         .and_then(|r| r.record.get("body_markdown"))
         .and_then(Value::as_str)
         .unwrap_or("");
+    let kpi_targets_raw = keyed
+        .get(4)
+        .and_then(|r| r.as_ref())
+        .and_then(|r| r.record.get("body_markdown"))
+        .and_then(Value::as_str);
 
     let (node, apps, papercuts, aut_state) = tokio::join!(
         probe_lastdb_node(),
@@ -1141,6 +1234,18 @@ async fn execute_single_self_wakeup(
 
     let roi_summary =
         crate::autonomy::summarize_subsystem_effectiveness(&open_items, &aut_state);
+    let kpi_scorecard_section = if is_kpi_exec {
+        let targets = crate::kpi_targets::parse_kpi_targets_doc(kpi_targets_raw);
+        let scorecard =
+            crate::kpi_targets::evaluate_kpi_scorecard(&targets, &open_items, &papercuts, &apps);
+        format!(
+            "=== COMPANY KPI SCORECARD (HARD NUMERIC TARGETS VS LIVE ACTUALS) ===\n\
+             Score: `{}/{}` KPIs passing (thresholds from `CEO/kpi-targets`)\n{}\n\n",
+            scorecard.met_count, scorecard.total_count, scorecard.markdown_table
+        )
+    } else {
+        String::new()
+    };
 
     let build_wakeup_prompt = |consulted: &[(String, String, String)]| -> String {
         let consult_block = if consulted.is_empty() {
@@ -1157,6 +1262,7 @@ async fn execute_single_self_wakeup(
             "You are `{}` in LastCorp waking up for your scheduled self-loop `{}` (mode=`{}`, cadence=`{}`, run `#{}`).\n\n\
              === YOUR SELF-AUTHORED WAKEUP PROMPT ===\n{}\n\n\
              === LONGITUDINAL LOOP JOURNAL (PAST WAKEUPS & KPI BASELINES) ===\n{}\n\n\
+             {}\
              === SUBSYSTEM EFFECTIVENESS & SELF-REGULATION SCORECARD ===\n{}\n\n\
              === LIVE INFRASTRUCTURE, KPI & AUTONOMY TELEMETRY ===\n\
              - Primary Node: serving=`{}` · build=`{}` · cloud_sync=`{}` · requests=`{}` · slowest_ms=`{:.1}`\n\
@@ -1187,6 +1293,7 @@ async fn execute_single_self_wakeup(
             } else {
                 prior_journal
             },
+            kpi_scorecard_section,
             roi_summary,
             node.serving,
             node.build,
