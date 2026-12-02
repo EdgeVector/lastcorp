@@ -682,13 +682,17 @@ pub fn stable_papercut_item_id(slug: &str) -> String {
 
 fn guardian_for_papercut(repo: &str, component: &str) -> String {
     let combined = format!("{} {}", repo, component).to_ascii_lowercase();
-    if combined.contains("exemem") || combined.contains("schema-infra") || combined.contains("relay") {
+    if combined.contains("lastcorp") || combined.contains("last-corp") {
+        "LastCorpGuardian".to_string()
+    } else if combined.contains("exemem") || combined.contains("relay") {
         "ExememInfraGuardian".to_string()
     } else if combined.contains("people") {
         "PeopleGuardian".to_string()
     } else if combined.contains("website") {
         "WebsiteGuardian".to_string()
-    } else if combined.contains("/lastdb") && !combined.contains("browser") && !combined.contains("app") {
+    } else if combined.contains("homebrew-lastdb")
+        || (combined.contains("/lastdb") && !combined.contains("browser") && !combined.contains("app"))
+    {
         "LastDBGuardian".to_string()
     } else {
         "AppEcosystemGuardian".to_string()
@@ -1192,6 +1196,10 @@ pub async fn run_autonomous_papercut_intake(
     let mut slug_pool: Vec<String> = pc_sig
         .high_sev_items
         .iter()
+        .filter(|line| {
+            let comp = line.split('\t').nth(3).unwrap_or("");
+            !crate::failure_intake::is_retired_or_paused_repo_or_component("", comp)
+        })
         .filter_map(|line| line.split_whitespace().next())
         .filter(|slug| !st.triaged_papercuts.iter().any(|s| s == slug))
         .map(String::from)
@@ -1232,8 +1240,10 @@ pub async fn run_autonomous_papercut_intake(
         let Some(detail) = probe_papercut_detail(slug).await else {
             continue;
         };
-        let combined_lower = format!("{} {}", detail.repo, detail.component).to_ascii_lowercase();
-        if combined_lower.contains("kanban") || combined_lower.contains("situation") {
+        if crate::failure_intake::is_retired_or_paused_repo_or_component(
+            &detail.repo,
+            &detail.component,
+        ) {
             continue;
         }
         let target_repo = detail.repo.trim().to_string();

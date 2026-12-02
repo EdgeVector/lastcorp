@@ -3,6 +3,7 @@ mod change_watch;
 mod company;
 mod config_env;
 mod dogfood;
+mod failure_intake;
 mod lastdb;
 mod probes;
 mod read_gate;

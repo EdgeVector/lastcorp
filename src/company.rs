@@ -1274,6 +1274,7 @@ impl CompanySupervisor {
         if agent_id == "LastCorpGuardian" {
             let _ = crate::autonomy::evaluate_guardian_self_sufficiency(self, agent_id).await;
         }
+        let _ = crate::failure_intake::run_proactive_ci_failure_intake(self, agent_id, &repos).await;
         // When `auto_dispatch_workers` is ON, Guardians also autonomously execute approved work items in their domain!
         let _ = crate::autonomy::run_autonomous_approved_work_dispatcher(self, agent_id).await;
 
