@@ -77,6 +77,8 @@ pub fn is_retired_or_paused_repo_or_component(repo: &str, component: &str) -> bo
         || r_slug == "loom"
         || c == "loom"
         || c_base == "loom"
+        || r_slug == "last-corp-rust"
+        || c == "codex-cua"
     {
         return true;
     }
@@ -957,6 +959,14 @@ pub async fn run_proactive_ci_failure_intake(
 
         triaged_ids.insert(run.database_id);
         record_triaged_run_id(sup, guardian_id, run.database_id).await;
+        if papercut_ans.starts_with("regression:") || papercut_ans.starts_with("reopened:") {
+            if let Some(reopened_slug) = papercut_ans
+                .split_whitespace()
+                .find(|t| t.starts_with("papercut-"))
+            {
+                crate::autonomy::evict_triaged_papercut(&sup.db, reopened_slug).await;
+            }
+        }
         crate::probes::invalidate_papercut_probe_cache();
 
         let summary = format!(

@@ -1274,6 +1274,7 @@ impl CompanySupervisor {
         let cycle_papercuts = if agent_id == "AppEcosystemGuardian" {
             let pc = probe_papercuts().await;
             let _ = crate::autonomy::run_autonomous_papercut_intake(self, Some(&pc)).await;
+            crate::verify_and_map::sweep_fixed_papercuts_to_verified(self).await;
             Some(pc)
         } else {
             None

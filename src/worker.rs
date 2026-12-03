@@ -305,6 +305,7 @@ fn is_self_domain(lower: &str) -> bool {
         || lower == "lastcorporation"
         || lower.ends_with("/lastcorp")
         || lower.ends_with("/last-corp")
+        || lower.ends_with("/last-corp-rust")
 }
 
 fn resolve_repo_target(domain: &str) -> Result<RepoTarget, String> {
@@ -791,6 +792,21 @@ pub async fn drive_work_item_pipeline(
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
+    let preserved_retry_tag = existing_run
+        .as_ref()
+        .and_then(|r| r.record.get("signal_output"))
+        .and_then(|v| v.as_str())
+        .map(|s| {
+            if s.contains("[auto-retry-2]") {
+                "[auto-retry-2]"
+            } else if s.contains("[auto-retry-1]") {
+                "[auto-retry-1]"
+            } else {
+                ""
+            }
+        })
+        .unwrap_or("")
+        .to_string();
     let already_cto_approved = wi.record.get("cto_verdict").and_then(|v| v.as_str()) == Some("approved")
         && !prev_ceo_brief.is_empty()
         && !prev_cto_route.is_empty();
@@ -811,7 +827,7 @@ pub async fn drive_work_item_pipeline(
                 "commit_sha": "",
                 "diff_stat": "",
                 "pr_url": "",
-                "signal_output": "",
+                "signal_output": preserved_retry_tag,
                 "last_error": "",
             }),
         )
@@ -849,7 +865,7 @@ pub async fn drive_work_item_pipeline(
                 "commit_sha": "",
                 "diff_stat": "",
                 "pr_url": "",
-                "signal_output": "",
+                "signal_output": preserved_retry_tag,
                 "last_error": "",
             }),
         )

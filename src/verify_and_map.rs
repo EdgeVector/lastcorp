@@ -1,10 +1,10 @@
 use crate::company::CompanySupervisor;
 use crate::lastdb::LastDbClient;
 use crate::schemas::SCHEMA_AGENT_DOC;
-use crate::time_util::{now_epoch_secs, now_rfc3339};
+use crate::time_util::{now_epoch_secs, now_rfc3339, parse_rfc3339_secs};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -599,7 +599,7 @@ async fn check_post_merge_main_workflow(gh_repo: &str) -> Option<Option<String>>
         "--branch",
         "main",
         "--limit",
-        "3",
+        "10",
         "--json",
         "conclusion,status,name,url",
     ]);
@@ -621,50 +621,66 @@ async fn check_post_merge_main_workflow(gh_repo: &str) -> Option<Option<String>>
         return None;
     }
     let runs: Vec<Value> = serde_json::from_slice(&out.stdout).ok()?;
-    let first = runs.first()?;
-    let first_status = first.get("status").and_then(Value::as_str).unwrap_or("");
-    if !first_status.eq_ignore_ascii_case("completed") {
-        // Still running/queued on main — check again on a later pass.
-        return None;
-    }
+    let mut seen_workflows: HashSet<String> = HashSet::new();
+    let mut any_success = false;
+    let mut first_success_url = String::new();
+    let mut preferred_url = String::new();
 
-    let first_conc = first.get("conclusion").and_then(Value::as_str).unwrap_or("");
-    if !first_conc.eq_ignore_ascii_case("success") {
-        return Some(None);
-    }
-
-    // Prefer citing a completed deploy/release workflow URL when present among the latest runs,
-    // provided it also succeeded.
-    let mut chosen_url = first
-        .get("url")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
     for run in &runs {
         let st = run.get("status").and_then(Value::as_str).unwrap_or("");
+        if !st.eq_ignore_ascii_case("completed") {
+            continue;
+        }
         let conc = run.get("conclusion").and_then(Value::as_str).unwrap_or("");
-        let name = run
+        if conc.eq_ignore_ascii_case("skipped")
+            || conc.eq_ignore_ascii_case("neutral")
+            || conc.eq_ignore_ascii_case("cancelled")
+        {
+            continue;
+        }
+        let wf_name = run
             .get("name")
             .and_then(Value::as_str)
             .unwrap_or("")
+            .trim()
             .to_ascii_lowercase();
-        if (name.contains("deploy") || name.contains("release") || name.contains("publish"))
-            && st.eq_ignore_ascii_case("completed")
+        if !wf_name.is_empty() && !seen_workflows.insert(wf_name.clone()) {
+            continue;
+        }
+
+        if !conc.eq_ignore_ascii_case("success") {
+            // A workflow's latest completed run on `main` failed — hold off on promotion.
+            return Some(None);
+        }
+
+        any_success = true;
+        let url = run.get("url").and_then(Value::as_str).unwrap_or("");
+        if first_success_url.is_empty() && !url.is_empty() {
+            first_success_url = url.to_string();
+        }
+        if preferred_url.is_empty()
+            && !url.is_empty()
+            && (wf_name.contains("deploy")
+                || wf_name.contains("release")
+                || wf_name.contains("publish")
+                || wf_name.contains("ci required")
+                || wf_name.contains("ci-required"))
         {
-            if conc.eq_ignore_ascii_case("success") {
-                if let Some(u) = run.get("url").and_then(Value::as_str).filter(|u| !u.is_empty()) {
-                    chosen_url = u.to_string();
-                }
-                break;
-            } else {
-                return Some(None);
-            }
+            preferred_url = url.to_string();
         }
     }
 
-    if chosen_url.is_empty() {
-        chosen_url = format!("https://github.com/{}/actions", gh_repo);
+    if !any_success {
+        return None;
     }
+
+    let chosen_url = if !preferred_url.is_empty() {
+        preferred_url
+    } else if !first_success_url.is_empty() {
+        first_success_url
+    } else {
+        format!("https://github.com/{}/actions", gh_repo)
+    };
     Some(Some(chosen_url))
 }
 
@@ -787,9 +803,9 @@ pub async fn run_post_merge_workflow_verifier(
                 }
             }
             Some(None) => {
-                // Latest main/deploy workflow did not succeed; leave the scheduled Guardian
-                // wakeup loop to inspect and dispatch a repair, and drop from deterministic queue.
-                changed = true;
+                // Keep in the pending verification queue until MAX_POST_MERGE_AGE_SECS so once a
+                // follow-up repair PR merges and `main` turns green, this papercut promotes cleanly.
+                remaining.push(entry);
             }
             None => {
                 remaining.push(entry);
@@ -799,5 +815,157 @@ pub async fn run_post_merge_workflow_verifier(
 
     if changed || remaining.len() != initial_len {
         save_pending_verifications(&sup.db, guardian_id, &remaining).await;
+    }
+}
+
+fn fixed_sweep_cooldown() -> &'static Mutex<Option<Instant>> {
+    static LAST: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+    LAST.get_or_init(|| Mutex::new(None))
+}
+
+fn infer_repo_for_fixed_papercut(repo: &str, fixed_by: &str, component: &str) -> Option<String> {
+    let trimmed = repo.trim();
+    if trimmed.contains('/') {
+        if trimmed.eq_ignore_ascii_case("EdgeVector/last-corp-rust") {
+            return Some("EdgeVector/lastcorp".to_string());
+        }
+        return Some(trimmed.to_string());
+    }
+    for tok in fixed_by.split_whitespace() {
+        let clean = tok.trim_matches(|c: char| matches!(c, '`' | ',' | ';' | '(' | ')'));
+        let repo_part = clean.split('#').next().unwrap_or(clean);
+        if let Some((owner, name)) = repo_part.split_once('/') {
+            if !owner.is_empty() && !name.is_empty() {
+                return Some(format!("{}/{}", owner, name));
+            }
+        }
+    }
+    let c = component.trim().to_ascii_lowercase();
+    if c.starts_with("lastdb-app-registry") {
+        Some("EdgeVector/lastdb-app-registry".to_string())
+    } else if c.starts_with("lastdb-browser") || c.starts_with("browser-") {
+        Some("EdgeVector/lastdb-browser".to_string())
+    } else if c.starts_with("lastdb")
+        || c == "log_sync"
+        || c.starts_with("log-sync")
+        || c == "release-nightly"
+        || c == "nightly-release"
+    {
+        Some("EdgeVector/lastdb".to_string())
+    } else if c.starts_with("exemem") {
+        Some("EdgeVector/exemem-infra".to_string())
+    } else if c.starts_with("fold_db_website") || c.starts_with("fold-db-website") {
+        Some("EdgeVector/fold_db_website".to_string())
+    } else if c.starts_with("people") {
+        Some("EdgeVector/people".to_string())
+    } else if c.starts_with("brain") || c == "bun-ci" {
+        Some("EdgeVector/brain".to_string())
+    } else if c.starts_with("lastseek") {
+        Some("EdgeVector/lastseek".to_string())
+    } else if c.starts_with("lastcorp") || c.starts_with("last-corp") {
+        Some("EdgeVector/lastcorp".to_string())
+    } else {
+        None
+    }
+}
+
+/// Bounded 10-minute sweep that inspects soaked `fixed` papercuts (`updated_at >= 30m` ago),
+/// checks whether the target repository's latest `main` GitHub Actions workflows are completely
+/// green (caching one `gh run list` per repo per pass), and promotes verified fixes to `verified`.
+pub async fn sweep_fixed_papercuts_to_verified(sup: &CompanySupervisor) {
+    {
+        let Ok(mut guard) = fixed_sweep_cooldown().lock() else {
+            return;
+        };
+        if let Some(prev) = *guard {
+            if prev.elapsed() < VERIFIER_COOLDOWN {
+                return;
+            }
+        }
+        *guard = Some(Instant::now());
+    }
+
+    let slugs = crate::probes::probe_fixed_papercuts(40).await;
+    if slugs.is_empty() {
+        return;
+    }
+
+    let now_s = now_epoch_secs();
+    let mut repo_health_cache: HashMap<String, Option<Option<String>>> = HashMap::new();
+    let mut promoted = 0usize;
+
+    for slug in slugs {
+        if promoted >= 15 {
+            break;
+        }
+        let Some(detail) = crate::probes::probe_papercut_detail(&slug).await else {
+            continue;
+        };
+        if !detail.state.trim().eq_ignore_ascii_case("fixed") {
+            continue;
+        }
+        if let Some(updated_secs) = parse_rfc3339_secs(&detail.updated_at) {
+            if now_s.saturating_sub(updated_secs) < 1800 {
+                continue;
+            }
+        }
+        let Some(gh_repo) =
+            infer_repo_for_fixed_papercut(&detail.repo, &detail.fixed_by, &detail.component)
+        else {
+            continue;
+        };
+        if crate::failure_intake::is_retired_or_paused_repo_or_component(&gh_repo, &detail.component)
+        {
+            continue;
+        }
+
+        let wf_state = if let Some(cached) = repo_health_cache.get(&gh_repo) {
+            cached.clone()
+        } else {
+            let checked = check_post_merge_main_workflow(&gh_repo).await;
+            repo_health_cache.insert(gh_repo.clone(), checked.clone());
+            checked
+        };
+
+        let Some(Some(run_url)) = wf_state else {
+            continue;
+        };
+
+        let verified_by = format!("post-merge main workflow green ({})", run_url);
+        let evidence = if detail.fixed_by.is_empty() {
+            format!(
+                "Soaked >=30m in fixed state and latest completed main workflows succeeded on {}",
+                gh_repo
+            )
+        } else {
+            format!(
+                "Fixed by `{}` (soaked >=30m) and latest completed main workflows succeeded on {}",
+                detail.fixed_by, gh_repo
+            )
+        };
+
+        if promote_papercut_verified_cli(&slug, &verified_by, &evidence).await {
+            promoted += 1;
+            crate::probes::invalidate_papercut_probe_cache();
+            let _ = sup
+                .log_ledger(
+                    "AppEcosystemGuardian",
+                    "PAPERCUT_PROMOTED_VERIFIED",
+                    &slug,
+                    "approved",
+                    &format!(
+                        "Promoted soaked fixed papercut `{}` (`fixed -> verified`) via green main workflow {}",
+                        slug, run_url
+                    ),
+                    json!({
+                        "papercut_slug": slug,
+                        "repo": gh_repo,
+                        "fixed_by": detail.fixed_by,
+                        "workflow_url": run_url,
+                        "verified_by": verified_by,
+                    }),
+                )
+                .await;
+        }
     }
 }

@@ -382,7 +382,8 @@ async fn try_claim_pr_review_slot(
 async fn try_claim_papercut_slot(
     db: &LastDbClient,
     credit_mode: &str,
-    slug: &str,
+    claim_key: &str,
+    allow_reclaim: bool,
 ) -> Result<Option<bool>, LastDbError> {
     if credit_mode == "lean" {
         return Ok(None);
@@ -396,16 +397,19 @@ async fn try_claim_papercut_slot(
             existing.and_then(|e| e.record.get("body_markdown").and_then(|v| v.as_str())),
         );
         let cost = if st.auto_dispatch_workers { 1 } else { 0 };
+        let already_claimed = st.triaged_papercuts.iter().any(|s| s == claim_key);
         if st.autonomy_enabled
             && st.auto_triage_papercuts
-            && !st.triaged_papercuts.iter().any(|s| s == slug)
+            && (allow_reclaim || !already_claimed)
             && (st.daily_llm_cap == 0 || st.calls_today + cost <= st.daily_llm_cap)
         {
             st.calls_today += cost;
-            st.triaged_papercuts.push(slug.to_string());
-            if st.triaged_papercuts.len() > 200 {
-                let drain_n = st.triaged_papercuts.len() - 200;
-                st.triaged_papercuts.drain(0..drain_n);
+            if !already_claimed {
+                st.triaged_papercuts.push(claim_key.to_string());
+                if st.triaged_papercuts.len() > 200 {
+                    let drain_n = st.triaged_papercuts.len() - 200;
+                    st.triaged_papercuts.drain(0..drain_n);
+                }
             }
             dispatch_worker = Some(st.auto_dispatch_workers);
         }
@@ -423,6 +427,34 @@ async fn try_claim_papercut_slot(
     .await?;
 
     Ok(dispatch_worker)
+}
+
+/// Removes a reopened/regressed papercut slug from `triaged_papercuts` so autonomous intake can
+/// re-dispatch a fresh remediation pass without getting skipped as already triaged.
+pub async fn evict_triaged_papercut(db: &LastDbClient, slug: &str) {
+    let trimmed = slug.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let now = now_rfc3339();
+    let _ = db
+        .upsert_with(SCHEMA_AGENT_DOC, AUTONOMY_OWNER, Some(AUTONOMY_SLUG), |existing| {
+            let mut st = parse_autonomy_doc(
+                existing.and_then(|e| e.record.get("body_markdown").and_then(|v| v.as_str())),
+            );
+            st.triaged_papercuts.retain(|s| s != trimmed);
+            let body = serde_json::to_string_pretty(&st).unwrap_or_else(|_| "{}".to_string());
+            json!({
+                "owner_id": AUTONOMY_OWNER,
+                "doc_slug": AUTONOMY_SLUG,
+                "title": "Autonomous Guardian Budget & Guardrails",
+                "doc_kind": "config",
+                "body_markdown": body,
+                "updated_by_agent": "COO",
+                "updated_at": now,
+            })
+        })
+        .await;
 }
 
 fn is_bot_pr(pr: &RepoPrItem) -> bool {
@@ -756,10 +788,37 @@ pub async fn reconcile_papercut_work_items(sup: &CompanySupervisor) -> Vec<Strin
         let Some(detail) = probe_papercut_detail(&slug).await else {
             continue;
         };
+        let wi_domain = wi
+            .record
+            .get("domain")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if status != "pr_open"
+            && (crate::failure_intake::is_retired_or_paused_repo_or_component(
+                wi_domain,
+                &detail.component,
+            ) || crate::failure_intake::is_retired_or_paused_repo_or_component(
+                &detail.repo,
+                &detail.component,
+            ))
+        {
+            let now = now_rfc3339();
+            let _ = sup
+                .db
+                .upsert_with(SCHEMA_WORK_ITEM, &item_id, None, |cur| {
+                    let mut r = cur.map(|c| c.record.clone()).unwrap_or_else(|| json!({}));
+                    r["work_status"] = json!("retired");
+                    r["updated_at"] = json!(now);
+                    r
+                })
+                .await;
+            resolved_ids.push(item_id);
+            continue;
+        }
         let pc_state = detail.state.trim().to_ascii_lowercase();
         if !matches!(
             pc_state.as_str(),
-            "fixed" | "verified" | "duplicate" | "wontfix"
+            "fixed" | "verified" | "duplicate" | "wontfix" | "retired"
         ) {
             continue;
         }
@@ -1143,6 +1202,15 @@ fn is_recoverable_worker_error(last_error: &str, signal_output: &str) -> bool {
         return false;
     }
     let lower = last_error.to_ascii_lowercase();
+    // Permanent repository / local hook / branch-reference errors never heal by re-running the
+    // exact same command; keep them parked in `needs_attention` until the repo or hook changes.
+    if lower.contains("invalid reference:")
+        || lower.contains("not a git repository")
+        || lower.contains("no such file or directory")
+        || lower.contains("permission denied")
+    {
+        return false;
+    }
     if lower.contains("all_providers_exhausted")
         || lower.contains("providers failed")
         || lower.contains("out of credits")
@@ -1191,8 +1259,8 @@ pub async fn run_autonomous_papercut_intake(
         Some(sig) => sig.clone(),
         None => probe_papercuts().await,
     };
-    // First check untriaged P0/P1 papercuts; when P0/P1 is clear, advance to open P2 papercuts
-    // so Guardians continuously reduce real product debt instead of idling.
+    // First check open P0/P1 papercuts (including reopened regressions whose initial WorkItem
+    // already completed/verified); when P0/P1 is clear, advance to untriaged open P2 papercuts.
     let mut slug_pool: Vec<String> = pc_sig
         .high_sev_items
         .iter()
@@ -1201,7 +1269,6 @@ pub async fn run_autonomous_papercut_intake(
             !crate::failure_intake::is_retired_or_paused_repo_or_component("", comp)
         })
         .filter_map(|line| line.split_whitespace().next())
-        .filter(|slug| !st.triaged_papercuts.iter().any(|s| s == slug))
         .map(String::from)
         .collect();
     if slug_pool.is_empty() {
@@ -1231,27 +1298,63 @@ pub async fn run_autonomous_papercut_intake(
         return None;
     };
 
-    for ((slug, item_id), existing) in candidates.iter().zip(existing) {
-        let (slug, item_id) = (*slug, item_id.clone());
-        if existing.is_some() {
+    for ((slug, base_item_id), existing) in candidates.iter().zip(existing) {
+        let slug = *slug;
+        let was_completed_before = existing.as_ref().is_some_and(|rec| {
+            matches!(
+                rec.record.get("work_status").and_then(Value::as_str),
+                Some("completed" | "verified")
+            )
+        });
+        if existing.is_some() && !was_completed_before {
             continue;
         }
 
         let Some(detail) = probe_papercut_detail(slug).await else {
             continue;
         };
+        if !detail.state.trim().eq_ignore_ascii_case("open")
+            && !detail.state.trim().eq_ignore_ascii_case("partial")
+        {
+            continue;
+        }
         if crate::failure_intake::is_retired_or_paused_repo_or_component(
             &detail.repo,
             &detail.component,
         ) {
             continue;
         }
-        let target_repo = detail.repo.trim().to_string();
+        let target_repo = if detail.repo.trim().eq_ignore_ascii_case("EdgeVector/last-corp-rust") {
+            "EdgeVector/lastcorp".to_string()
+        } else {
+            detail.repo.trim().to_string()
+        };
         if target_repo.is_empty() || !target_repo.contains('/') {
             continue;
         }
 
-        let Ok(Some(run_worker)) = try_claim_papercut_slot(&sup.db, &credit_mode, slug).await else {
+        let (item_id, claim_key, allow_reclaim) = if was_completed_before {
+            let reg_gen = detail.seen_count.max(2);
+            let reg_id = format!("{}-r{}", base_item_id, reg_gen);
+            let reg_keys = [(SCHEMA_WORK_ITEM, reg_id.as_str(), None)];
+            if sup
+                .db
+                .read_keys(&reg_keys)
+                .await
+                .ok()
+                .and_then(|mut v| v.pop().flatten())
+                .is_some()
+            {
+                continue;
+            }
+            (reg_id, format!("{}#r{}", slug, reg_gen), false)
+        } else {
+            (base_item_id.clone(), slug.to_string(), true)
+        };
+
+        let Ok(Some(run_worker)) =
+            try_claim_papercut_slot(&sup.db, &credit_mode, &claim_key, allow_reclaim).await
+        else {
             return None;
         };
         let owner = guardian_for_papercut(&target_repo, &detail.component);
@@ -1636,7 +1739,13 @@ async fn recent_self_git_log() -> String {
 
 fn is_last_corp_domain(domain: &str) -> bool {
     let d = domain.trim().to_ascii_lowercase();
-    d == "lastcorp" || d == "last-corp" || d == "last-corp-rust" || d == "lastcorporation" || d.ends_with("/lastcorp") || d.ends_with("/last-corp")
+    d == "lastcorp"
+        || d == "last-corp"
+        || d == "last-corp-rust"
+        || d == "lastcorporation"
+        || d.ends_with("/lastcorp")
+        || d.ends_with("/last-corp")
+        || d.ends_with("/last-corp-rust")
 }
 
 /// CEO-driven Recursive Self-Improvement Loop:
