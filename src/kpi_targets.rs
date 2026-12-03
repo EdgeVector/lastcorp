@@ -148,7 +148,7 @@ pub fn evaluate_kpi_scorecard(
             met: papercut_ok && fixed_unverified <= targets.max_unverified_fixed_papercuts,
         },
         KpiRow {
-            metric: "Open P2 Papercuts (est.)".to_string(),
+            metric: "Open P2 Papercuts".to_string(),
             actual: open_p2,
             target_desc: format!("<= {}", targets.max_open_p2_papercuts),
             met: papercut_ok && open_p2 <= targets.max_open_p2_papercuts,

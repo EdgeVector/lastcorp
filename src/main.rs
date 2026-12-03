@@ -6,6 +6,7 @@ mod dogfood;
 mod failure_intake;
 mod kpi_targets;
 mod lastdb;
+mod papercut_groomer;
 mod probes;
 mod read_gate;
 mod review_actions;
@@ -467,6 +468,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             "reconciled_items": resolved,
                         }))?
                     );
+                }
+                "groom" => {
+                    let report = papercut_groomer::run_papercut_backlog_groomer(&sup, true).await;
+                    println!("{}", serde_json::to_string_pretty(&report)?);
                 }
                 "tick" => {
                     println!("Running 1 bounded autonomous pass (papercut intake + open PR review)...");
