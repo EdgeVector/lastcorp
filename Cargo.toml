@@ -8,7 +8,7 @@ publish = false
 
 [[bin]]
 bench = false
-test = false
+test = true
 name = "lastcorp"
 path = "src/main.rs"
 

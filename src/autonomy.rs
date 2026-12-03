@@ -749,6 +749,16 @@ pub fn extract_papercut_slug(
         .cloned()
 }
 
+/// Status written when a papercut WorkItem is retired because its repo or component is paused.
+/// `completed` is finished (`work_index::is_finished`). `retired` is not, so the item would
+/// stay on the open index and be rewritten on every reconciliation.
+const RETIRED_PAPERCUT_WORK_STATUS: &str = "completed";
+
+/// Worker-run note for a retired papercut, matching `retire_work_items_by_pattern`.
+fn papercut_retirement_evidence(actor: &str, reason: &str) -> String {
+    format!("[retired by {}] {}", actor, reason)
+}
+
 /// Reconciles open/stalled `pc-*` `WorkItem`s against the live `papercut` app so items whose
 /// underlying defect was already fixed, verified, duplicated, or marked wontfix upstream
 /// automatically transition to `completed` instead of stalling in `needs_attention`.
@@ -803,14 +813,48 @@ pub async fn reconcile_papercut_work_items(sup: &CompanySupervisor) -> Vec<Strin
             ))
         {
             let now = now_rfc3339();
+            let owner = wi
+                .record
+                .get("owner_agent")
+                .and_then(Value::as_str)
+                .unwrap_or("AppEcosystemGuardian");
+            let reason = "repo or component is retired or paused";
+            let evidence = papercut_retirement_evidence(owner, reason);
             let _ = sup
                 .db
                 .upsert_with(SCHEMA_WORK_ITEM, &item_id, None, |cur| {
                     let mut r = cur.map(|c| c.record.clone()).unwrap_or_else(|| json!({}));
-                    r["work_status"] = json!("retired");
+                    r["work_status"] = json!(RETIRED_PAPERCUT_WORK_STATUS);
                     r["updated_at"] = json!(now);
                     r
                 })
+                .await;
+            let _ = sup
+                .db
+                .upsert_with(SCHEMA_WORKER_RUN, &item_id, None, |cur| {
+                    let mut r = cur
+                        .map(|c| c.record.clone())
+                        .unwrap_or_else(|| json!({ "item_id": item_id }));
+                    r["exec_stage"] = json!("verified");
+                    r["last_error"] = json!("");
+                    r["signal_output"] = json!(papercut_retirement_evidence(owner, reason));
+                    r["updated_at"] = json!(now);
+                    r
+                })
+                .await;
+            let _ = sup
+                .log_ledger(
+                    owner,
+                    "WORK_RETIRED_LOW_ROI",
+                    &item_id,
+                    "ok",
+                    &evidence,
+                    json!({
+                        "item_id": item_id,
+                        "papercut_slug": slug,
+                        "reason": reason,
+                    }),
+                )
                 .await;
             resolved_ids.push(item_id);
             continue;
@@ -1231,6 +1275,63 @@ fn is_recoverable_worker_error(last_error: &str, signal_output: &str) -> bool {
     false
 }
 
+async fn untriaged_open_p2_slugs(triaged: &[String]) -> Vec<String> {
+    probe_open_p2_papercuts(8)
+        .await
+        .into_iter()
+        .filter(|slug| !triaged.iter().any(|s| s == slug))
+        .collect()
+}
+
+fn retain_intake_slugs(slugs: &mut Vec<String>) {
+    slugs.retain(|slug| {
+        let lower = slug.to_ascii_lowercase();
+        !lower.contains("kanban") && !lower.contains("situation")
+    });
+}
+
+/// `None` is no WorkItem. `Some(None)` is a WorkItem with no status.
+/// `completed` and `verified` still need a pass (regression re-dispatch).
+/// Every other status is already executing, waiting on a merge, or otherwise in flight.
+fn high_sev_slot_is_in_flight(slot: Option<Option<&str>>) -> bool {
+    match slot {
+        None => false,
+        Some(Some("completed" | "verified")) => false,
+        Some(_) => true,
+    }
+}
+
+/// True when every open P0/P1 already has an in-flight WorkItem, so this cycle should
+/// intake an untriaged P2 instead of returning without new work.
+fn p2_fallback_for_in_flight_high_sev(slots: &[Option<Option<&str>>]) -> bool {
+    !slots.is_empty() && slots.iter().copied().all(high_sev_slot_is_in_flight)
+}
+
+fn high_sev_intake_slots(
+    existing: &[Option<crate::lastdb::StoredRecord>],
+) -> Vec<Option<Option<&str>>> {
+    existing
+        .iter()
+        .map(|rec| rec.as_ref().map(|rec| rec.record.get("work_status").and_then(Value::as_str)))
+        .collect()
+}
+
+async fn load_papercut_intake_candidates(
+    db: &LastDbClient,
+    slug_pool: &[String],
+) -> Result<(Vec<(String, String)>, Vec<Option<crate::lastdb::StoredRecord>>), LastDbError> {
+    let candidates: Vec<(String, String)> = slug_pool
+        .iter()
+        .map(|slug| (slug.clone(), stable_papercut_item_id(slug)))
+        .collect();
+    let keys: Vec<(&str, &str, Option<&str>)> = candidates
+        .iter()
+        .map(|(_, id)| (SCHEMA_WORK_ITEM, id.as_str(), None))
+        .collect();
+    let existing = db.read_keys(&keys).await?;
+    Ok((candidates, existing))
+}
+
 /// Autonomous P0/P1 Papercut Intake: pulls 1 untriaged open P0/P1 papercut per cycle within the daily LLM cap,
 /// routes it to the accountable Domain Guardian, runs CEO LLM Scope + CTO Contract Gate (and optionally dispatches
 /// the worktree coding worker when `auto_dispatch_workers` is enabled).
@@ -1259,8 +1360,10 @@ pub async fn run_autonomous_papercut_intake(
         Some(sig) => sig.clone(),
         None => probe_papercuts().await,
     };
-    // First check open P0/P1 papercuts (including reopened regressions whose initial WorkItem
-    // already completed/verified); when P0/P1 is clear, advance to untriaged open P2 papercuts.
+    // Prefer an open P0/P1 that still needs a WorkItem, including a reopened regression
+    // whose item already completed or was verified. When every open P0/P1 is already
+    // executing, waiting on a merge, or otherwise in flight, advance to untriaged P2
+    // instead of skipping intake for the whole cycle.
     let mut slug_pool: Vec<String> = pc_sig
         .high_sev_items
         .iter()
@@ -1271,35 +1374,37 @@ pub async fn run_autonomous_papercut_intake(
         .filter_map(|line| line.split_whitespace().next())
         .map(String::from)
         .collect();
-    if slug_pool.is_empty() {
-        slug_pool = probe_open_p2_papercuts(8)
-            .await
-            .into_iter()
-            .filter(|slug| !st.triaged_papercuts.iter().any(|s| s == slug))
-            .collect();
+    let had_open_p0_p1 = !slug_pool.is_empty();
+    if !had_open_p0_p1 {
+        slug_pool = untriaged_open_p2_slugs(&st.triaged_papercuts).await;
     }
-    slug_pool.retain(|slug| {
-        let lower = slug.to_ascii_lowercase();
-        !lower.contains("kanban") && !lower.contains("situation")
-    });
+    retain_intake_slugs(&mut slug_pool);
     if slug_pool.is_empty() {
         return None;
     }
 
-    let candidates: Vec<(&str, String)> = slug_pool
-        .iter()
-        .map(|slug| (slug.as_str(), stable_papercut_item_id(slug)))
-        .collect();
-    let candidate_keys: Vec<(&str, &str, Option<&str>)> = candidates
-        .iter()
-        .map(|(_, id)| (SCHEMA_WORK_ITEM, id.as_str(), None))
-        .collect();
-    let Ok(existing) = sup.db.read_keys(&candidate_keys).await else {
+    let Ok((mut candidates, mut existing)) =
+        load_papercut_intake_candidates(&sup.db, &slug_pool).await
+    else {
         return None;
     };
+    if had_open_p0_p1 && p2_fallback_for_in_flight_high_sev(&high_sev_intake_slots(&existing)) {
+        slug_pool = untriaged_open_p2_slugs(&st.triaged_papercuts).await;
+        retain_intake_slugs(&mut slug_pool);
+        if slug_pool.is_empty() {
+            return None;
+        }
+        let Ok((next_candidates, next_existing)) =
+            load_papercut_intake_candidates(&sup.db, &slug_pool).await
+        else {
+            return None;
+        };
+        candidates = next_candidates;
+        existing = next_existing;
+    }
 
     for ((slug, base_item_id), existing) in candidates.iter().zip(existing) {
-        let slug = *slug;
+        let slug = slug.as_str();
         let was_completed_before = existing.as_ref().is_some_and(|rec| {
             matches!(
                 rec.record.get("work_status").and_then(Value::as_str),
@@ -2029,4 +2134,66 @@ pub async fn run_ceo_recursive_self_improvement(
         .await;
 
     Ok(Some(record))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        papercut_retirement_evidence, p2_fallback_for_in_flight_high_sev,
+        RETIRED_PAPERCUT_WORK_STATUS,
+    };
+    use crate::schemas::SCHEMA_WORK_ITEM;
+    use crate::work_index::{complete_work_fields, is_finished};
+    use serde_json::json;
+
+    #[test]
+    fn retired_papercut_item_counts_as_finished() {
+        let evidence = papercut_retirement_evidence(
+            "AppEcosystemGuardian",
+            "repo or component is retired or paused",
+        );
+        let mut record = json!({
+            "item_id": "pc-example-000001",
+            "work_status": RETIRED_PAPERCUT_WORK_STATUS,
+            "updated_at": "2026-12-03T18:00:00Z",
+        });
+        complete_work_fields(SCHEMA_WORK_ITEM, &mut record);
+        assert!(is_finished(RETIRED_PAPERCUT_WORK_STATUS));
+        assert_eq!(record["work_status"], json!("completed"));
+        assert_eq!(record["finished"], json!(true));
+        assert!(record["finished_at"].is_string());
+        assert!(evidence.starts_with("[retired by AppEcosystemGuardian] "));
+
+        let mut retired_status = json!({
+            "item_id": "pc-example-000001",
+            "work_status": "retired",
+            "updated_at": "2026-12-03T18:00:00Z",
+        });
+        complete_work_fields(SCHEMA_WORK_ITEM, &mut retired_status);
+        assert!(!is_finished("retired"));
+        assert_eq!(retired_status["finished"], json!(false));
+    }
+
+    #[test]
+    fn in_flight_p0_p1_falls_back_to_p2() {
+        assert!(p2_fallback_for_in_flight_high_sev(&[Some(Some(
+            "executing"
+        ))]));
+        assert!(p2_fallback_for_in_flight_high_sev(&[Some(Some("pr_open"))]));
+        assert!(p2_fallback_for_in_flight_high_sev(&[
+            Some(Some("executing")),
+            Some(Some("pr_open")),
+        ]));
+        assert!(!p2_fallback_for_in_flight_high_sev(&[
+            Some(Some("executing")),
+            None,
+        ]));
+        assert!(!p2_fallback_for_in_flight_high_sev(&[Some(Some(
+            "completed"
+        ))]));
+        assert!(!p2_fallback_for_in_flight_high_sev(&[Some(Some(
+            "verified"
+        ))]));
+        assert!(!p2_fallback_for_in_flight_high_sev(&[]));
+    }
 }
