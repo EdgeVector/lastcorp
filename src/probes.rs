@@ -38,6 +38,8 @@ pub struct PapercutSignal {
     pub open_p0_p1_total: u64,
     #[serde(default)]
     pub open_p2_estimate: u64,
+    #[serde(default)]
+    pub open_p3_total: u64,
     pub high_sev_items: Vec<String>,
     /// Set when `papercut census` or `papercut list` failed or timed out. A failed probe is
     /// a health problem: it is never cached and it marks the Guardian `attention`.
@@ -352,7 +354,22 @@ async fn probe_papercuts_uncached() -> PapercutSignal {
         errors.push("`papercut list --state open --severity p0,p1` failed or timed out");
     }
     sig.open_p0_p1_total = open_p0_p1_count;
-    sig.open_p2_estimate = sig.open_total.saturating_sub(open_p0_p1_count);
+    if let Some(p2_txt) = run_cmd_timeout(
+        "papercut",
+        &["count", "--state", "open,partial", "--severity", "p2"],
+        false,
+        3500,
+    )
+    .await
+    .and_then(|s| s.trim().parse::<u64>().ok())
+    {
+        sig.open_p2_estimate = p2_txt;
+        sig.open_p3_total = sig
+            .open_total
+            .saturating_sub(open_p0_p1_count.saturating_add(p2_txt));
+    } else {
+        sig.open_p2_estimate = sig.open_total.saturating_sub(open_p0_p1_count);
+    }
     if !errors.is_empty() {
         sig.probe_error = Some(errors.join("; "));
     }
