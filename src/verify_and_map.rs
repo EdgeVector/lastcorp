@@ -588,6 +588,88 @@ fn repo_matches_filter(gh_repo: &str, repos: &[String]) -> bool {
     })
 }
 
+/// Required, deploy, release, and publish workflows gate post-merge promotion.
+/// Benchmarks and other workflows do not.
+fn main_workflow_gates(wf_name: &str) -> bool {
+    wf_name.contains("deploy")
+        || wf_name.contains("release")
+        || wf_name.contains("publish")
+        || wf_name.contains("required")
+}
+
+fn workflow_run_name(run: &Value) -> String {
+    run.get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
+}
+
+/// Classifies `gh run list` rows for `main`, newest first.
+///
+/// `None` waits: a gating workflow's newest run is still in progress, or no completed
+/// success has been seen. `Some(None)` holds promotion because a workflow's newest
+/// completed run failed. `Some(Some(url))` is a green result, preferring a gating workflow.
+///
+/// Every non-ignored run is recorded in `seen_workflows`, completed or not, so an
+/// in-progress `CI required` cannot fall through to that workflow's previous success.
+/// Skipped, neutral, and cancelled conclusions are not a verdict and stay unseen.
+/// In-progress runs of workflows that do not gate (benchmarks) are recorded and skipped.
+fn classify_main_workflow_runs(runs: &[Value], gh_repo: &str) -> Option<Option<String>> {
+    let mut seen_workflows: HashSet<String> = HashSet::new();
+    let mut any_success = false;
+    let mut first_success_url = String::new();
+    let mut preferred_url = String::new();
+
+    for run in runs {
+        let wf_name = workflow_run_name(run);
+        let st = run.get("status").and_then(Value::as_str).unwrap_or("");
+        let conc = run.get("conclusion").and_then(Value::as_str).unwrap_or("");
+        if st.eq_ignore_ascii_case("completed")
+            && (conc.eq_ignore_ascii_case("skipped")
+                || conc.eq_ignore_ascii_case("neutral")
+                || conc.eq_ignore_ascii_case("cancelled"))
+        {
+            continue;
+        }
+        if !wf_name.is_empty() && !seen_workflows.insert(wf_name.clone()) {
+            continue;
+        }
+        if !st.eq_ignore_ascii_case("completed") {
+            if main_workflow_gates(&wf_name) {
+                return None;
+            }
+            continue;
+        }
+        if !conc.eq_ignore_ascii_case("success") {
+            // A workflow's latest completed run on `main` failed — hold off on promotion.
+            return Some(None);
+        }
+
+        any_success = true;
+        let url = run.get("url").and_then(Value::as_str).unwrap_or("");
+        if first_success_url.is_empty() && !url.is_empty() {
+            first_success_url = url.to_string();
+        }
+        if preferred_url.is_empty() && !url.is_empty() && main_workflow_gates(&wf_name) {
+            preferred_url = url.to_string();
+        }
+    }
+
+    if !any_success {
+        return None;
+    }
+
+    let chosen_url = if !preferred_url.is_empty() {
+        preferred_url
+    } else if !first_success_url.is_empty() {
+        first_success_url
+    } else {
+        format!("https://github.com/{}/actions", gh_repo)
+    };
+    Some(Some(chosen_url))
+}
+
 async fn check_post_merge_main_workflow(gh_repo: &str) -> Option<Option<String>> {
     let home = crate::config_env::home_dir();
     let mut cmd = Command::new("gh");
@@ -621,67 +703,7 @@ async fn check_post_merge_main_workflow(gh_repo: &str) -> Option<Option<String>>
         return None;
     }
     let runs: Vec<Value> = serde_json::from_slice(&out.stdout).ok()?;
-    let mut seen_workflows: HashSet<String> = HashSet::new();
-    let mut any_success = false;
-    let mut first_success_url = String::new();
-    let mut preferred_url = String::new();
-
-    for run in &runs {
-        let st = run.get("status").and_then(Value::as_str).unwrap_or("");
-        if !st.eq_ignore_ascii_case("completed") {
-            continue;
-        }
-        let conc = run.get("conclusion").and_then(Value::as_str).unwrap_or("");
-        if conc.eq_ignore_ascii_case("skipped")
-            || conc.eq_ignore_ascii_case("neutral")
-            || conc.eq_ignore_ascii_case("cancelled")
-        {
-            continue;
-        }
-        let wf_name = run
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
-        if !wf_name.is_empty() && !seen_workflows.insert(wf_name.clone()) {
-            continue;
-        }
-
-        if !conc.eq_ignore_ascii_case("success") {
-            // A workflow's latest completed run on `main` failed — hold off on promotion.
-            return Some(None);
-        }
-
-        any_success = true;
-        let url = run.get("url").and_then(Value::as_str).unwrap_or("");
-        if first_success_url.is_empty() && !url.is_empty() {
-            first_success_url = url.to_string();
-        }
-        if preferred_url.is_empty()
-            && !url.is_empty()
-            && (wf_name.contains("deploy")
-                || wf_name.contains("release")
-                || wf_name.contains("publish")
-                || wf_name.contains("ci required")
-                || wf_name.contains("ci-required"))
-        {
-            preferred_url = url.to_string();
-        }
-    }
-
-    if !any_success {
-        return None;
-    }
-
-    let chosen_url = if !preferred_url.is_empty() {
-        preferred_url
-    } else if !first_success_url.is_empty() {
-        first_success_url
-    } else {
-        format!("https://github.com/{}/actions", gh_repo)
-    };
-    Some(Some(chosen_url))
+    classify_main_workflow_runs(&runs, gh_repo)
 }
 
 async fn promote_papercut_verified_cli(
@@ -718,8 +740,9 @@ async fn promote_papercut_verified_cli(
 
 /// Deterministic post-merge workflow verifier (with a 10-minute per-Guardian `Instant` cooldown).
 /// Inspects `<guardian_id>/pending-verifications` for merged `pc-*` PRs older than 10 minutes;
-/// when the latest completed `main` / `deploy` GitHub Actions workflow succeeded, promotes the
-/// papercut from `fixed` to `verified` (`PAPERCUT_PROMOTED_VERIFIED`).
+/// when the newest `main` runs of required, deploy, release, and publish workflows have
+/// completed green, promotes the papercut from `fixed` to `verified`
+/// (`PAPERCUT_PROMOTED_VERIFIED`). An in-progress run of one of those workflows waits.
 pub async fn run_post_merge_workflow_verifier(
     sup: &CompanySupervisor,
     guardian_id: &str,
@@ -967,5 +990,61 @@ pub async fn sweep_fixed_papercuts_to_verified(sup: &CompanySupervisor) {
                 )
                 .await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::classify_main_workflow_runs;
+    use serde_json::{json, Value};
+
+    fn runs(value: Value) -> Vec<Value> {
+        value.as_array().expect("run list").clone()
+    }
+
+    #[test]
+    fn newest_ci_required_in_progress_returns_none() {
+        let listed = runs(json!([
+            {
+                "name": "CI required",
+                "status": "in_progress",
+                "conclusion": "",
+                "url": "https://github.com/EdgeVector/lastcorp/actions/runs/20"
+            },
+            {
+                "name": "CI required",
+                "status": "completed",
+                "conclusion": "success",
+                "url": "https://github.com/EdgeVector/lastcorp/actions/runs/10"
+            }
+        ]));
+        assert_eq!(
+            classify_main_workflow_runs(&listed, "EdgeVector/lastcorp"),
+            None
+        );
+    }
+
+    #[test]
+    fn in_progress_benchmark_does_not_hide_completed_ci_required() {
+        let listed = runs(json!([
+            {
+                "name": "Benchmarks",
+                "status": "in_progress",
+                "conclusion": "",
+                "url": "https://github.com/EdgeVector/lastcorp/actions/runs/21"
+            },
+            {
+                "name": "CI required",
+                "status": "completed",
+                "conclusion": "success",
+                "url": "https://github.com/EdgeVector/lastcorp/actions/runs/19"
+            }
+        ]));
+        assert_eq!(
+            classify_main_workflow_runs(&listed, "EdgeVector/lastcorp"),
+            Some(Some(
+                "https://github.com/EdgeVector/lastcorp/actions/runs/19".to_string()
+            ))
+        );
     }
 }
