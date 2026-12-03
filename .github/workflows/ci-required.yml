@@ -3,11 +3,9 @@
 # gate          scripts/ci.sh on ubuntu: shell and UI syntax, manifest shape,
 #               clippy, release build. The repo has no tests.
 # build-macos   the darwin-arm64 release build, kept as a workflow artifact.
-# app-check     the built binary runs as the installed app on a real node
-#               (`lastdb dev`): the company is seeded, a work item is written
-#               and read back through each key kind, node status and request
-#               counts are read. Then the manifest's own prepare and probe
-#               steps run in the same session.
+# app-check     the manifest prepares and probes the candidate checkout on a real node
+#               (`lastdb dev`). That launcher seeds a company, writes and reads a work
+#               item through each key kind, and checks node status and request counts.
 # package       checks the release asset of the built binary on every run.
 # app-ci-rules  the app CI rules lint, an error for this repo.
 # ci-required   the required check. It fails unless every job above passed.
@@ -75,16 +73,11 @@ jobs:
 
   app-check:
     name: app-check
-    needs: [build-macos]
     runs-on: macos-15
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/download-artifact@v4
-        with:
-          name: lastcorp-darwin-arm64-${{ github.sha }}
-          path: ${{ runner.temp }}/release
       - name: Fetch the LastDB nightly (programs only)
         id: lastdb
         uses: EdgeVector/.github/lastdb-node@9b01d69243aa1dabd02bef12f141fc8230a5a693
@@ -99,20 +92,12 @@ jobs:
           set -euo pipefail
           lastdb dev up --json
           lastdb dev install owner "$PWD"
-      - name: The real check, as the installed app
+      - name: Prepare and probe the checkout using the registry manifest
+        run: lastdb dev exec --as-app lastcorp owner -- bash scripts/run-manifest-steps.sh prepare probe
+      - name: Write and reopen a work item with the prepared launcher
         env:
-          RELEASE_DIR: ${{ runner.temp }}/release
-        run: |
-          set -euo pipefail
-          chmod +x "$RELEASE_DIR/lastcorp-darwin-arm64"
-          LASTCORP_BIN="$RELEASE_DIR/lastcorp-darwin-arm64" \
-            lastdb dev exec --as-app lastcorp owner -- bash scripts/app-check.sh
-      - name: The manifest's prepare and probe steps, as written
-        run: |
-          set -euo pipefail
-          start="$(date +%s)"
-          lastdb dev exec --as-app lastcorp owner -- bash scripts/run-manifest-steps.sh prepare probe
-          echo "Manifest prepare and probe (source build, no release asset yet): $(( $(date +%s) - start )) s." >> "$GITHUB_STEP_SUMMARY"
+          LASTCORP_BIN: ${{ github.workspace }}/dist/lastcorp
+        run: lastdb dev exec --as-app lastcorp owner -- bash scripts/app-check.sh
       - name: Stop the node and delete its session
         if: ${{ always() }}
         run: lastdb dev down --delete
