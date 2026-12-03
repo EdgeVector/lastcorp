@@ -562,6 +562,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             if watch {
                 let mut last_head = report["changes_head"].as_u64().unwrap_or(0);
+                let cloud_interval = std::time::Duration::from_secs(30);
+                let mut next_cloud_check = tokio::time::Instant::now() + cloud_interval;
                 println!(
                     "\n--- Watching live completions over {} (seq #{}, Ctrl-C to exit) ---",
                     db.socket_path(),
@@ -574,6 +576,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     };
                     if ch.head > last_head {
                         last_head = ch.head;
+                        next_cloud_check = tokio::time::Instant::now() + cloud_interval;
                         if let Ok(fresh) = shipped::collect_shipped_report(&db).await {
                             if let Some(items) = fresh["deliveries"].as_array() {
                                 let mut new_items: Vec<&serde_json::Value> = items
@@ -595,6 +598,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                             }
                         }
+                    } else if tokio::time::Instant::now() >= next_cloud_check {
+                        next_cloud_check = tokio::time::Instant::now() + cloud_interval;
+                        // A local record read wakes cloud sync. The next feed poll sees the update.
+                        let _ = work_index::done_items(&db, Some(1)).await;
                     }
                 }
             }
