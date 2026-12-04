@@ -4,6 +4,7 @@ mod company;
 mod config_env;
 mod dogfood;
 mod failure_intake;
+mod incident_cluster;
 mod kpi_targets;
 mod lastdb;
 mod papercut_groomer;

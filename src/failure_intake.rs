@@ -894,10 +894,11 @@ pub async fn run_proactive_ci_failure_intake(
         return None;
     }
 
-    let scopes = load_monitored_repo_scopes(guardian_id, owned_repos);
+    let mut scopes = load_monitored_repo_scopes(guardian_id, owned_repos);
     if scopes.is_empty() {
         return None;
     }
+    scopes.sort_by_key(|s| crate::incident_cluster::repo_triage_priority(&s.repo));
 
     let due_scopes = claim_due_repo_scopes(scopes);
     if due_scopes.is_empty() {
@@ -914,6 +915,7 @@ pub async fn run_proactive_ci_failure_intake(
     if detected.is_empty() {
         return None;
     }
+    detected.sort_by_key(|(repo, _)| crate::incident_cluster::repo_triage_priority(repo));
 
     let doc_keys = [(SCHEMA_AGENT_DOC, guardian_id, Some(TRIAGED_CI_RUNS_SLUG))];
     let mut triaged_ids: HashSet<u64> = sup
