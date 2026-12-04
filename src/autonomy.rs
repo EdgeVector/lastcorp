@@ -384,6 +384,7 @@ async fn try_claim_papercut_slot(
     credit_mode: &str,
     claim_key: &str,
     allow_reclaim: bool,
+    can_dispatch_now: bool,
 ) -> Result<Option<bool>, LastDbError> {
     if credit_mode == "lean" {
         return Ok(None);
@@ -396,7 +397,8 @@ async fn try_claim_papercut_slot(
         let mut st = parse_autonomy_doc(
             existing.and_then(|e| e.record.get("body_markdown").and_then(|v| v.as_str())),
         );
-        let cost = if st.auto_dispatch_workers { 1 } else { 0 };
+        let run_now = st.auto_dispatch_workers && can_dispatch_now;
+        let cost = if run_now { 1 } else { 0 };
         let already_claimed = st.triaged_papercuts.iter().any(|s| s == claim_key);
         if st.autonomy_enabled
             && st.auto_triage_papercuts
@@ -411,7 +413,7 @@ async fn try_claim_papercut_slot(
                     st.triaged_papercuts.drain(0..drain_n);
                 }
             }
-            dispatch_worker = Some(st.auto_dispatch_workers);
+            dispatch_worker = Some(run_now);
         }
         let body = serde_json::to_string_pretty(&st).unwrap_or_else(|_| "{}".to_string());
         json!({
@@ -1361,22 +1363,30 @@ pub async fn run_autonomous_papercut_intake(
         None => probe_papercuts().await,
     };
     // Prefer an open P0/P1 that still needs a WorkItem, including a reopened regression
-    // whose item already completed or was verified. When every open P0/P1 is already
-    // executing, waiting on a merge, or otherwise in flight, advance to untriaged P2
-    // instead of skipping intake for the whole cycle.
-    let mut slug_pool: Vec<String> = pc_sig
+    // whose item already completed or was verified. Sort upstream root-cause repos
+    // (`exemem-infra`, `lastdb`) ahead of downstream consumer repos (`homebrew-lastdb`,
+    // `fold_db_website`, `people`, etc.) so shared-cloud root causes always enter first.
+    let mut sorted_high_sev: Vec<&str> = pc_sig
         .high_sev_items
         .iter()
+        .map(String::as_str)
         .filter(|line| {
             let comp = line.split('\t').nth(3).unwrap_or("");
             !crate::failure_intake::is_retired_or_paused_repo_or_component("", comp)
         })
+        .collect();
+    sorted_high_sev
+        .sort_by_key(|line| crate::incident_cluster::papercut_line_or_slug_triage_rank(line));
+    let mut slug_pool: Vec<String> = sorted_high_sev
+        .into_iter()
         .filter_map(|line| line.split_whitespace().next())
         .map(String::from)
         .collect();
+    let quota_pressure = sup.router.is_under_quota_pressure().await;
     let had_open_p0_p1 = !slug_pool.is_empty();
-    if !had_open_p0_p1 {
+    if !had_open_p0_p1 && !quota_pressure {
         slug_pool = untriaged_open_p2_slugs(&st.triaged_papercuts).await;
+        slug_pool.sort_by_key(|s| crate::incident_cluster::papercut_line_or_slug_triage_rank(s));
     }
     retain_intake_slugs(&mut slug_pool);
     if slug_pool.is_empty() {
@@ -1388,8 +1398,12 @@ pub async fn run_autonomous_papercut_intake(
     else {
         return None;
     };
-    if had_open_p0_p1 && p2_fallback_for_in_flight_high_sev(&high_sev_intake_slots(&existing)) {
+    if had_open_p0_p1
+        && !quota_pressure
+        && p2_fallback_for_in_flight_high_sev(&high_sev_intake_slots(&existing))
+    {
         slug_pool = untriaged_open_p2_slugs(&st.triaged_papercuts).await;
+        slug_pool.sort_by_key(|s| crate::incident_cluster::papercut_line_or_slug_triage_rank(s));
         retain_intake_slugs(&mut slug_pool);
         if slug_pool.is_empty() {
             return None;
@@ -1457,11 +1471,6 @@ pub async fn run_autonomous_papercut_intake(
             (base_item_id.clone(), slug.to_string(), true)
         };
 
-        let Ok(Some(run_worker)) =
-            try_claim_papercut_slot(&sup.db, &credit_mode, &claim_key, allow_reclaim).await
-        else {
-            return None;
-        };
         let owner = guardian_for_papercut(&target_repo, &detail.component);
         let validation_signal = if target_repo.to_ascii_lowercase().ends_with("/lastdb") {
             format!("GitHub Actions CI green on PR + live symptom verification for `{}`", slug)
@@ -1481,9 +1490,48 @@ pub async fn run_autonomous_papercut_intake(
                 format!("\n\nLatest Sighting:\n{}", detail.sightings.lines().take(6).collect::<Vec<_>>().join("\n"))
             }
         );
+        let title = format!("[{}] {}", detail.severity.to_uppercase(), detail.title);
+
+        let open_work = crate::work_index::open_items(&sup.db)
+            .await
+            .unwrap_or_default();
+        let now_s = now_epoch_secs();
+        let deferred_upstream = crate::incident_cluster::should_defer_downstream_cloud_symptom(
+            &target_repo,
+            &title,
+            &summary,
+            &open_work,
+            now_s,
+        )
+        .or_else(|| {
+            crate::incident_cluster::should_defer_for_open_high_sev_papercuts(
+                &target_repo,
+                &title,
+                &summary,
+                &pc_sig.high_sev_items,
+                now_s,
+            )
+        });
+        let can_dispatch_now = if deferred_upstream.is_some() {
+            false
+        } else {
+            crate::incident_cluster::can_dispatch_domain_now(sup, &target_repo, &open_work, &title)
+                .await
+        };
+
+        let Ok(Some(run_worker)) = try_claim_papercut_slot(
+            &sup.db,
+            &credit_mode,
+            &claim_key,
+            allow_reclaim,
+            can_dispatch_now,
+        )
+        .await
+        else {
+            return None;
+        };
 
         let now = now_rfc3339();
-        let title = format!("[{}] {}", detail.severity.to_uppercase(), detail.title);
         let record = json!({
             "item_id": item_id,
             "title": title,
@@ -1509,9 +1557,28 @@ pub async fn run_autonomous_papercut_intake(
             return None;
         }
 
+        if let Some((ref upstream_id, ref sig)) = deferred_upstream {
+            crate::incident_cluster::log_incident_cluster_deferred_once(
+                sup,
+                &owner,
+                &item_id,
+                &target_repo,
+                upstream_id,
+                sig,
+            )
+            .await;
+        }
+
+        let queue_note = if let Some((ref upstream_id, ref sig)) = deferred_upstream {
+            format!(" · deferred behind `{}` (`{}`)", upstream_id, sig)
+        } else if !can_dispatch_now {
+            " · queued in `active` (repo single-flight / PR cap)".to_string()
+        } else {
+            String::new()
+        };
         let msg = format!(
-            "Auto-triaged `{}` ({}) -> `{}` in `{}` (auto_dispatch={})",
-            slug, detail.severity, owner, target_repo, run_worker
+            "Auto-triaged `{}` ({}) -> `{}` in `{}` (auto_dispatch={}{})",
+            slug, detail.severity, owner, target_repo, run_worker, queue_note
         );
         let _ = sup
             .log_ledger(
@@ -1526,6 +1593,8 @@ pub async fn run_autonomous_papercut_intake(
                     "owner_agent": owner,
                     "repo": target_repo,
                     "auto_dispatch_workers": run_worker,
+                    "can_dispatch_now": can_dispatch_now,
+                    "deferred_upstream": deferred_upstream.as_ref().map(|(u, s)| json!({ "upstream_item_id": u, "signature": s })),
                 }),
             )
             .await;
@@ -1632,37 +1701,36 @@ pub async fn run_autonomous_approved_work_dispatcher(
         return None;
     };
 
-    let my_candidate_ids: Vec<&str> = all_work
+    let mut my_candidates: Vec<&crate::lastdb::StoredRecord> = all_work
         .iter()
         .filter(|w| w.record.get("owner_agent").and_then(Value::as_str) == Some(guardian_id))
+        .collect();
+    // Sort upstream root-cause repos (`exemem-infra`, `lastdb`) ahead of downstream consumer repos,
+    // fresh `active` items ahead of `needs_attention` retries, and FIFO (`created_at`) within each tier.
+    my_candidates.sort_by(|a, b| {
+        let dom_a = a.record.get("domain").and_then(Value::as_str).unwrap_or("");
+        let dom_b = b.record.get("domain").and_then(Value::as_str).unwrap_or("");
+        let st_a = a.record.get("work_status").and_then(Value::as_str).unwrap_or("");
+        let st_b = b.record.get("work_status").and_then(Value::as_str).unwrap_or("");
+        let retry_a = u8::from(st_a != "active");
+        let retry_b = u8::from(st_b != "active");
+        let ca = a.record.get("created_at").and_then(Value::as_str).unwrap_or("");
+        let cb = b.record.get("created_at").and_then(Value::as_str).unwrap_or("");
+        crate::incident_cluster::repo_triage_priority(dom_a)
+            .cmp(&crate::incident_cluster::repo_triage_priority(dom_b))
+            .then_with(|| retry_a.cmp(&retry_b))
+            .then_with(|| ca.cmp(cb))
+    });
+    let my_candidate_ids: Vec<&str> = my_candidates
+        .iter()
+        .copied()
         .map(crate::work_index::item_id)
         .collect();
     let runs_by_id = crate::work_index::worker_runs_for(&sup.db, &my_candidate_ids)
         .await
         .unwrap_or_default();
 
-    // Only treat a domain as actively busy when a local worktree worker is mid-execution (`executing` / `is_running`).
-    // Already-pushed `pr_open` items live on their own GitHub branches, so allow up to 3 open PRs per repo without freezing the queue!
-    let mut busy_domains: Vec<String> = Vec::new();
-    let mut open_prs_by_domain: std::collections::HashMap<String, usize> =
-        std::collections::HashMap::new();
-    for w in &all_work {
-        let status = w.record.get("work_status").and_then(|v| v.as_str()).unwrap_or("");
-        let wid = w.record.get("item_id").and_then(|v| v.as_str()).unwrap_or(&w.key.hash);
-        if let Some(d) = w.record.get("domain").and_then(|v| v.as_str()) {
-            let dl = d.to_ascii_lowercase();
-            if status == "executing" || sup.workers.is_running(wid).await {
-                busy_domains.push(dl);
-            } else if status == "pr_open" {
-                *open_prs_by_domain.entry(dl).or_insert(0) += 1;
-            }
-        }
-    }
-
-    for w in &all_work {
-        if w.record.get("owner_agent").and_then(|v| v.as_str()) != Some(guardian_id) {
-            continue;
-        }
+    for w in my_candidates {
         let work_status = w
             .record
             .get("work_status")
@@ -1680,7 +1748,7 @@ pub async fn run_autonomous_approved_work_dispatcher(
 
         let mut retry_stamp: Option<String> = None;
         if work_status == "active" {
-            // Ready immediately
+            // Ready once cloud incident clustering and per-repo single-flight queue clear
         } else if work_status == "needs_attention" {
             let updated_secs = w
                 .record
@@ -1714,12 +1782,34 @@ pub async fn run_autonomous_approved_work_dispatcher(
         }
 
         let domain = w.record.get("domain").and_then(|v| v.as_str()).unwrap_or("");
-        let dom_lower = domain.to_ascii_lowercase();
-        if domain.is_empty()
-            || is_last_corp_domain(domain)
-            || busy_domains.contains(&dom_lower)
-            || open_prs_by_domain.get(&dom_lower).copied().unwrap_or(0) >= 3
+        if domain.is_empty() || (is_last_corp_domain(domain) && !item_id.starts_with("pc-")) {
+            continue;
+        }
+        let title = w.record.get("title").and_then(|v| v.as_str()).unwrap_or("");
+        let summary = w.record.get("summary").and_then(|v| v.as_str()).unwrap_or("");
+
+        if let Some((upstream_id, sig)) =
+            crate::incident_cluster::should_defer_downstream_cloud_symptom(
+                domain,
+                title,
+                summary,
+                &all_work,
+                now_s,
+            )
         {
+            crate::incident_cluster::log_incident_cluster_deferred_once(
+                sup,
+                guardian_id,
+                &item_id,
+                domain,
+                &upstream_id,
+                &sig,
+            )
+            .await;
+            continue;
+        }
+
+        if !crate::incident_cluster::can_dispatch_domain_now(sup, domain, &all_work, title).await {
             continue;
         }
 

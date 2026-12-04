@@ -13,10 +13,79 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use tokio::sync::{Notify, RwLock};
 use uuid::Uuid;
+
+const COO_DIGEST_COOLDOWN: Duration = Duration::from_secs(30 * 60);
+
+fn coo_digest_cooldown_state() -> &'static Mutex<Option<(Instant, String)>> {
+    static STATE: OnceLock<Mutex<Option<(Instant, String)>>> = OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(None))
+}
+
+fn digest_content_fingerprint(record: &Value) -> String {
+    let digest_date = record
+        .get("digest_date")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let overall_health = record
+        .get("overall_health")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let headline = record
+        .get("headline")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let body = record
+        .get("body_markdown")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let stable_body = body
+        .find("## 2. Open Pull Requests by Repository")
+        .map(|idx| &body[idx..])
+        .unwrap_or(body);
+    let waiting = record
+        .get("waiting_on_founder_json")
+        .and_then(Value::as_str)
+        .unwrap_or("[]");
+    format!(
+        "{}|{}|{}|{}|{}",
+        digest_date, overall_health, headline, waiting, stable_body
+    )
+}
+
+fn coo_digest_in_cooldown(today: &str, existing_record: Option<&Value>) -> bool {
+    if let Ok(guard) = coo_digest_cooldown_state().lock() {
+        if let Some((last_compiled_at, ref fp)) = *guard {
+            let same_utc_day = fp.split('|').next() == Some(today);
+            if same_utc_day && last_compiled_at.elapsed() < COO_DIGEST_COOLDOWN {
+                return true;
+            }
+        }
+    }
+    if let Some(rec) = existing_record {
+        if let Some(compiled_secs) = rec
+            .get("compiled_at")
+            .and_then(Value::as_str)
+            .and_then(parse_rfc3339_secs)
+        {
+            let now_secs = now_epoch_ms() / 1000;
+            if now_secs >= compiled_secs && now_secs - compiled_secs < COO_DIGEST_COOLDOWN.as_secs()
+            {
+                let age = Duration::from_secs(now_secs - compiled_secs);
+                let seeded_at = Instant::now().checked_sub(age).unwrap_or_else(Instant::now);
+                let fp = digest_content_fingerprint(rec);
+                if let Ok(mut guard) = coo_digest_cooldown_state().lock() {
+                    *guard = Some((seeded_at, fp));
+                }
+                return true;
+            }
+        }
+    }
+    false
+}
 
 #[derive(Clone)]
 pub struct AgentControl {
@@ -1171,10 +1240,9 @@ impl CompanySupervisor {
     async fn run_coo_cycle(&self, explicit_wake: bool) -> Result<Value, LastDbError> {
         let today = today_ymd();
         let existing_today = self.db.read_one(SCHEMA_DAILY_DIGEST, &today, None).await?;
-        let digest = if existing_today.is_none() || explicit_wake {
-            self.compile_daily_digest("COO").await?
-        } else {
-            existing_today.unwrap().record
+        let digest = match existing_today {
+            Some(cur) if coo_digest_in_cooldown(&today, Some(&cur.record)) => cur.record,
+            _ => self.compile_daily_digest("COO").await?,
         };
 
         let headline = digest
@@ -1265,13 +1333,16 @@ impl CompanySupervisor {
             }
         }
 
-        // Autonomous PR review within strict daily LLM call budget (at most 1 new PR push per cycle)
-        if !repo_pr_pairs.is_empty() {
+        // Autonomous PR review within strict daily LLM call budget (at most 1 new PR push per cycle);
+        // skipped under router quota pressure so fallback capacity stays reserved for P0/P1 fixes and Founder chat.
+        let quota_pressure = self.router.is_under_quota_pressure().await;
+        if !repo_pr_pairs.is_empty() && !quota_pressure {
             let _ = crate::autonomy::run_guardian_autonomous_pr_review(self, agent_id, &repo_pr_pairs).await;
         }
         // AppEcosystemGuardian probes papercuts ONCE per cycle; the intake step and the health
         // signal below share that result (probe_papercuts is also cached in-process for 5 min).
         let cycle_papercuts = if agent_id == "AppEcosystemGuardian" {
+            let _ = crate::app_currency::run_installed_app_currency_pass(self, false, false).await;
             let _ = crate::papercut_groomer::run_papercut_backlog_groomer(self, false).await;
             let pc = probe_papercuts().await;
             let _ = crate::autonomy::run_autonomous_papercut_intake(self, Some(&pc)).await;
@@ -1373,6 +1444,12 @@ impl CompanySupervisor {
                 let extra = match &pc.probe_error {
                     Some(err) => format!("{}\n- **Probe failed**: {}", extra, err),
                     None => extra,
+                };
+                let currency_md = crate::app_currency::latest_currency_markdown();
+                let extra = if currency_md.is_empty() {
+                    extra
+                } else {
+                    format!("{}\n\n{}", extra, currency_md)
                 };
                 (h.to_string(), f, s, extra)
             }
@@ -1837,6 +1914,30 @@ impl CompanySupervisor {
 
     pub async fn compile_daily_digest(&self, actor: &str) -> Result<Value, LastDbError> {
         let today = today_ymd();
+        let is_explicit_founder = actor == "FOUNDER";
+        let mut prior_fingerprint: Option<String> = coo_digest_cooldown_state()
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|(_, fp)| fp.clone()));
+
+        if !is_explicit_founder {
+            let existing_today = self
+                .db
+                .read_keys(&[(SCHEMA_DAILY_DIGEST, today.as_str(), None)])
+                .await?
+                .into_iter()
+                .next()
+                .flatten();
+            if let Some(ref cur) = existing_today {
+                if coo_digest_in_cooldown(&today, Some(&cur.record)) {
+                    return Ok(cur.record.clone());
+                }
+                if prior_fingerprint.is_none() {
+                    prior_fingerprint = Some(digest_content_fingerprint(&cur.record));
+                }
+            }
+        }
+
         let now = now_rfc3339();
 
         let agents = self.db.read_all_in_schema(SCHEMA_AGENT_STATE).await?;
@@ -2023,6 +2124,13 @@ impl CompanySupervisor {
             "compiled_at": now,
         });
 
+        let content_fingerprint = digest_content_fingerprint(&record);
+        let is_unchanged_duplicate = !is_explicit_founder
+            && prior_fingerprint.as_deref() == Some(content_fingerprint.as_str());
+        if let Ok(mut guard) = coo_digest_cooldown_state().lock() {
+            *guard = Some((Instant::now(), content_fingerprint));
+        }
+
         self.db
             .upsert_with(SCHEMA_DAILY_DIGEST, &today, None, |_| record.clone())
             .await?;
@@ -2035,15 +2143,17 @@ impl CompanySupervisor {
             })
             .await?;
 
-        self.log_ledger(
-            actor,
-            "DIGEST_COMPILED",
-            &today,
-            "ok",
-            &format!("Compiled Daily Executive Digest for {}: {}", today, headline),
-            metrics,
-        )
-        .await?;
+        if !is_unchanged_duplicate {
+            self.log_ledger(
+                actor,
+                "DIGEST_COMPILED",
+                &today,
+                "ok",
+                &format!("Compiled Daily Executive Digest for {}: {}", today, headline),
+                metrics,
+            )
+            .await?;
+        }
 
         Ok(record)
     }
