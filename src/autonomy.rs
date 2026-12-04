@@ -1382,8 +1382,9 @@ pub async fn run_autonomous_papercut_intake(
         .filter_map(|line| line.split_whitespace().next())
         .map(String::from)
         .collect();
+    let quota_pressure = sup.router.is_under_quota_pressure().await;
     let had_open_p0_p1 = !slug_pool.is_empty();
-    if !had_open_p0_p1 {
+    if !had_open_p0_p1 && !quota_pressure {
         slug_pool = untriaged_open_p2_slugs(&st.triaged_papercuts).await;
         slug_pool.sort_by_key(|s| crate::incident_cluster::papercut_line_or_slug_triage_rank(s));
     }
@@ -1397,7 +1398,10 @@ pub async fn run_autonomous_papercut_intake(
     else {
         return None;
     };
-    if had_open_p0_p1 && p2_fallback_for_in_flight_high_sev(&high_sev_intake_slots(&existing)) {
+    if had_open_p0_p1
+        && !quota_pressure
+        && p2_fallback_for_in_flight_high_sev(&high_sev_intake_slots(&existing))
+    {
         slug_pool = untriaged_open_p2_slugs(&st.triaged_papercuts).await;
         slug_pool.sort_by_key(|s| crate::incident_cluster::papercut_line_or_slug_triage_rank(s));
         retain_intake_slugs(&mut slug_pool);
