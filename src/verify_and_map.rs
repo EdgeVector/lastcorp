@@ -1,7 +1,7 @@
 use crate::company::CompanySupervisor;
 use crate::lastdb::LastDbClient;
 use crate::schemas::SCHEMA_AGENT_DOC;
-use crate::time_util::{now_epoch_secs, now_rfc3339, parse_rfc3339_secs};
+use crate::time_util::{now_epoch_secs, now_rfc3339};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -523,18 +523,9 @@ async fn save_pending_verifications(
         .await;
 }
 
-pub async fn remove_pending_verification(db: &LastDbClient, guardian_id: &str, pc_slug: &str) {
-    let mut pending = read_pending_verifications(db, guardian_id).await;
-    let before = pending.len();
-    pending.retain(|p| p.pc_slug != pc_slug);
-    if pending.len() != before {
-        save_pending_verifications(db, guardian_id, &pending).await;
-    }
-}
-
 /// Records a newly merged `pc-*` PR in `<Guardian>/pending-verifications` and schedules a
-/// one-shot self-wakeup (`20m` for infra/registry repos, `30m` otherwise) so `fixed` papercuts
-/// advance to `verified` only after live post-merge proof.
+/// one-shot self-wakeup (`20m` for infra/registry repos, `30m` otherwise). CI health is
+/// a prerequisite; original-symptom qualification remains an explicit operation.
 pub async fn schedule_post_merge_verification(
     sup: &CompanySupervisor,
     guardian_id: &str,
@@ -574,30 +565,11 @@ pub async fn schedule_post_merge_verification(
 
     let loop_id = format!("verify-{}", item_id);
     let self_prompt = format!(
-        "Post-merge live verification for papercut `{}` after PR `{}#{}` merged to `main`.\n\
-         1. Verify post-merge `main` / `deploy` CI health on `{}` and confirm no new regression appeared.\n\
-         2. If post-merge `main`/deploy is green, promote `{}` from `fixed` to `verified` by emitting:\n\
-            `[[VERIFY_PAPERCUT: slug={} | verified_by=post-merge main/deploy CI green on {} after PR #{} | evidence=PR #{} merged on {} and post-merge live check passed]]`\n\
-         3. If post-merge `main` or `deploy` failed, do NOT verify — dispatch an immediate follow-up repair via:\n\
-            `[[DISPATCH_WORK: domain={} | owner={} | title=Fix post-merge regression after PR #{} ({}) | signal=GitHub Actions main/deploy workflow green on {} | summary=Repair post-merge main/deploy failure after {}#{} for papercut {}]]`",
-        pc_slug,
-        gh_repo,
-        pr_num,
-        gh_repo,
-        pc_slug,
-        pc_slug,
-        gh_repo,
-        pr_num,
-        pr_num,
-        gh_repo,
-        gh_repo,
-        guardian_id,
-        pr_num,
-        pc_slug,
-        gh_repo,
-        gh_repo,
-        pr_num,
-        pc_slug,
+        "Post-merge qualification follow-up for papercut `{pc_slug}` after PR `{gh_repo}#{pr_num}` merged.\n\
+         1. Observe current main/deploy CI on `{gh_repo}`. Green CI is a prerequisite and a source fact; it does not verify the papercut's original symptom.\n\
+         2. Read the current papercut and its latest sightings. Qualification must run the original app command in the original environment against the exact installed/source version and record its actual result. If that authority or environment is unavailable, report qualification pending. Never replace a reopened or newer report with an old PR/CI observation.\n\
+         3. Submit findings as a qualification request. VERIFY_PAPERCUT is advisory only; it does not close records. An authorized operator may use the native papercut CLI explicitly only after performing the original-symptom qualification.\n\
+         4. If CI fails, dispatch a follow-up source repair with [[DISPATCH_WORK: domain={gh_repo} | owner={guardian_id} | title=Fix post-merge CI after PR #{pr_num} | signal=GitHub Actions main/deploy workflow green on {gh_repo} | summary=Repair the observed CI failure; original qualification for papercut {pc_slug} remains pending]]."
     );
 
     let _ = crate::schedules::upsert_agent_loop(
@@ -630,7 +602,7 @@ fn repo_matches_filter(gh_repo: &str, repos: &[String]) -> bool {
     })
 }
 
-/// Required, deploy, release, and publish workflows gate post-merge promotion.
+/// Required, deploy, release, and publish workflows gate observed CI health.
 /// Benchmarks and other workflows do not.
 fn main_workflow_gates(wf_name: &str) -> bool {
     wf_name.contains("deploy")
@@ -650,7 +622,7 @@ fn workflow_run_name(run: &Value) -> String {
 /// Classifies `gh run list` rows for `main`, newest first.
 ///
 /// `None` waits: a gating workflow's newest run is still in progress, or no completed
-/// success has been seen. `Some(None)` holds promotion because a workflow's newest
+/// success has been seen. `Some(None)` reports unhealthy CI because a workflow's newest
 /// completed run failed. `Some(Some(url))` is a green result, preferring a gating workflow.
 ///
 /// Every non-ignored run is recorded in `seen_workflows`, completed or not, so an
@@ -748,40 +720,11 @@ async fn check_post_merge_main_workflow(gh_repo: &str) -> Option<Option<String>>
     classify_main_workflow_runs(&runs, gh_repo)
 }
 
-async fn promote_papercut_verified_cli(pc_slug: &str, verified_by: &str, evidence: &str) -> bool {
-    let home = crate::config_env::home_dir();
-    let mut cmd = Command::new("papercut");
-    cmd.args([
-        "close",
-        pc_slug,
-        "--state",
-        "verified",
-        "--verified-by",
-        verified_by,
-        "--evidence",
-        evidence,
-    ]);
-    cmd.env(
-        "PATH",
-        format!(
-            "{}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
-            home
-        ),
-    );
-    cmd.kill_on_drop(true);
-
-    matches!(
-        tokio::time::timeout(Duration::from_secs(8), cmd.output()).await,
-        Ok(Ok(out)) if out.status.success()
-    )
-}
-
-/// Deterministic post-merge workflow verifier (with a 10-minute per-Guardian `Instant` cooldown).
-/// Inspects `<guardian_id>/pending-verifications` for merged `pc-*` PRs older than 10 minutes;
-/// when the newest `main` runs of required, deploy, release, and publish workflows have
-/// completed green, promotes the papercut from `fixed` to `verified`
-/// (`PAPERCUT_PROMOTED_VERIFIED`). An in-progress run of one of those workflows waits.
-pub async fn run_post_merge_workflow_verifier(
+/// Observe CI for pending follow-ups without changing any Papercuts state, pending
+/// qualification document or wakeup. These unpinned main-workflow observations
+/// cannot establish the original command/environment/source result, and must not
+/// overwrite a reopened, newer or explicitly qualified papercut.
+pub async fn observe_post_merge_workflows(
     sup: &CompanySupervisor,
     guardian_id: &str,
     repos: &[String],
@@ -790,245 +733,49 @@ pub async fn run_post_merge_workflow_verifier(
         let Ok(mut map) = verifier_cooldowns().lock() else {
             return;
         };
-        if let Some(prev) = map.get(guardian_id) {
-            if prev.elapsed() < VERIFIER_COOLDOWN {
-                return;
-            }
+        if map
+            .get(guardian_id)
+            .is_some_and(|prev| prev.elapsed() < VERIFIER_COOLDOWN)
+        {
+            return;
         }
         map.insert(guardian_id.to_string(), Instant::now());
     }
-
-    let pending = read_pending_verifications(&sup.db, guardian_id).await;
-    if pending.is_empty() {
-        return;
-    }
-
     let now_s = now_epoch_secs();
-    let initial_len = pending.len();
-    let mut remaining = Vec::with_capacity(initial_len);
-    let mut changed = false;
-
-    for entry in pending {
+    for entry in read_pending_verifications(&sup.db, guardian_id).await {
         let age = now_s.saturating_sub(entry.merged_epoch_secs);
-        if age > MAX_POST_MERGE_AGE_SECS {
-            changed = true;
+        if !(MIN_POST_MERGE_AGE_SECS..=MAX_POST_MERGE_AGE_SECS).contains(&age)
+            || !repo_matches_filter(&entry.gh_repo, repos)
+        {
             continue;
         }
-        if age < MIN_POST_MERGE_AGE_SECS || !repo_matches_filter(&entry.gh_repo, repos) {
-            remaining.push(entry);
-            continue;
-        }
-
-        match check_post_merge_main_workflow(&entry.gh_repo).await {
-            Some(Some(run_url)) => {
-                let verified_by = format!("post-merge main/deploy workflow green ({})", run_url);
-                let evidence = format!(
-                    "PR #{} merged and post-merge workflow succeeded",
-                    entry.pr_num
-                );
-                if promote_papercut_verified_cli(&entry.pc_slug, &verified_by, &evidence).await {
-                    crate::probes::invalidate_papercut_probe_cache();
-                    let _ = sup
-                        .log_ledger(
-                            guardian_id,
-                            "PAPERCUT_PROMOTED_VERIFIED",
-                            &entry.pc_slug,
-                            "approved",
-                            &format!(
-                                "Promoted papercut `{}` (`fixed -> verified`) via post-merge workflow {}",
-                                entry.pc_slug, run_url
-                            ),
-                            json!({
-                                "papercut_slug": entry.pc_slug,
-                                "item_id": entry.item_id,
-                                "repo": entry.gh_repo,
-                                "pr_number": entry.pr_num,
-                                "workflow_url": run_url,
-                                "verified_by": verified_by,
-                            }),
-                        )
-                        .await;
-                    let loop_slug =
-                        crate::schedules::sanitize_loop_slug(&format!("verify-{}", entry.item_id));
-                    let _ = crate::schedules::toggle_or_delete_agent_loop(
-                        sup,
-                        guardian_id,
-                        &loop_slug,
-                        true,
-                        guardian_id,
-                    )
-                    .await;
-                    changed = true;
-                } else {
-                    remaining.push(entry);
-                }
-            }
-            Some(None) => {
-                // Keep in the pending verification queue until MAX_POST_MERGE_AGE_SECS so once a
-                // follow-up repair PR merges and `main` turns green, this papercut promotes cleanly.
-                remaining.push(entry);
-            }
-            None => {
-                remaining.push(entry);
-            }
-        }
-    }
-
-    if changed || remaining.len() != initial_len {
-        save_pending_verifications(&sup.db, guardian_id, &remaining).await;
-    }
-}
-
-fn fixed_sweep_cooldown() -> &'static Mutex<Option<Instant>> {
-    static LAST: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
-    LAST.get_or_init(|| Mutex::new(None))
-}
-
-fn infer_repo_for_fixed_papercut(repo: &str, fixed_by: &str, component: &str) -> Option<String> {
-    let trimmed = repo.trim();
-    if trimmed.contains('/') {
-        if trimmed.eq_ignore_ascii_case("EdgeVector/last-corp-rust") {
-            return Some("EdgeVector/lastcorp".to_string());
-        }
-        return Some(trimmed.to_string());
-    }
-    for tok in fixed_by.split_whitespace() {
-        let clean = tok.trim_matches(|c: char| matches!(c, '`' | ',' | ';' | '(' | ')'));
-        let repo_part = clean.split('#').next().unwrap_or(clean);
-        if let Some((owner, name)) = repo_part.split_once('/') {
-            if !owner.is_empty() && !name.is_empty() {
-                return Some(format!("{}/{}", owner, name));
-            }
-        }
-    }
-    let c = component.trim().to_ascii_lowercase();
-    if c.starts_with("lastdb-app-registry") {
-        Some("EdgeVector/lastdb-app-registry".to_string())
-    } else if c.starts_with("lastdb-browser") || c.starts_with("browser-") {
-        Some("EdgeVector/lastdb-browser".to_string())
-    } else if c.starts_with("lastdb")
-        || c == "log_sync"
-        || c.starts_with("log-sync")
-        || c == "release-nightly"
-        || c == "nightly-release"
-    {
-        Some("EdgeVector/lastdb".to_string())
-    } else if c.starts_with("exemem") {
-        Some("EdgeVector/exemem-infra".to_string())
-    } else if c.starts_with("fold_db_website") || c.starts_with("fold-db-website") {
-        Some("EdgeVector/fold_db_website".to_string())
-    } else if c.starts_with("people") {
-        Some("EdgeVector/people".to_string())
-    } else if c.starts_with("brain") || c == "bun-ci" {
-        Some("EdgeVector/brain".to_string())
-    } else if c.starts_with("lastseek") {
-        Some("EdgeVector/lastseek".to_string())
-    } else if c.starts_with("lastcorp") || c.starts_with("last-corp") {
-        Some("EdgeVector/lastcorp".to_string())
-    } else {
-        None
-    }
-}
-
-/// Bounded 10-minute sweep that inspects soaked `fixed` papercuts (`updated_at >= 30m` ago),
-/// checks whether the target repository's latest `main` GitHub Actions workflows are completely
-/// green (caching one `gh run list` per repo per pass), and promotes verified fixes to `verified`.
-pub async fn sweep_fixed_papercuts_to_verified(sup: &CompanySupervisor) {
-    {
-        let Ok(mut guard) = fixed_sweep_cooldown().lock() else {
-            return;
+        let (outcome, workflow_url) = match check_post_merge_main_workflow(&entry.gh_repo).await {
+            Some(Some(url)) => ("green", Some(url)),
+            Some(None) => ("failed", None),
+            None => ("pending_or_unknown", None),
         };
-        if let Some(prev) = *guard {
-            if prev.elapsed() < VERIFIER_COOLDOWN {
-                return;
-            }
-        }
-        *guard = Some(Instant::now());
-    }
-
-    let slugs = crate::probes::probe_fixed_papercuts(40).await;
-    if slugs.is_empty() {
-        return;
-    }
-
-    let now_s = now_epoch_secs();
-    let mut repo_health_cache: HashMap<String, Option<Option<String>>> = HashMap::new();
-    let mut promoted = 0usize;
-
-    for slug in slugs {
-        if promoted >= 15 {
-            break;
-        }
-        let Some(detail) = crate::probes::probe_papercut_detail(&slug).await else {
-            continue;
-        };
-        if !detail.state.trim().eq_ignore_ascii_case("fixed") {
-            continue;
-        }
-        if let Some(updated_secs) = parse_rfc3339_secs(&detail.updated_at) {
-            if now_s.saturating_sub(updated_secs) < 1800 {
-                continue;
-            }
-        }
-        let Some(gh_repo) =
-            infer_repo_for_fixed_papercut(&detail.repo, &detail.fixed_by, &detail.component)
-        else {
-            continue;
-        };
-        if crate::failure_intake::is_retired_or_paused_repo_or_component(
-            &gh_repo,
-            &detail.component,
-        ) {
-            continue;
-        }
-
-        let wf_state = if let Some(cached) = repo_health_cache.get(&gh_repo) {
-            cached.clone()
-        } else {
-            let checked = check_post_merge_main_workflow(&gh_repo).await;
-            repo_health_cache.insert(gh_repo.clone(), checked.clone());
-            checked
-        };
-
-        let Some(Some(run_url)) = wf_state else {
-            continue;
-        };
-
-        let verified_by = format!("post-merge main workflow green ({})", run_url);
-        let evidence = if detail.fixed_by.is_empty() {
-            format!(
-                "Soaked >=30m in fixed state and latest completed main workflows succeeded on {}",
-                gh_repo
+        let _ = sup
+            .log_ledger(
+                guardian_id,
+                "PAPERCUT_CI_OBSERVED",
+                &entry.pc_slug,
+                "info",
+                &format!(
+                    "Observed {outcome} main CI for {}; original-symptom qualification is not established by this CI observation; current papercut state is unchanged",
+                    entry.gh_repo
+                ),
+                json!({
+                    "papercut_slug": entry.pc_slug,
+                    "item_id": entry.item_id,
+                    "repo": entry.gh_repo,
+                    "pr_number": entry.pr_num,
+                    "workflow_outcome": outcome,
+                    "workflow_url": workflow_url,
+                    "workflow_scope": "latest observed main workflows; not pinned to the fix",
+                    "qualification": "not_established_by_ci_observation",
+                    "papercut_state_changed": false,
+                }),
             )
-        } else {
-            format!(
-                "Fixed by `{}` (soaked >=30m) and latest completed main workflows succeeded on {}",
-                detail.fixed_by, gh_repo
-            )
-        };
-
-        if promote_papercut_verified_cli(&slug, &verified_by, &evidence).await {
-            promoted += 1;
-            crate::probes::invalidate_papercut_probe_cache();
-            let _ = sup
-                .log_ledger(
-                    "AppEcosystemGuardian",
-                    "PAPERCUT_PROMOTED_VERIFIED",
-                    &slug,
-                    "approved",
-                    &format!(
-                        "Promoted soaked fixed papercut `{}` (`fixed -> verified`) via green main workflow {}",
-                        slug, run_url
-                    ),
-                    json!({
-                        "papercut_slug": slug,
-                        "repo": gh_repo,
-                        "fixed_by": detail.fixed_by,
-                        "workflow_url": run_url,
-                        "verified_by": verified_by,
-                    }),
-                )
-                .await;
-        }
+            .await;
     }
 }

@@ -1404,7 +1404,6 @@ impl CompanySupervisor {
             let _ = crate::papercut_groomer::run_papercut_backlog_groomer(self, false).await;
             let pc = probe_papercuts().await;
             let _ = crate::autonomy::run_autonomous_papercut_intake(self, Some(&pc)).await;
-            crate::verify_and_map::sweep_fixed_papercuts_to_verified(self).await;
             Some(pc)
         } else {
             None

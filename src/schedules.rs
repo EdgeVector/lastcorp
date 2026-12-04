@@ -462,15 +462,15 @@ pub fn directive_prompt_instructions(agent_id: &str, existing_loops: &[SelfWakeu
            - Surgically tune subsystems (e.g. turn off noisy `recursive_self_improve` while keeping external work & PR reviews live): `[[TUNE_AUTONOMY: recursive_self_improve=false | auto_dispatch_workers=true | auto_triage_papercuts=true | auto_review_prs=true | reason=<why>]]`\n\
            - Enable or pause global autonomous execution: `[[SET_AUTONOMY: enabled=true]]` (or `enabled=false`)\n\
            - Retire low-ROI or obsolete WorkItems (exact id or `<prefix>*` like `rsi-*`): `[[RETIRE_WORK: id=rsi-* | reason=<why>]]`\n\
-           - Close an already-fixed papercut once upstream main proof is verified: `[[CLOSE_PAPERCUT: slug=<papercut-slug> | fixed_by=<owner/repo #PR or commit> | evidence=<concrete proof>]]`\n\
-           - Promote a fixed papercut to verified after live post-merge check: `[[VERIFY_PAPERCUT: slug=<papercut-slug> | verified_by=<live check> | evidence=<post-merge proof>]]`\n\
+           - Record a fresh source fix as fixed (not original-symptom verified): `[[CLOSE_PAPERCUT: slug=<papercut-slug> | fixed_by=<owner/repo #PR or commit> | evidence=<concrete proof>]]`\n\
+           - Request original-symptom qualification (advisory only, never closes a record): `[[VERIFY_PAPERCUT: slug=<papercut-slug> | verified_by=<original command/environment/exact source> | evidence=<actual result or pending reason>]]`. CI green is only a prerequisite. Qualification requires the original app command/environment/exact source and actual result; an authorized operator performs native papercut closure explicitly.\n\
            - Re-queue stalled `needs_attention` work items (reconciles closed papercuts first): `[[RETRY_WORK: id=all_stalled]]` or `[[RETRY_WORK: id=<item_id>]]`"
     } else {
         "\n4. GUARDIAN SELF-SUFFICIENCY & WORK DIRECTIVES (use when you detect low-ROI work in your domain, verify an upstream papercut fix, or need to advance work):\n\
            - Tune subsystem guardrails (e.g. `LastCorpGuardian` pausing `recursive_self_improve=false` when no live `lastcorp` defect exists): `[[TUNE_AUTONOMY: recursive_self_improve=false | reason=<why>]]`\n\
            - Retire obsolete or low-ROI items in your domain: `[[RETIRE_WORK: id=<item_id_or_prefix*> | reason=<why>]]`\n\
-           - Close a verified-upstream papercut: `[[CLOSE_PAPERCUT: slug=<papercut-slug> | fixed_by=<owner/repo #PR or commit> | evidence=<concrete proof>]]`\n\
-           - Promote a fixed papercut to verified after live post-merge check: `[[VERIFY_PAPERCUT: slug=<papercut-slug> | verified_by=<live check> | evidence=<post-merge proof>]]`\n\
+           - Record a fresh source fix as fixed (not original-symptom verified): `[[CLOSE_PAPERCUT: slug=<papercut-slug> | fixed_by=<owner/repo #PR or commit> | evidence=<concrete proof>]]`\n\
+           - Request original-symptom qualification (advisory only, never closes a record): `[[VERIFY_PAPERCUT: slug=<papercut-slug> | verified_by=<original command/environment/exact source> | evidence=<actual result or pending reason>]]`. CI green is only a prerequisite. Qualification requires the original app command/environment/exact source and actual result; an authorized operator performs native papercut closure explicitly.\n\
            - Re-queue a stalled `needs_attention` item you own: `[[RETRY_WORK: id=<item_id>]]`\n\
            - Propose governed domain work (CRITICAL: `signal=` MUST name an exact runnable CLI command, HTTP endpoint, or `gh run list` check — NEVER prose rationale! Use `kind=audit` for cross-repo/read-only audits or `kind=feature`/`kind=bugfix` for concrete repo PR changes; NEVER include retired `kanban`, `situations`, or `routines`): `[[DISPATCH_WORK: kind=<feature|bugfix|audit> | domain=<EdgeVector/repo or EdgeVector/*> | owner=<Guardian> | title=<title> | signal=<exact CLI/HTTP/CI command> | summary=<engineering scope>]]`"
     };
@@ -948,11 +948,11 @@ pub fn parse_agent_directives(reply: &str) -> (String, Vec<AgentDirective>) {
                     .get("verified_by")
                     .or_else(|| kv.get("verified-by"))
                     .cloned()
-                    .unwrap_or_else(|| "post-merge live verification".to_string());
+                    .unwrap_or_else(|| "original-symptom qualification requested".to_string());
                 let evidence = kv
                     .get("evidence")
                     .cloned()
-                    .unwrap_or_else(|| "Post-merge main/deploy check succeeded".to_string());
+                    .unwrap_or_else(|| "Original-symptom qualification pending".to_string());
                 if !slug.is_empty() {
                     directives.push(AgentDirective::VerifyPapercut {
                         slug,
@@ -1026,7 +1026,7 @@ pub fn parse_agent_directives(reply: &str) -> (String, Vec<AgentDirective>) {
                         Some(s) if signal_has_concrete_token(&s) => s,
                         _ if work_kind == "audit" => "lastcorp kpis && lastdb status".to_string(),
                         _ => format!(
-                            "GitHub Actions ci-required green on PR + live verification in {}",
+                            "CI prerequisite: gh run list -R {} --branch main --limit 10; original qualification pending until the original command/environment/exact source/result are recorded",
                             domain
                         ),
                     };
@@ -1220,51 +1220,27 @@ pub async fn execute_agent_directives(
                 verified_by,
                 evidence,
             } => {
-                let home = crate::config_env::home_dir();
-                let mut cmd = tokio::process::Command::new("papercut");
-                cmd.args([
-                    "close",
-                    slug,
-                    "--state",
-                    "verified",
-                    "--evidence",
-                    evidence,
-                    "--verified-by",
-                    verified_by,
-                ]);
-                cmd.env(
-                    "PATH",
-                    format!(
-                        "{}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
-                        home
-                    ),
-                );
-                cmd.kill_on_drop(true);
-                if let Ok(Ok(out)) =
-                    tokio::time::timeout(std::time::Duration::from_secs(8), cmd.output()).await
-                {
-                    if out.status.success() {
-                        crate::probes::invalidate_papercut_probe_cache();
-                        crate::verify_and_map::remove_pending_verification(&sup.db, agent_id, slug)
-                            .await;
-                        let _ = crate::autonomy::reconcile_papercut_work_items(sup).await;
-                        let _ = sup
-                            .log_ledger(
-                                agent_id,
-                                "PAPERCUT_PROMOTED_VERIFIED",
-                                slug,
-                                "approved",
-                                &format!("Promoted `{}` to verified (`{}`)", slug, verified_by),
-                                json!({
-                                    "slug": slug,
-                                    "verified_by": verified_by,
-                                    "evidence": evidence,
-                                }),
-                            )
-                            .await;
-                        receipts.push(format!("verified papercut `{}` (`{}`)", slug, verified_by));
-                    }
-                }
+                // Legacy prompts may still emit VERIFY_PAPERCUT. Their text is
+                // an unqualified request, never authority to change a record.
+                let _ = sup
+                    .log_ledger(
+                        agent_id,
+                        "PAPERCUT_QUALIFICATION_REQUESTED",
+                        slug,
+                        "info",
+                        &format!("Advisory qualification requested for `{slug}`; this request establishes no qualification and current papercut state is unchanged"),
+                        json!({
+                            "slug": slug,
+                            "claimed_verified_by": verified_by,
+                            "claimed_evidence": evidence,
+                            "qualification": "advisory_request_unqualified",
+                            "papercut_state_changed": false,
+                        }),
+                    )
+                    .await;
+                receipts.push(format!(
+                    "recorded qualification request for `{slug}`; papercut unchanged"
+                ));
             }
             AgentDirective::SetAutonomy { enabled } => {
                 let req = AutonomyUpdateReq {
@@ -1813,7 +1789,7 @@ async fn execute_single_self_wakeup(
                 `[[NOTIFY_FOUNDER: <concise 1-3 sentence executive update>]]`\n\n\
              INSTRUCTIONS FOR THIS WAKEUP:\n\
              1. Evaluate your self-authored prompt AND the Subsystem Effectiveness Scorecard above against your longitudinal journal.\n\
-             2. SELF-REGULATE: If any subsystem (such as `recursive_self_improve` or a bloated `rsi-*` queue) is consuming calls without real product KPI progress, immediately tune it (`[[TUNE_AUTONOMY: ...]]`) and retire noisy items (`[[RETIRE_WORK: ...]]`). If an open papercut already has verified `main` proof, close it (`[[CLOSE_PAPERCUT: ...]]`).\n\
+             2. SELF-REGULATE: If any subsystem (such as `recursive_self_improve` or a bloated `rsi-*` queue) is consuming calls without real product KPI progress, immediately tune it (`[[TUNE_AUTONOMY: ...]]`) and retire noisy items (`[[RETIRE_WORK: ...]]`). A green main run or an old upstream-fix claim does not qualify the original symptom. Record exact original command/environment/source/result for explicit native qualification; do not reclose a newer or reopened papercut.\n\
              3. If you want to evolve your `self_prompt` with updated KPI baselines/targets or adjust your cadence for the next wakeup, emit `[[SELF_LOOP: id={} | every={} | prompt=<updated self-authored prompt with latest KPI baseline>]]`.\n\
              4. Write a concise, factual wakeup report (3–8 lines) for `{}/loop-journal`.",
             agent_id,

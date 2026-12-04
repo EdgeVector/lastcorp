@@ -10,6 +10,8 @@ The current surface is the documented `lastcorp` command set, options, machine-r
 
 The ordinary Papercuts subsystem requires `papercuts: ^0.4.1`; its minimum stays unchanged when a compatible Papercuts patch is released. The optional LastSecrets credential fallback remains optional. Version 0.5.9 removes unsafe automatic interrupted-work requeue from shared bootstrap. Explicit server startup preserves and reports executing work whose owner and children cannot be verified; existing explicit work actions remain available. The release changes no schema, key layout, stored data format, SDK or runtime dependency.
 
+Version 0.5.11 separates generic CI observations and advisory verification requests from original-symptom qualification. Those observers no longer close papercuts or overwrite work state from stale evidence. Existing explicit native qualification and fresh source-fix records remain available. Existing stored prompts, records, schedules and cadences are not rewritten.
+
 An incompatible public change increments the experimental minor version after compatibility review. Compatible fixes, documentation and release tooling increment the patch. Experimental status does not permit data loss.
 
 ## Version sources and release evidence

@@ -410,21 +410,6 @@ pub async fn probe_open_p2_papercuts(limit: usize) -> Vec<String> {
         .collect()
 }
 
-/// Fetches `fixed` papercut slugs so post-merge verification can promote soaked fixes whose
-/// target repository's `main` workflows are green from `fixed` to `verified`.
-pub async fn probe_fixed_papercuts(limit: usize) -> Vec<String> {
-    let Some(list) = run_cmd_timeout("papercut", &["list", "--state", "fixed"], false, 3500).await
-    else {
-        return Vec::new();
-    };
-    list.lines()
-        .filter_map(|line| line.split_whitespace().next())
-        .filter(|slug| !slug.is_empty())
-        .take(limit)
-        .map(String::from)
-        .collect()
-}
-
 /// Checks if `lastcorp` itself has any open papercut filed against it.
 pub async fn count_open_lastcorp_papercuts() -> usize {
     let Some(list) = run_cmd_timeout("papercut", &["list", "--state", "open"], false, 3500).await
