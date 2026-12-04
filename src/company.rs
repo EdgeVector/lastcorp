@@ -193,7 +193,6 @@ impl CompanySupervisor {
     pub async fn bootstrap(&self) -> Result<(), LastDbError> {
         self.seed_company_config().await?;
         crate::autonomy::ensure_autonomy_state(&self.db).await?;
-        crate::worker::reconcile_interrupted_runs(&self.db).await;
         self.router.bootstrap().await?;
         self.seed_global_contracts().await?;
         self.seed_initial_roster().await?;

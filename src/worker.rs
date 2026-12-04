@@ -1995,38 +1995,33 @@ pub(crate) async fn stage4_self_gates(
     Ok(signal_out)
 }
 
-/// Startup self-healer: resets any `WorkItem` that was mid-`executing` when a prior daemon process exited/restarted
-/// back to `active` so 24/7 Guardians resume it cleanly instead of leaving an orphaned `executing` badge.
-pub async fn reconcile_interrupted_runs(db: &crate::lastdb::LastDbClient) {
-    let Ok(items) = crate::work_index::open_items(db).await else {
-        return;
-    };
-    let now = now_rfc3339();
-    for wi in items {
-        if wi.record.get("work_status").and_then(|v| v.as_str()) == Some("executing") {
-            let wid = wi
-                .record
-                .get("item_id")
-                .and_then(|v| v.as_str())
-                .unwrap_or(&wi.key.hash)
-                .to_string();
-            let _ = db
-                .upsert_with(SCHEMA_WORK_ITEM, &wid, None, |cur| {
-                    let mut r = cur.map(|c| c.record.clone()).unwrap_or_else(|| json!({}));
-                    r["work_status"] = json!("active");
-                    r["updated_at"] = json!(now);
-                    r
-                })
-                .await;
-            let _ = db
-                .upsert_with(SCHEMA_WORKER_RUN, &wid, None, |cur| {
-                    let mut r = cur.map(|c| c.record.clone()).unwrap_or_else(|| json!({}));
-                    r["exec_stage"] = json!("queued");
-                    r["updated_at"] = json!(now);
-                    r
-                })
-                .await;
+/// A fresh process cannot infer whether an existing execution's owner (or an
+/// agent child) is still alive. The current records contain no durable attempt
+/// ownership or child provenance. Preserve both records and report the unknown
+/// state once at explicit server startup; ordinary bootstrap never recovers work.
+///
+/// Recovery may return only when the exact attempt's owner and children are
+/// proven stopped and both originally observed revisions can be changed in one
+/// conditional batch. A PID, timestamp or this process's empty in-flight set is
+/// not that proof. Existing explicit work actions remain the operator's choice.
+pub async fn report_unverified_executions(db: &crate::lastdb::LastDbClient) {
+    let items = match crate::work_index::open_items(db).await {
+        Ok(items) => items,
+        Err(_) => {
+            eprintln!(
+                "Executing work could not be inspected at startup; attempt liveness remains unknown and no automatic requeue was performed."
+            );
+            return;
         }
+    };
+    let count = items
+        .iter()
+        .filter(|wi| wi.record.get("work_status").and_then(Value::as_str) == Some("executing"))
+        .count();
+    if count > 0 {
+        eprintln!(
+            "Preserved {count} executing work item(s): attempt-owner and child liveness are unverified; no automatic requeue was performed. Inspect the work and its owner before an explicit work action."
+        );
     }
 }
 

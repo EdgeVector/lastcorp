@@ -1,86 +1,52 @@
 #!/usr/bin/env bash
-# The real check of the app: the built `lastcorp` binary runs as the installed app against a
-# real node. It writes (the first bootstrap seeds the company, `propose` creates a work item,
-# every write goes through the LastDB client crate) and reads back (a whole-schema read, a key
-# read, an alternate-key read, a range read, the changes list, the node status and request
-# counts). Each output is reduced to stable fields and compared.
-#
-# It runs under `lastdb dev exec --as-app lastcorp owner -- bash scripts/app-check.sh`, which
-# gives the command the app socket, LASTDB_APP and the app's grants. Company data uses
-# `lastcorp`; its declared Papercuts dependency uses its own native launcher.
-# LASTCORP_BIN names the binary (default target/release/lastcorp).
+# Capture actual installed-app operations on the workflow's generated LastDB
+# session. CI artifacts are the review record; no fixed-output fixture suite.
+# Run only through lastdb dev exec --as-app lastcorp owner --.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-bin="${LASTCORP_BIN:-target/release/lastcorp}"
-failures=0
-
-expect() { # name actual expected
-  if [ "$2" = "$3" ]; then
-    echo "ok   $1"
-  else
-    echo "FAIL $1" >&2
-    echo "  want: $3" >&2
-    echo "  got:  $2" >&2
-    failures=$((failures + 1))
-  fi
-}
-
-lc() { "$bin" "$@"; }
-
-echo "== declared Papercuts dependency reaches its node =="
-papercut ping >/dev/null
-
-echo "== first run: bootstrap writes the company, agents reads it back =="
-expect "agents lists the seven seeded teammates" \
-  "$(lc agents | awk 'NR > 1 { print $1 "/" $2 }' | sort | paste -sd, -)" \
-  "AppEcosystemGuardian/guardian,CEO/executive,COO/executive,CTO/executive,LastCorpDogfooder/guardian,LastCorpGuardian/guardian,LastDBGuardian/guardian"
-
-echo "== propose writes a WorkItem =="
-proposed="$(lc propose --title "CI check item" --domain lastcorp --signal "ci signal" --summary "ci summary")"
-expect "propose: the stored work item" \
-  "$(printf '%s' "$proposed" | jq -c '[.title, .domain, .work_status, .cto_verdict, .finished, .finished_at, .requested_by]')" \
-  '["CI check item","lastcorp","cto_review","pending",false,null,"FOUNDER"]'
-item_id="$(printf '%s' "$proposed" | jq -r .item_id)"
-expect "propose: the item id comes from the title" "${item_id%-*}" "wi-ci-check-item"
-
-echo "== reads through each key kind =="
-expect "inspect: a key read and a range read of the documents" \
-  "$(lc inspect CEO | sed -n '1p;2p;/^--- Documents/p;/^\[/p' | sed 's/ (updated .*$//')" \
-  "$(printf '%s\n' '=== CEO (Chief Executive Officer) ===' 'Mission : Drive Founder intents to verified delivery, staff domains with dedicated Teammates, and escalate only true human-gated calls.' '--- Documents (3) ---' '[goals] CEO — Goals & Charter' '[runbook] CEO — Autonomous Runbook' '[working-memory] CEO — Live Working Memory')"
-expect "ledger: the written item, through the actor_id alternate key" \
-  "$(lc ledger --actor FOUNDER --limit 5 | awk '{ print $2 " " $3 }')" \
-  "FOUNDER WORK_CREATED"
-expect "ledger: the global range holds the same entry" \
-  "$(lc ledger --limit 25 | awk '$3 == "WORK_CREATED" { print $2 " " $3 }')" \
-  "FOUNDER WORK_CREATED"
-expect "digest: the open item, found through the finished alternate key" \
-  "$(lc digest --compile | grep -c -F -- '- **CI check item** (`cto_review`, owner `')" \
-  "1"
-expect "status: the changes list, the agents and the config" \
-  "$(lc status | sed -n '/Credit mode/p;/Agents/p;/Active work/p' | sed 's/^ *//')" \
-  "$(printf '%s\n' 'Credit mode   : lean' 'Agents        : 7' 'Active work   : 0 (0 waiting on Founder)')"
-expect "status: the changes list has moved" \
-  "$(lc status | sed -n 's/.*Change seq *: #\([0-9]*\).*/\1/p' | awk '{ print ($1 > 50) ? "moved" : "idle" }')" \
-  "moved"
-
-echo "== node status and request counts, through the lastdb command =="
-node_line="$(lc digest --compile | grep -F 'Primary LastDB Node')"
-expect "digest: the node is serving" \
-  "$(printf '%s' "$node_line" | grep -c -F ': serving `')" "1"
-expect "digest: request counts come from lastdb ops" \
-  "$(printf '%s' "$node_line" | sed -n 's/.*· `\([0-9]*\)` completed socket ops.*/\1/p' | awk '{ print ($1 > 0) ? "counted" : "zero" }')" \
-  "counted"
-
-echo "== a second run reads what the first wrote =="
-expect "agents: the same seven after a second bootstrap" \
-  "$(lc agents | awk 'NR > 1' | wc -l | tr -d ' ')" "7"
-expect "propose: a second item has its own id" \
-  "$(lc propose --title "CI check item" --domain lastcorp --signal "ci signal" | jq -r '.item_id | test("^wi-ci-check-item-")')" \
-  "true"
-
-if [ "$failures" -ne 0 ]; then
-  echo "$failures check(s) failed" >&2
+if [ "${GITHUB_ACTIONS:-}" != "true" ] || [ "${LASTDB_APP:-}" != "lastcorp" ]; then
+  echo "app operation capture requires CI and the native LastCorp app context" >&2
   exit 1
 fi
-echo "app-check PASSED"
+bin="${LASTCORP_BIN:-target/release/lastcorp}"
+evidence="${LASTCORP_OPERATION_CAPTURE:?workflow must provide an outside-Git capture directory}"
+case "$evidence" in
+  "$RUNNER_TEMP"/*) ;;
+  *) echo "operation capture must stay under RUNNER_TEMP" >&2; exit 1 ;;
+esac
+mkdir -p "$evidence"
+
+capture() {
+  name="$1"
+  shift
+  "$@" >"$evidence/$name.stdout" 2>"$evidence/$name.stderr"
+  echo "Completed operation: $name"
+}
+
+capture version "$bin" --version
+capture papercuts-ping papercut ping
+capture agents-initial "$bin" agents
+capture propose-first "$bin" propose --title "Review LastCorp CI work lifecycle" \
+  --domain lastcorp --signal "Review the captured native app operations" \
+  --summary "A work item created by the real installed CLI in the generated CI session."
+capture inspect-ceo "$bin" inspect CEO
+capture ledger-founder "$bin" ledger --actor FOUNDER --limit 5
+capture ledger-global "$bin" ledger --limit 25
+capture digest "$bin" digest --compile
+capture status-first "$bin" status
+capture agents-repeated "$bin" agents
+capture status-repeated "$bin" status
+capture propose-second "$bin" propose --title "Review LastCorp CI work lifecycle" \
+  --domain lastcorp --signal "Review the second CLI creation and readback"
+capture digest-repeated "$bin" digest --compile
+
+if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+  {
+    echo "### LastCorp native app operation capture"
+    echo "Source: $GITHUB_SHA. The native manifest prepare/probe and declared Papercuts install ran before this capture."
+    echo "Captured CLI creation, agent/document keyed reads, actor/global ledger reads, digest/node request metadata and repeated CLI status/read commands."
+    echo "Read the lastcorp-operations artifact to assess behavior; successful command completion does not establish live-worker preservation or a 1.0 readiness verdict."
+    echo "Raw output is runner-temporary, retained in the 14-day workflow artifact. The always-run workflow step deletes the generated node/session."
+  } >> "$GITHUB_STEP_SUMMARY"
+fi

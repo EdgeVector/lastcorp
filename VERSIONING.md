@@ -8,7 +8,7 @@ A `stable` registry channel is a distribution lane. It does not change the app's
 
 The current surface is the documented `lastcorp` command set, options, machine-readable output, web workspace interactions, configuration/environment variables and the manifest's `lastcorp/*` schema identities and keys. Compatible upgrades preserve company, agent, communication, action and work-item records and their key-based access.
 
-The ordinary Papercuts subsystem requires `papercuts: ^0.4.1`; its minimum stays unchanged when a compatible Papercuts patch is released. The optional LastSecrets credential fallback remains optional. This release changes no schema, key layout, stored data, SDK, worker behavior or runtime dependency.
+The ordinary Papercuts subsystem requires `papercuts: ^0.4.1`; its minimum stays unchanged when a compatible Papercuts patch is released. The optional LastSecrets credential fallback remains optional. Version 0.5.9 removes unsafe automatic interrupted-work requeue from shared bootstrap. Explicit server startup preserves and reports executing work whose owner and children cannot be verified; existing explicit work actions remain available. The release changes no schema, key layout, stored data format, SDK or runtime dependency.
 
 An incompatible public change increments the experimental minor version after compatibility review. Compatible fixes, documentation and release tooling increment the patch. Experimental status does not permit data loss.
 
