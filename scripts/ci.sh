@@ -4,6 +4,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+python3 scripts/check-app-versioning.py
+
 echo "== shell syntax =="
 bash -n scripts/ci.sh
 bash -n scripts/registry-prepare.sh
