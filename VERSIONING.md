@@ -1,0 +1,17 @@
+# LastCorp compatibility contract
+
+LastCorp remains experimental at 0.x. Its agent orchestration, schedules, web workspace and work-item interfaces are still evolving and do not yet form a reviewed 1.0 compatibility commitment. Promotion requires the contract and preservation evidence in the [common LastDB app versioning policy](https://github.com/EdgeVector/lastdb/blob/main/docs/app-versioning.md).
+
+## Supported public surface
+
+The current surface is the documented `lastcorp` command set, options, machine-readable output, web workspace interactions, configuration/environment variables and the manifest's `lastcorp/*` schema identities and keys. Compatible upgrades preserve company, agent, communication, action and work-item records and their key-based access.
+
+The ordinary Papercuts subsystem requires `papercuts: ^0.4.1`; its minimum stays unchanged when a compatible Papercuts patch is released. The optional LastSecrets credential fallback remains optional. This release changes no schema, key layout, stored data, SDK, worker behavior or runtime dependency.
+
+An incompatible public change increments the experimental minor version after compatibility review. Compatible fixes, documentation and release tooling increment the patch. Experimental status does not permit data loss.
+
+## Version sources and release evidence
+
+`lastdb-app.json` and `Cargo.toml`'s package version produce the release. Runtime version output derives from `CARGO_PKG_VERSION`. `Cargo.lock` repeats the root version as generated resolution metadata; it is updated with the package rather than defining an independent release. Dependencies and internal data-format versions are independently versioned.
+
+The canonical vendored checker runs in the existing source gate. Retain the real native signed Papercuts dependency installation, candidate prepare/probe, keyed work-item operations and reopen path, binary/package checks, accepted-main release asset and asset-install verification. Review actual CI results and owned cleanup before publication. Source alignment alone does not prove those operations or establish 1.0 readiness.
