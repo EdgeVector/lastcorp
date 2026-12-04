@@ -71,6 +71,7 @@ pub fn build_router(sup: CompanySupervisor) -> Router {
         .route("/api/agents/hire", post(api_hire_agent))
         .route("/api/agents/{id}", get(api_agent_detail))
         .route("/api/agents/{id}/chat", post(api_agent_chat))
+        .route("/api/agents/{id}/chat/cancel", post(api_agent_chat_cancel))
         .route("/api/agents/{id}/wake", post(api_agent_wake))
         .route("/api/agents/{id}/toggle", post(api_agent_toggle))
         .route("/api/agents/{id}/docs", post(api_agent_upsert_doc))
@@ -2967,6 +2968,14 @@ async fn api_agent_chat(
         Ok(val) => Json(val).into_response(),
         Err(e) => err_response(e).into_response(),
     }
+}
+
+async fn api_agent_chat_cancel(
+    State(sup): State<CompanySupervisor>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let cancelled = sup.cancel_agent_chat(&id).await;
+    Json(json!({ "agent_id": id, "cancelled": cancelled }))
 }
 
 async fn api_agent_wake(
