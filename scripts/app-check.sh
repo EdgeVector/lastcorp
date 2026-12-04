@@ -6,8 +6,9 @@
 # counts). Each output is reduced to stable fields and compared.
 #
 # It runs under `lastdb dev exec --as-app lastcorp owner -- bash scripts/app-check.sh`, which
-# gives the command the app socket, LASTDB_APP and the app's grants. The script reaches the
-# node only through `lastcorp`. LASTCORP_BIN names the binary (default target/release/lastcorp).
+# gives the command the app socket, LASTDB_APP and the app's grants. Company data uses
+# `lastcorp`; its declared Papercuts dependency uses its own native launcher.
+# LASTCORP_BIN names the binary (default target/release/lastcorp).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -26,6 +27,9 @@ expect() { # name actual expected
 }
 
 lc() { "$bin" "$@"; }
+
+echo "== declared Papercuts dependency reaches its node =="
+papercut ping >/dev/null
 
 echo "== first run: bootstrap writes the company, agents reads it back =="
 expect "agents lists the seven seeded teammates" \

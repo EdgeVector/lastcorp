@@ -91,6 +91,7 @@ jobs:
         run: |
           set -euo pipefail
           lastdb dev up --json
+          lastdb dev exec owner -- lastdb app install papercuts --env prod --channel next --accept-install --json
           lastdb dev install owner "$PWD"
       - name: Prepare and probe the checkout using the registry manifest
         run: lastdb dev exec --as-app lastcorp owner -- bash scripts/run-manifest-steps.sh prepare probe
