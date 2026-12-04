@@ -1915,6 +1915,7 @@
           uid: `wi-${w.item_id}`,
           item_id: w.item_id,
           owner_agent: w.owner_agent || agentId,
+          work_kind: w.work_kind || '',
           kind,
           pillCls,
           badge,
@@ -1928,6 +1929,7 @@
           blocker: w.blocker_reason || '',
           last_error: run.last_error || '',
           diff_stat: run.diff_stat || '',
+          signal_output: run.signal_output || '',
           signal: (run.signal_output || w.validation_signal || '').replace(/\[auto-retry-\d+\]\s*/g, '').trim(),
           ceo_brief: run.ceo_brief || '',
           cto_notes: w.cto_notes || '',
@@ -1944,6 +1946,8 @@
         list.push({
           uid: `del-${d.id}`,
           item_id: d.work_item_id || d.id,
+          owner_agent: d.actor || agentId,
+          work_kind: d.work_kind || '',
           kind: isAudit ? 'audits' : 'shipped',
           pillCls: d.verdict === 'attention' || d.verdict === 'rejected' ? 'amber' : (isAudit ? 'neutral' : 'green'),
           badge: isAudit ? (d.verdict === 'approved' || d.verdict === 'ok' ? 'AUDITED · OK' : 'AUDIT · NOTE') : (d.pr_number ? `PR #${d.pr_number}` : 'SHIPPED'),
@@ -1955,6 +1959,7 @@
           summary: d.details || '',
           blocker: '',
           diff_stat: d.diff_stat || '',
+          signal_output: d.signal || '',
           signal: d.signal || '',
           ceo_brief: '',
           cto_notes: '',
@@ -2146,6 +2151,11 @@
       const top = items[0];
       wrap.hidden = false;
       const detailText = [top.summary, top.diff_stat, top.signal].filter(Boolean).join('\n\n');
+      const isTopCompletedAudit = top.work_status === 'completed' && (
+        top.work_kind === 'audit'
+        || top.domain === 'EdgeVector/*'
+        || (top.signal_output || top.signal || '').includes('Saved living inventory doc')
+      );
 
       slot.innerHTML = `
         <div class="latest-work-card">
@@ -2156,6 +2166,7 @@
             </div>
             <div class="latest-work-actions">
               ${top.pr_url ? `<a class="link-btn" href="${esc(top.pr_url)}" target="_blank" rel="noopener">GitHub ↗</a>` : ''}
+              ${isTopCompletedAudit ? `<button type="button" class="link-btn" onclick="selectAgent('${esc(top.owner_agent || meta.id)}'); switchAgentTab('docs');">Open Docs &amp; Inbox →</button>` : ''}
               <button type="button" class="link-btn" onclick="switchAgentTab('work')">See all (${items.length}) →</button>
               <button type="button" style="color:var(--text-muted);font-size:14px;padding:0 3px;" title="Hide banner" onclick="dismissLatestStrip('${esc(meta.id)}')">&times;</button>
             </div>
@@ -2508,7 +2519,7 @@
         return '';
       }
       const order = ['queued', 'ceo_scoping', 'cto_reviewing', 'worktree_coding', 'pr_watching'];
-      let idx = order.indexOf(execStage);
+      let idx = execStage === 'ceo_revising' ? 2 : order.indexOf(execStage);
       if (idx < 0) {
         if (status === 'pr_open') idx = 4;
         else if (status === 'executing') idx = 3;
@@ -2567,6 +2578,11 @@
         const isNeedsYou = it.work_status === 'waiting_on_founder';
         const isPausedAuto = it.work_status === 'agent_paused' || it.work_status === 'needs_attention';
         const isResumeGate = isNeedsYou && Boolean(it.last_error);
+        const isCompletedAudit = it.work_status === 'completed' && (
+          it.work_kind === 'audit'
+          || it.domain === 'EdgeVector/*'
+          || (it.signal_output || it.signal || '').includes('Saved living inventory doc')
+        );
         const hasTechDetails = Boolean(it.ceo_brief || it.diff_stat || it.signal || it.last_error);
         return `
           <div class="item-card">
@@ -2579,6 +2595,7 @@
                 <div class="item-card-sub">
                   ${it.domain ? `<span>${esc(it.domain)}</span>` : ''}
                   ${it.pr_url ? `<a href="${esc(it.pr_url)}" target="_blank" rel="noopener" onclick="event.stopPropagation()">Open PR ↗</a>` : ''}
+                  ${isCompletedAudit ? `<button type="button" class="link-btn" onclick="event.stopPropagation(); selectAgent('${esc(it.owner_agent || ui.selectedAgentId)}'); switchAgentTab('docs');">Open Docs &amp; Inbox →</button>` : ''}
                   ${it.commit_sha ? `<code>${esc(it.commit_sha.slice(0, 7))}</code>` : ''}
                   <span>${open ? 'Hide details ▴' : 'Details ▾'}</span>
                 </div>
@@ -2588,6 +2605,11 @@
             </div>
             ${open ? `
               <div class="item-card-expanded">
+                ${isCompletedAudit ? `
+                  <div>
+                    <button type="button" class="quiet-btn primary" onclick="selectAgent('${esc(it.owner_agent || ui.selectedAgentId)}'); switchAgentTab('docs');">Open Docs &amp; Inbox →</button>
+                  </div>
+                ` : ''}
                 ${isNeedsYou ? `
                   <div style="padding:10px 12px;border-radius:8px;background:var(--bg);border:1px solid var(--warning);">
                     <div style="font-weight:600;color:var(--warning);margin-bottom:4px;">What's needed from you</div>
@@ -2852,6 +2874,9 @@
         const pillCls = d.kind === 'external_pr_merged' ? 'green'
           : (d.kind === 'external_pr_open' ? 'blue'
           : (d.verdict === 'attention' ? 'amber' : 'neutral'));
+        const isCompletedAudit = d.work_kind === 'audit'
+          || d.domain === 'EdgeVector/*'
+          || (d.signal_output || d.signal || d.details || '').includes('Saved living inventory doc');
         return `
           <div class="item-card">
             <div class="item-card-head" onclick="toggleExpandCard('${esc(uid)}')">
@@ -2864,6 +2889,7 @@
                   <span>${esc(friendlyMeta(d.actor).name)}</span>
                   ${d.domain ? `<span>· ${esc(d.domain)}</span>` : ''}
                   ${d.pr_url ? `<a href="${esc(d.pr_url)}" target="_blank" rel="noopener" onclick="event.stopPropagation()">GitHub PR ↗</a>` : ''}
+                  ${isCompletedAudit ? `<button type="button" class="link-btn" onclick="event.stopPropagation(); selectAgent('${esc(d.actor || 'CEO')}'); switchAgentTab('docs');">Open Docs &amp; Inbox →</button>` : ''}
                   ${d.commit_sha ? `<code>${esc(d.commit_sha)}</code>` : ''}
                 </div>
               </div>
@@ -2871,6 +2897,11 @@
             </div>
             ${open ? `
               <div class="item-card-expanded">
+                ${isCompletedAudit ? `
+                  <div>
+                    <button type="button" class="quiet-btn primary" onclick="selectAgent('${esc(d.actor || 'CEO')}'); switchAgentTab('docs');">Open Docs &amp; Inbox →</button>
+                  </div>
+                ` : ''}
                 ${d.details ? `<div>${renderMarkdown(d.details)}</div>` : ''}
                 ${d.diff_stat ? `<div class="mono-box">${esc(d.diff_stat)}</div>` : ''}
                 ${d.signal ? `<div class="mono-box">${esc(d.signal)}</div>` : ''}

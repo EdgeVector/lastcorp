@@ -87,6 +87,27 @@ pub enum AgentDirective {
         title: String,
         signal: String,
         summary: String,
+        work_kind: String,
+    },
+    HireAgent {
+        agent_id: String,
+        title: String,
+        domain: String,
+        repos: Vec<String>,
+        mission: String,
+        cadence_secs: u64,
+        loop_id: Option<String>,
+        loop_interval_secs: Option<u64>,
+        loop_cadence_label: Option<String>,
+        loop_prompt: Option<String>,
+    },
+    AssignLoop {
+        target_agent: String,
+        loop_id: String,
+        mode: String,
+        interval_secs: u64,
+        cadence_label: String,
+        self_prompt: String,
     },
     NotifyFounder {
         message: String,
@@ -434,14 +455,16 @@ pub fn directive_prompt_instructions(agent_id: &str, existing_loops: &[SelfWakeu
     };
 
     let exec_controls = if agent_id == "CEO" || agent_id == "COO" || agent_id == "CTO" {
-        "\n4. AUTONOMY, SELF-REGULATION & WORK ADVANCEMENT DIRECTIVES (use whenever you detect low-ROI busywork, need to tune subsystems, retire synthetic backlog, close verified papercuts, or dispatch work):\n\
+        "\n4. TEAMMATE HIRING, DELEGATED LOOPS, AUTONOMY & WORK ADVANCEMENT DIRECTIVES (use whenever the Founder asks to create/spin up a responsible Guardian, delegate recurring ownership to a teammate, tune subsystems, retire synthetic backlog, close verified papercuts, or dispatch work):\n\
+           - Hire a new permanent Guardian/teammate when the Founder asks to create/spin up someone responsible for an ongoing area (e.g. observability/error reporting, release hygiene, security): `[[HIRE_AGENT: id=<NameGuardian> | title=<Role Title> | domain=<domain> | repos=<comma-separated EdgeVector/repo list or empty> | mission=<active-systems-only charter> | loop_id=<slug> | every=<duration e.g. 6h> | prompt=<recurring wakeup instructions for the new Guardian>]]`\n\
+           - Assign or update a recurring schedule on ANOTHER existing teammate (e.g. `AppEcosystemGuardian`, `LastDBGuardian`) so that teammate wakes up and owns it continuously: `[[ASSIGN_LOOP: agent=<TargetAgentId> | id=<slug> | every=<duration> | prompt=<recurring instructions for that teammate>]]`\n\
+           - Create & route a governed WorkItem (CRITICAL: `signal=` MUST name an exact runnable CLI command, HTTP endpoint, or `gh run list` check — NEVER prose rationale! For cross-repo audits/inventories across active systems, pass `kind=audit` and `domain=EdgeVector/*`; for single-repo PR changes, pass `kind=feature` or `kind=bugfix` and a concrete `domain=EdgeVector/<repo>`; NEVER include retired `kanban`, `situations`, or `routines`): `[[DISPATCH_WORK: kind=<feature|bugfix|audit> | domain=<EdgeVector/repo or EdgeVector/*> | owner=<Guardian> | title=<title> | signal=<exact CLI/HTTP/CI proof command> | summary=<engineering scope>]]`\n\
            - Surgically tune subsystems (e.g. turn off noisy `recursive_self_improve` while keeping external work & PR reviews live): `[[TUNE_AUTONOMY: recursive_self_improve=false | auto_dispatch_workers=true | auto_triage_papercuts=true | auto_review_prs=true | reason=<why>]]`\n\
            - Enable or pause global autonomous execution: `[[SET_AUTONOMY: enabled=true]]` (or `enabled=false`)\n\
            - Retire low-ROI or obsolete WorkItems (exact id or `<prefix>*` like `rsi-*`): `[[RETIRE_WORK: id=rsi-* | reason=<why>]]`\n\
            - Close an already-fixed papercut once upstream main proof is verified: `[[CLOSE_PAPERCUT: slug=<papercut-slug> | fixed_by=<owner/repo #PR or commit> | evidence=<concrete proof>]]`\n\
            - Promote a fixed papercut to verified after live post-merge check: `[[VERIFY_PAPERCUT: slug=<papercut-slug> | verified_by=<live check> | evidence=<post-merge proof>]]`\n\
-           - Re-queue stalled `needs_attention` work items (reconciles closed papercuts first): `[[RETRY_WORK: id=all_stalled]]` or `[[RETRY_WORK: id=<item_id>]]`\n\
-           - Create & route a new governed WorkItem: `[[DISPATCH_WORK: domain=<owner/repo> | owner=<Guardian> | title=<title> | signal=<live CI or CLI proof> | summary=<engineering scope>]]`"
+           - Re-queue stalled `needs_attention` work items (reconciles closed papercuts first): `[[RETRY_WORK: id=all_stalled]]` or `[[RETRY_WORK: id=<item_id>]]`"
     } else {
         "\n4. GUARDIAN SELF-SUFFICIENCY & WORK DIRECTIVES (use when you detect low-ROI work in your domain, verify an upstream papercut fix, or need to advance work):\n\
            - Tune subsystem guardrails (e.g. `LastCorpGuardian` pausing `recursive_self_improve=false` when no live `lastcorp` defect exists): `[[TUNE_AUTONOMY: recursive_self_improve=false | reason=<why>]]`\n\
@@ -449,7 +472,7 @@ pub fn directive_prompt_instructions(agent_id: &str, existing_loops: &[SelfWakeu
            - Close a verified-upstream papercut: `[[CLOSE_PAPERCUT: slug=<papercut-slug> | fixed_by=<owner/repo #PR or commit> | evidence=<concrete proof>]]`\n\
            - Promote a fixed papercut to verified after live post-merge check: `[[VERIFY_PAPERCUT: slug=<papercut-slug> | verified_by=<live check> | evidence=<post-merge proof>]]`\n\
            - Re-queue a stalled `needs_attention` item you own: `[[RETRY_WORK: id=<item_id>]]`\n\
-           - Propose governed domain work: `[[DISPATCH_WORK: domain=<owner/repo> | owner=<Guardian> | title=<title> | signal=<live CI or CLI proof> | summary=<engineering scope>]]`"
+           - Propose governed domain work (CRITICAL: `signal=` MUST name an exact runnable CLI command, HTTP endpoint, or `gh run list` check — NEVER prose rationale! Use `kind=audit` for cross-repo/read-only audits or `kind=feature`/`kind=bugfix` for concrete repo PR changes; NEVER include retired `kanban`, `situations`, or `routines`): `[[DISPATCH_WORK: kind=<feature|bugfix|audit> | domain=<EdgeVector/repo or EdgeVector/*> | owner=<Guardian> | title=<title> | signal=<exact CLI/HTTP/CI command> | summary=<engineering scope>]]`"
     };
 
     format!(
@@ -467,13 +490,140 @@ pub fn directive_prompt_instructions(agent_id: &str, existing_loops: &[SelfWakeu
 }
 
 fn parse_kv_fields(inner: &str) -> HashMap<String, String> {
-    let mut map = HashMap::new();
+    let mut map: HashMap<String, String> = HashMap::new();
+    let mut last_key: Option<String> = None;
     for part in inner.split('|') {
         if let Some((k, v)) = part.split_once('=') {
-            map.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            let key_cand = k.trim();
+            if !key_cand.is_empty()
+                && key_cand
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            {
+                let key = key_cand.to_ascii_lowercase();
+                map.insert(key.clone(), v.to_string());
+                last_key = Some(key);
+                continue;
+            }
+        }
+        if let Some(ref lk) = last_key {
+            if let Some(cur) = map.get_mut(lk) {
+                cur.push('|');
+                cur.push_str(part);
+            }
         }
     }
+    for val in map.values_mut() {
+        *val = val.trim().to_string();
+    }
     map
+}
+
+fn clean_token(raw: &str) -> String {
+    raw.trim()
+        .trim_matches(|c: char| matches!(c, '`' | '"' | '\''))
+        .trim()
+        .to_string()
+}
+
+fn unwrap_single_backticks(raw: &str) -> String {
+    let s = raw.trim();
+    if s.starts_with('`') && s.ends_with('`') && s.len() >= 2 && !s[1..s.len() - 1].contains('`') {
+        s[1..s.len() - 1].trim().to_string()
+    } else {
+        s.to_string()
+    }
+}
+
+fn normalize_hired_agent_id(raw: &str) -> String {
+    let cleaned = clean_token(raw);
+    if cleaned.starts_with('<') && cleaned.ends_with('>') {
+        return String::new();
+    }
+    let lower_all: String = cleaned
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if lower_all.is_empty() {
+        return String::new();
+    }
+    match lower_all.as_str() {
+        "ceo" => return "CEO".to_string(),
+        "cto" => return "CTO".to_string(),
+        "coo" => return "COO".to_string(),
+        "lastcorpdogfooder" => return "LastCorpDogfooder".to_string(),
+        _ => {}
+    }
+
+    let mut pascal = String::new();
+    for part in cleaned.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if part.is_empty() {
+            continue;
+        }
+        let is_all_upper = part.chars().all(|c| !c.is_ascii_lowercase());
+        let is_all_lower = part.chars().all(|c| !c.is_ascii_uppercase());
+        let mut chars = part.chars();
+        if let Some(first) = chars.next() {
+            pascal.push(first.to_ascii_uppercase());
+            let rest = chars.as_str();
+            if is_all_lower || (is_all_upper && part.len() > 3) {
+                pascal.push_str(&rest.to_ascii_lowercase());
+            } else {
+                pascal.push_str(rest);
+            }
+        }
+    }
+
+    if pascal.is_empty() {
+        return String::new();
+    }
+    if pascal.to_ascii_lowercase().ends_with("guardian") {
+        let prefix_len = pascal.len() - "guardian".len();
+        format!("{}Guardian", &pascal[..prefix_len])
+    } else {
+        format!("{}Guardian", pascal)
+    }
+}
+
+fn signal_has_concrete_token(sig: &str) -> bool {
+    let s = sig.trim();
+    if s.len() < 6 {
+        return false;
+    }
+    let lower = s.to_ascii_lowercase();
+    const TOKENS: &[&str] = &[
+        "lastcorp",
+        "lastdb",
+        "papercut",
+        "brain ",
+        "gh ",
+        "cargo ",
+        "npm ",
+        "pnpm ",
+        "node ",
+        "python",
+        "curl ",
+        "jq ",
+        "rg ",
+        "ls ",
+        "cat ",
+        "stat ",
+        "sh ",
+        "bash ",
+        "http://",
+        "https://",
+        "/api/",
+        "/v1/",
+        "127.0.0.1",
+        "localhost",
+        "ci-required",
+        "github actions",
+        "&&",
+        " --",
+        "./",
+    ];
+    TOKENS.iter().any(|t| lower.contains(t))
 }
 
 pub fn parse_agent_directives(reply: &str) -> (String, Vec<AgentDirective>) {
@@ -481,7 +631,16 @@ pub fn parse_agent_directives(reply: &str) -> (String, Vec<AgentDirective>) {
     let mut clean_lines = Vec::new();
 
     for line in reply.lines() {
-        let trimmed = line.trim();
+        let raw_trimmed = line.trim();
+        let unwrapped = raw_trimmed
+            .trim_start_matches(['-', '*', ' '])
+            .trim_matches('`')
+            .trim();
+        let trimmed = if unwrapped.starts_with("[[") && unwrapped.ends_with("]]") {
+            unwrapped
+        } else {
+            raw_trimmed
+        };
         if let Some(rest) = trimmed.strip_prefix("[[SELF_LOOP:") {
             if let Some(inner) = rest.strip_suffix("]]") {
                 let kv = parse_kv_fields(inner);
@@ -492,16 +651,189 @@ pub fn parse_agent_directives(reply: &str) -> (String, Vec<AgentDirective>) {
                     .map(String::as_str)
                     .unwrap_or("1h");
                 let (secs, label) =
-                    parse_duration_secs(dur_raw).unwrap_or((3600, "1h".to_string()));
-                let slug = kv.get("id").map(String::as_str).unwrap_or("kpi-loop");
+                    parse_duration_secs(&clean_token(dur_raw)).unwrap_or((3600, "1h".to_string()));
+                let slug = kv
+                    .get("id")
+                    .map(|s| clean_token(s))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "kpi-loop".to_string());
                 let prompt = kv.get("prompt").cloned().unwrap_or_default();
-                if !prompt.is_empty() {
-                    directives.push(AgentDirective::UpsertLoop {
-                        loop_id: sanitize_loop_slug(slug),
-                        mode: "recurring".to_string(),
+                let delegated_target = kv
+                    .get("agent")
+                    .or_else(|| kv.get("target"))
+                    .map(|s| clean_token(s))
+                    .filter(|s| !s.is_empty() && !s.starts_with('<'));
+                if !prompt.is_empty() && !prompt.starts_with('<') {
+                    if let Some(target_agent) = delegated_target {
+                        directives.push(AgentDirective::AssignLoop {
+                            target_agent,
+                            loop_id: sanitize_loop_slug(&slug),
+                            mode: "recurring".to_string(),
+                            interval_secs: secs,
+                            cadence_label: label,
+                            self_prompt: prompt,
+                        });
+                    } else {
+                        directives.push(AgentDirective::UpsertLoop {
+                            loop_id: sanitize_loop_slug(&slug),
+                            mode: "recurring".to_string(),
+                            interval_secs: secs,
+                            cadence_label: label,
+                            self_prompt: prompt,
+                        });
+                    }
+                    continue;
+                }
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("[[ASSIGN_LOOP:") {
+            if let Some(inner) = rest.strip_suffix("]]") {
+                let kv = parse_kv_fields(inner);
+                let target_agent = kv
+                    .get("agent")
+                    .or_else(|| kv.get("target"))
+                    .or_else(|| kv.get("owner"))
+                    .map(|s| clean_token(s))
+                    .unwrap_or_default();
+                let dur_raw = kv
+                    .get("every")
+                    .or_else(|| kv.get("cadence"))
+                    .or_else(|| kv.get("interval"))
+                    .map(String::as_str)
+                    .unwrap_or("6h");
+                let (secs, label) = parse_duration_secs(&clean_token(dur_raw))
+                    .unwrap_or((21_600, "6h".to_string()));
+                let mode = if kv
+                    .get("mode")
+                    .is_some_and(|m| clean_token(m).eq_ignore_ascii_case("once"))
+                {
+                    "once".to_string()
+                } else {
+                    "recurring".to_string()
+                };
+                let slug = kv
+                    .get("id")
+                    .or_else(|| kv.get("loop_id"))
+                    .map(|s| clean_token(s))
+                    .filter(|s| !s.is_empty() && !s.starts_with('<'))
+                    .unwrap_or_else(|| "delegated-loop".to_string());
+                let prompt = kv
+                    .get("prompt")
+                    .or_else(|| kv.get("self_prompt"))
+                    .cloned()
+                    .unwrap_or_default();
+                if !target_agent.is_empty()
+                    && !target_agent.starts_with('<')
+                    && !prompt.is_empty()
+                    && !prompt.starts_with('<')
+                {
+                    directives.push(AgentDirective::AssignLoop {
+                        target_agent,
+                        loop_id: sanitize_loop_slug(&slug),
+                        mode,
                         interval_secs: secs,
                         cadence_label: label,
                         self_prompt: prompt,
+                    });
+                    continue;
+                }
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("[[HIRE_AGENT:") {
+            if let Some(inner) = rest.strip_suffix("]]") {
+                let kv = parse_kv_fields(inner);
+                let raw_id = kv
+                    .get("id")
+                    .or_else(|| kv.get("agent"))
+                    .or_else(|| kv.get("name"))
+                    .map(String::as_str)
+                    .unwrap_or("");
+                let hired_id = normalize_hired_agent_id(raw_id);
+                if !hired_id.is_empty() {
+                    let title = kv
+                        .get("title")
+                        .map(|s| unwrap_single_backticks(s))
+                        .filter(|s| !s.is_empty() && !s.starts_with('<'))
+                        .unwrap_or_else(|| format!("{} Charter Lead", hired_id));
+                    let domain = kv
+                        .get("domain")
+                        .map(|s| clean_token(s))
+                        .filter(|s| !s.is_empty() && !s.starts_with('<'))
+                        .unwrap_or_else(|| "observability".to_string());
+                    let repos: Vec<String> = kv
+                        .get("repos")
+                        .map(|raw| {
+                            raw.trim_matches(|c: char| matches!(c, '[' | ']'))
+                                .split(',')
+                                .map(clean_token)
+                                .filter(|r| {
+                                    !r.is_empty()
+                                        && !r.contains('*')
+                                        && !r.starts_with('<')
+                                        && !matches!(
+                                            r.to_ascii_lowercase().as_str(),
+                                            "none" | "empty" | "n/a" | "-" | "null"
+                                        )
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let mission = kv
+                        .get("mission")
+                        .or_else(|| kv.get("charter"))
+                        .cloned()
+                        .filter(|s| !s.is_empty() && !s.starts_with('<'))
+                        .unwrap_or_else(|| title.clone());
+                    let cadence_secs = kv
+                        .get("cadence")
+                        .and_then(|s| parse_duration_secs(&clean_token(s)))
+                        .map(|(secs, _)| secs)
+                        .unwrap_or(600);
+
+                    let raw_prompt = kv
+                        .get("prompt")
+                        .or_else(|| kv.get("loop_prompt"))
+                        .cloned()
+                        .filter(|s| !s.is_empty() && !s.starts_with('<'));
+                    let raw_every = kv
+                        .get("every")
+                        .or_else(|| kv.get("loop_every"))
+                        .or_else(|| kv.get("interval"))
+                        .map(|s| clean_token(s))
+                        .filter(|s| !s.is_empty() && !s.starts_with('<'));
+
+                    let (loop_id, loop_interval_secs, loop_cadence_label, loop_prompt) =
+                        if raw_prompt.is_some() || raw_every.is_some() {
+                            let (secs, label) = raw_every
+                                .as_deref()
+                                .and_then(parse_duration_secs)
+                                .unwrap_or((21_600, "6h".to_string()));
+                            let raw_lid = kv
+                                .get("loop_id")
+                                .map(|s| clean_token(s))
+                                .filter(|s| !s.is_empty() && !s.starts_with('<'))
+                                .unwrap_or_else(|| domain.clone());
+                            let lid = sanitize_loop_slug(&raw_lid);
+                            let lprompt = raw_prompt.unwrap_or_else(|| {
+                                format!(
+                                    "Execute recurring `{}` charter ({}): audit active production systems only (excluding retired kanban, situations, and routines), verify live operational signals, triage open papercuts/PRs, maintain living evidence in Docs, and dispatch concrete signal-backed fixes.",
+                                    domain, mission
+                                )
+                            });
+                            (Some(lid), Some(secs), Some(label), Some(lprompt))
+                        } else {
+                            (None, None, None, None)
+                        };
+
+                    directives.push(AgentDirective::HireAgent {
+                        agent_id: hired_id,
+                        title,
+                        domain,
+                        repos,
+                        mission,
+                        cadence_secs,
+                        loop_id,
+                        loop_interval_secs,
+                        loop_cadence_label,
+                        loop_prompt,
                     });
                     continue;
                 }
@@ -657,23 +989,59 @@ pub fn parse_agent_directives(reply: &str) -> (String, Vec<AgentDirective>) {
         } else if let Some(rest) = trimmed.strip_prefix("[[DISPATCH_WORK:") {
             if let Some(inner) = rest.strip_suffix("]]") {
                 let kv = parse_kv_fields(inner);
-                let domain = kv.get("domain").cloned().unwrap_or_default();
+                let kind_opt = kv
+                    .get("kind")
+                    .or_else(|| kv.get("work_kind"))
+                    .map(|s| clean_token(s).to_ascii_lowercase())
+                    .filter(|s| !s.is_empty() && !s.starts_with('<'));
+                let raw_domain = kv.get("domain").map(|s| clean_token(s)).unwrap_or_default();
+                let domain = if raw_domain.is_empty() && kind_opt.as_deref() == Some("audit") {
+                    "EdgeVector/*".to_string()
+                } else {
+                    raw_domain
+                };
                 let title = kv.get("title").cloned().unwrap_or_default();
-                if !domain.is_empty() && !title.is_empty() {
-                    let owner = kv.get("owner").cloned().filter(|s| !s.is_empty());
-                    let signal = kv.get("signal").cloned().unwrap_or_else(|| {
-                        format!(
+                if !domain.is_empty()
+                    && !domain.starts_with('<')
+                    && !title.is_empty()
+                    && !title.starts_with('<')
+                {
+                    let work_kind = if (domain.contains('*')
+                        || domain.eq_ignore_ascii_case("company-wide"))
+                        && kind_opt.is_none()
+                    {
+                        "audit".to_string()
+                    } else {
+                        kind_opt.unwrap_or_else(|| "feature".to_string())
+                    };
+                    let owner = kv
+                        .get("owner")
+                        .map(|s| clean_token(s))
+                        .filter(|s| !s.is_empty() && !s.starts_with('<'));
+                    let raw_signal = kv
+                        .get("signal")
+                        .map(|s| unwrap_single_backticks(s))
+                        .filter(|s| !s.is_empty() && !s.starts_with('<'));
+                    let signal = match raw_signal {
+                        Some(s) if signal_has_concrete_token(&s) => s,
+                        _ if work_kind == "audit" => "lastcorp kpis && lastdb status".to_string(),
+                        _ => format!(
                             "GitHub Actions ci-required green on PR + live verification in {}",
                             domain
-                        )
-                    });
-                    let summary = kv.get("summary").cloned().unwrap_or_else(|| title.clone());
+                        ),
+                    };
+                    let summary = kv
+                        .get("summary")
+                        .cloned()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| title.clone());
                     directives.push(AgentDirective::DispatchWork {
                         domain,
                         owner,
                         title,
                         signal,
                         summary,
+                        work_kind,
                     });
                     continue;
                 }
@@ -920,17 +1288,135 @@ pub async fn execute_agent_directives(
                     receipts.push(format!("re-queued `{}`", requeued.join("`, `")));
                 }
             }
+            AgentDirective::HireAgent {
+                agent_id: agent_id_to_hire,
+                title,
+                domain,
+                repos,
+                mission,
+                cadence_secs,
+                loop_id,
+                loop_interval_secs,
+                loop_cadence_label,
+                loop_prompt,
+            } => {
+                if agent_id == "CEO" || agent_id == "COO" || !from_background_loop {
+                    let runbook_md = format!(
+                        "## {} Operating Runbook\n1. Charter: {}\n2. Scope strictly active production systems (exclude retired kanban, situations, routines).\n3. Maintain living evidence-backed docs in `{}` Docs & Inbox and verify end-to-end signals before claiming coverage.",
+                        agent_id_to_hire, mission, agent_id_to_hire
+                    );
+                    let mut peers = vec![
+                        "CEO".to_string(),
+                        "CTO".to_string(),
+                        "COO".to_string(),
+                        "AppEcosystemGuardian".to_string(),
+                        "LastDBGuardian".to_string(),
+                        "ExememInfraGuardian".to_string(),
+                    ];
+                    peers.retain(|p| p != agent_id_to_hire);
+                    let spec = crate::company::HireSpec {
+                        agent_id: agent_id_to_hire.clone(),
+                        title: title.clone(),
+                        tier: "guardian".to_string(),
+                        manager_id: "CEO".to_string(),
+                        domain: domain.clone(),
+                        owned_repos: repos.clone(),
+                        capabilities: vec![
+                            "domain_monitoring".to_string(),
+                            "cross_repo_audit".to_string(),
+                            "pr_review".to_string(),
+                            "papercut_triage".to_string(),
+                        ],
+                        peers,
+                        mission: mission.clone(),
+                        cadence_seconds: *cadence_secs,
+                        runbook_markdown: runbook_md,
+                    };
+                    if sup.hire_agent(spec, agent_id).await.is_ok() {
+                        let mut loop_note = String::new();
+                        if let Some(lp) = loop_prompt {
+                            let loop_slug = loop_id.as_deref().unwrap_or("charter-loop");
+                            let secs = loop_interval_secs.unwrap_or(21_600);
+                            let label = loop_cadence_label.as_deref().unwrap_or("6h");
+                            if let Ok(saved) = upsert_agent_loop(
+                                sup,
+                                agent_id_to_hire,
+                                loop_slug,
+                                "recurring",
+                                secs,
+                                label,
+                                lp,
+                                agent_id,
+                            )
+                            .await
+                            {
+                                loop_note = format!(
+                                    " + scheduled loop `{}` (`{}`)",
+                                    saved.loop_id, saved.cadence_label
+                                );
+                            }
+                        }
+                        receipts.push(format!(
+                            "hired & spawned `{}` (`{}`){}",
+                            agent_id_to_hire, domain, loop_note
+                        ));
+                    }
+                }
+            }
+            AgentDirective::AssignLoop {
+                target_agent,
+                loop_id,
+                mode,
+                interval_secs,
+                cadence_label,
+                self_prompt,
+            } => {
+                if let Ok(saved) = upsert_agent_loop(
+                    sup,
+                    target_agent,
+                    loop_id,
+                    mode,
+                    *interval_secs,
+                    cadence_label,
+                    self_prompt,
+                    agent_id,
+                )
+                .await
+                {
+                    if target_agent != agent_id {
+                        let _ = sup
+                            .post_message(
+                                target_agent,
+                                &format!("{}--{}", agent_id, target_agent),
+                                agent_id,
+                                target_agent,
+                                "directive",
+                                &format!("Assigned {} loop `{}`", cadence_label, loop_id),
+                                self_prompt,
+                                "unread",
+                                "",
+                            )
+                            .await;
+                    }
+                    sup.wake_agent(target_agent).await;
+                    receipts.push(format!(
+                        "assigned {} loop `{}` (`{}`) to `{}`",
+                        mode, saved.loop_id, saved.cadence_label, target_agent
+                    ));
+                }
+            }
             AgentDirective::DispatchWork {
                 domain,
                 owner,
                 title,
                 signal,
                 summary,
+                work_kind,
             } => {
                 if let Ok(created) = sup
                     .create_work_item(NewWorkRequest {
                         title: title.clone(),
-                        work_kind: "feature".to_string(),
+                        work_kind: work_kind.clone(),
                         domain: domain.clone(),
                         summary: summary.clone(),
                         validation_signal: signal.clone(),
@@ -944,7 +1430,17 @@ pub async fn execute_agent_directives(
                         .get("item_id")
                         .and_then(Value::as_str)
                         .unwrap_or("work-item");
-                    receipts.push(format!("dispatched `{}` (`{}`)", wid, domain));
+                    if let Some(owner_str) = created
+                        .get("owner_agent")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        sup.wake_agent(owner_str).await;
+                    }
+                    receipts.push(format!(
+                        "dispatched `{}` (`{}` · `{}`)",
+                        wid, work_kind, domain
+                    ));
                 }
             }
             AgentDirective::NotifyFounder { message } => {
