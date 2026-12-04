@@ -87,12 +87,23 @@ jobs:
         env:
           LASTDB_BIN: ${{ steps.lastdb.outputs.bin }}
         run: echo "$LASTDB_BIN" >> "$GITHUB_PATH"
-      - name: Start a node and install the app
+      - name: Start a node
+        run: lastdb dev up --json
+      - name: Install the declared Papercuts dependency
+        env:
+          GH_TOKEN: ${{ secrets.APP_SOURCE_TOKEN || secrets.APP_SOURCE_READ_TOKEN || secrets.GH_PAT }}
+          GIT_CONFIG_GLOBAL: ${{ runner.temp }}/lastcorp-app-source.gitconfig
         run: |
           set -euo pipefail
-          lastdb dev up --json
+          if [ -z "$GH_TOKEN" ]; then
+            echo "Papercuts source access requires APP_SOURCE_TOKEN, APP_SOURCE_READ_TOKEN or GH_PAT" >&2
+            exit 1
+          fi
+          # The helper reads GH_TOKEN only at use; its config contains no token.
+          gh auth setup-git --hostname github.com
           lastdb dev exec owner -- lastdb app install papercuts --env prod --channel next --accept-install --json
-          lastdb dev install owner "$PWD"
+      - name: Install the candidate checkout
+        run: lastdb dev install owner "$PWD"
       - name: Prepare and probe the checkout using the registry manifest
         run: lastdb dev exec --as-app lastcorp owner -- bash scripts/run-manifest-steps.sh prepare probe
       - name: Write and reopen a work item with the prepared launcher
