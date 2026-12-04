@@ -9,6 +9,7 @@ mod lastdb;
 mod papercut_groomer;
 mod probes;
 mod read_gate;
+mod reroute;
 mod review_actions;
 mod router;
 mod schedules;

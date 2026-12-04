@@ -1139,7 +1139,8 @@ pub async fn drive_work_item_pipeline(
          5. Edit only files inside `{}`. Leave your edits in the worktree (do NOT run `git push` or `gh pr create`; the supervisor commits and opens the PR).\n\
          6. LASTDB READS (`last-corp-rust`): last-corp keeps no copy of LastDB records and memoizes no LastDB reads; LastDB's warm set is the only cache. Read by key (`read_one`, or `read_keys` for several keys in one call) or by range (`read_range`/`read_range_page`, `read_range_pages` for several pages in one call). Do not re-read a whole schema (`read_all_in_schema`) per request, poll or loop iteration when a key or range read would do, never read one record per call in a loop, and never add per-tab LastDB polling (the UI learns about changes only from `/api/changes` page versions). WorkItems: read them only through `crate::work_index` (`open_items`, `owner_open_items` for one owner, `done_items` with a limit, newest first; `all_items` only for a page that lists every item) or by key, and WorkerRuns by key with `work_index::worker_runs_for` for the items you hold; never read the whole WorkItem or WorkerRun schema. Do not edit `src/lastdb.rs`, `src/change_watch.rs`, `src/read_gate.rs` or `src/work_index.rs`, do not raise `lastdb-read-allowlist.txt`, and do not call `read_batch`, the changes list or raw `/v1/read` outside `src/lastdb.rs`. Stage 4 rejects a change that breaks this.\n\
          7. ALREADY-RESOLVED UPSTREAM CHECK: Before making edits, inspect the relevant files and `git log -n 10 --oneline` on `HEAD` (`origin/main`). If the reported defect, workflow bug, or fold-bump adaptation is ALREADY fixed on `origin/main`, do NOT make artificial edits — leave the worktree clean and begin your response with `ALREADY_FIXED: <owner/repo #PR or commit SHA> | <1-2 sentence proof citing exact file/line or commit on main>`.\n\
-         8. Otherwise finish with a concise summary of what files you changed and why.",
+         8. CROSS-REPO ROOT-CAUSE CHECK: If after inspecting the repository and failure symptom you determine with concrete technical evidence that NO files in this repository are defective because the actual root-cause defect lives in a different active `EdgeVector/<repo>` repository (for example, `EdgeVector/exemem-infra`, `EdgeVector/lastdb`, `EdgeVector/lastdb-app-registry`, `EdgeVector/people`, `EdgeVector/config`, etc.), do NOT make dummy edits and do NOT exit silently: output a standalone line `WRONG_REPO: EdgeVector/<repo> — <concise root-cause diagnosis & file/endpoint evidence>` and exit cleanly without modifying files.\n\
+         9. Otherwise finish with a concise summary of what files you changed and why.",
         owner_agent, wt_str, title, summary, signal, ceo_brief, cto_reply, repo_map, build_constraint, wt_str
     );
 
@@ -1278,6 +1279,26 @@ pub async fn drive_work_item_pipeline(
             .await?;
 
             let _ = sup.compile_daily_digest("COO").await;
+            return Ok(());
+        }
+        if crate::reroute::try_reroute_wrong_repo(
+            sup,
+            crate::reroute::RerouteContext {
+                item_id,
+                title: &title,
+                old_domain: &domain,
+                old_owner: &owner_agent,
+                summary: &summary,
+                validation_signal: &signal,
+                local_dir: &target.local_dir,
+                wt_path: &wt_path,
+                branch_name: &branch_name,
+                worker_route_label: &worker_route_label,
+                worker_reply: &worker_res.reply,
+            },
+        )
+        .await?
+        {
             return Ok(());
         }
         return Err("Coding worker exited cleanly without modifying any files in the worktree".into());
