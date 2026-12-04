@@ -1,0 +1,14 @@
+{
+  "policy_version": 1,
+  "stability": "experimental",
+  "compatibility_contract": "VERSIONING.md",
+  "version_sources": [
+    {
+      "path": "Cargo.toml",
+      "keys": [
+        "package",
+        "version"
+      ]
+    }
+  ]
+}
