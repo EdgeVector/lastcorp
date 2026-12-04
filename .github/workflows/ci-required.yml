@@ -5,7 +5,8 @@
 # build-macos   the darwin-arm64 release build, kept as a workflow artifact.
 # app-check     the manifest prepares and probes the candidate checkout on a real node
 #               (`lastdb dev`). That launcher seeds a company, writes and reads a work
-#               item through each key kind, and checks node status and request counts.
+#               item through each key kind, and captures node status/request metadata.
+#               Actual output is an artifact for review, not a fixed-output fixture suite.
 # package       checks the release asset of the built binary on every run.
 # app-ci-rules  the app CI rules lint, an error for this repo.
 # ci-required   the required check. It fails unless every job above passed.
@@ -111,10 +112,19 @@ jobs:
         run: lastdb dev install owner "$PWD"
       - name: Prepare and probe the checkout using the registry manifest
         run: lastdb dev exec --as-app lastcorp owner -- bash scripts/run-manifest-steps.sh prepare probe
-      - name: Write and reopen a work item with the prepared launcher
+      - name: Capture native app work-item operations
         env:
           LASTCORP_BIN: ${{ github.workspace }}/dist/lastcorp
+          LASTCORP_OPERATION_CAPTURE: ${{ runner.temp }}/lastcorp-operations
         run: lastdb dev exec --as-app lastcorp owner -- bash scripts/app-check.sh
+      - name: Retain the actual operation capture
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: lastcorp-operations-${{ github.sha }}
+          path: ${{ runner.temp }}/lastcorp-operations
+          if-no-files-found: error
+          retention-days: 14
       - name: Stop the node and delete its session
         if: ${{ always() }}
         run: lastdb dev down --delete

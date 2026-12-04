@@ -101,6 +101,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 db.socket_path()
             );
             sup.bootstrap().await?;
+            worker::report_unverified_executions(&db).await;
             sup.start_all_loops().await?;
             println!("The Last Corporation is live at http://{}", addr);
 

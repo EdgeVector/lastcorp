@@ -31,6 +31,12 @@ lastcorp shipped                        # Chronological feed of merged PRs & aud
 lastcorp dogfood                        # Headless browser UX & layout check
 ```
 
+## Interrupted work
+
+Ordinary commands such as `status`, `agents` and `inspect` do not requeue executing work. Server startup reports existing executing items and preserves their WorkItem and WorkerRun records. The current records cannot prove that an older process or its agent children stopped, so automatic interrupted-run recovery is disabled. A stale timestamp, a PID check or an empty new process is not proof of abandonment.
+
+Inspect the work and establish that its original owner and children have stopped before choosing an existing explicit work action. Automatic recovery requires durable attempt ownership, child liveness evidence and one conditional write of the original WorkItem and WorkerRun revisions; this release does not claim that evidence or rewrite legacy attempts.
+
 ## Environment Variables (Optional)
 
 - `LASTDB_HOME`: Custom LastDB home directory (defaults to `~/.lastdb`).
