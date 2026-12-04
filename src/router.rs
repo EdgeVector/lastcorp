@@ -2107,6 +2107,96 @@ enum CallFailureKind {
     Transient(String),
 }
 
+const MANUAL_DISABLED_TAG: &str = "[manual-disabled]";
+
+fn command_exists(provider_id: &str) -> bool {
+    resolve_binary_path(provider_id).is_some()
+}
+
+fn is_manually_disabled(rec: &Value) -> bool {
+    rec.get("remaining_note")
+        .and_then(Value::as_str)
+        .is_some_and(|note| note.contains(MANUAL_DISABLED_TAG))
+}
+
+fn strip_manual_disabled_tag(note: &str) -> String {
+    note.replace(MANUAL_DISABLED_TAG, "")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn stamp_manual_disabled_tag(existing_note: &str, custom_note: Option<&str>) -> String {
+    let base = custom_note
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| existing_note.trim());
+    let clean = strip_manual_disabled_tag(base);
+    if clean.is_empty() {
+        format!("{} Disabled by Founder", MANUAL_DISABLED_TAG)
+    } else {
+        format!("{} {}", MANUAL_DISABLED_TAG, clean)
+    }
+}
+
+fn preserve_manual_disabled_tag(prev_rec: &Value, next_note: &str) -> String {
+    if is_manually_disabled(prev_rec) {
+        stamp_manual_disabled_tag("", Some(next_note))
+    } else {
+        next_note.to_string()
+    }
+}
+
+fn should_auto_enable_agy(rec: &Value, agy_installed: bool) -> bool {
+    if rec.get("provider_id").and_then(Value::as_str) != Some("agy") {
+        return false;
+    }
+    if rec.get("enabled").and_then(Value::as_str) != Some("false") {
+        return false;
+    }
+    if is_manually_disabled(rec) {
+        return false;
+    }
+    let status = rec.get("credit_status").and_then(Value::as_str).unwrap_or("");
+    agy_installed || matches!(status, "has_credits" | "auth_ready")
+}
+
+fn apply_enabled_override(rec: &mut Value, enabled: bool, custom_note: Option<&str>) {
+    let prev_note = rec
+        .get("remaining_note")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if enabled {
+        rec["enabled"] = json!("true");
+        if rec.get("credit_status").and_then(Value::as_str) == Some("disabled") {
+            rec["credit_status"] = json!("auth_ready");
+        }
+        let next_note = match custom_note.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(custom) => {
+                let clean = strip_manual_disabled_tag(custom);
+                if clean.is_empty() {
+                    "Enabled by Founder".to_string()
+                } else {
+                    clean
+                }
+            }
+            None => {
+                let clean = strip_manual_disabled_tag(&prev_note);
+                if clean.is_empty() || clean == "Disabled by Founder" {
+                    "Enabled by Founder".to_string()
+                } else {
+                    clean
+                }
+            }
+        };
+        rec["remaining_note"] = json!(next_note);
+    } else {
+        rec["enabled"] = json!("false");
+        rec["remaining_note"] = json!(stamp_manual_disabled_tag(&prev_note, custom_note));
+    }
+}
+
 impl AgentRouter {
     pub fn new(db: LastDbClient) -> Self {
         Self { db }
@@ -2116,17 +2206,22 @@ impl AgentRouter {
         let now = now_rfc3339();
         for p in DEFAULT_PROVIDERS {
             let bin_path = resolve_binary_path(p.id).unwrap_or_default();
-            let initial_status = if bin_path.is_empty() {
+            let has_bin = !bin_path.is_empty();
+            let initial_status = if !has_bin {
                 "missing_binary"
             } else {
                 "auth_ready"
             };
+            let default_enabled = if p.id == "agy" { has_bin } else { true };
             self.db
                 .upsert_with(SCHEMA_PROVIDER_CREDIT, p.id, None, |existing| {
                     if let Some(cur) = existing {
                         let mut rec = cur.record.clone();
-                        if !bin_path.is_empty() {
+                        if has_bin {
                             rec["binary_path"] = json!(bin_path);
+                        }
+                        if p.id == "agy" && should_auto_enable_agy(&rec, has_bin) {
+                            rec["enabled"] = json!("true");
                         }
                         return rec;
                     }
@@ -2135,13 +2230,13 @@ impl AgentRouter {
                             "display_name": p.display_name,
                             "binary_path": bin_path,
                             "priority_rank": p.rank.to_string(),
-                            "enabled": "true",
+                            "enabled": if default_enabled { "true" } else { "false" },
                             "credit_status": initial_status,
                             "fast_model": p.fast_model,
                             "normal_model": p.normal_model,
                             "hard_model": p.hard_model,
                             "auth_source": p.auth_source,
-                            "remaining_note": if bin_path.is_empty() {
+                            "remaining_note": if !has_bin {
                                 "CLI binary not found on PATH"
                             } else {
                                 "Installed · click Probe Credits to verify live balance"
@@ -2189,25 +2284,37 @@ impl AgentRouter {
             let cooldown_expired = !cooldown.is_empty() && cooldown <= now.as_str();
 
             let (bin_path, auth_ok, auth_note) = check_provider_auth_zero_token(&pid).await;
+            let has_bin = !bin_path.is_empty();
 
             self.db
                 .upsert_with(SCHEMA_PROVIDER_CREDIT, &pid, None, |existing| {
                     let mut rec = existing.map(|e| e.record.clone()).unwrap_or_else(|| json!({}));
+                    let manual_disabled = is_manually_disabled(&rec);
+                    let preserved_note = |msg: &str| {
+                        if manual_disabled {
+                            stamp_manual_disabled_tag("", Some(msg))
+                        } else {
+                            msg.to_string()
+                        }
+                    };
                     rec["binary_path"] = json!(bin_path);
-                    if bin_path.is_empty() {
+                    if !has_bin {
                         rec["credit_status"] = json!("missing_binary");
-                        rec["remaining_note"] = json!("Binary not found");
+                        rec["remaining_note"] = json!(preserved_note("Binary not found"));
                     } else if !auth_ok {
                         rec["credit_status"] = json!("auth_error");
                         rec["last_error"] = json!(auth_note);
-                        rec["remaining_note"] = json!(auth_note);
+                        rec["remaining_note"] = json!(preserved_note(&auth_note));
                     } else if cooldown_expired
                         || cur_status == "missing_binary"
                         || cur_status == "auth_error"
                     {
                         rec["credit_status"] = json!("auth_ready");
                         rec["cooldown_until"] = json!("");
-                        rec["remaining_note"] = json!(auth_note);
+                        rec["remaining_note"] = json!(preserved_note(&auth_note));
+                    }
+                    if pid == "agy" && should_auto_enable_agy(&rec, has_bin && auth_ok) {
+                        rec["enabled"] = json!("true");
                     }
                     rec
                 })
@@ -2216,36 +2323,62 @@ impl AgentRouter {
         Ok(())
     }
 
-    pub async fn list_providers(&self) -> Result<Vec<Value>, LastDbError> {
+    pub async fn sync_from_db(&self) -> Result<Vec<Value>, LastDbError> {
         let now = now_rfc3339();
+        let agy_installed = command_exists("agy");
         let records = self.db.read_all_in_schema(SCHEMA_PROVIDER_CREDIT).await?;
-        let mut out: Vec<Value> = records
-            .into_iter()
-            .map(|r| {
-                let mut obj = r.record;
-                // Surface live cooldown expiry cleanly on read as well.
-                let cd = obj
-                    .get("cooldown_until")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let status = obj
-                    .get("credit_status")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                if !cd.is_empty()
-                    && cd.as_str() <= now.as_str()
-                    && (status == "exhausted" || status == "rate_limited")
+        let mut out: Vec<Value> = Vec::with_capacity(records.len());
+        for r in records {
+            let mut obj = r.record;
+            let mut revision = r.revision;
+            // Surface live cooldown expiry cleanly on read as well.
+            let cd = obj
+                .get("cooldown_until")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let status = obj
+                .get("credit_status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if !cd.is_empty()
+                && cd.as_str() <= now.as_str()
+                && (status == "exhausted" || status == "rate_limited")
+            {
+                obj["credit_status"] = json!("auth_ready");
+                obj["cooldown_until"] = json!("");
+                obj["remaining_note"] = json!(preserve_manual_disabled_tag(
+                    &obj,
+                    "Cooldown elapsed · ready to retry"
+                ));
+            }
+            if should_auto_enable_agy(&obj, agy_installed) {
+                if let Ok((healed, _)) = self
+                    .db
+                    .upsert_with(SCHEMA_PROVIDER_CREDIT, "agy", None, |existing| {
+                        let mut rec =
+                            existing.map(|e| e.record.clone()).unwrap_or_else(|| obj.clone());
+                        if should_auto_enable_agy(&rec, agy_installed) {
+                            rec["enabled"] = json!("true");
+                        }
+                        rec
+                    })
+                    .await
                 {
-                    obj["credit_status"] = json!("auth_ready");
-                    obj["cooldown_until"] = json!("");
-                    obj["remaining_note"] = json!("Cooldown elapsed · ready to retry");
+                    revision = healed.revision;
+                    obj["enabled"] = healed
+                        .record
+                        .get("enabled")
+                        .cloned()
+                        .unwrap_or_else(|| json!("true"));
+                } else {
+                    obj["enabled"] = json!("true");
                 }
-                obj["revision"] = json!(r.revision);
-                obj
-            })
-            .collect();
+            }
+            obj["revision"] = json!(revision);
+            out.push(obj);
+        }
 
         out.sort_by(|a, b| {
             let ra = a
@@ -2261,6 +2394,55 @@ impl AgentRouter {
             ra.cmp(&rb)
         });
         Ok(with_provider_fallback_readiness(&out))
+    }
+
+    pub async fn list_providers(&self) -> Result<Vec<Value>, LastDbError> {
+        self.sync_from_db().await
+    }
+
+    /// Returns `true` when the `#1` ranked enabled provider is in cooldown, `exhausted`, or
+    /// `rate_limited`, or when fewer than 2 enabled providers are currently ready
+    /// (`has_credits` / `auth_ready` and not in cooldown).
+    pub async fn is_under_quota_pressure(&self) -> bool {
+        let Ok(providers) = self.list_providers().await else {
+            return true;
+        };
+        let now = now_rfc3339();
+        let enabled: Vec<&Value> = providers
+            .iter()
+            .filter(|p| p.get("enabled").and_then(Value::as_str).unwrap_or("true") == "true")
+            .collect();
+
+        let Some(primary) = enabled.first() else {
+            return true;
+        };
+
+        let is_in_cooldown = |p: &Value| -> bool {
+            p.get("cooldown_until")
+                .and_then(Value::as_str)
+                .is_some_and(|cd| !cd.is_empty() && cd > now.as_str())
+        };
+
+        let primary_status = primary
+            .get("credit_status")
+            .and_then(Value::as_str)
+            .unwrap_or("auth_ready");
+        if is_in_cooldown(primary) || matches!(primary_status, "exhausted" | "rate_limited") {
+            return true;
+        }
+
+        let ready_enabled_count = enabled
+            .iter()
+            .filter(|p| {
+                let status = p
+                    .get("credit_status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("auth_ready");
+                matches!(status, "has_credits" | "auth_ready") && !is_in_cooldown(p)
+            })
+            .count();
+
+        ready_enabled_count < 2
     }
 
     pub async fn list_route_logs(&self, limit: usize) -> Result<Vec<Value>, LastDbError> {
@@ -2664,29 +2846,32 @@ impl AgentRouter {
                 let mut rec = existing.map(|e| e.record.clone()).unwrap_or_else(|| json!({}));
                 match action {
                     "enable" => {
-                        rec["enabled"] = json!("true");
-                        if rec.get("credit_status").and_then(|v| v.as_str()) == Some("disabled") {
-                            rec["credit_status"] = json!("auth_ready");
-                        }
+                        apply_enabled_override(&mut rec, true, note.as_deref());
                     }
                     "disable" => {
-                        rec["enabled"] = json!("false");
+                        apply_enabled_override(&mut rec, false, note.as_deref());
                     }
                     "mark_exhausted" => {
                         rec["credit_status"] = json!("exhausted");
                         rec["cooldown_until"] = json!(six_hours_later);
-                        rec["remaining_note"] = json!(note
+                        let base_note = note
                             .clone()
-                            .unwrap_or_else(|| "Marked out of credits by Founder (6h cooldown)".to_string()));
+                            .unwrap_or_else(|| "Marked out of credits by Founder (6h cooldown)".to_string());
+                        rec["remaining_note"] = json!(preserve_manual_disabled_tag(&rec, &base_note));
                     }
                     "mark_has_credits" => {
                         rec["enabled"] = json!("true");
                         rec["credit_status"] = json!("has_credits");
                         rec["cooldown_until"] = json!("");
                         rec["last_error"] = json!("");
-                        rec["remaining_note"] = json!(note
-                            .clone()
-                            .unwrap_or_else(|| "Marked has credits by Founder".to_string()));
+                        let clean_note = strip_manual_disabled_tag(
+                            note.as_deref().unwrap_or("Marked has credits by Founder"),
+                        );
+                        rec["remaining_note"] = json!(if clean_note.is_empty() {
+                            "Marked has credits by Founder".to_string()
+                        } else {
+                            clean_note
+                        });
                     }
                     "update_models" => {}
                     _ => {}
@@ -2738,7 +2923,10 @@ impl AgentRouter {
                 rec["credit_status"] = json!("has_credits");
                 rec["cooldown_until"] = json!("");
                 rec["last_error"] = json!("");
-                rec["remaining_note"] = json!(note);
+                if provider_id == "agy" && !is_manually_disabled(&rec) {
+                    rec["enabled"] = json!("true");
+                }
+                rec["remaining_note"] = json!(preserve_manual_disabled_tag(&rec, note));
                 rec["total_calls"] = json!(total.to_string());
                 rec["success_calls"] = json!(succ.to_string());
                 rec["last_latency_ms"] = json!(latency_ms.to_string());
@@ -2784,7 +2972,7 @@ impl AgentRouter {
                 rec["credit_status"] = json!(new_status);
                 rec["cooldown_until"] = json!(cooldown);
                 rec["last_error"] = json!(summary);
-                rec["remaining_note"] = json!(summary);
+                rec["remaining_note"] = json!(preserve_manual_disabled_tag(&rec, &summary));
                 rec["total_calls"] = json!(total.to_string());
                 rec["failover_count"] = json!(fails.to_string());
                 rec["last_latency_ms"] = json!(latency_ms.to_string());
@@ -2900,7 +3088,7 @@ fn standard_path_env() -> String {
 
 fn resolve_binary_path(provider_id: &str) -> Option<String> {
     let home = crate::config_env::home_dir();
-    let candidates: Vec<String> = match provider_id {
+    let mut candidates: Vec<String> = match provider_id {
         "codex" => vec![
             "/opt/homebrew/bin/codex".to_string(),
             format!("{}/.local/bin/codex", home),
@@ -2912,14 +3100,22 @@ fn resolve_binary_path(provider_id: &str) -> Option<String> {
         "agy" => vec![
             format!("{}/.local/bin/agy", home),
             "/opt/homebrew/bin/agy".to_string(),
+            "/usr/local/bin/agy".to_string(),
+            format!("{}/.antigravity/antigravity/bin/agy", home),
         ],
         "grok" => vec![
             format!("{}/.local/bin/grok", home),
             format!("{}/.grok/bin/grok", home),
             "/opt/homebrew/bin/grok".to_string(),
         ],
-        _ => vec![],
+        _ => return None,
     };
+    for dir in standard_path_env().split(':').filter(|d| !d.is_empty()) {
+        let p = format!("{}/{}", dir.trim_end_matches('/'), provider_id);
+        if !candidates.contains(&p) {
+            candidates.push(p);
+        }
+    }
     candidates
         .into_iter()
         .find(|p| Path::new(p).exists())
