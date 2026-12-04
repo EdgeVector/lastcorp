@@ -1,3 +1,4 @@
+mod app_currency;
 mod autonomy;
 mod change_watch;
 mod company;
@@ -405,8 +406,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
         "autonomy" => {
-            sup.bootstrap().await?;
             let action = args.get(1).map(|s| s.as_str()).unwrap_or("status");
+            if action == "upgrade-apps" {
+                let dry_run = args.iter().any(|a| a == "--dry-run");
+                if !dry_run {
+                    let _ = sup.bootstrap().await;
+                }
+                let report =
+                    app_currency::run_installed_app_currency_pass(&sup, true, dry_run).await;
+                println!("{}", serde_json::to_string_pretty(&report)?);
+                return Ok(());
+            }
+            sup.bootstrap().await?;
             match action {
                 "status" => {
                     let st = autonomy::read_autonomy_state(&db).await;
@@ -488,7 +499,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 _ => {
-                    eprintln!("unknown autonomy subcommand '{}'. Use status|cap|reset|enable|disable|auto-dispatch|tick|self-improve", action);
+                    eprintln!("unknown autonomy subcommand '{}'. Use status|cap|reset|enable|disable|auto-dispatch|reconcile|groom|upgrade-apps|tick|self-improve", action);
                     std::process::exit(2);
                 }
             }
@@ -778,6 +789,6 @@ fn print_help() {
            lastcorp router order <p1,p2,p3,p4>   Reorder active LLM failover sequence\n\
            lastcorp router run \"<PROMPT>\"        Dispatch a prompt via the credit-aware router\n\
            lastcorp loops [<AGENT_ID>|run|cancel] Inspect or run agent-authored self-wakeup loops\n\
-           lastcorp autonomy [status|enable|tick|reconcile] Inspect or tune autonomy guardrails"
+           lastcorp autonomy [status|enable|tick|reconcile|upgrade-apps] Inspect or tune autonomy guardrails"
     );
 }

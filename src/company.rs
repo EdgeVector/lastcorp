@@ -1342,6 +1342,7 @@ impl CompanySupervisor {
         // AppEcosystemGuardian probes papercuts ONCE per cycle; the intake step and the health
         // signal below share that result (probe_papercuts is also cached in-process for 5 min).
         let cycle_papercuts = if agent_id == "AppEcosystemGuardian" {
+            let _ = crate::app_currency::run_installed_app_currency_pass(self, false, false).await;
             let _ = crate::papercut_groomer::run_papercut_backlog_groomer(self, false).await;
             let pc = probe_papercuts().await;
             let _ = crate::autonomy::run_autonomous_papercut_intake(self, Some(&pc)).await;
@@ -1443,6 +1444,12 @@ impl CompanySupervisor {
                 let extra = match &pc.probe_error {
                     Some(err) => format!("{}\n- **Probe failed**: {}", extra, err),
                     None => extra,
+                };
+                let currency_md = crate::app_currency::latest_currency_markdown();
+                let extra = if currency_md.is_empty() {
+                    extra
+                } else {
+                    format!("{}\n\n{}", extra, currency_md)
                 };
                 (h.to_string(), f, s, extra)
             }
