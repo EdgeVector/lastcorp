@@ -3,6 +3,7 @@ mod autonomy;
 mod change_watch;
 mod company;
 mod config_env;
+mod cross_repo_audit;
 mod dogfood;
 mod failure_intake;
 mod human_gates;

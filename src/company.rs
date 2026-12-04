@@ -1513,24 +1513,76 @@ impl CompanySupervisor {
             }
             _ => {
                 let h = "healthy".to_string();
-                let repo_label = if repos.is_empty() {
-                    "assigned domain".to_string()
+                let loops = crate::schedules::read_agent_loops(&self.db, agent_id).await;
+                let enabled_loops = loops.iter().filter(|l| l.enabled).count();
+                if repos.is_empty() {
+                    let reg = self
+                        .db
+                        .read_keys(&[(SCHEMA_AGENT_REGISTRY, agent_id, None)])
+                        .await
+                        .ok()
+                        .and_then(|mut rows| rows.pop().flatten());
+                    let reg_domain = reg
+                        .as_ref()
+                        .and_then(|r| r.record.get("DomainOwnership"))
+                        .and_then(|v| match v {
+                            Value::Array(arr) => arr
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .map(str::trim)
+                                .find(|s| !s.is_empty())
+                                .map(str::to_string),
+                            Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+                            _ => None,
+                        });
+                    let domain_label = reg_domain
+                        .or_else(|| {
+                            state_rec
+                                .record
+                                .get("title")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                        })
+                        .unwrap_or_else(|| "cross-repo".to_string());
+                    let f = format!(
+                        "Owning {} charter · {} active loop(s) · {} active work item(s)",
+                        domain_label,
+                        enabled_loops,
+                        my_active_work.len()
+                    );
+                    let s = format!(
+                        "Owning {} charter · {} active loop(s) · {} active work item(s)",
+                        domain_label,
+                        enabled_loops,
+                        my_active_work.len()
+                    );
+                    let extra = format!(
+                        "### Charter & Loop Posture\n- **Domain**: `{}`\n- **Active Recurring Loops**: `{}`\n- **Active Work Items**: `{}`",
+                        domain_label,
+                        enabled_loops,
+                        my_active_work.len()
+                    );
+                    (h, f, s, extra)
                 } else {
-                    repos.join(", ")
-                };
-                let f = format!(
-                    "Monitoring {} ({} open PRs, {} active work items)",
-                    repo_label,
-                    total_prs,
-                    my_active_work.len()
-                );
-                let s = format!(
-                    "Checked {}: {} open PR(s), {} active contract-approved work item(s)",
-                    repo_label,
-                    total_prs,
-                    my_active_work.len()
-                );
-                (h, f, s, String::new())
+                    let repo_label = repos.join(", ");
+                    let f = format!(
+                        "Monitoring {} ({} open PRs, {} active work items, {} active loop(s))",
+                        repo_label,
+                        total_prs,
+                        my_active_work.len(),
+                        enabled_loops
+                    );
+                    let s = format!(
+                        "Checked {}: {} open PR(s), {} active contract-approved work item(s), {} active loop(s)",
+                        repo_label,
+                        total_prs,
+                        my_active_work.len(),
+                        enabled_loops
+                    );
+                    (h, f, s, String::new())
+                }
             }
         };
 
@@ -3254,6 +3306,26 @@ impl CompanySupervisor {
         } else {
             question.to_string()
         };
+        let delegation_rules_section = if agent_id == "CEO" || agent_id == "COO" {
+            "=== DELEGATION, HIRING & CROSS-REPO OWNERSHIP RULES ===\n\
+             1. CREATING A NEW TEAMMATE / PERMANENT OWNER: Whenever the Founder says \"create someone\", \"hire a guardian/agent\", or \"spin up someone responsible for X in the indefinite future\", DO NOT dump it on an unrelated busy Guardian — emit:\n\
+                `[[HIRE_AGENT: id=<NameGuardian> | title=<Title> | domain=<domain> | repos=<concrete EdgeVector/repo list or empty> | mission=<active-systems-only charter> | loop_id=<slug> | every=12h | prompt=<concrete recurring verification & ownership instructions>]]`\n\
+                AND dispatch initial work (`[[DISPATCH_WORK: ... | owner=<NameGuardian> | ...]]`) to that new Guardian!\n\
+             2. ASSIGNING ONGOING RESPONSIBILITY TO AN EXISTING GUARDIAN: Use:\n\
+                `[[ASSIGN_LOOP: agent=<TargetGuardian> | id=<slug> | every=<duration> | prompt=<recurring instructions>]]`\n\
+                (Do NOT only put `[[SELF_LOOP]]` on `CEO`, or the delegated Guardian won't wake up on schedule!)\n\
+             3. DISPATCHING EXECUTABLE WORK (`[[DISPATCH_WORK]]`):\n\
+                - ALWAYS exclude retired/inactive apps (`kanban`, `situations`, `routines` — never include them in scope!).\n\
+                - `signal=` MUST be a concrete, runnable live command, endpoint, or CI check (e.g. `lastcorp kpis && lastdb status`, `curl -fsS http://127.0.0.1:3000/api/overview`, or `gh run list -R EdgeVector/<repo> --limit 1`), NEVER a prose explanation of why previous items were rejected!\n\
+                - For company-wide / multi-repo audits & inventories (`EdgeVector/*`), pass `kind=audit | domain=EdgeVector/*` — the runtime executes a real cross-repo Guardian audit, writes a living coverage doc in the Guardian's `Docs & Inbox`, and fans out concrete per-repo tasks. For code changes, target a concrete single repo `domain=EdgeVector/<repo>`.\n\n"
+                .to_string()
+        } else {
+            "=== DELEGATION, HIRING & CROSS-REPO OWNERSHIP RULES ===\n\
+             - ALWAYS exclude retired/inactive apps (`kanban`, `situations`, `routines` — never include them in scope!).\n\
+             - Whenever emitting `[[DISPATCH_WORK]]`, `signal=` MUST be a concrete, runnable live command, endpoint, or CI check (e.g. `lastcorp kpis && lastdb status`, `curl -fsS http://127.0.0.1:3000/api/overview`, or `gh run list -R EdgeVector/<repo> --limit 1`), NEVER a prose explanation of why previous items were rejected!\n\
+             - For company-wide / multi-repo audits & inventories (`EdgeVector/*`), pass `kind=audit | domain=EdgeVector/*`; for code changes, target a concrete single repo `domain=EdgeVector/<repo>`.\n\n"
+                .to_string()
+        };
         let base_prompt = build_agent_context_prompt(
             agent_id,
             state,
@@ -3269,7 +3341,7 @@ impl CompanySupervisor {
              === AUTONOMY ENGINE & SUBSYSTEM ROI SCORECARD ===\n\
              {}\n\n\
              {}\n\n\
-             === INTER-AGENT COLLABORATION ===\n{}\n\n\
+             {}=== INTER-AGENT COLLABORATION ===\n{}\n\n\
              === COMPANY-WIDE AUTONOMOUS DELIVERY SUMMARY ===\n{}\n\n\
              === RESOLVED & MERGED EXTERNAL PRS / PAPERCUTS ({}) ===\n{}\n\n\
              === OPEN EXTERNAL PRS IN FLIGHT ({}) ===\n{}\n\n\
@@ -3283,6 +3355,7 @@ impl CompanySupervisor {
             agent_id,
             roi_summary,
             loop_instructions,
+            delegation_rules_section,
             consult_section,
             shipped_summary_txt,
             resolved_external.len(),
@@ -3501,7 +3574,10 @@ pub fn default_guardian_spec_for_domain(raw_domain: &str) -> HireSpec {
             }
         })
         .collect();
-    let base = if clean_words.is_empty() {
+    let base = if trimmed == "*" || repo_part == "*" || trimmed.eq_ignore_ascii_case("EdgeVector/*")
+    {
+        "Workspace".to_string()
+    } else if clean_words.is_empty() {
         "Domain".to_string()
     } else {
         clean_words.join("")
@@ -3511,7 +3587,13 @@ pub fn default_guardian_spec_for_domain(raw_domain: &str) -> HireSpec {
     } else {
         format!("{}Guardian", base)
     };
-    let repo_guess = if trimmed.contains('/') {
+    let is_cross_repo_scope = trimmed.contains('*')
+        || trimmed.eq_ignore_ascii_case("company-wide")
+        || trimmed.eq_ignore_ascii_case("workspace")
+        || trimmed.eq_ignore_ascii_case("cross-repo");
+    let repo_guess: Vec<String> = if is_cross_repo_scope {
+        vec![]
+    } else if trimmed.contains('/') {
         vec![trimmed.to_string()]
     } else if let Ok(default_org) = std::env::var("LASTCORP_GITHUB_ORG") {
         let org = default_org.trim();
@@ -3526,7 +3608,13 @@ pub fn default_guardian_spec_for_domain(raw_domain: &str) -> HireSpec {
         }
     } else {
         vec![]
-    };
+    }
+    .into_iter()
+    .filter(|r| {
+        let lower = r.to_ascii_lowercase();
+        !r.contains('*') && lower != "company-wide" && !lower.ends_with("/company-wide")
+    })
+    .collect();
 
     HireSpec {
         agent_id: agent_id.clone(),

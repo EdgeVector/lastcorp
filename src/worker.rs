@@ -94,30 +94,32 @@ impl WorkerCoordinator {
 
     /// Spawn the event-driven LLM pipeline in the background so HTTP callers get immediate feedback
     /// while watching real-time stage transitions via `/v1/x/changes`.
-    pub async fn kick_off_background(
+    pub fn kick_off_background(
         &self,
         sup: CompanySupervisor,
         item_id: String,
         run_coding_worker: bool,
-    ) -> bool {
-        {
-            let mut guard = self.in_flight.lock().await;
-            if guard.contains(&item_id) {
-                return false;
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + '_>> {
+        Box::pin(async move {
+            {
+                let mut guard = self.in_flight.lock().await;
+                if guard.contains(&item_id) {
+                    return false;
+                }
+                guard.insert(item_id.clone());
             }
-            guard.insert(item_id.clone());
-        }
 
-        let in_flight_ref = self.in_flight.clone();
-        tokio::spawn(async move {
-            let res = drive_work_item_pipeline(&sup, &item_id, run_coding_worker).await;
-            if let Err(e) = res {
-                let _ = record_worker_failure(&sup, &item_id, &e.to_string()).await;
-            }
-            let mut guard = in_flight_ref.lock().await;
-            guard.remove(&item_id);
-        });
-        true
+            let in_flight_ref = self.in_flight.clone();
+            tokio::spawn(async move {
+                let res = drive_work_item_pipeline(&sup, &item_id, run_coding_worker).await;
+                if let Err(e) = res {
+                    let _ = record_worker_failure(&sup, &item_id, &e.to_string()).await;
+                }
+                let mut guard = in_flight_ref.lock().await;
+                guard.remove(&item_id);
+            });
+            true
+        })
     }
 }
 
@@ -141,13 +143,15 @@ fn resolve_tool_bin(bin: &str, home: &str) -> String {
 }
 
 /// Read-only `git` subcommands: allowed even against an installed tree (status panels).
-const GIT_READ_ONLY: [&str; 9] = [
+const GIT_READ_ONLY: [&str; 11] = [
     "log",
     "rev-parse",
     "diff",
     "status",
     "show",
     "ls-files",
+    "ls-tree",
+    "grep",
     "cat-file",
     "describe",
     "rev-list",
@@ -787,7 +791,7 @@ pub async fn drive_work_item_pipeline(
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    let signal = wi
+    let mut signal = wi
         .record
         .get("validation_signal")
         .and_then(|v| v.as_str())
@@ -798,6 +802,12 @@ pub async fn drive_work_item_pipeline(
         .get("owner_agent")
         .and_then(|v| v.as_str())
         .unwrap_or("AppEcosystemGuardian")
+        .to_string();
+    let requested_by = wi
+        .record
+        .get("requested_by")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
         .to_string();
 
     // ---------------------------------------------------------
@@ -975,25 +985,35 @@ pub async fn drive_work_item_pipeline(
 
         (fast_brief, fast_ceo_route, fast_cto, fast_cto_route)
     } else {
-        let repo_target = resolve_or_clone_repo_target(&domain).await.ok();
-        let repo_ctx = match &repo_target {
-            Some(t) => read_repo_context_snippet(t).await,
-            None => format!("Domain: {}", domain),
-        };
-        let venue_desc = match &repo_target {
-            Some(t) if t.slug == "lastdb" => {
-                "Core LastDB database engine repository (CI-only builds; NEVER run local cargo check/build)".to_string()
-            }
-            Some(t) if t.github_repo.is_some() => format!(
-                "GitHub repository `{}` (opens PR + GitHub Actions CI)",
-                t.github_repo.as_deref().unwrap_or("")
-            ),
-            Some(t) => format!(
-                "Local standalone Rust crate `{}` ({}) — validated via fast local `cargo check` + live UI/CLI signal",
-                t.slug,
-                t.local_dir.display()
-            ),
-            None => format!("Domain `{}`", domain),
+        let (repo_ctx, venue_desc) = if crate::cross_repo_audit::is_cross_repo_or_audit_domain(
+            &domain, &work_kind,
+        ) {
+            (
+                    crate::cross_repo_audit::gather_cross_repo_context_snippet().await,
+                    "Cross-repository active-systems audit & living AgentDoc inventory in Guardian Docs & Inbox + concrete per-repo PR fan-out (no single git worktree clone)".to_string(),
+                )
+        } else {
+            let repo_target = resolve_or_clone_repo_target(&domain).await.ok();
+            let ctx = match &repo_target {
+                Some(t) => read_repo_context_snippet(t).await,
+                None => format!("Domain: {}", domain),
+            };
+            let vdesc = match &repo_target {
+                    Some(t) if t.slug == "lastdb" => {
+                        "Core LastDB database engine repository (CI-only builds; NEVER run local cargo check/build)".to_string()
+                    }
+                    Some(t) if t.github_repo.is_some() => format!(
+                        "GitHub repository `{}` (opens PR + GitHub Actions CI)",
+                        t.github_repo.as_deref().unwrap_or("")
+                    ),
+                    Some(t) => format!(
+                        "Local standalone Rust crate `{}` ({}) — validated via fast local `cargo check` + live UI/CLI signal",
+                        t.slug,
+                        t.local_dir.display()
+                    ),
+                    None => format!("Domain `{}`", domain),
+                };
+            (ctx, vdesc)
         };
         // ---------------------------------------------------------
         // STAGE 1: CEO Event-Driven LLM Scoping
@@ -1032,8 +1052,9 @@ pub async fn drive_work_item_pipeline(
             .router
             .dispatch("CEO", "fast", &ceo_prompt, 60_000)
             .await?;
-        let ceo_route_label = format!("{}/{}", ceo_res.selected_provider, ceo_res.selected_model);
-        let ceo_brief = ceo_res.reply.trim().to_string();
+        let mut ceo_route_label =
+            format!("{}/{}", ceo_res.selected_provider, ceo_res.selected_model);
+        let mut ceo_brief = ceo_res.reply.trim().to_string();
 
         upsert_worker_run(
             sup,
@@ -1101,9 +1122,139 @@ pub async fn drive_work_item_pipeline(
             .router
             .dispatch("CTO", "fast", &cto_prompt, 60_000)
             .await?;
-        let cto_route_label = format!("{}/{}", cto_res.selected_provider, cto_res.selected_model);
-        let cto_reply = cto_res.reply.trim().to_string();
-        let is_rejected = cto_reply.to_ascii_uppercase().starts_with("REJECTED");
+        let mut cto_route_label =
+            format!("{}/{}", cto_res.selected_provider, cto_res.selected_model);
+        let mut cto_reply = cto_res.reply.trim().to_string();
+        let mut is_rejected = cto_reply.to_ascii_uppercase().starts_with("REJECTED");
+
+        if is_rejected {
+            // 1-pass automatic CEO + CTO self-healing revision
+            upsert_worker_run(
+                sup,
+                item_id,
+                json!({
+                    "exec_stage": "ceo_revising",
+                    "cto_route": cto_route_label,
+                }),
+            )
+            .await?;
+
+            let revision_prompt = format!(
+                "You are the CEO of LastCorp. The CTO rejected your initial brief for Guardian `{}`.\n\
+                 Revise this initiative so it strictly satisfies every point in the CTO's feedback and GLOBAL contracts (active systems only — explicitly exclude retired kanban, situations, and routines; zero tests; raw output outside Git; concrete executable live CLI/HTTP/CI validation signal).\n\
+                 Output line 1 as `REVISED_SIGNAL: <exact runnable CLI command, HTTP endpoint check, or gh run list command>`.\n\
+                 Then output the revised concise 4-bullet implementation brief.\n\n\
+                 INITIATIVE: {}\n\
+                 DOMAIN: {}\n\
+                 REPO VENUE: {}\n\
+                 VALIDATION SIGNAL: {}\n\
+                 CEO BRIEF:\n{}\n\n\
+                 CTO REJECTION FEEDBACK:\n{}\n\n\
+                 GLOBAL CONTRACTS:\n{}",
+                owner_agent, title, domain, venue_desc, signal, ceo_brief, cto_reply, contracts_text
+            );
+
+            let rev_ceo_res = sup
+                .router
+                .dispatch("CEO", "fast", &revision_prompt, 60_000)
+                .await?;
+            let rev_ceo_route = format!(
+                "{}/{}",
+                rev_ceo_res.selected_provider, rev_ceo_res.selected_model
+            );
+
+            let rev_trimmed = rev_ceo_res.reply.trim();
+            let mut rev_lines = rev_trimmed.lines();
+            let first_line = rev_lines.next().unwrap_or("").trim();
+            let clean_first = first_line.trim_matches('*').trim_matches('`').trim();
+            let prefix_len = "REVISED_SIGNAL:".len();
+            let parsed_sig = clean_first
+                .get(..prefix_len)
+                .filter(|p| p.eq_ignore_ascii_case("REVISED_SIGNAL:"))
+                .and_then(|_| clean_first.get(prefix_len..))
+                .map(|rest| rest.trim().trim_matches('`').trim().to_string());
+
+            let revised_brief = if let Some(new_sig) = parsed_sig {
+                if !new_sig.is_empty() {
+                    signal = new_sig.clone();
+                    let now_sig = now_rfc3339();
+                    sup.db
+                        .upsert_with(SCHEMA_WORK_ITEM, item_id, None, |cur| {
+                            let mut r = cur.map(|c| c.record.clone()).unwrap_or_else(|| json!({}));
+                            r["validation_signal"] = json!(new_sig);
+                            r["updated_at"] = json!(now_sig);
+                            r
+                        })
+                        .await?;
+                }
+                let remaining = rev_lines.collect::<Vec<_>>().join("\n").trim().to_string();
+                if remaining.is_empty() {
+                    ceo_brief.clone()
+                } else {
+                    remaining
+                }
+            } else {
+                rev_trimmed.to_string()
+            };
+
+            ceo_brief = revised_brief;
+            ceo_route_label = rev_ceo_route;
+
+            sup.log_ledger(
+                "CEO",
+                "CEO_BRIEF_REVISED",
+                item_id,
+                "info",
+                &format!(
+                    "Auto-revised '{}' brief & validation signal via `{}` after CTO feedback",
+                    title, ceo_route_label
+                ),
+                json!({
+                    "item_id": item_id,
+                    "route": ceo_route_label,
+                    "validation_signal": signal,
+                    "brief": ceo_brief,
+                    "prior_cto_feedback": cto_reply,
+                }),
+            )
+            .await?;
+
+            upsert_worker_run(
+                sup,
+                item_id,
+                json!({
+                    "exec_stage": "cto_reviewing",
+                    "ceo_brief": ceo_brief,
+                    "ceo_route": ceo_route_label,
+                }),
+            )
+            .await?;
+
+            let revised_cto_prompt = format!(
+                "You are the CTO of LastCorp enforcing global architectural contracts.\n\
+                 The CEO revised this initiative and validation signal to address your prior contract feedback.\n\
+                 Review the revised initiative and CEO brief against the GLOBAL contracts below.\n\
+                 Start your first line with EXACTLY `APPROVED:` or `REJECTED:` followed by 1-2 sentences of technical guidance.\n\n\
+                 INITIATIVE: {}\n\
+                 DOMAIN: {}\n\
+                 REPO VENUE: {}\n\
+                 VALIDATION SIGNAL: {}\n\
+                 CEO BRIEF:\n{}\n\n\
+                 GLOBAL CONTRACTS:\n{}",
+                title, domain, venue_desc, signal, ceo_brief, contracts_text
+            );
+
+            let cto_res_2 = sup
+                .router
+                .dispatch("CTO", "fast", &revised_cto_prompt, 60_000)
+                .await?;
+            cto_route_label = format!(
+                "{}/{}",
+                cto_res_2.selected_provider, cto_res_2.selected_model
+            );
+            cto_reply = cto_res_2.reply.trim().to_string();
+            is_rejected = cto_reply.to_ascii_uppercase().starts_with("REJECTED");
+        }
 
         let now = now_rfc3339();
         if is_rejected {
@@ -1132,10 +1283,33 @@ pub async fn drive_work_item_pipeline(
                 "CONTRACT_REJECTED",
                 item_id,
                 "rejected",
-                &format!("CTO (`{}`) rejected '{}'", cto_route_label, title),
+                &format!(
+                    "CTO (`{}`) rejected '{}' after CEO revision pass",
+                    cto_route_label, title
+                ),
                 json!({ "item_id": item_id, "route": cto_route_label, "notes": cto_reply }),
             )
             .await?;
+            if requested_by.eq_ignore_ascii_case("CEO")
+                || requested_by.eq_ignore_ascii_case("FOUNDER")
+            {
+                let _ = sup
+                    .post_message(
+                        "FOUNDER",
+                        "founder--CEO",
+                        "CTO",
+                        "FOUNDER",
+                        "review_notice",
+                        &format!("CTO Contract Gate Blocked: {}", title),
+                        &format!(
+                            "Initiative **{}** (`{}` · domain `{}`) could not be auto-revised past GLOBAL contracts:\n\n> {}",
+                            title, item_id, domain, cto_reply
+                        ),
+                        "unread",
+                        item_id,
+                    )
+                    .await;
+            }
             return Ok(());
         }
 
@@ -1179,6 +1353,22 @@ pub async fn drive_work_item_pipeline(
 
         (ceo_brief, ceo_route_label, cto_reply, cto_route_label)
     };
+
+    if crate::cross_repo_audit::is_cross_repo_or_audit_domain(&domain, &work_kind) {
+        crate::cross_repo_audit::execute_cross_repo_audit_work(
+            sup,
+            item_id,
+            &owner_agent,
+            &title,
+            &summary,
+            &signal,
+            &ceo_brief,
+            &cto_reply,
+        )
+        .await
+        .map_err(|e| format!("{}: {}", e.code, e.message))?;
+        return Ok(());
+    }
 
     // ---------------------------------------------------------
     // STAGE 3: Isolated Git Worktree Provisioning + LLM Coding Worker
@@ -1505,7 +1695,6 @@ pub async fn drive_work_item_pipeline(
 
     if let Some(gh_repo) = &target.github_repo {
         // lastcorp's own source passes the Stage 4 gates in the worktree before anything is pushed.
-        let mut signal = signal;
         if target.slug == "lastcorp" {
             let gates = stage4_self_gates(&wt_path, item_id, &commit_sha)
                 .await
