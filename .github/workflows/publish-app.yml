@@ -1,0 +1,46 @@
+name: Publish app
+
+on:
+  workflow_run:
+    workflows: [ci-required]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: "Registry channel to publish to"
+        type: choice
+        options: [next, stable]
+        default: next
+      skip_if_unchanged:
+        description: "Skip when the manifest version is already listed on the target channel"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  checks: read
+
+concurrency:
+  group: publish-app-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish to LastDB app registry
+    # app-ci-rules-ok: registry publish runs only from protected main after compatibility CI passes
+    if: ${{ (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'main') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') }}
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          persist-credentials: false
+      - uses: EdgeVector/.github/app-publish@62d8bea3b769b4913197b4b993509bbee2deeca8
+        with:
+          channel: ${{ github.event_name == 'workflow_dispatch' && inputs.channel || 'next' }}
+          publish-key: ${{ secrets.LASTDB_PUBLISH_KEY }}
+          skip-if-unchanged: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.skip_if_unchanged) || 'true' }}
+          require-main-tip: ${{ github.event_name == 'workflow_run' && 'true' || 'false' }}
+          require-check-name: ${{ github.event_name == 'workflow_dispatch' && 'ci-required' || '' }}
