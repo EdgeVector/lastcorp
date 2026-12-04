@@ -2,6 +2,8 @@
 
 LastCorp remains experimental at 0.x. Its agent orchestration, schedules, web workspace and work-item interfaces are still evolving and do not yet form a reviewed 1.0 compatibility commitment. Promotion requires the contract and preservation evidence in the [common LastDB app versioning policy](https://github.com/EdgeVector/lastdb/blob/main/docs/app-versioning.md).
 
+A `stable` registry channel is a distribution lane. It does not change the app's declared stability or compatibility promise.
+
 ## Supported public surface
 
 The current surface is the documented `lastcorp` command set, options, machine-readable output, web workspace interactions, configuration/environment variables and the manifest's `lastcorp/*` schema identities and keys. Compatible upgrades preserve company, agent, communication, action and work-item records and their key-based access.

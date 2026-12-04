@@ -74,7 +74,7 @@ def check(root):
     if not isinstance(dependencies, dict):
         raise ValueError("dependencies must map app IDs to npm-style version ranges")
     for app, requirement in dependencies.items():
-        if not isinstance(app, str) or not isinstance(requirement, str) or not requirement.strip():
+        if not isinstance(app, str) or not app.strip() or not isinstance(requirement, str) or not requirement.strip():
             raise ValueError("dependency IDs and ranges must be nonempty strings")
         if requirement.strip() in ("*", "latest"):
             raise ValueError(f"{app}: declare a compatibility bound instead of {requirement}")
