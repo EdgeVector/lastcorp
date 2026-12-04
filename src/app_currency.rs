@@ -211,7 +211,12 @@ async fn fetch_direct_public_listing_fallback(
     if !index.starts_with("https://") {
         return None;
     }
-    let url = format!("{}/{}/{}.json", index.trim_end_matches('/'), channel, app_id);
+    let url = format!(
+        "{}/{}/{}.json",
+        index.trim_end_matches('/'),
+        channel,
+        app_id
+    );
     let mut cmd = Command::new("curl");
     cmd.args(["-sf", "--max-time", "5", &url]);
     cmd.stdin(Stdio::null());
@@ -232,7 +237,10 @@ async fn fetch_direct_public_listing_fallback(
     }
 }
 
-fn scope_requests_new_permission(local_scope: Option<&Value>, remote_scope: Option<&Value>) -> bool {
+fn scope_requests_new_permission(
+    local_scope: Option<&Value>,
+    remote_scope: Option<&Value>,
+) -> bool {
     let Some(rem) = remote_scope else {
         return false;
     };
@@ -254,7 +262,9 @@ fn scope_requests_new_permission(local_scope: Option<&Value>, remote_scope: Opti
     let Some(loc_map) = local_scope.and_then(Value::as_object) else {
         return true;
     };
-    rem_map.keys().any(|schema_key| !loc_map.contains_key(schema_key))
+    rem_map
+        .keys()
+        .any(|schema_key| !loc_map.contains_key(schema_key))
 }
 
 fn requires_new_install_consent(
@@ -279,16 +289,10 @@ fn requires_new_install_consent(
             }
         }
     }
-    if scope_requests_new_permission(
-        local_access.and_then(|a| a.get("read")),
-        rem.get("read"),
-    ) {
+    if scope_requests_new_permission(local_access.and_then(|a| a.get("read")), rem.get("read")) {
         return true;
     }
-    if scope_requests_new_permission(
-        local_access.and_then(|a| a.get("write")),
-        rem.get("write"),
-    ) {
+    if scope_requests_new_permission(local_access.and_then(|a| a.get("write")), rem.get("write")) {
         return true;
     }
     false
@@ -428,10 +432,7 @@ async fn upgrade_single_app(
         if let Some(first) = arr.first() {
             let st = first.get("state").and_then(Value::as_str).unwrap_or("");
             if !st.is_empty() && st != "current" {
-                return UpgradeOutcome::NeedsAttention(format!(
-                    "post-upgrade state is '{}'",
-                    st
-                ));
+                return UpgradeOutcome::NeedsAttention(format!("post-upgrade state is '{}'", st));
             }
             if let Some(v) = first.pointer("/receipt/version").and_then(Value::as_str) {
                 if !v.is_empty() {
@@ -601,7 +602,9 @@ pub async fn run_installed_app_currency_pass(
             continue;
         }
         if inactive || state == "inactive" {
-            report.skipped_excluded.push(format!("{} (inactive)", app_id));
+            report
+                .skipped_excluded
+                .push(format!("{} (inactive)", app_id));
             continue;
         }
         if state != "current" {
@@ -659,9 +662,7 @@ pub async fn run_installed_app_currency_pass(
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
-        let access = receipt
-            .and_then(|r| r.pointer("/listing/access"))
-            .cloned();
+        let access = receipt.and_then(|r| r.pointer("/listing/access")).cloned();
 
         eligible.push(InstalledAppEntry {
             app_id,
@@ -711,7 +712,10 @@ pub async fn run_installed_app_currency_pass(
             if remote_status != "listed" {
                 report.needs_consent_or_attention.push((
                     app.app_id,
-                    format!("registry listing status on '{}' is '{}'", app.channel, remote_status),
+                    format!(
+                        "registry listing status on '{}' is '{}'",
+                        app.channel, remote_status
+                    ),
                 ));
                 continue;
             }

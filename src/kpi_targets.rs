@@ -82,7 +82,11 @@ pub fn parse_kpi_targets_doc(raw: Option<&str>) -> KpiTargets {
 
 pub async fn read_kpi_targets(db: &LastDbClient) -> Result<KpiTargets, LastDbError> {
     let keyed = db
-        .read_keys(&[(SCHEMA_AGENT_DOC, KPI_TARGETS_OWNER, Some(KPI_TARGETS_DOC_SLUG))])
+        .read_keys(&[(
+            SCHEMA_AGENT_DOC,
+            KPI_TARGETS_OWNER,
+            Some(KPI_TARGETS_DOC_SLUG),
+        )])
         .await?;
     let raw = keyed
         .first()
@@ -121,7 +125,10 @@ pub fn evaluate_kpi_scorecard(
         let is_aging = activity_at
             .and_then(parse_rfc3339_secs)
             .is_some_and(|ts| now_secs.saturating_sub(ts) >= WORK_STALE_AFTER_SECS);
-        if status == "needs_attention" || is_aging {
+        if status == "needs_attention"
+            || status == "waiting_on_founder"
+            || (status != "agent_paused" && is_aging)
+        {
             stalled_work_items += 1;
         }
     }

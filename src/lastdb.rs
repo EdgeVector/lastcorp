@@ -7,8 +7,8 @@
 //! every write, the conditional upsert, and the dashboard change counters.
 
 use lastdb_app_client::{
-    node_ops, node_status, retry_busy, retry_key_filling, Answer, Changes, Client,
-    Error, Key, Read, Record, Retry, Write, Written, READS_PER_REQUEST,
+    node_ops, node_status, retry_busy, retry_key_filling, Answer, Changes, Client, Error, Key,
+    Read, Record, Retry, Write, Written, READS_PER_REQUEST,
 };
 use serde_json::{json, Value};
 use std::fmt;
@@ -184,7 +184,10 @@ impl LastDbClient {
     /// one answer per read in order. last-corp keeps no copy of records: every read goes to
     /// LastDB, whose warm set is the only cache.
     async fn read_list(&self, reads: Vec<Read>) -> Result<Vec<Answer>, LastDbError> {
-        let calls: Vec<Vec<Read>> = reads.chunks(READS_PER_REQUEST).map(<[Read]>::to_vec).collect();
+        let calls: Vec<Vec<Read>> = reads
+            .chunks(READS_PER_REQUEST)
+            .map(<[Read]>::to_vec)
+            .collect();
         let mut out = Vec::with_capacity(reads.len());
         for group in calls.chunks(READ_CONCURRENCY) {
             let tasks: Vec<_> = group
@@ -203,7 +206,10 @@ impl LastDbClient {
     }
 
     /// Records by key: one entry per key, in key order; `None` when the record does not exist.
-    async fn read_keyed(&self, keys: Vec<(String, Key)>) -> Result<Vec<Option<StoredRecord>>, LastDbError> {
+    async fn read_keyed(
+        &self,
+        keys: Vec<(String, Key)>,
+    ) -> Result<Vec<Option<StoredRecord>>, LastDbError> {
         let reads: Vec<Read> = keys.iter().map(|(s, k)| Read::key(s, k.clone())).collect();
         let mut out = Vec::with_capacity(reads.len());
         for answer in self.read_list(reads).await? {
@@ -294,7 +300,12 @@ impl LastDbClient {
             .iter()
             .map(|k| (schema.to_string(), key_of(&k.hash, k.range.as_deref())))
             .collect();
-        Ok(self.read_keyed(items).await?.into_iter().flatten().collect())
+        Ok(self
+            .read_keyed(items)
+            .await?
+            .into_iter()
+            .flatten()
+            .collect())
     }
 
     /// Read a range under one hash (optionally with `prefix` and/or alternate key `via`).
@@ -348,7 +359,11 @@ impl LastDbClient {
     async fn read_range_item(&self, read: Read) -> Result<RangePage, LastDbError> {
         let page = blocking(&self.client, move |c| {
             retry_key_filling(KEY_FILLING_ATTEMPTS, || {
-                match c.read_many(std::slice::from_ref(&read), Retry::default())?.into_iter().next() {
+                match c
+                    .read_many(std::slice::from_ref(&read), Retry::default())?
+                    .into_iter()
+                    .next()
+                {
                     Some(answer) => answer.into_records().map(Some),
                     None => Ok(None),
                 }
@@ -393,7 +408,12 @@ impl LastDbClient {
     ) -> Result<String, LastDbError> {
         crate::work_index::complete_work_fields(schema, &mut record);
         let m = Write::create(schema, key_of(hash, range), record);
-        Ok(self.write_list(vec![m]).await?.into_iter().next().unwrap_or_default())
+        Ok(self
+            .write_list(vec![m])
+            .await?
+            .into_iter()
+            .next()
+            .unwrap_or_default())
     }
 
     /// Conditional read-modify-write (`create` when absent, `replace` at `revision` when present).
@@ -443,7 +463,10 @@ impl LastDbClient {
         Err(LastDbError {
             status: 409,
             code: "conflict".to_string(),
-            message: format!("exceeded conditional conflict resolution attempts for {}/{}", schema, hash),
+            message: format!(
+                "exceeded conditional conflict resolution attempts for {}/{}",
+                schema, hash
+            ),
             index: None,
             reason: Some("revision".to_string()),
         })

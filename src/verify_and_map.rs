@@ -57,7 +57,11 @@ fn cap_markdown_lines(md: &str, max_lines: usize) -> String {
     }
 }
 
-async fn list_sorted_dir_names(dir: &Path, max_items: usize, ext_filter: Option<&str>) -> Vec<String> {
+async fn list_sorted_dir_names(
+    dir: &Path,
+    max_items: usize,
+    ext_filter: Option<&str>,
+) -> Vec<String> {
     let Ok(mut rd) = tokio::fs::read_dir(dir).await else {
         return Vec::new();
     };
@@ -126,7 +130,10 @@ async fn summarize_cargo_layout(wt_path: &Path) -> Vec<String> {
 
         if !members.is_empty() {
             members.truncate(12);
-            bullets.push(format!("- **Cargo Workspace Members**: `{}`", members.join("`, `")));
+            bullets.push(format!(
+                "- **Cargo Workspace Members**: `{}`",
+                members.join("`, `")
+            ));
         } else if let Some(pkg) = pkg_name {
             bullets.push(format!("- **Cargo Crate**: `{}`", pkg));
         }
@@ -144,7 +151,10 @@ async fn summarize_cargo_layout(wt_path: &Path) -> Vec<String> {
     if src_dir.is_dir() {
         let src_entries = list_sorted_dir_names(&src_dir, 14, None).await;
         if !src_entries.is_empty() {
-            bullets.push(format!("- **`src/` Modules**: `{}`", src_entries.join("`, `")));
+            bullets.push(format!(
+                "- **`src/` Modules**: `{}`",
+                src_entries.join("`, `")
+            ));
         }
     }
     bullets
@@ -332,32 +342,47 @@ pub async fn ensure_and_format_repo_map(
         let mut extra = Vec::new();
         let top = list_sorted_dir_names(wt_path, 12, None).await;
         if !top.is_empty() {
-            extra.push(format!("- **Active Worktree (`{}`) Top-Level**: `{}`", repo_slug, top.join("`, `")));
+            extra.push(format!(
+                "- **Active Worktree (`{}`) Top-Level**: `{}`",
+                repo_slug,
+                top.join("`, `")
+            ));
         }
         extra.extend(summarize_cargo_layout(wt_path).await);
         extra.extend(summarize_workflows_and_scripts(wt_path).await);
         extra.extend(build_repo_pitfall_rules(repo_slug, wt_path));
-        return format!("{}\n\n### Active Repo Snapshot (`{}`)\n{}", existing_md, repo_slug, extra.join("\n"));
+        return format!(
+            "{}\n\n### Active Repo Snapshot (`{}`)\n{}",
+            existing_md,
+            repo_slug,
+            extra.join("\n")
+        );
     }
 
     let preserved = extract_existing_lessons(&existing_md);
-    let synthesized = synthesize_repo_map_markdown(guardian_id, repo_slug, wt_path, &preserved).await;
+    let synthesized =
+        synthesize_repo_map_markdown(guardian_id, repo_slug, wt_path, &preserved).await;
     let now = now_rfc3339();
     let title = format!("{} — Living Codebase & Pitfall Map", guardian_id);
     let body_to_save = synthesized.clone();
 
     let _ = db
-        .upsert_with(SCHEMA_AGENT_DOC, guardian_id, Some(REPO_MAP_DOC_SLUG), |_| {
-            json!({
-                "owner_id": guardian_id,
-                "doc_slug": REPO_MAP_DOC_SLUG,
-                "title": title,
-                "doc_kind": "repo_map",
-                "body_markdown": body_to_save,
-                "updated_by_agent": guardian_id,
-                "updated_at": now,
-            })
-        })
+        .upsert_with(
+            SCHEMA_AGENT_DOC,
+            guardian_id,
+            Some(REPO_MAP_DOC_SLUG),
+            |_| {
+                json!({
+                    "owner_id": guardian_id,
+                    "doc_slug": REPO_MAP_DOC_SLUG,
+                    "title": title,
+                    "doc_kind": "repo_map",
+                    "body_markdown": body_to_save,
+                    "updated_by_agent": guardian_id,
+                    "updated_at": now,
+                })
+            },
+        )
         .await;
 
     synthesized
@@ -388,19 +413,20 @@ pub async fn append_repo_map_lesson(db: &LastDbClient, guardian_id: &str, lesson
         })
         .unwrap_or_default();
 
-    let (base_section, mut lessons) = if let Some((before, after)) = current_md.split_once(RECENT_LESSONS_HEADER) {
-        let parsed: Vec<String> = after
-            .lines()
-            .map(str::trim)
-            .filter(|l| l.starts_with("- ["))
-            .map(String::from)
-            .collect();
-        (before.trim_end().to_string(), parsed)
-    } else if current_md.trim().is_empty() {
-        (format!("# {}", title), Vec::new())
-    } else {
-        (current_md.trim_end().to_string(), Vec::new())
-    };
+    let (base_section, mut lessons) =
+        if let Some((before, after)) = current_md.split_once(RECENT_LESSONS_HEADER) {
+            let parsed: Vec<String> = after
+                .lines()
+                .map(str::trim)
+                .filter(|l| l.starts_with("- ["))
+                .map(String::from)
+                .collect();
+            (before.trim_end().to_string(), parsed)
+        } else if current_md.trim().is_empty() {
+            (format!("# {}", title), Vec::new())
+        } else {
+            (current_md.trim_end().to_string(), Vec::new())
+        };
 
     // Avoid consecutive duplicate lesson text
     if !lessons.iter().any(|existing| existing.ends_with(&clean)) {
@@ -424,30 +450,43 @@ pub async fn append_repo_map_lesson(db: &LastDbClient, guardian_id: &str, lesson
     );
 
     let _ = db
-        .upsert_with(SCHEMA_AGENT_DOC, guardian_id, Some(REPO_MAP_DOC_SLUG), |_| {
-            json!({
-                "owner_id": guardian_id,
-                "doc_slug": REPO_MAP_DOC_SLUG,
-                "title": title,
-                "doc_kind": "repo_map",
-                "body_markdown": updated_md,
-                "updated_by_agent": guardian_id,
-                "updated_at": now,
-            })
-        })
+        .upsert_with(
+            SCHEMA_AGENT_DOC,
+            guardian_id,
+            Some(REPO_MAP_DOC_SLUG),
+            |_| {
+                json!({
+                    "owner_id": guardian_id,
+                    "doc_slug": REPO_MAP_DOC_SLUG,
+                    "title": title,
+                    "doc_kind": "repo_map",
+                    "body_markdown": updated_md,
+                    "updated_by_agent": guardian_id,
+                    "updated_at": now,
+                })
+            },
+        )
         .await;
 }
 
-async fn read_pending_verifications(db: &LastDbClient, guardian_id: &str) -> Vec<PendingVerification> {
-    let keys = [(SCHEMA_AGENT_DOC, guardian_id, Some(PENDING_VERIFICATIONS_DOC_SLUG))];
+async fn read_pending_verifications(
+    db: &LastDbClient,
+    guardian_id: &str,
+) -> Vec<PendingVerification> {
+    let keys = [(
+        SCHEMA_AGENT_DOC,
+        guardian_id,
+        Some(PENDING_VERIFICATIONS_DOC_SLUG),
+    )];
     let Ok(mut res) = db.read_keys(&keys).await else {
         return Vec::new();
     };
-    let Some(raw) = res
-        .pop()
-        .flatten()
-        .and_then(|d| d.record.get("body_markdown").and_then(Value::as_str).map(String::from))
-    else {
+    let Some(raw) = res.pop().flatten().and_then(|d| {
+        d.record
+            .get("body_markdown")
+            .and_then(Value::as_str)
+            .map(String::from)
+    }) else {
         return Vec::new();
     };
     serde_json::from_str::<Vec<PendingVerification>>(raw.trim()).unwrap_or_default()
@@ -460,7 +499,10 @@ async fn save_pending_verifications(
 ) {
     let now = now_rfc3339();
     let body = serde_json::to_string_pretty(items).unwrap_or_else(|_| "[]".to_string());
-    let title = format!("{} — Pending Post-Merge Papercut Verifications", guardian_id);
+    let title = format!(
+        "{} — Pending Post-Merge Papercut Verifications",
+        guardian_id
+    );
     let _ = db
         .upsert_with(
             SCHEMA_AGENT_DOC,
@@ -706,11 +748,7 @@ async fn check_post_merge_main_workflow(gh_repo: &str) -> Option<Option<String>>
     classify_main_workflow_runs(&runs, gh_repo)
 }
 
-async fn promote_papercut_verified_cli(
-    pc_slug: &str,
-    verified_by: &str,
-    evidence: &str,
-) -> bool {
+async fn promote_papercut_verified_cli(pc_slug: &str, verified_by: &str, evidence: &str) -> bool {
     let home = crate::config_env::home_dir();
     let mut cmd = Command::new("papercut");
     cmd.args([
@@ -937,8 +975,10 @@ pub async fn sweep_fixed_papercuts_to_verified(sup: &CompanySupervisor) {
         else {
             continue;
         };
-        if crate::failure_intake::is_retired_or_paused_repo_or_component(&gh_repo, &detail.component)
-        {
+        if crate::failure_intake::is_retired_or_paused_repo_or_component(
+            &gh_repo,
+            &detail.component,
+        ) {
             continue;
         }
 

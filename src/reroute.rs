@@ -38,7 +38,9 @@ fn strip_wrong_repo_prefix(line: &str) -> Option<&str> {
     if !upper.starts_with("WRONG_REPO") {
         return None;
     }
-    let after_kw = cleaned["WRONG_REPO".len()..].trim_start_matches('*').trim_start();
+    let after_kw = cleaned["WRONG_REPO".len()..]
+        .trim_start_matches('*')
+        .trim_start();
     after_kw.strip_prefix(':')
 }
 
@@ -98,7 +100,10 @@ pub fn parse_wrong_repo_directive(worker_reply: &str) -> Option<(String, String)
         let Some((owner, slug)) = raw_repo.split_once('/') else {
             continue;
         };
-        if !owner.eq_ignore_ascii_case("EdgeVector") || slug.contains('/') || !is_valid_repo_slug(slug) {
+        if !owner.eq_ignore_ascii_case("EdgeVector")
+            || slug.contains('/')
+            || !is_valid_repo_slug(slug)
+        {
             continue;
         }
 
@@ -190,8 +195,10 @@ fn replace_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> 
 fn rewrite_validation_signal(old_signal: &str, old_domain: &str, new_repo: &str) -> String {
     let mut updated = replace_case_insensitive(old_signal, old_domain, new_repo);
     if new_repo.eq_ignore_ascii_case("EdgeVector/lastdb") {
-        updated = replace_case_insensitive(&updated, "local cargo build", "GitHub Actions CI build");
-        updated = replace_case_insensitive(&updated, "local benchmark", "GitHub Actions CI benchmark");
+        updated =
+            replace_case_insensitive(&updated, "local cargo build", "GitHub Actions CI build");
+        updated =
+            replace_case_insensitive(&updated, "local benchmark", "GitHub Actions CI benchmark");
     }
     updated
 }
@@ -302,8 +309,9 @@ async fn sync_papercut_repo_handoff(
     (Some(pc_slug), updated)
 }
 
-pub type BoxRerouteFuture<'a> =
-    Pin<Box<dyn Future<Output = Result<bool, Box<dyn std::error::Error + Send + Sync>>> + Send + 'a>>;
+pub type BoxRerouteFuture<'a> = Pin<
+    Box<dyn Future<Output = Result<bool, Box<dyn std::error::Error + Send + Sync>>> + Send + 'a>,
+>;
 
 /// Handles a clean-worktree `WRONG_REPO:` root-cause handoff emitted by the Stage 3 coding worker.
 ///

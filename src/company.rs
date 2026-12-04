@@ -6,7 +6,8 @@ use crate::probes::{
 use crate::router::AgentRouter;
 use crate::schemas::*;
 use crate::time_util::{
-    format_rfc3339_millis, inv_ts_range_key, now_epoch_ms, now_rfc3339, parse_rfc3339_secs, today_ymd,
+    format_rfc3339_millis, inv_ts_range_key, now_epoch_ms, now_rfc3339, parse_rfc3339_secs,
+    today_ymd,
 };
 use crate::worker::WorkerCoordinator;
 use serde::{Deserialize, Serialize};
@@ -34,10 +35,7 @@ fn digest_content_fingerprint(record: &Value) -> String {
         .get("overall_health")
         .and_then(Value::as_str)
         .unwrap_or("");
-    let headline = record
-        .get("headline")
-        .and_then(Value::as_str)
-        .unwrap_or("");
+    let headline = record.get("headline").and_then(Value::as_str).unwrap_or("");
     let body = record
         .get("body_markdown")
         .and_then(Value::as_str)
@@ -173,13 +171,13 @@ impl CompanySupervisor {
                     return cur.record.clone();
                 }
                 json!({
-                        "config_key": "settings",
-                        "credit_mode": "lean",
-                        "active_provider": "deterministic-local",
-                        "model_chain_json": "[\"gemini\",\"claude\",\"codex\",\"deterministic-local\"]",
-                        "auto_hire_guardians": "false",
-                        "updated_at": now,
-                    })
+                    "config_key": "settings",
+                    "credit_mode": "lean",
+                    "active_provider": "deterministic-local",
+                    "model_chain_json": "[\"gemini\",\"claude\",\"codex\",\"deterministic-local\"]",
+                    "auto_hire_guardians": "false",
+                    "updated_at": now,
+                })
             })
             .await?;
         Ok(())
@@ -224,14 +222,14 @@ impl CompanySupervisor {
                         }
                     }
                     json!({
-                            "owner_id": "GLOBAL",
-                            "doc_slug": slug,
-                            "title": title,
-                            "doc_kind": "contract",
-                            "body_markdown": body,
-                            "updated_by_agent": "CTO",
-                            "updated_at": now,
-                        })
+                        "owner_id": "GLOBAL",
+                        "doc_slug": slug,
+                        "title": title,
+                        "doc_kind": "contract",
+                        "body_markdown": body,
+                        "updated_by_agent": "CTO",
+                        "updated_at": now,
+                    })
                 })
                 .await?;
         }
@@ -408,22 +406,22 @@ impl CompanySupervisor {
                         .unwrap_or(&now)
                         .to_string();
                     return json!({
-                            "AgentID": id,
-                            "Role": spec.title,
-                            "Capabilities": spec.capabilities,
-                            "DomainOwnership": [spec.domain],
-                            "Status": "ACTIVE",
-                            "CreatedAt": created_at,
-                        });
-                }
-                json!({
                         "AgentID": id,
                         "Role": spec.title,
                         "Capabilities": spec.capabilities,
                         "DomainOwnership": [spec.domain],
                         "Status": "ACTIVE",
-                        "CreatedAt": now,
-                    })
+                        "CreatedAt": created_at,
+                    });
+                }
+                json!({
+                    "AgentID": id,
+                    "Role": spec.title,
+                    "Capabilities": spec.capabilities,
+                    "DomainOwnership": [spec.domain],
+                    "Status": "ACTIVE",
+                    "CreatedAt": now,
+                })
             })
             .await?;
 
@@ -448,21 +446,21 @@ impl CompanySupervisor {
                     return next;
                 }
                 json!({
-                        "agent_id": id,
-                        "title": spec.title,
-                        "tier": spec.tier,
-                        "manager_id": spec.manager_id,
-                        "mission": spec.mission,
-                        "current_focus": format!("Initializing {} autonomous loop", spec.domain),
-                        "current_workflow": format!("{}-loop", spec.domain),
-                        "health_signal": "healthy",
-                        "last_signal_summary": "Awaiting initial domain telemetry pass",
-                        "cadence_seconds": spec.cadence_seconds.to_string(),
-                        "peers_json": peers_str,
-                        "owned_repos_json": repos_str,
-                        "last_heartbeat_at": now,
-                        "cycle_count": "0",
-                    })
+                    "agent_id": id,
+                    "title": spec.title,
+                    "tier": spec.tier,
+                    "manager_id": spec.manager_id,
+                    "mission": spec.mission,
+                    "current_focus": format!("Initializing {} autonomous loop", spec.domain),
+                    "current_workflow": format!("{}-loop", spec.domain),
+                    "health_signal": "healthy",
+                    "last_signal_summary": "Awaiting initial domain telemetry pass",
+                    "cadence_seconds": spec.cadence_seconds.to_string(),
+                    "peers_json": peers_str,
+                    "owned_repos_json": repos_str,
+                    "last_heartbeat_at": now,
+                    "cycle_count": "0",
+                })
             })
             .await?;
 
@@ -514,14 +512,14 @@ impl CompanySupervisor {
                         return cur.record.clone();
                     }
                     json!({
-                            "owner_id": id,
-                            "doc_slug": slug,
-                            "title": title,
-                            "doc_kind": kind,
-                            "body_markdown": body,
-                            "updated_by_agent": id,
-                            "updated_at": ts,
-                        })
+                        "owner_id": id,
+                        "doc_slug": slug,
+                        "title": title,
+                        "doc_kind": kind,
+                        "body_markdown": body,
+                        "updated_by_agent": id,
+                        "updated_at": ts,
+                    })
                 })
                 .await?;
         }
@@ -550,7 +548,12 @@ impl CompanySupervisor {
         Ok(())
     }
 
-    pub async fn spawn_agent_task(&self, agent_id: String, start_paused: bool, initial_delay_ms: u64) {
+    pub async fn spawn_agent_task(
+        &self,
+        agent_id: String,
+        start_paused: bool,
+        initial_delay_ms: u64,
+    ) {
         let mut map = self.agents.write().await;
         if map.contains_key(&agent_id) {
             return;
@@ -590,7 +593,11 @@ impl CompanySupervisor {
     }
 
     async fn read_agent_cadence(&self, agent_id: &str) -> Option<u64> {
-        let state = self.db.read_one(SCHEMA_AGENT_STATE, agent_id, None).await.ok()??;
+        let state = self
+            .db
+            .read_one(SCHEMA_AGENT_STATE, agent_id, None)
+            .await
+            .ok()??;
         state
             .record
             .get("cadence_seconds")
@@ -688,12 +695,7 @@ impl CompanySupervisor {
         });
 
         self.db
-            .create_record(
-                SCHEMA_ACTION_LEDGER,
-                "GLOBAL",
-                Some(&range_key),
-                record,
-            )
+            .create_record(SCHEMA_ACTION_LEDGER, "GLOBAL", Some(&range_key), record)
             .await?;
         Ok(entry_id)
     }
@@ -732,12 +734,7 @@ impl CompanySupervisor {
         });
 
         self.db
-            .create_record(
-                SCHEMA_COMM_MESSAGE,
-                inbox_id,
-                Some(&range_key),
-                record,
-            )
+            .create_record(SCHEMA_COMM_MESSAGE, inbox_id, Some(&range_key), record)
             .await?;
         Ok(msg_id)
     }
@@ -810,12 +807,16 @@ impl CompanySupervisor {
             .await?;
 
         self.db
-            .upsert_with(SCHEMA_AGENT_DOC, agent_id, Some("working-memory"), |existing| {
-                let title = existing
-                    .and_then(|e| e.record.get("title").and_then(|v| v.as_str()))
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| format!("{} — Live Working Memory", agent_id));
-                json!({
+            .upsert_with(
+                SCHEMA_AGENT_DOC,
+                agent_id,
+                Some("working-memory"),
+                |existing| {
+                    let title = existing
+                        .and_then(|e| e.record.get("title").and_then(|v| v.as_str()))
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| format!("{} — Live Working Memory", agent_id));
+                    json!({
                         "owner_id": agent_id,
                         "doc_slug": "working-memory",
                         "title": title,
@@ -824,12 +825,17 @@ impl CompanySupervisor {
                         "updated_by_agent": agent_id,
                         "updated_at": now,
                     })
-            })
+                },
+            )
             .await?;
 
         // Record to ActionLedger when signal summary changes, on first cycle, or when explicitly woken.
         if next_cycle == 1 || explicit_wake || prev_summary != summary {
-            let verdict = if health == "healthy" { "ok" } else { "attention" };
+            let verdict = if health == "healthy" {
+                "ok"
+            } else {
+                "attention"
+            };
             let _ = self
                 .log_ledger(
                     agent_id,
@@ -864,7 +870,10 @@ impl CompanySupervisor {
         let mut active_count = 0usize;
         let mut waiting_founder = 0usize;
 
-        let config = self.db.read_one(SCHEMA_COMPANY_CONFIG, "settings", None).await?;
+        let config = self
+            .db
+            .read_one(SCHEMA_COMPANY_CONFIG, "settings", None)
+            .await?;
         let auto_hire = config
             .as_ref()
             .and_then(|c| c.record.get("auto_hire_guardians").and_then(|v| v.as_str()))
@@ -1135,7 +1144,10 @@ impl CompanySupervisor {
                         "CONTRACT_APPROVED",
                         &item_id,
                         "approved",
-                        &format!("Approved '{}' for execution by {} ({})", title, owner_agent, notes),
+                        &format!(
+                            "Approved '{}' for execution by {} ({})",
+                            title, owner_agent, notes
+                        ),
                         json!({ "item_id": item_id, "owner_agent": owner_agent, "notes": notes }),
                     )
                     .await;
@@ -1234,7 +1246,9 @@ impl CompanySupervisor {
         self.bump_agent_state("CTO", &focus, health, &summary, &memory, explicit_wake)
             .await?;
 
-        Ok(json!({ "agent": "CTO", "summary": summary, "approved": approved, "rejected": rejected }))
+        Ok(
+            json!({ "agent": "CTO", "summary": summary, "approved": approved, "rejected": rejected }),
+        )
     }
 
     async fn run_coo_cycle(&self, explicit_wake: bool) -> Result<Value, LastDbError> {
@@ -1256,7 +1270,10 @@ impl CompanySupervisor {
             .unwrap_or("healthy")
             .to_string();
 
-        let focus = format!("Daily Digest {} maintained · monitoring apps & papercuts", today);
+        let focus = format!(
+            "Daily Digest {} maintained · monitoring apps & papercuts",
+            today
+        );
         let memory = format!(
             "## COO Operations Memory ({})\n- **Latest Digest**: `{}`\n- **Headline**: {}\n- **Posture**: `{}`",
             now_rfc3339(),
@@ -1301,7 +1318,10 @@ impl CompanySupervisor {
             .map(|w| {
                 format!(
                     "- `{}`: {} (signal: `{}`)",
-                    w.record.get("item_id").and_then(|v| v.as_str()).unwrap_or(""),
+                    w.record
+                        .get("item_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(""),
                     w.record.get("title").and_then(|v| v.as_str()).unwrap_or(""),
                     w.record
                         .get("validation_signal")
@@ -1337,7 +1357,9 @@ impl CompanySupervisor {
         // skipped under router quota pressure so fallback capacity stays reserved for P0/P1 fixes and Founder chat.
         let quota_pressure = self.router.is_under_quota_pressure().await;
         if !repo_pr_pairs.is_empty() && !quota_pressure {
-            let _ = crate::autonomy::run_guardian_autonomous_pr_review(self, agent_id, &repo_pr_pairs).await;
+            let _ =
+                crate::autonomy::run_guardian_autonomous_pr_review(self, agent_id, &repo_pr_pairs)
+                    .await;
         }
         // AppEcosystemGuardian probes papercuts ONCE per cycle; the intake step and the health
         // signal below share that result (probe_papercuts is also cached in-process for 5 min).
@@ -1354,7 +1376,8 @@ impl CompanySupervisor {
         if agent_id == "LastCorpGuardian" {
             let _ = crate::autonomy::evaluate_guardian_self_sufficiency(self, agent_id).await;
         }
-        let _ = crate::failure_intake::run_proactive_ci_failure_intake(self, agent_id, &repos).await;
+        let _ =
+            crate::failure_intake::run_proactive_ci_failure_intake(self, agent_id, &repos).await;
         // When `auto_dispatch_workers` is ON, Guardians also autonomously execute approved work items in their domain!
         let _ = crate::autonomy::run_autonomous_approved_work_dispatcher(self, agent_id).await;
 
@@ -1372,9 +1395,7 @@ impl CompanySupervisor {
                 );
                 let s = format!(
                     "Primary serving {} (cloud sync: {}); {} open PR(s)",
-                    node.build,
-                    node.cloud_sync,
-                    total_prs
+                    node.build, node.cloud_sync, total_prs
                 );
                 let extra = format!(
                     "### Primary Node Signal\n- Serving: `{}`\n- Build: `{}`\n- Cloud Sync: `{}`\n- Uptime: `{}s` (`{}h`)\n- Requests Served: `{}` (slowest `{:.1}ms`)",
@@ -1505,7 +1526,8 @@ impl CompanySupervisor {
         &'a self,
         spec: HireSpec,
         hired_by: &'a str,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, LastDbError>> + Send + 'a>> {
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, LastDbError>> + Send + 'a>>
+    {
         Box::pin(async move {
             let id = spec.agent_id.trim().to_string();
             self.ensure_agent_records(&spec, true).await?;
@@ -1550,14 +1572,23 @@ impl CompanySupervisor {
             .collect::<Vec<_>>()
             .join("-");
         let short = &Uuid::new_v4().to_string()[..6];
-        let item_id = format!("wi-{}-{}", if slug_part.is_empty() { "task" } else { &slug_part }, short);
+        let item_id = format!(
+            "wi-{}-{}",
+            if slug_part.is_empty() {
+                "task"
+            } else {
+                &slug_part
+            },
+            short
+        );
 
         let all_states = self.db.read_all_in_schema(SCHEMA_AGENT_STATE).await?;
         let owner = match req.owner_agent.filter(|s| !s.trim().is_empty()) {
             Some(explicit) => explicit,
-            None => self
-                .find_or_hire_guardian_for_domain(&req.domain, &all_states)
-                .await?,
+            None => {
+                self.find_or_hire_guardian_for_domain(&req.domain, &all_states)
+                    .await?
+            }
         };
 
         let record = json!({
@@ -1598,8 +1629,12 @@ impl CompanySupervisor {
         .await?;
 
         // Fast deterministic pre-check gives instant feedback on hard contract violations (0 tokens).
-        let (det_ok, det_notes) =
-            evaluate_cto_contracts(&req.title, &req.summary, &req.validation_signal, &req.domain);
+        let (det_ok, det_notes) = evaluate_cto_contracts(
+            &req.title,
+            &req.summary,
+            &req.validation_signal,
+            &req.domain,
+        );
         if !det_ok {
             let rej_now = now_rfc3339();
             self.db
@@ -1679,22 +1714,44 @@ impl CompanySupervisor {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
+        let summary = cur
+            .record
+            .get("summary")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let prev_status = cur
+            .record
+            .get("work_status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
         let now = now_rfc3339();
 
         match action {
-            "approve_hire" | "approve" => {
+            "approve_hire" | "approve" | "resume" => {
                 let mut spawned_agent = None;
                 if kind == "hiring_proposal" {
                     let spec = default_guardian_spec_for_domain(&domain);
                     spawned_agent = Some(spec.agent_id.clone());
                     self.hire_agent(spec, "FOUNDER").await?;
                 }
+                let run_immediately = kind != "hiring_proposal"
+                    && (action == "resume"
+                        || matches!(
+                            prev_status.as_str(),
+                            "waiting_on_founder" | "agent_paused" | "needs_attention"
+                        ));
                 let (stored, _) = self
                     .db
                     .upsert_with(SCHEMA_WORK_ITEM, item_id, None, |existing| {
-                        let mut r = existing.map(|e| e.record.clone()).unwrap_or_else(|| json!({}));
+                        let mut r = existing
+                            .map(|e| e.record.clone())
+                            .unwrap_or_else(|| json!({}));
                         r["work_status"] = json!(if kind == "hiring_proposal" {
                             "completed"
+                        } else if run_immediately {
+                            "executing"
                         } else {
                             "active"
                         });
@@ -1706,13 +1763,32 @@ impl CompanySupervisor {
                     })
                     .await?;
 
+                if run_immediately {
+                    let _ = self
+                        .db
+                        .upsert_with(SCHEMA_WORKER_RUN, item_id, None, |existing| {
+                            let mut r = existing
+                                .map(|e| e.record.clone())
+                                .unwrap_or_else(|| json!({ "item_id": item_id }));
+                            r["exec_stage"] = json!("queued");
+                            r["last_error"] = json!("");
+                            r["signal_output"] = json!("");
+                            r["updated_at"] = json!(now);
+                            r
+                        })
+                        .await;
+                    self.workers
+                        .kick_off_background(self.clone(), item_id.to_string(), true)
+                        .await;
+                }
+
                 self.log_ledger(
                     "FOUNDER",
                     "FOUNDER_APPROVED",
                     item_id,
                     "approved",
                     &format!("Founder approved '{}'", title),
-                    json!({ "item_id": item_id, "spawned_agent": spawned_agent }),
+                    json!({ "item_id": item_id, "spawned_agent": spawned_agent, "resumed": run_immediately }),
                 )
                 .await?;
                 let _ = self.compile_daily_digest("COO").await;
@@ -1723,7 +1799,9 @@ impl CompanySupervisor {
                 let (stored, _) = self
                     .db
                     .upsert_with(SCHEMA_WORK_ITEM, item_id, None, |existing| {
-                        let mut r = existing.map(|e| e.record.clone()).unwrap_or_else(|| json!({}));
+                        let mut r = existing
+                            .map(|e| e.record.clone())
+                            .unwrap_or_else(|| json!({}));
                         r["work_status"] = json!("completed");
                         r["cto_notes"] = json!(format!(
                             "{} · Completed proof: {}",
@@ -1748,7 +1826,9 @@ impl CompanySupervisor {
             "re_review" => {
                 self.db
                     .upsert_with(SCHEMA_WORK_ITEM, item_id, None, |existing| {
-                        let mut r = existing.map(|e| e.record.clone()).unwrap_or_else(|| json!({}));
+                        let mut r = existing
+                            .map(|e| e.record.clone())
+                            .unwrap_or_else(|| json!({}));
                         if let Some(ref new_sig) = note {
                             if !new_sig.trim().is_empty() {
                                 r["validation_signal"] = json!(new_sig.trim());
@@ -1773,7 +1853,9 @@ impl CompanySupervisor {
                 let (stored, _) = self
                     .db
                     .upsert_with(SCHEMA_WORK_ITEM, item_id, None, |existing| {
-                        let mut r = existing.map(|e| e.record.clone()).unwrap_or_else(|| json!({}));
+                        let mut r = existing
+                            .map(|e| e.record.clone())
+                            .unwrap_or_else(|| json!({}));
                         r["work_status"] = json!("executing");
                         r["updated_at"] = json!(now);
                         r
@@ -1784,11 +1866,15 @@ impl CompanySupervisor {
                     .await;
                 Ok(stored.record)
             }
-            "dismiss" => {
+            "dismiss" | "reject" | "ignore" => {
+                crate::human_gates::close_dismissed_work_item_papercut(self, item_id, &summary)
+                    .await;
                 let (stored, _) = self
                     .db
                     .upsert_with(SCHEMA_WORK_ITEM, item_id, None, |existing| {
-                        let mut r = existing.map(|e| e.record.clone()).unwrap_or_else(|| json!({}));
+                        let mut r = existing
+                            .map(|e| e.record.clone())
+                            .unwrap_or_else(|| json!({}));
                         r["work_status"] = json!("rejected");
                         r["updated_at"] = json!(now);
                         r
@@ -1829,14 +1915,14 @@ impl CompanySupervisor {
             .db
             .upsert_with(SCHEMA_AGENT_DOC, owner_id, Some(doc_slug), |_| {
                 json!({
-                        "owner_id": owner_id,
-                        "doc_slug": doc_slug,
-                        "title": title,
-                        "doc_kind": doc_kind,
-                        "body_markdown": body_markdown,
-                        "updated_by_agent": actor,
-                        "updated_at": now,
-                    })
+                    "owner_id": owner_id,
+                    "doc_slug": doc_slug,
+                    "title": title,
+                    "doc_kind": doc_kind,
+                    "body_markdown": body_markdown,
+                    "updated_by_agent": actor,
+                    "updated_at": now,
+                })
             })
             .await?;
 
@@ -1978,11 +2064,27 @@ impl CompanySupervisor {
         let mut rejected_work_lines: Vec<String> = Vec::new();
 
         for w in &work_items {
-            let status = w.record.get("work_status").and_then(|v| v.as_str()).unwrap_or("");
-            let id = w.record.get("item_id").and_then(|v| v.as_str()).unwrap_or("");
+            let status = w
+                .record
+                .get("work_status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let id = w
+                .record
+                .get("item_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             let title = w.record.get("title").and_then(|v| v.as_str()).unwrap_or("");
-            let owner = w.record.get("owner_agent").and_then(|v| v.as_str()).unwrap_or("");
-            let summary = w.record.get("summary").and_then(|v| v.as_str()).unwrap_or("");
+            let owner = w
+                .record
+                .get("owner_agent")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let summary = w
+                .record
+                .get("summary")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
 
             match status {
                 "waiting_on_founder" => {
@@ -1994,11 +2096,17 @@ impl CompanySupervisor {
                     }));
                 }
                 "active" | "cto_review" => {
-                    active_work_lines.push(format!("- **{}** (`{}`, owner `{}`)", title, status, owner));
+                    active_work_lines
+                        .push(format!("- **{}** (`{}`, owner `{}`)", title, status, owner));
                 }
                 "rejected" => {
-                    let reason = w.record.get("cto_notes").and_then(|v| v.as_str()).unwrap_or("");
-                    rejected_work_lines.push(format!("- **{}** — blocked by CTO: {}", title, reason));
+                    let reason = w
+                        .record
+                        .get("cto_notes")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    rejected_work_lines
+                        .push(format!("- **{}** — blocked by CTO: {}", title, reason));
                 }
                 _ => {}
             }
@@ -2056,7 +2164,8 @@ impl CompanySupervisor {
         };
 
         let pr_lines_md = if dynamic_pr_counts.is_empty() {
-            "- No external GitHub repositories assigned yet (use `+ Hire` to assign repositories).".to_string()
+            "- No external GitHub repositories assigned yet (use `+ Hire` to assign repositories)."
+                .to_string()
         } else {
             dynamic_pr_counts
                 .iter()
@@ -2138,9 +2247,7 @@ impl CompanySupervisor {
         let mut latest_rec = record.clone();
         latest_rec["digest_date"] = json!("LATEST");
         self.db
-            .upsert_with(SCHEMA_DAILY_DIGEST, "LATEST", None, |_| {
-                latest_rec.clone()
-            })
+            .upsert_with(SCHEMA_DAILY_DIGEST, "LATEST", None, |_| latest_rec.clone())
             .await?;
 
         if !is_unchanged_duplicate {
@@ -2149,7 +2256,10 @@ impl CompanySupervisor {
                 "DIGEST_COMPILED",
                 &today,
                 "ok",
-                &format!("Compiled Daily Executive Digest for {}: {}", today, headline),
+                &format!(
+                    "Compiled Daily Executive Digest for {}: {}",
+                    today, headline
+                ),
                 metrics,
             )
             .await?;
@@ -2225,7 +2335,13 @@ impl CompanySupervisor {
                 let hired_repos = spec.owned_repos.clone();
                 self.hire_agent(spec, "CEO").await?;
                 if hired_id == "PeopleGuardian" {
-                    let _ = self.act_on_work_item("hire-people-guardian", "complete", Some("Hired via CEO chat".to_string())).await;
+                    let _ = self
+                        .act_on_work_item(
+                            "hire-people-guardian",
+                            "complete",
+                            Some("Hired via CEO chat".to_string()),
+                        )
+                        .await;
                 }
                 action_taken = Some(format!(
                     "Done — I created and started **`{}`** in `{}` and spawned its live Tokio loop (owning `{}`). Its initial domain probe has already written to `{}/working-memory`.",
@@ -2259,28 +2375,47 @@ impl CompanySupervisor {
                 }
             } else if !llm_active
                 && lower.contains("retry")
-                && (lower.contains("papercut") || lower.contains("failed") || lower.contains("blocked"))
+                && (lower.contains("papercut")
+                    || lower.contains("failed")
+                    || lower.contains("blocked"))
             {
                 let all_w = crate::work_index::open_items(&self.db).await?;
                 let mut requeued = Vec::new();
                 let now_iso = now_rfc3339();
                 for w in all_w {
-                    let iid = w.record.get("item_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    let st = w.record.get("work_status").and_then(|v| v.as_str()).unwrap_or("");
+                    let iid = w
+                        .record
+                        .get("item_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let st = w
+                        .record
+                        .get("work_status")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
                     if iid.starts_with("pc-") && st == "needs_attention" {
-                        let _ = self.db.upsert_with(SCHEMA_WORK_ITEM, &iid, None, |cur| {
-                            let mut r = cur.map(|c| c.record.clone()).unwrap_or_else(|| json!({}));
-                            r["work_status"] = json!("active");
-                            r["updated_at"] = json!(now_iso);
-                            r
-                        }).await;
-                        let _ = self.db.upsert_with(SCHEMA_WORKER_RUN, &iid, None, |cur| {
-                            let mut r = cur.map(|c| c.record.clone()).unwrap_or_else(|| json!({}));
-                            r["exec_stage"] = json!("queued");
-                            r["last_error"] = json!("");
-                            r["updated_at"] = json!(now_iso);
-                            r
-                        }).await;
+                        let _ = self
+                            .db
+                            .upsert_with(SCHEMA_WORK_ITEM, &iid, None, |cur| {
+                                let mut r =
+                                    cur.map(|c| c.record.clone()).unwrap_or_else(|| json!({}));
+                                r["work_status"] = json!("active");
+                                r["updated_at"] = json!(now_iso);
+                                r
+                            })
+                            .await;
+                        let _ = self
+                            .db
+                            .upsert_with(SCHEMA_WORKER_RUN, &iid, None, |cur| {
+                                let mut r =
+                                    cur.map(|c| c.record.clone()).unwrap_or_else(|| json!({}));
+                                r["exec_stage"] = json!("queued");
+                                r["last_error"] = json!("");
+                                r["updated_at"] = json!(now_iso);
+                                r
+                            })
+                            .await;
                         requeued.push(iid);
                     }
                 }
@@ -2319,7 +2454,10 @@ impl CompanySupervisor {
                         auto_execute: true,
                     })
                     .await?;
-                let wi_id = created.get("item_id").and_then(|v| v.as_str()).unwrap_or("");
+                let wi_id = created
+                    .get("item_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
                 let verdict = created
                     .get("cto_verdict")
                     .and_then(|v| v.as_str())
@@ -2347,10 +2485,16 @@ impl CompanySupervisor {
                 today_ymd(),
                 headline
             ));
-        } else if !llm_active && agent_id == "CTO" && (lower.contains("audit") || lower.contains("review")) {
+        } else if !llm_active
+            && agent_id == "CTO"
+            && (lower.contains("audit") || lower.contains("review"))
+        {
             let res = self.run_cto_cycle(true).await?;
             let sum = res.get("summary").and_then(|v| v.as_str()).unwrap_or("");
-            action_taken = Some(format!("Completed fresh architectural & socket-ops audit:\n\n> {}", sum));
+            action_taken = Some(format!(
+                "Completed fresh architectural & socket-ops audit:\n\n> {}",
+                sum
+            ));
         } else if lower.starts_with("goal:") || lower.starts_with("update goal:") {
             let new_goal = msg_trimmed
                 .splitn(2, ':')
@@ -2388,7 +2532,11 @@ impl CompanySupervisor {
                 agent_id, new_goal
             ));
             let _ = self.run_single_agent_cycle(agent_id, true).await;
-        } else if !llm_active && (lower.contains("check now") || lower.contains("run now") || lower.contains("refresh")) {
+        } else if !llm_active
+            && (lower.contains("check now")
+                || lower.contains("run now")
+                || lower.contains("refresh"))
+        {
             let res = self.run_single_agent_cycle(agent_id, true).await?;
             let sum = res.get("summary").and_then(|v| v.as_str()).unwrap_or("");
             action_taken = Some(format!("Executed live domain probe:\n\n> {}", sum));
@@ -2406,20 +2554,18 @@ impl CompanySupervisor {
             .await?;
         let recent_actions = self
             .db
-            .read_range(
-                SCHEMA_ACTION_LEDGER,
-                agent_id,
-                None,
-                Some("actor_id"),
-                8,
-            )
+            .read_range(SCHEMA_ACTION_LEDGER, agent_id, None, Some("actor_id"), 8)
             .await?;
 
         let reply_text = if let Some(direct) = action_taken {
             direct
         } else if llm_active {
             let tier = if agent_id == "CEO" || agent_id == "CTO" {
-                if credit_mode == "full" { "hard" } else { "normal" }
+                if credit_mode == "full" {
+                    "hard"
+                } else {
+                    "normal"
+                }
             } else {
                 "fast"
             };
@@ -2431,9 +2577,14 @@ impl CompanySupervisor {
 
             // Detect if Founder explicitly asked `agent_id` to consult/ask a colleague (e.g. "Can you ask the CTO?").
             let mut consulted_peers: Vec<(String, String, String)> = Vec::new();
-            if let Some(explicit_peer) = detect_explicit_peer_consult_target(agent_id, msg_trimmed) {
-                let consult_q = build_consult_question_from_thread(&prior_thread, msg_trimmed, &explicit_peer);
-                if let Ok(peer_ans) = self.consult_peer_agent(agent_id, &explicit_peer, &consult_q).await {
+            if let Some(explicit_peer) = detect_explicit_peer_consult_target(agent_id, msg_trimmed)
+            {
+                let consult_q =
+                    build_consult_question_from_thread(&prior_thread, msg_trimmed, &explicit_peer);
+                if let Ok(peer_ans) = self
+                    .consult_peer_agent(agent_id, &explicit_peer, &consult_q)
+                    .await
+                {
                     consulted_peers.push((explicit_peer, consult_q, peer_ans));
                 }
             }
@@ -2449,13 +2600,19 @@ impl CompanySupervisor {
                     msg_trimmed,
                 )
                 .await;
-            match self.router.dispatch(agent_id, tier, &context_prompt, 65_000).await {
+            match self
+                .router
+                .dispatch(agent_id, tier, &context_prompt, 65_000)
+                .await
+            {
                 Ok(mut route_res) => {
                     // Also support autonomous agent-initiated `[[CONSULT: <AGENT_ID> | <QUESTION>]]` directives!
                     let auto_consults = parse_consult_directives(&route_res.reply, agent_id);
                     if !auto_consults.is_empty() && consulted_peers.is_empty() {
                         for (peer_id, peer_q) in auto_consults.into_iter().take(2) {
-                            if let Ok(peer_ans) = self.consult_peer_agent(agent_id, &peer_id, &peer_q).await {
+                            if let Ok(peer_ans) =
+                                self.consult_peer_agent(agent_id, &peer_id, &peer_q).await
+                            {
                                 consulted_peers.push((peer_id, peer_q, peer_ans));
                             }
                         }
@@ -2471,7 +2628,11 @@ impl CompanySupervisor {
                                     msg_trimmed,
                                 )
                                 .await;
-                            if let Ok(second_res) = self.router.dispatch(agent_id, tier, &followup_prompt, 65_000).await {
+                            if let Ok(second_res) = self
+                                .router
+                                .dispatch(agent_id, tier, &followup_prompt, 65_000)
+                                .await
+                            {
                                 route_res = second_res;
                             }
                         }
@@ -2495,18 +2656,27 @@ impl CompanySupervisor {
                     let consult_note = if consulted_peers.is_empty() {
                         String::new()
                     } else {
-                        let names: Vec<&str> = consulted_peers.iter().map(|(p, _, _)| p.as_str()).collect();
+                        let names: Vec<&str> =
+                            consulted_peers.iter().map(|(p, _, _)| p.as_str()).collect();
                         format!("consulted `{}` via CommMessage · ", names.join("`, `"))
                     };
                     let badge = if route_res.failover_occurred {
                         format!(
                             "{}{}routed via `{} / {}` · failover · `{}ms`",
-                            directive_note, consult_note, route_res.selected_provider, route_res.selected_model, route_res.latency_ms
+                            directive_note,
+                            consult_note,
+                            route_res.selected_provider,
+                            route_res.selected_model,
+                            route_res.latency_ms
                         )
                     } else {
                         format!(
                             "{}{}routed via `{} / {}` · `{}ms`",
-                            directive_note, consult_note, route_res.selected_provider, route_res.selected_model, route_res.latency_ms
+                            directive_note,
+                            consult_note,
+                            route_res.selected_provider,
+                            route_res.selected_model,
+                            route_res.latency_ms
                         )
                     };
                     format!("{}\n\n*({})*", clean_reply, badge)
@@ -2525,7 +2695,13 @@ impl CompanySupervisor {
                 }
             }
         } else {
-            synthesize_grounded_reply(agent_id, &latest_state.record, &docs, &recent_actions, msg_trimmed)
+            synthesize_grounded_reply(
+                agent_id,
+                &latest_state.record,
+                &docs,
+                &recent_actions,
+                msg_trimmed,
+            )
         };
 
         // 3. Persist agent's reply in CommMessage + log interaction to ActionLedger.
@@ -2547,7 +2723,10 @@ impl CompanySupervisor {
             "FOUNDER_CHAT_REPLY",
             "FOUNDER",
             "ok",
-            &format!("Replied to Founder query ('{}')", truncate_str(msg_trimmed, 72)),
+            &format!(
+                "Replied to Founder query ('{}')",
+                truncate_str(msg_trimmed, 72)
+            ),
             json!({ "agent_id": agent_id, "query": msg_trimmed }),
         )
         .await?;
@@ -2599,8 +2778,10 @@ impl CompanySupervisor {
             .await;
 
         let (peer_docs_res, global_docs_res, peer_actions_res, peer_open_items_res) = tokio::join!(
-            self.db.read_range(SCHEMA_AGENT_DOC, peer_id, None, None, 20),
-            self.db.read_range(SCHEMA_AGENT_DOC, "GLOBAL", None, None, 20),
+            self.db
+                .read_range(SCHEMA_AGENT_DOC, peer_id, None, None, 20),
+            self.db
+                .read_range(SCHEMA_AGENT_DOC, "GLOBAL", None, None, 20),
             self.db
                 .read_range(SCHEMA_ACTION_LEDGER, peer_id, None, Some("actor_id"), 10),
             crate::work_index::owner_open_items(&self.db, peer_id),
@@ -2613,15 +2794,15 @@ impl CompanySupervisor {
         let peer_actions = peer_actions_res.unwrap_or_default();
 
         let peer_open_items = peer_open_items_res.unwrap_or_default();
-        let held_item_ids: Vec<&str> = peer_open_items.iter().map(crate::work_index::item_id).collect();
+        let held_item_ids: Vec<&str> = peer_open_items
+            .iter()
+            .map(crate::work_index::item_id)
+            .collect();
         let held_runs = crate::work_index::worker_runs_for(&self.db, &held_item_ids)
             .await
             .unwrap_or_default();
-        let held_work_summary = held_work_risk_summary(
-            &peer_open_items,
-            &held_runs,
-            now_epoch_ms() / 1000,
-        );
+        let held_work_summary =
+            held_work_risk_summary(&peer_open_items, &held_runs, now_epoch_ms() / 1000);
 
         let peer_prompt = format!(
             "You are `{}` in The Last Corporation. Your colleague `{}` is consulting you live on behalf of the Founder.\n\
@@ -2635,7 +2816,11 @@ impl CompanySupervisor {
             build_agent_context_prompt(peer_id, &peer_state.record, &combined_docs, &peer_actions, question)
         );
 
-        let answer = match self.router.dispatch(peer_id, "fast", &peer_prompt, 50_000).await {
+        let answer = match self
+            .router
+            .dispatch(peer_id, "fast", &peer_prompt, 50_000)
+            .await
+        {
             Ok(res) => res.reply.trim().to_string(),
             Err(_) => format!(
                 "{}\n\n**Held Work Items (blocked/stale)**:\n{}",
@@ -2702,7 +2887,8 @@ impl CompanySupervisor {
             self.db.read_all_in_schema(SCHEMA_AGENT_STATE),
             // The chat prompt lists every item's outcome.
             crate::work_index::all_items(&self.db),
-            self.db.read_range(SCHEMA_AGENT_DOC, "GLOBAL", None, None, 20),
+            self.db
+                .read_range(SCHEMA_AGENT_DOC, "GLOBAL", None, None, 20),
             crate::shipped::collect_shipped_report(&self.db),
         );
 
@@ -2787,7 +2973,11 @@ impl CompanySupervisor {
                 continue;
             }
 
-            let tag = if iid.starts_with("pc-") { "PAPERCUT" } else { "EXTERNAL_FEATURE" };
+            let tag = if iid.starts_with("pc-") {
+                "PAPERCUT"
+            } else {
+                "EXTERNAL_FEATURE"
+            };
             let detail_excerpt = if !worker_summary.is_empty() {
                 truncate_str(&worker_summary.replace('\n', " "), 260)
             } else {
@@ -2846,8 +3036,16 @@ impl CompanySupervisor {
                     r.get("agent_id").and_then(Value::as_str).unwrap_or(""),
                     r.get("tier").and_then(Value::as_str).unwrap_or(""),
                     r.get("health_signal").and_then(Value::as_str).unwrap_or(""),
-                    truncate_str(r.get("current_focus").and_then(Value::as_str).unwrap_or(""), 90),
-                    truncate_str(r.get("last_signal_summary").and_then(Value::as_str).unwrap_or(""), 110),
+                    truncate_str(
+                        r.get("current_focus").and_then(Value::as_str).unwrap_or(""),
+                        90
+                    ),
+                    truncate_str(
+                        r.get("last_signal_summary")
+                            .and_then(Value::as_str)
+                            .unwrap_or(""),
+                        110
+                    ),
                 )
             })
             .collect();
@@ -2856,7 +3054,11 @@ impl CompanySupervisor {
         let mut pr_audit_lines = Vec::new();
         if let Ok(rep) = &shipped_res {
             if let Some(arr) = rep.get("deliveries").and_then(Value::as_array) {
-                for d in arr.iter().filter(|d| d.get("category").and_then(Value::as_str) == Some("pr_review")).take(8) {
+                for d in arr
+                    .iter()
+                    .filter(|d| d.get("category").and_then(Value::as_str) == Some("pr_review"))
+                    .take(8)
+                {
                     pr_audit_lines.push(format!(
                         "- {} `{}` ({}) by `{}`: {}",
                         d.get("badge").and_then(Value::as_str).unwrap_or(""),
@@ -2897,7 +3099,10 @@ impl CompanySupervisor {
                     .map(|d| {
                         format!(
                             "- `{}` — {}",
-                            d.record.get("doc_slug").and_then(Value::as_str).unwrap_or(""),
+                            d.record
+                                .get("doc_slug")
+                                .and_then(Value::as_str)
+                                .unwrap_or(""),
                             d.record.get("title").and_then(Value::as_str).unwrap_or(""),
                         )
                     })
@@ -2949,7 +3154,8 @@ impl CompanySupervisor {
         let existing_loops = crate::schedules::extract_loops_from_docs(docs);
         let loop_instructions =
             crate::schedules::directive_prompt_instructions(agent_id, &existing_loops);
-        let base_prompt = build_agent_context_prompt(agent_id, state, &effective_docs, recent_actions, question);
+        let base_prompt =
+            build_agent_context_prompt(agent_id, state, &effective_docs, recent_actions, question);
         format!(
             "You are `{}` of The Last Corporation speaking directly with the Founder (Tom).\n\
              Give a sharp, candid, executive-caliber answer grounded strictly in the real company-wide telemetry below:\n\
@@ -3143,7 +3349,10 @@ pub fn evaluate_cto_contracts(
             );
         }
     }
-    if combined.contains("record_keys.alternates") && !combined.contains("remove") && !combined.contains("retire") {
+    if combined.contains("record_keys.alternates")
+        && !combined.contains("remove")
+        && !combined.contains("retire")
+    {
         return (
             false,
             "Violates `contract-app-api-v1`: named `record_keys.alternates` are retired (`NAMED_KEYS_REMOVED`); mark a declared schema field in `field_keys` (`alternate_key` or `sorted`) instead."
@@ -3242,7 +3451,8 @@ pub fn default_guardian_spec_for_domain(raw_domain: &str) -> HireSpec {
 
 fn extract_domain_from_text(text: &str) -> String {
     for token in text.split_whitespace() {
-        let cleaned = token.trim_matches(|c: char| c == '`' || c == '\'' || c == '"' || c == '.' || c == ',');
+        let cleaned =
+            token.trim_matches(|c: char| c == '`' || c == '\'' || c == '"' || c == '.' || c == ',');
         if cleaned.contains('/') && !cleaned.starts_with("http") {
             return cleaned.to_string();
         }
@@ -3283,7 +3493,10 @@ fn synthesize_grounded_reply(
     recent_actions: &[StoredRecord],
     question: &str,
 ) -> String {
-    let title = state.get("title").and_then(|v| v.as_str()).unwrap_or(agent_id);
+    let title = state
+        .get("title")
+        .and_then(|v| v.as_str())
+        .unwrap_or(agent_id);
     let focus = state
         .get("current_focus")
         .and_then(|v| v.as_str())
@@ -3317,9 +3530,18 @@ fn synthesize_grounded_reply(
         .map(|a| {
             format!(
                 "- `{}` ({}) — {}",
-                a.record.get("action_type").and_then(|v| v.as_str()).unwrap_or(""),
-                a.record.get("created_at").and_then(|v| v.as_str()).unwrap_or(""),
-                a.record.get("summary").and_then(|v| v.as_str()).unwrap_or("")
+                a.record
+                    .get("action_type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(""),
+                a.record
+                    .get("created_at")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(""),
+                a.record
+                    .get("summary")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
             )
         })
         .collect();
@@ -3368,7 +3590,10 @@ fn build_agent_context_prompt(
         .map(|d| {
             format!(
                 "--- DOC {} ---\n{}",
-                d.record.get("doc_slug").and_then(|v| v.as_str()).unwrap_or(""),
+                d.record
+                    .get("doc_slug")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(""),
                 d.record
                     .get("body_markdown")
                     .and_then(|v| v.as_str())
@@ -3383,8 +3608,14 @@ fn build_agent_context_prompt(
         .map(|a| {
             format!(
                 "- {}: {}",
-                a.record.get("action_type").and_then(|v| v.as_str()).unwrap_or(""),
-                a.record.get("summary").and_then(|v| v.as_str()).unwrap_or("")
+                a.record
+                    .get("action_type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(""),
+                a.record
+                    .get("summary")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
             )
         })
         .collect::<Vec<_>>()
@@ -3559,16 +3790,32 @@ fn held_work_risk_summary(
             let record = &w.record;
             let item_id = crate::work_index::item_id(w);
             let empty_run = json!({});
-            let worker_run = runs_by_item_id.get(item_id).map(|r| &r.record).unwrap_or(&empty_run);
-            let status = record.get("work_status").and_then(Value::as_str).unwrap_or("");
-            let cto_notes = record.get("cto_notes").and_then(Value::as_str).unwrap_or("").trim();
-            let worker_error = worker_run.get("last_error").and_then(Value::as_str).unwrap_or("").trim();
+            let worker_run = runs_by_item_id
+                .get(item_id)
+                .map(|r| &r.record)
+                .unwrap_or(&empty_run);
+            let status = record
+                .get("work_status")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let cto_notes = record
+                .get("cto_notes")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let worker_error = worker_run
+                .get("last_error")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
             let blocker_reason = match status {
                 "needs_attention" if !worker_error.is_empty() => Some(worker_error),
                 "needs_attention" if !cto_notes.is_empty() => Some(cto_notes),
                 "rejected" if !cto_notes.is_empty() => Some(cto_notes),
                 "rejected" if !worker_error.is_empty() => Some(worker_error),
-                "waiting_on_founder" => Some("Founder approval is required before this work can proceed."),
+                "waiting_on_founder" => {
+                    Some("Founder approval is required before this work can proceed.")
+                }
                 _ => None,
             };
             let mut tagged = record.clone();
@@ -3678,7 +3925,10 @@ pub fn guardian_pending_review_age_summary(
             continue;
         };
         let age_secs = now_secs.saturating_sub(created_secs);
-        if oldest.as_ref().is_none_or(|(oldest_age, _, _)| age_secs > *oldest_age) {
+        if oldest
+            .as_ref()
+            .is_none_or(|(oldest_age, _, _)| age_secs > *oldest_age)
+        {
             oldest = Some((
                 age_secs,
                 timestamp.to_string(),

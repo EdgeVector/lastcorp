@@ -31,8 +31,14 @@ fn default_rsi_interval() -> u32 {
 pub fn digest_approval_escalation(approvals: &[Value]) -> Value {
     let mut items: Vec<Value> = approvals.to_vec();
     items.sort_by(|left, right| {
-        let left_requested = left.get("requested_at").and_then(Value::as_str).unwrap_or("");
-        let right_requested = right.get("requested_at").and_then(Value::as_str).unwrap_or("");
+        let left_requested = left
+            .get("requested_at")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let right_requested = right
+            .get("requested_at")
+            .and_then(Value::as_str)
+            .unwrap_or("");
         left_requested
             .is_empty()
             .cmp(&right_requested.is_empty())
@@ -109,10 +115,18 @@ pub fn digest_approval_escalation(approvals: &[Value]) -> Value {
         summary.extend(highest_priority_items.iter().map(|item| {
             format!(
                 "- P{}: {} | Owner: {} | Blocker: {}",
-                item.get("priority_rank").and_then(Value::as_u64).unwrap_or(0),
-                item.get("title").and_then(Value::as_str).unwrap_or("Approval required"),
-                item.get("owner").and_then(Value::as_str).unwrap_or("Unassigned"),
-                item.get("blocker").and_then(Value::as_str).unwrap_or("Human approval is required before work can proceed."),
+                item.get("priority_rank")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+                item.get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Approval required"),
+                item.get("owner")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Unassigned"),
+                item.get("blocker")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Human approval is required before work can proceed."),
             )
         }));
         if approvals.len() > highest_priority_items.len() {
@@ -212,12 +226,16 @@ fn parse_autonomy_doc(raw: Option<&str>) -> AutonomyState {
 pub async fn ensure_autonomy_state(db: &LastDbClient) -> Result<AutonomyState, LastDbError> {
     let now = now_rfc3339();
     let (stored, _) = db
-        .upsert_with(SCHEMA_AGENT_DOC, AUTONOMY_OWNER, Some(AUTONOMY_SLUG), |existing| {
-            let st = parse_autonomy_doc(
-                existing.and_then(|e| e.record.get("body_markdown").and_then(|v| v.as_str())),
-            );
-            let body = serde_json::to_string_pretty(&st).unwrap_or_else(|_| "{}".to_string());
-            json!({
+        .upsert_with(
+            SCHEMA_AGENT_DOC,
+            AUTONOMY_OWNER,
+            Some(AUTONOMY_SLUG),
+            |existing| {
+                let st = parse_autonomy_doc(
+                    existing.and_then(|e| e.record.get("body_markdown").and_then(|v| v.as_str())),
+                );
+                let body = serde_json::to_string_pretty(&st).unwrap_or_else(|_| "{}".to_string());
+                json!({
                     "owner_id": AUTONOMY_OWNER,
                     "doc_slug": AUTONOMY_SLUG,
                     "title": "Autonomous Guardian Budget & Guardrails",
@@ -226,7 +244,8 @@ pub async fn ensure_autonomy_state(db: &LastDbClient) -> Result<AutonomyState, L
                     "updated_by_agent": "COO",
                     "updated_at": now,
                 })
-        })
+            },
+        )
         .await?;
 
     Ok(parse_autonomy_doc(
@@ -254,37 +273,41 @@ pub async fn update_autonomy_state(
     let now = now_rfc3339();
     let (stored, _) = sup
         .db
-        .upsert_with(SCHEMA_AGENT_DOC, AUTONOMY_OWNER, Some(AUTONOMY_SLUG), |existing| {
-            let mut st = parse_autonomy_doc(
-                existing.and_then(|e| e.record.get("body_markdown").and_then(|v| v.as_str())),
-            );
-            if let Some(en) = req.autonomy_enabled {
-                st.autonomy_enabled = en;
-            }
-            if let Some(cap) = req.daily_llm_cap {
-                st.daily_llm_cap = cap;
-            }
-            if let Some(pr) = req.auto_review_prs {
-                st.auto_review_prs = pr;
-            }
-            if let Some(pc) = req.auto_triage_papercuts {
-                st.auto_triage_papercuts = pc;
-            }
-            if let Some(dw) = req.auto_dispatch_workers {
-                st.auto_dispatch_workers = dw;
-            }
-            if let Some(rsi) = req.recursive_self_improve {
-                st.recursive_self_improve = rsi;
-            }
-            if let Some(mins) = req.self_improve_interval_mins {
-                st.self_improve_interval_mins = mins.clamp(2, 1440);
-            }
-            if req.reset_today == Some(true) {
-                st.calls_today = 0;
-                st.budget_date = today_ymd();
-            }
-            let body = serde_json::to_string_pretty(&st).unwrap_or_else(|_| "{}".to_string());
-            json!({
+        .upsert_with(
+            SCHEMA_AGENT_DOC,
+            AUTONOMY_OWNER,
+            Some(AUTONOMY_SLUG),
+            |existing| {
+                let mut st = parse_autonomy_doc(
+                    existing.and_then(|e| e.record.get("body_markdown").and_then(|v| v.as_str())),
+                );
+                if let Some(en) = req.autonomy_enabled {
+                    st.autonomy_enabled = en;
+                }
+                if let Some(cap) = req.daily_llm_cap {
+                    st.daily_llm_cap = cap;
+                }
+                if let Some(pr) = req.auto_review_prs {
+                    st.auto_review_prs = pr;
+                }
+                if let Some(pc) = req.auto_triage_papercuts {
+                    st.auto_triage_papercuts = pc;
+                }
+                if let Some(dw) = req.auto_dispatch_workers {
+                    st.auto_dispatch_workers = dw;
+                }
+                if let Some(rsi) = req.recursive_self_improve {
+                    st.recursive_self_improve = rsi;
+                }
+                if let Some(mins) = req.self_improve_interval_mins {
+                    st.self_improve_interval_mins = mins.clamp(2, 1440);
+                }
+                if req.reset_today == Some(true) {
+                    st.calls_today = 0;
+                    st.budget_date = today_ymd();
+                }
+                let body = serde_json::to_string_pretty(&st).unwrap_or_else(|_| "{}".to_string());
+                json!({
                     "owner_id": AUTONOMY_OWNER,
                     "doc_slug": AUTONOMY_SLUG,
                     "title": "Autonomous Guardian Budget & Guardrails",
@@ -293,7 +316,8 @@ pub async fn update_autonomy_state(
                     "updated_by_agent": "FOUNDER",
                     "updated_at": now,
                 })
-        })
+            },
+        )
         .await?;
 
     let st = parse_autonomy_doc(stored.record.get("body_markdown").and_then(|v| v.as_str()));
@@ -345,26 +369,30 @@ async fn try_claim_pr_review_slot(
     let now = now_rfc3339();
     let mut claimed = false;
 
-    db.upsert_with(SCHEMA_AGENT_DOC, AUTONOMY_OWNER, Some(AUTONOMY_SLUG), |existing| {
-        claimed = false;
-        let mut st = parse_autonomy_doc(
-            existing.and_then(|e| e.record.get("body_markdown").and_then(|v| v.as_str())),
-        );
-        if st.autonomy_enabled
-            && st.auto_review_prs
-            && !st.reviewed_pr_keys.iter().any(|k| k == pr_key)
-            && (st.daily_llm_cap == 0 || st.calls_today + 1 <= st.daily_llm_cap)
-        {
-            st.calls_today += 1;
-            st.reviewed_pr_keys.push(pr_key.to_string());
-            if st.reviewed_pr_keys.len() > 200 {
-                let drain_n = st.reviewed_pr_keys.len() - 200;
-                st.reviewed_pr_keys.drain(0..drain_n);
+    db.upsert_with(
+        SCHEMA_AGENT_DOC,
+        AUTONOMY_OWNER,
+        Some(AUTONOMY_SLUG),
+        |existing| {
+            claimed = false;
+            let mut st = parse_autonomy_doc(
+                existing.and_then(|e| e.record.get("body_markdown").and_then(|v| v.as_str())),
+            );
+            if st.autonomy_enabled
+                && st.auto_review_prs
+                && !st.reviewed_pr_keys.iter().any(|k| k == pr_key)
+                && (st.daily_llm_cap == 0 || st.calls_today + 1 <= st.daily_llm_cap)
+            {
+                st.calls_today += 1;
+                st.reviewed_pr_keys.push(pr_key.to_string());
+                if st.reviewed_pr_keys.len() > 200 {
+                    let drain_n = st.reviewed_pr_keys.len() - 200;
+                    st.reviewed_pr_keys.drain(0..drain_n);
+                }
+                claimed = true;
             }
-            claimed = true;
-        }
-        let body = serde_json::to_string_pretty(&st).unwrap_or_else(|_| "{}".to_string());
-        json!({
+            let body = serde_json::to_string_pretty(&st).unwrap_or_else(|_| "{}".to_string());
+            json!({
                 "owner_id": AUTONOMY_OWNER,
                 "doc_slug": AUTONOMY_SLUG,
                 "title": "Autonomous Guardian Budget & Guardrails",
@@ -373,7 +401,8 @@ async fn try_claim_pr_review_slot(
                 "updated_by_agent": "COO",
                 "updated_at": now,
             })
-    })
+        },
+    )
     .await?;
 
     Ok(claimed)
@@ -392,31 +421,35 @@ async fn try_claim_papercut_slot(
     let now = now_rfc3339();
     let mut dispatch_worker: Option<bool> = None;
 
-    db.upsert_with(SCHEMA_AGENT_DOC, AUTONOMY_OWNER, Some(AUTONOMY_SLUG), |existing| {
-        dispatch_worker = None;
-        let mut st = parse_autonomy_doc(
-            existing.and_then(|e| e.record.get("body_markdown").and_then(|v| v.as_str())),
-        );
-        let run_now = st.auto_dispatch_workers && can_dispatch_now;
-        let cost = if run_now { 1 } else { 0 };
-        let already_claimed = st.triaged_papercuts.iter().any(|s| s == claim_key);
-        if st.autonomy_enabled
-            && st.auto_triage_papercuts
-            && (allow_reclaim || !already_claimed)
-            && (st.daily_llm_cap == 0 || st.calls_today + cost <= st.daily_llm_cap)
-        {
-            st.calls_today += cost;
-            if !already_claimed {
-                st.triaged_papercuts.push(claim_key.to_string());
-                if st.triaged_papercuts.len() > 200 {
-                    let drain_n = st.triaged_papercuts.len() - 200;
-                    st.triaged_papercuts.drain(0..drain_n);
+    db.upsert_with(
+        SCHEMA_AGENT_DOC,
+        AUTONOMY_OWNER,
+        Some(AUTONOMY_SLUG),
+        |existing| {
+            dispatch_worker = None;
+            let mut st = parse_autonomy_doc(
+                existing.and_then(|e| e.record.get("body_markdown").and_then(|v| v.as_str())),
+            );
+            let run_now = st.auto_dispatch_workers && can_dispatch_now;
+            let cost = if run_now { 1 } else { 0 };
+            let already_claimed = st.triaged_papercuts.iter().any(|s| s == claim_key);
+            if st.autonomy_enabled
+                && st.auto_triage_papercuts
+                && (allow_reclaim || !already_claimed)
+                && (st.daily_llm_cap == 0 || st.calls_today + cost <= st.daily_llm_cap)
+            {
+                st.calls_today += cost;
+                if !already_claimed {
+                    st.triaged_papercuts.push(claim_key.to_string());
+                    if st.triaged_papercuts.len() > 200 {
+                        let drain_n = st.triaged_papercuts.len() - 200;
+                        st.triaged_papercuts.drain(0..drain_n);
+                    }
                 }
+                dispatch_worker = Some(run_now);
             }
-            dispatch_worker = Some(run_now);
-        }
-        let body = serde_json::to_string_pretty(&st).unwrap_or_else(|_| "{}".to_string());
-        json!({
+            let body = serde_json::to_string_pretty(&st).unwrap_or_else(|_| "{}".to_string());
+            json!({
                 "owner_id": AUTONOMY_OWNER,
                 "doc_slug": AUTONOMY_SLUG,
                 "title": "Autonomous Guardian Budget & Guardrails",
@@ -425,7 +458,8 @@ async fn try_claim_papercut_slot(
                 "updated_by_agent": "COO",
                 "updated_at": now,
             })
-    })
+        },
+    )
     .await?;
 
     Ok(dispatch_worker)
@@ -440,22 +474,27 @@ pub async fn evict_triaged_papercut(db: &LastDbClient, slug: &str) {
     }
     let now = now_rfc3339();
     let _ = db
-        .upsert_with(SCHEMA_AGENT_DOC, AUTONOMY_OWNER, Some(AUTONOMY_SLUG), |existing| {
-            let mut st = parse_autonomy_doc(
-                existing.and_then(|e| e.record.get("body_markdown").and_then(|v| v.as_str())),
-            );
-            st.triaged_papercuts.retain(|s| s != trimmed);
-            let body = serde_json::to_string_pretty(&st).unwrap_or_else(|_| "{}".to_string());
-            json!({
-                "owner_id": AUTONOMY_OWNER,
-                "doc_slug": AUTONOMY_SLUG,
-                "title": "Autonomous Guardian Budget & Guardrails",
-                "doc_kind": "config",
-                "body_markdown": body,
-                "updated_by_agent": "COO",
-                "updated_at": now,
-            })
-        })
+        .upsert_with(
+            SCHEMA_AGENT_DOC,
+            AUTONOMY_OWNER,
+            Some(AUTONOMY_SLUG),
+            |existing| {
+                let mut st = parse_autonomy_doc(
+                    existing.and_then(|e| e.record.get("body_markdown").and_then(|v| v.as_str())),
+                );
+                st.triaged_papercuts.retain(|s| s != trimmed);
+                let body = serde_json::to_string_pretty(&st).unwrap_or_else(|_| "{}".to_string());
+                json!({
+                    "owner_id": AUTONOMY_OWNER,
+                    "doc_slug": AUTONOMY_SLUG,
+                    "title": "Autonomous Guardian Budget & Guardrails",
+                    "doc_kind": "config",
+                    "body_markdown": body,
+                    "updated_by_agent": "COO",
+                    "updated_at": now,
+                })
+            },
+        )
         .await;
 }
 
@@ -515,14 +554,21 @@ pub async fn run_guardian_autonomous_pr_review(
                     || lf.contains(".test.")
                     || lf.contains(".spec.")
                 {
-                    det_flags.push(format!("prohibited test file `{}` (`contract-proof-by-signal`)", f));
+                    det_flags.push(format!(
+                        "prohibited test file `{}` (`contract-proof-by-signal`)",
+                        f
+                    ));
                 }
                 if lf.ends_with(".log") {
-                    det_flags.push(format!("raw `.log` artifact `{}` (`contract-ci-and-evidence`)", f));
+                    det_flags.push(format!(
+                        "raw `.log` artifact `{}` (`contract-ci-and-evidence`)",
+                        f
+                    ));
                 }
             }
             if snap.diff_excerpt.contains("/api/query") || snap.diff_excerpt.contains("/api/list") {
-                det_flags.push("diff references retired `/api/query` or `/api/list` route".to_string());
+                det_flags
+                    .push("diff references retired `/api/query` or `/api/list` route".to_string());
             }
             if snap.diff_excerpt.contains("/v1/x/alternate-keys") {
                 det_flags.push("diff references retired `/v1/x/alternate-keys` sidecar route (mark a schema field in `field_keys` instead)".to_string());
@@ -536,7 +582,10 @@ pub async fn run_guardian_autonomous_pr_review(
                     snap.pending_checks
                 )
             } else if snap.pending_checks > 0 {
-                format!("PENDING ({} pending · {} green)", snap.pending_checks, snap.green_checks)
+                format!(
+                    "PENDING ({} pending · {} green)",
+                    snap.pending_checks, snap.green_checks
+                )
             } else {
                 format!("GREEN ({} checks passed)", snap.green_checks)
             };
@@ -577,11 +626,18 @@ pub async fn run_guardian_autonomous_pr_review(
                 snap.diff_excerpt
             );
 
-            let Ok(route_res) = sup.router.dispatch(guardian_id, "fast", &prompt, 55_000).await else {
+            let Ok(route_res) = sup
+                .router
+                .dispatch(guardian_id, "fast", &prompt, 55_000)
+                .await
+            else {
                 return None;
             };
             let reply = route_res.reply.trim().to_string();
-            let route_tag = format!("{}/{}", route_res.selected_provider, route_res.selected_model);
+            let route_tag = format!(
+                "{}/{}",
+                route_res.selected_provider, route_res.selected_model
+            );
             let needs_attention = reply.to_ascii_uppercase().starts_with("VERDICT: ATTENTION")
                 || !snap.failed_checks.is_empty()
                 || !det_flags.is_empty();
@@ -608,7 +664,10 @@ pub async fn run_guardian_autonomous_pr_review(
                 .unwrap_or_default();
 
             let mut sections: Vec<String> = vec![entry_md.clone()];
-            for chunk in prev_doc.split("\n### `").skip(if prev_doc.starts_with("### `") { 0 } else { 1 }) {
+            for chunk in prev_doc
+                .split("\n### `")
+                .skip(if prev_doc.starts_with("### `") { 0 } else { 1 })
+            {
                 let clean = if chunk.starts_with("### `") {
                     chunk.to_string()
                 } else {
@@ -623,18 +682,22 @@ pub async fn run_guardian_autonomous_pr_review(
                 .db
                 .upsert_with(SCHEMA_AGENT_DOC, guardian_id, Some("pr-reviews"), |_| {
                     json!({
-                            "owner_id": guardian_id,
-                            "doc_slug": "pr-reviews",
-                            "title": format!("{} — Autonomous PR Reviews", guardian_id),
-                            "doc_kind": "review",
-                            "body_markdown": new_doc_body,
-                            "updated_by_agent": guardian_id,
-                            "updated_at": now,
-                        })
+                        "owner_id": guardian_id,
+                        "doc_slug": "pr-reviews",
+                        "title": format!("{} — Autonomous PR Reviews", guardian_id),
+                        "doc_kind": "review",
+                        "body_markdown": new_doc_body,
+                        "updated_by_agent": guardian_id,
+                        "updated_at": now,
+                    })
                 })
                 .await;
 
-            let verdict = if needs_attention { "attention" } else { "approved" };
+            let verdict = if needs_attention {
+                "attention"
+            } else {
+                "approved"
+            };
             let first_line = reply.lines().next().unwrap_or("VERDICT: REVIEWED");
             let summary = format!(
                 "Reviewed `{}#{}` ({}) via `{}` -> {} (CI: {})",
@@ -698,7 +761,13 @@ pub fn stable_papercut_item_id(slug: &str) -> String {
     let trimmed = slug.strip_prefix("papercut-").unwrap_or(slug);
     let clean: String = trimmed
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
         .collect::<String>()
         .split('-')
         .filter(|s| !s.is_empty())
@@ -711,7 +780,11 @@ pub fn stable_papercut_item_id(slug: &str) -> String {
         hash ^= *b as u32;
         hash = hash.wrapping_mul(16777619);
     }
-    format!("pc-{}-{:06x}", if clean.is_empty() { "defect" } else { &clean }, hash & 0x00ff_ffff)
+    format!(
+        "pc-{}-{:06x}",
+        if clean.is_empty() { "defect" } else { &clean },
+        hash & 0x00ff_ffff
+    )
 }
 
 fn guardian_for_papercut(repo: &str, component: &str) -> String {
@@ -725,7 +798,9 @@ fn guardian_for_papercut(repo: &str, component: &str) -> String {
     } else if combined.contains("website") {
         "WebsiteGuardian".to_string()
     } else if combined.contains("homebrew-lastdb")
-        || (combined.contains("/lastdb") && !combined.contains("browser") && !combined.contains("app"))
+        || (combined.contains("/lastdb")
+            && !combined.contains("browser")
+            && !combined.contains("app"))
     {
         "LastDBGuardian".to_string()
     } else {
@@ -738,9 +813,9 @@ pub fn extract_papercut_slug(
     item_id: &str,
     triaged_papercuts: &[String],
 ) -> Option<String> {
-    for token in summary.split(|c: char| {
-        c.is_whitespace() || matches!(c, '`' | '(' | ')' | '[' | ']' | ',' | ';')
-    }) {
+    for token in summary
+        .split(|c: char| c.is_whitespace() || matches!(c, '`' | '(' | ')' | '[' | ']' | ',' | ';'))
+    {
         if token.starts_with("papercut-") && token.len() > 12 {
             return Some(token.to_string());
         }
@@ -765,11 +840,12 @@ fn papercut_retirement_evidence(actor: &str, reason: &str) -> String {
 /// underlying defect was already fixed, verified, duplicated, or marked wontfix upstream
 /// automatically transition to `completed` instead of stalling in `needs_attention`.
 pub async fn reconcile_papercut_work_items(sup: &CompanySupervisor) -> Vec<String> {
+    let mut resolved_ids =
+        crate::human_gates::reconcile_human_gates_and_recovered_workflows(sup, false).await;
     let Ok(open_items) = crate::work_index::open_items(&sup.db).await else {
-        return Vec::new();
+        return resolved_ids;
     };
     let st = read_autonomy_state(&sup.db).await;
-    let mut resolved_ids = Vec::new();
 
     for wi in open_items {
         let item_id = wi
@@ -901,9 +977,9 @@ pub async fn reconcile_papercut_work_items(sup: &CompanySupervisor) -> Vec<Strin
         let _ = sup
             .db
             .upsert_with(SCHEMA_WORKER_RUN, &item_id, None, |cur| {
-                let mut r = cur.map(|c| c.record.clone()).unwrap_or_else(|| {
-                    json!({ "item_id": item_id })
-                });
+                let mut r = cur
+                    .map(|c| c.record.clone())
+                    .unwrap_or_else(|| json!({ "item_id": item_id }));
                 r["exec_stage"] = json!("verified");
                 r["last_error"] = json!("");
                 r["signal_output"] = json!(note);
@@ -943,7 +1019,10 @@ pub async fn reconcile_papercut_work_items(sup: &CompanySupervisor) -> Vec<Strin
                     && w.record.get("work_status").and_then(Value::as_str) == Some("completed")
             })
             .collect();
-        let done_ids: Vec<&str> = pc_done.iter().map(|w| crate::work_index::item_id(w)).collect();
+        let done_ids: Vec<&str> = pc_done
+            .iter()
+            .map(|w| crate::work_index::item_id(w))
+            .collect();
         if let Ok(runs_map) = crate::work_index::worker_runs_for(&sup.db, &done_ids).await {
             for wi in pc_done {
                 let iid = crate::work_index::item_id(wi);
@@ -955,10 +1034,16 @@ pub async fn reconcile_papercut_work_items(sup: &CompanySupervisor) -> Vec<Strin
                     .get("signal_output")
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                if !sig.starts_with("Verified already fixed upstream") || sig.contains(" · closed `") {
+                if !sig.starts_with("Verified already fixed upstream")
+                    || sig.contains(" · closed `")
+                {
                     continue;
                 }
-                let summary = wi.record.get("summary").and_then(Value::as_str).unwrap_or("");
+                let summary = wi
+                    .record
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
                 let Some(slug) = extract_papercut_slug(summary, iid, &st.triaged_papercuts) else {
                     continue;
                 };
@@ -968,8 +1053,16 @@ pub async fn reconcile_papercut_work_items(sup: &CompanySupervisor) -> Vec<Strin
                 if detail.state.trim() != "open" {
                     continue;
                 }
-                let domain = wi.record.get("domain").and_then(Value::as_str).unwrap_or("main");
-                let sha = run.record.get("commit_sha").and_then(Value::as_str).unwrap_or("HEAD");
+                let domain = wi
+                    .record
+                    .get("domain")
+                    .and_then(Value::as_str)
+                    .unwrap_or("main");
+                let sha = run
+                    .record
+                    .get("commit_sha")
+                    .and_then(Value::as_str)
+                    .unwrap_or("HEAD");
                 let fixed_by = format!("{} {}", domain, sha);
                 let owner = wi
                     .record
@@ -996,7 +1089,9 @@ pub async fn reconcile_papercut_work_items(sup: &CompanySupervisor) -> Vec<Strin
                     ),
                 );
                 cmd.kill_on_drop(true);
-                if let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(8), cmd.output()).await {
+                if let Ok(Ok(out)) =
+                    tokio::time::timeout(Duration::from_secs(8), cmd.output()).await
+                {
                     if out.status.success() {
                         crate::probes::invalidate_papercut_probe_cache();
                         let _ = sup
@@ -1040,7 +1135,11 @@ pub async fn evaluate_guardian_self_sufficiency(
         .iter()
         .filter_map(|w| {
             let iid = crate::work_index::item_id(w);
-            let status = w.record.get("work_status").and_then(Value::as_str).unwrap_or("");
+            let status = w
+                .record
+                .get("work_status")
+                .and_then(Value::as_str)
+                .unwrap_or("");
             if iid.starts_with("rsi-") && status != "pr_open" && status != "executing" {
                 Some(iid.to_string())
             } else {
@@ -1061,7 +1160,12 @@ pub async fn evaluate_guardian_self_sufficiency(
         .await
         .ok()
         .and_then(|mut v| v.pop().flatten())
-        .and_then(|r| r.record.get("health_signal").and_then(Value::as_str).map(|s| s == "healthy"))
+        .and_then(|r| {
+            r.record
+                .get("health_signal")
+                .and_then(Value::as_str)
+                .map(|s| s == "healthy")
+        })
         .unwrap_or(true);
 
     let no_live_defect = open_lastcorp_pcs == 0 && dogfood_healthy;
@@ -1080,7 +1184,10 @@ pub async fn evaluate_guardian_self_sufficiency(
             },
         )
         .await;
-        actions.push("paused `recursive_self_improve=false` (0 open lastcorp papercuts, dogfood healthy)".to_string());
+        actions.push(
+            "paused `recursive_self_improve=false` (0 open lastcorp papercuts, dogfood healthy)"
+                .to_string(),
+        );
     }
 
     if !open_rsi_ids.is_empty() {
@@ -1092,7 +1199,10 @@ pub async fn evaluate_guardian_self_sufficiency(
         )
         .await;
         if !retired.is_empty() {
-            actions.push(format!("retired {} synthetic `rsi-*` item(s)", retired.len()));
+            actions.push(format!(
+                "retired {} synthetic `rsi-*` item(s)",
+                retired.len()
+            ));
         }
     }
 
@@ -1137,7 +1247,11 @@ pub async fn retire_work_items_by_pattern(
 
     for w in open {
         let iid = crate::work_index::item_id(&w).to_string();
-        let status = w.record.get("work_status").and_then(Value::as_str).unwrap_or("");
+        let status = w
+            .record
+            .get("work_status")
+            .and_then(Value::as_str)
+            .unwrap_or("");
         if status == "pr_open" || sup.workers.is_running(&iid).await {
             continue;
         }
@@ -1161,7 +1275,9 @@ pub async fn retire_work_items_by_pattern(
         let _ = sup
             .db
             .upsert_with(SCHEMA_WORKER_RUN, &iid, None, |cur| {
-                let mut r = cur.map(|c| c.record.clone()).unwrap_or_else(|| json!({ "item_id": iid }));
+                let mut r = cur
+                    .map(|c| c.record.clone())
+                    .unwrap_or_else(|| json!({ "item_id": iid }));
                 r["exec_stage"] = json!("verified");
                 r["last_error"] = json!("");
                 r["signal_output"] = json!(format!("[retired by {}] {}", actor, reason));
@@ -1179,7 +1295,12 @@ pub async fn retire_work_items_by_pattern(
                 "WORK_RETIRED_LOW_ROI",
                 pat,
                 "ok",
-                &format!("Retired {} low-ROI/obsolete work item(s) (`{}`): {}", retired.len(), pat, reason),
+                &format!(
+                    "Retired {} low-ROI/obsolete work item(s) (`{}`): {}",
+                    retired.len(),
+                    pat,
+                    reason
+                ),
                 json!({ "pattern": pat, "count": retired.len(), "reason": reason }),
             )
             .await;
@@ -1207,7 +1328,11 @@ pub fn summarize_subsystem_effectiveness(
             .and_then(Value::as_str)
             .unwrap_or("unassigned")
             .to_string();
-        let st = w.record.get("work_status").and_then(Value::as_str).unwrap_or("");
+        let st = w
+            .record
+            .get("work_status")
+            .and_then(Value::as_str)
+            .unwrap_or("");
         let entry = by_owner.entry(owner).or_insert((0, 0, 0));
         entry.0 += 1;
         if st == "pr_open" {
@@ -1314,14 +1439,23 @@ fn high_sev_intake_slots(
 ) -> Vec<Option<Option<&str>>> {
     existing
         .iter()
-        .map(|rec| rec.as_ref().map(|rec| rec.record.get("work_status").and_then(Value::as_str)))
+        .map(|rec| {
+            rec.as_ref()
+                .map(|rec| rec.record.get("work_status").and_then(Value::as_str))
+        })
         .collect()
 }
 
 async fn load_papercut_intake_candidates(
     db: &LastDbClient,
     slug_pool: &[String],
-) -> Result<(Vec<(String, String)>, Vec<Option<crate::lastdb::StoredRecord>>), LastDbError> {
+) -> Result<
+    (
+        Vec<(String, String)>,
+        Vec<Option<crate::lastdb::StoredRecord>>,
+    ),
+    LastDbError,
+> {
     let candidates: Vec<(String, String)> = slug_pool
         .iter()
         .map(|slug| (slug.clone(), stable_papercut_item_id(slug)))
@@ -1443,7 +1577,11 @@ pub async fn run_autonomous_papercut_intake(
         ) {
             continue;
         }
-        let target_repo = if detail.repo.trim().eq_ignore_ascii_case("EdgeVector/last-corp-rust") {
+        let target_repo = if detail
+            .repo
+            .trim()
+            .eq_ignore_ascii_case("EdgeVector/last-corp-rust")
+        {
             "EdgeVector/lastcorp".to_string()
         } else {
             detail.repo.trim().to_string()
@@ -1473,9 +1611,15 @@ pub async fn run_autonomous_papercut_intake(
 
         let owner = guardian_for_papercut(&target_repo, &detail.component);
         let validation_signal = if target_repo.to_ascii_lowercase().ends_with("/lastdb") {
-            format!("GitHub Actions CI green on PR + live symptom verification for `{}`", slug)
+            format!(
+                "GitHub Actions CI green on PR + live symptom verification for `{}`",
+                slug
+            )
         } else {
-            format!("GitHub Actions ci-required green on PR + live CLI/app verification for `{}`", slug)
+            format!(
+                "GitHub Actions ci-required green on PR + live CLI/app verification for `{}`",
+                slug
+            )
         };
 
         let summary = format!(
@@ -1487,7 +1631,15 @@ pub async fn run_autonomous_papercut_intake(
             if detail.sightings.is_empty() {
                 String::new()
             } else {
-                format!("\n\nLatest Sighting:\n{}", detail.sightings.lines().take(6).collect::<Vec<_>>().join("\n"))
+                format!(
+                    "\n\nLatest Sighting:\n{}",
+                    detail
+                        .sightings
+                        .lines()
+                        .take(6)
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                )
             }
         );
         let title = format!("[{}] {}", detail.severity.to_uppercase(), detail.title);
@@ -1624,11 +1776,7 @@ pub async fn run_manual_autonomy_pass(sup: &CompanySupervisor) -> Result<Value, 
             .get("agent_id")
             .and_then(|v| v.as_str())
             .unwrap_or("");
-        let tier = st
-            .record
-            .get("tier")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
+        let tier = st.record.get("tier").and_then(|v| v.as_str()).unwrap_or("");
         if tier != "guardian" {
             continue;
         }
@@ -1710,12 +1858,28 @@ pub async fn run_autonomous_approved_work_dispatcher(
     my_candidates.sort_by(|a, b| {
         let dom_a = a.record.get("domain").and_then(Value::as_str).unwrap_or("");
         let dom_b = b.record.get("domain").and_then(Value::as_str).unwrap_or("");
-        let st_a = a.record.get("work_status").and_then(Value::as_str).unwrap_or("");
-        let st_b = b.record.get("work_status").and_then(Value::as_str).unwrap_or("");
+        let st_a = a
+            .record
+            .get("work_status")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let st_b = b
+            .record
+            .get("work_status")
+            .and_then(Value::as_str)
+            .unwrap_or("");
         let retry_a = u8::from(st_a != "active");
         let retry_b = u8::from(st_b != "active");
-        let ca = a.record.get("created_at").and_then(Value::as_str).unwrap_or("");
-        let cb = b.record.get("created_at").and_then(Value::as_str).unwrap_or("");
+        let ca = a
+            .record
+            .get("created_at")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let cb = b
+            .record
+            .get("created_at")
+            .and_then(Value::as_str)
+            .unwrap_or("");
         crate::incident_cluster::repo_triage_priority(dom_a)
             .cmp(&crate::incident_cluster::repo_triage_priority(dom_b))
             .then_with(|| retry_a.cmp(&retry_b))
@@ -1749,7 +1913,7 @@ pub async fn run_autonomous_approved_work_dispatcher(
         let mut retry_stamp: Option<String> = None;
         if work_status == "active" {
             // Ready once cloud incident clustering and per-repo single-flight queue clear
-        } else if work_status == "needs_attention" {
+        } else if matches!(work_status, "agent_paused" | "needs_attention") {
             let updated_secs = w
                 .record
                 .get("updated_at")
@@ -1781,20 +1945,24 @@ pub async fn run_autonomous_approved_work_dispatcher(
             continue;
         }
 
-        let domain = w.record.get("domain").and_then(|v| v.as_str()).unwrap_or("");
+        let domain = w
+            .record
+            .get("domain")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
         if domain.is_empty() || (is_last_corp_domain(domain) && !item_id.starts_with("pc-")) {
             continue;
         }
         let title = w.record.get("title").and_then(|v| v.as_str()).unwrap_or("");
-        let summary = w.record.get("summary").and_then(|v| v.as_str()).unwrap_or("");
+        let summary = w
+            .record
+            .get("summary")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
 
         if let Some((upstream_id, sig)) =
             crate::incident_cluster::should_defer_downstream_cloud_symptom(
-                domain,
-                title,
-                summary,
-                &all_work,
-                now_s,
+                domain, title, summary, &all_work, now_s,
             )
         {
             crate::incident_cluster::log_incident_cluster_deferred_once(
@@ -1818,20 +1986,27 @@ pub async fn run_autonomous_approved_work_dispatcher(
         let mut claimed = false;
         let _ = sup
             .db
-            .upsert_with(SCHEMA_AGENT_DOC, AUTONOMY_OWNER, Some(AUTONOMY_SLUG), |existing| {
-                claimed = false;
-                let mut cur = parse_autonomy_doc(
-                    existing.and_then(|e| e.record.get("body_markdown").and_then(|v| v.as_str())),
-                );
-                let time_ok = cur.last_external_dispatch_epoch == 0 || now_s >= cur.last_external_dispatch_epoch + 180;
-                let cap_ok = cur.daily_llm_cap == 0 || cur.calls_today + 1 <= cur.daily_llm_cap;
-                if cur.autonomy_enabled && cur.auto_dispatch_workers && time_ok && cap_ok {
-                    cur.last_external_dispatch_epoch = now_s;
-                    cur.calls_today += 1;
-                    claimed = true;
-                }
-                let body = serde_json::to_string_pretty(&cur).unwrap_or_else(|_| "{}".to_string());
-                json!({
+            .upsert_with(
+                SCHEMA_AGENT_DOC,
+                AUTONOMY_OWNER,
+                Some(AUTONOMY_SLUG),
+                |existing| {
+                    claimed = false;
+                    let mut cur = parse_autonomy_doc(
+                        existing
+                            .and_then(|e| e.record.get("body_markdown").and_then(|v| v.as_str())),
+                    );
+                    let time_ok = cur.last_external_dispatch_epoch == 0
+                        || now_s >= cur.last_external_dispatch_epoch + 180;
+                    let cap_ok = cur.daily_llm_cap == 0 || cur.calls_today + 1 <= cur.daily_llm_cap;
+                    if cur.autonomy_enabled && cur.auto_dispatch_workers && time_ok && cap_ok {
+                        cur.last_external_dispatch_epoch = now_s;
+                        cur.calls_today += 1;
+                        claimed = true;
+                    }
+                    let body =
+                        serde_json::to_string_pretty(&cur).unwrap_or_else(|_| "{}".to_string());
+                    json!({
                         "owner_id": AUTONOMY_OWNER,
                         "doc_slug": AUTONOMY_SLUG,
                         "title": "Autonomous Guardian Budget & Guardrails",
@@ -1840,7 +2015,8 @@ pub async fn run_autonomous_approved_work_dispatcher(
                         "updated_by_agent": guardian_id,
                         "updated_at": now_iso,
                     })
-            })
+                },
+            )
             .await;
 
         if !claimed {
@@ -1861,7 +2037,9 @@ pub async fn run_autonomous_approved_work_dispatcher(
             let _ = sup
                 .db
                 .upsert_with(SCHEMA_WORKER_RUN, &item_id, None, |cur| {
-                    let mut r = cur.map(|c| c.record.clone()).unwrap_or_else(|| json!({ "item_id": item_id }));
+                    let mut r = cur
+                        .map(|c| c.record.clone())
+                        .unwrap_or_else(|| json!({ "item_id": item_id }));
                     r["exec_stage"] = json!("queued");
                     r["last_error"] = json!("");
                     r["signal_output"] = json!(stamp);
@@ -1884,17 +2062,21 @@ pub async fn record_self_improve_ship(db: &LastDbClient, commit_sha: &str, title
     let now = now_rfc3339();
     let now_s = now_epoch_secs();
     let _ = db
-        .upsert_with(SCHEMA_AGENT_DOC, AUTONOMY_OWNER, Some(AUTONOMY_SLUG), |existing| {
-            let mut st = parse_autonomy_doc(
-                existing.and_then(|e| e.record.get("body_markdown").and_then(|v| v.as_str())),
-            );
-            st.self_improve_ships += 1;
-            st.last_self_improve_epoch = now_s;
-            st.last_self_improve_at = now.clone();
-            st.last_shipped_commit = commit_sha.to_string();
-            st.last_shipped_title = title.to_string();
-            let body = serde_json::to_string_pretty(&st).unwrap_or_else(|_| "{}".to_string());
-            json!({
+        .upsert_with(
+            SCHEMA_AGENT_DOC,
+            AUTONOMY_OWNER,
+            Some(AUTONOMY_SLUG),
+            |existing| {
+                let mut st = parse_autonomy_doc(
+                    existing.and_then(|e| e.record.get("body_markdown").and_then(|v| v.as_str())),
+                );
+                st.self_improve_ships += 1;
+                st.last_self_improve_epoch = now_s;
+                st.last_self_improve_at = now.clone();
+                st.last_shipped_commit = commit_sha.to_string();
+                st.last_shipped_title = title.to_string();
+                let body = serde_json::to_string_pretty(&st).unwrap_or_else(|_| "{}".to_string());
+                json!({
                     "owner_id": AUTONOMY_OWNER,
                     "doc_slug": AUTONOMY_SLUG,
                     "title": "Autonomous Guardian Budget & Guardrails",
@@ -1903,14 +2085,17 @@ pub async fn record_self_improve_ship(db: &LastDbClient, commit_sha: &str, title
                     "updated_by_agent": "LastCorpGuardian",
                     "updated_at": now,
                 })
-        })
+            },
+        )
         .await;
 }
 
 pub async fn current_repo_head_commit() -> String {
     let repo_dir = crate::config_env::app_source_root();
     let mut cmd = Command::new("/usr/bin/git");
-    cmd.arg("-C").arg(&repo_dir).args(["log", "-1", "--format=%h · %s"]);
+    cmd.arg("-C")
+        .arg(&repo_dir)
+        .args(["log", "-1", "--format=%h · %s"]);
     cmd.kill_on_drop(true);
     if let Ok(Ok(out)) = tokio::time::timeout(Duration::from_millis(2000), cmd.output()).await {
         let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -1924,7 +2109,9 @@ pub async fn current_repo_head_commit() -> String {
 async fn recent_self_git_log() -> String {
     let repo_dir = crate::config_env::app_source_root();
     let mut cmd = Command::new("/usr/bin/git");
-    cmd.arg("-C").arg(&repo_dir).args(["log", "-n", "16", "--oneline"]);
+    cmd.arg("-C")
+        .arg(&repo_dir)
+        .args(["log", "-n", "16", "--oneline"]);
     cmd.kill_on_drop(true);
     if let Ok(Ok(out)) = tokio::time::timeout(Duration::from_millis(3000), cmd.output()).await {
         return String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -1972,7 +2159,10 @@ pub async fn run_ceo_recursive_self_improvement(
 
     let now_s = now_epoch_secs();
     let interval_secs = (st.self_improve_interval_mins.max(2) as u64) * 60;
-    if !force_now && st.last_self_improve_epoch > 0 && now_s < st.last_self_improve_epoch + interval_secs {
+    if !force_now
+        && st.last_self_improve_epoch > 0
+        && now_s < st.last_self_improve_epoch + interval_secs
+    {
         return Ok(None);
     }
 
@@ -1982,7 +2172,11 @@ pub async fn run_ceo_recursive_self_improvement(
     let open_work = crate::work_index::open_items(&sup.db).await?;
     let mut prior_self_titles: Vec<String> = Vec::new();
     for w in &open_work {
-        let dom = w.record.get("domain").and_then(|v| v.as_str()).unwrap_or("");
+        let dom = w
+            .record
+            .get("domain")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
         if !is_last_corp_domain(dom) {
             continue;
         }
@@ -1991,7 +2185,11 @@ pub async fn run_ceo_recursive_self_improvement(
             .get("item_id")
             .and_then(|v| v.as_str())
             .unwrap_or(&w.key.hash);
-        let status = w.record.get("work_status").and_then(|v| v.as_str()).unwrap_or("");
+        let status = w
+            .record
+            .get("work_status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
         let title = w.record.get("title").and_then(|v| v.as_str()).unwrap_or("");
         prior_self_titles.push(format!("- [{}] {}", status, title));
 
@@ -2002,11 +2200,19 @@ pub async fn run_ceo_recursive_self_improvement(
         }
     }
     for w in crate::work_index::done_items(&sup.db, Some(SELF_IMPROVE_PRIOR_DONE)).await? {
-        let dom = w.record.get("domain").and_then(|v| v.as_str()).unwrap_or("");
+        let dom = w
+            .record
+            .get("domain")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
         if !is_last_corp_domain(dom) {
             continue;
         }
-        let status = w.record.get("work_status").and_then(|v| v.as_str()).unwrap_or("");
+        let status = w
+            .record
+            .get("work_status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
         let title = w.record.get("title").and_then(|v| v.as_str()).unwrap_or("");
         prior_self_titles.push(format!("- [{}] {}", status, title));
     }
@@ -2015,21 +2221,31 @@ pub async fn run_ceo_recursive_self_improvement(
     let now_iso = now_rfc3339();
     let mut claimed = false;
     sup.db
-        .upsert_with(SCHEMA_AGENT_DOC, AUTONOMY_OWNER, Some(AUTONOMY_SLUG), |existing| {
-            claimed = false;
-            let mut cur = parse_autonomy_doc(
-                existing.and_then(|e| e.record.get("body_markdown").and_then(|v| v.as_str())),
-            );
-            let time_ok = force_now || cur.last_self_improve_epoch == 0 || now_s >= cur.last_self_improve_epoch + interval_secs;
-            let cap_ok = force_now || cur.daily_llm_cap == 0 || cur.calls_today + 4 <= cur.daily_llm_cap;
-            if time_ok && cap_ok && (force_now || (cur.autonomy_enabled && cur.recursive_self_improve)) {
-                cur.last_self_improve_epoch = now_s;
-                cur.last_self_improve_at = now_iso.clone();
-                cur.calls_today += 4;
-                claimed = true;
-            }
-            let body = serde_json::to_string_pretty(&cur).unwrap_or_else(|_| "{}".to_string());
-            json!({
+        .upsert_with(
+            SCHEMA_AGENT_DOC,
+            AUTONOMY_OWNER,
+            Some(AUTONOMY_SLUG),
+            |existing| {
+                claimed = false;
+                let mut cur = parse_autonomy_doc(
+                    existing.and_then(|e| e.record.get("body_markdown").and_then(|v| v.as_str())),
+                );
+                let time_ok = force_now
+                    || cur.last_self_improve_epoch == 0
+                    || now_s >= cur.last_self_improve_epoch + interval_secs;
+                let cap_ok =
+                    force_now || cur.daily_llm_cap == 0 || cur.calls_today + 4 <= cur.daily_llm_cap;
+                if time_ok
+                    && cap_ok
+                    && (force_now || (cur.autonomy_enabled && cur.recursive_self_improve))
+                {
+                    cur.last_self_improve_epoch = now_s;
+                    cur.last_self_improve_at = now_iso.clone();
+                    cur.calls_today += 4;
+                    claimed = true;
+                }
+                let body = serde_json::to_string_pretty(&cur).unwrap_or_else(|_| "{}".to_string());
+                json!({
                     "owner_id": AUTONOMY_OWNER,
                     "doc_slug": AUTONOMY_SLUG,
                     "title": "Autonomous Guardian Budget & Guardrails",
@@ -2038,7 +2254,8 @@ pub async fn run_ceo_recursive_self_improvement(
                     "updated_by_agent": "CEO",
                     "updated_at": now_iso,
                 })
-        })
+            },
+        )
         .await?;
 
     if !claimed {
@@ -2052,7 +2269,12 @@ pub async fn run_ceo_recursive_self_improvement(
         .await
         .ok()
         .flatten()
-        .and_then(|r| r.record.get("body_markdown").and_then(|v| v.as_str()).map(String::from))
+        .and_then(|r| {
+            r.record
+                .get("body_markdown")
+                .and_then(|v| v.as_str())
+                .map(String::from)
+        })
         .unwrap_or_default();
     let lcg_goals = sup
         .db
@@ -2060,7 +2282,12 @@ pub async fn run_ceo_recursive_self_improvement(
         .await
         .ok()
         .flatten()
-        .and_then(|r| r.record.get("body_markdown").and_then(|v| v.as_str()).map(String::from))
+        .and_then(|r| {
+            r.record
+                .get("body_markdown")
+                .and_then(|v| v.as_str())
+                .map(String::from)
+        })
         .unwrap_or_default();
     let latest_dogfood = sup
         .db
@@ -2122,7 +2349,11 @@ pub async fn run_ceo_recursive_self_improvement(
         }
     );
 
-    let route_res = match sup.router.dispatch("CEO", "normal", &ideation_prompt, 75_000).await {
+    let route_res = match sup
+        .router
+        .dispatch("CEO", "normal", &ideation_prompt, 75_000)
+        .await
+    {
         Ok(r) => r,
         Err(_) => return Ok(None),
     };
@@ -2173,9 +2404,20 @@ pub async fn run_ceo_recursive_self_improvement(
         .collect::<Vec<_>>()
         .join("-");
     let short = &Uuid::new_v4().to_string()[..6];
-    let item_id = format!("rsi-{}-{}", if slug_part.is_empty() { "upgrade" } else { &slug_part }, short);
+    let item_id = format!(
+        "rsi-{}-{}",
+        if slug_part.is_empty() {
+            "upgrade"
+        } else {
+            &slug_part
+        },
+        short
+    );
     let now = now_rfc3339();
-    let route_tag = format!("{}/{}", route_res.selected_provider, route_res.selected_model);
+    let route_tag = format!(
+        "{}/{}",
+        route_res.selected_provider, route_res.selected_model
+    );
 
     let record = json!({
         "item_id": item_id,

@@ -4,9 +4,7 @@ use crate::schemas::SCHEMA_ACTION_LEDGER;
 
 /// Finished WorkItems (newest first) the shipped report reads.
 const SHIPPED_DONE_LIMIT: usize = 300;
-use crate::time_util::{
-    format_rfc3339_secs, now_epoch_secs, now_rfc3339, parse_rfc3339_secs,
-};
+use crate::time_util::{format_rfc3339_secs, now_epoch_secs, now_rfc3339, parse_rfc3339_secs};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -140,7 +138,10 @@ pub async fn collect_shipped_report(db: &LastDbClient) -> Result<Value, LastDbEr
 
     let mut work_records = open_res?;
     work_records.extend(done_res?);
-    let work_ids: Vec<&str> = work_records.iter().map(crate::work_index::item_id).collect();
+    let work_ids: Vec<&str> = work_records
+        .iter()
+        .map(crate::work_index::item_id)
+        .collect();
     let runs_by_id: HashMap<String, Value> = crate::work_index::worker_runs_for(db, &work_ids)
         .await
         .unwrap_or_default()
@@ -216,7 +217,10 @@ pub async fn collect_shipped_report(db: &LastDbClient) -> Result<Value, LastDbEr
             || owner == "LastCorpGuardian";
 
         let has_github_pr = pr_url.starts_with("https://github.com/") || !pr_number.is_empty();
-        if !is_last_corp && has_github_pr && (work_status == "completed" || work_status == "pr_open") {
+        if !is_last_corp
+            && has_github_pr
+            && (work_status == "completed" || work_status == "pr_open")
+        {
             let is_merged = work_status == "completed";
             let kind = if is_merged {
                 "external_pr_merged"
@@ -403,8 +407,8 @@ pub async fn collect_shipped_report(db: &LastDbClient) -> Result<Value, LastDbEr
         let verdict = str_field(entry, "verdict");
         let created_at = str_field(entry, "created_at");
         let summary = str_field(entry, "summary");
-        let payload: Value = serde_json::from_str(str_field(entry, "payload_json"))
-            .unwrap_or_else(|_| json!({}));
+        let payload: Value =
+            serde_json::from_str(str_field(entry, "payload_json")).unwrap_or_else(|_| json!({}));
 
         let repo = payload
             .get("repo")
@@ -469,8 +473,14 @@ pub async fn collect_shipped_report(db: &LastDbClient) -> Result<Value, LastDbEr
 
     // Sort newest-first
     deliveries.sort_by(|a, b| {
-        let ta = a.get("timestamp_epoch").and_then(Value::as_u64).unwrap_or(0);
-        let tb = b.get("timestamp_epoch").and_then(Value::as_u64).unwrap_or(0);
+        let ta = a
+            .get("timestamp_epoch")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let tb = b
+            .get("timestamp_epoch")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
         tb.cmp(&ta).then_with(|| {
             let ia = str_field(a, "id");
             let ib = str_field(b, "id");
@@ -504,7 +514,10 @@ pub async fn collect_shipped_report(db: &LastDbClient) -> Result<Value, LastDbEr
     let deliveries_last_24h = deliveries
         .iter()
         .filter(|d| {
-            let ts = d.get("timestamp_epoch").and_then(Value::as_u64).unwrap_or(0);
+            let ts = d
+                .get("timestamp_epoch")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
             ts > 0 && now_secs.saturating_sub(ts) <= 86_400
         })
         .count();

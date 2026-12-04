@@ -142,7 +142,15 @@ fn resolve_tool_bin(bin: &str, home: &str) -> String {
 
 /// Read-only `git` subcommands: allowed even against an installed tree (status panels).
 const GIT_READ_ONLY: [&str; 9] = [
-    "log", "rev-parse", "diff", "status", "show", "ls-files", "cat-file", "describe", "rev-list",
+    "log",
+    "rev-parse",
+    "diff",
+    "status",
+    "show",
+    "ls-files",
+    "cat-file",
+    "describe",
+    "rev-list",
 ];
 
 /// Split `git [-C dir] [-c k=v] <sub> ...` into the directories named by `-C` and the subcommand.
@@ -186,7 +194,10 @@ fn guard_install_tree(bin: &str, args: &[&str], cwd: Option<&Path>) -> Result<()
         }
         "cargo" | "rustc" | "make" | "npm" => {
             for d in dirs {
-                crate::config_env::refuse_install_tree(&d, &format!("{} {}", name, args.join(" ")))?;
+                crate::config_env::refuse_install_tree(
+                    &d,
+                    &format!("{} {}", name, args.join(" ")),
+                )?;
             }
             Ok(())
         }
@@ -197,7 +208,10 @@ fn guard_install_tree(bin: &str, args: &[&str], cwd: Option<&Path>) -> Result<()
 /// Owner identity for commits: `LASTCORP_GIT_NAME`/`LASTCORP_GIT_EMAIL`, else the author of the
 /// newest merged commit on `origin/main` that is not the retired `ci <ci@example.invalid>`.
 async fn owner_commit_identity(cwd: &Path) -> Option<(String, String)> {
-    if let (Ok(n), Ok(e)) = (env::var("LASTCORP_GIT_NAME"), env::var("LASTCORP_GIT_EMAIL")) {
+    if let (Ok(n), Ok(e)) = (
+        env::var("LASTCORP_GIT_NAME"),
+        env::var("LASTCORP_GIT_EMAIL"),
+    ) {
         if !n.trim().is_empty() && !e.trim().is_empty() {
             return Some((n.trim().to_string(), e.trim().to_string()));
         }
@@ -249,7 +263,10 @@ pub(crate) async fn run_shell_cmd(
         cmd.current_dir(d);
         let ds = d.to_string_lossy();
         if bin == "cargo" && !ds.contains("/lastdb-lastcorp-") && !ds.ends_with("/lastdb") {
-            cmd.env("CARGO_TARGET_DIR", format!("{}/.cache/lastcorp-cargo-target", home));
+            cmd.env(
+                "CARGO_TARGET_DIR",
+                format!("{}/.cache/lastcorp-cargo-target", home),
+            );
         }
         // Commits carry the owner's identity for this repo, never `ci <ci@example.invalid>`.
         let is_commit = Path::new(bin).file_name().and_then(|n| n.to_str()) == Some("git")
@@ -455,9 +472,23 @@ async fn provision_isolated_worktree(
             .await
             .unwrap_or((false, String::new(), String::new()));
             if !cok {
-                let _ = run_shell_cmd("/usr/bin/git", &["reset", "--hard", "HEAD"], Some(&wt_path), false, 5_000).await;
+                let _ = run_shell_cmd(
+                    "/usr/bin/git",
+                    &["reset", "--hard", "HEAD"],
+                    Some(&wt_path),
+                    false,
+                    5_000,
+                )
+                .await;
             }
-            let _ = run_shell_cmd("/usr/bin/git", &["clean", "-fd"], Some(&wt_path), false, 5_000).await;
+            let _ = run_shell_cmd(
+                "/usr/bin/git",
+                &["clean", "-fd"],
+                Some(&wt_path),
+                false,
+                5_000,
+            )
+            .await;
             return Ok((wt_path, branch));
         }
         let wt_bin = target.local_dir.join("bin/wt");
@@ -512,7 +543,11 @@ async fn provision_isolated_worktree(
         // Fallback: ask `bin/wt path` or find matching dir
         for line in out.lines().chain(err.lines()) {
             if let Some(idx) = line.find("/.fkanban/worktrees/") {
-                let candidate: String = line[..idx].rsplit_once(' ').map(|(_, a)| a).unwrap_or(&line[..idx]).to_string()
+                let candidate: String = line[..idx]
+                    .rsplit_once(' ')
+                    .map(|(_, a)| a)
+                    .unwrap_or(&line[..idx])
+                    .to_string()
                     + &line[idx..];
                 let clean = candidate.trim().trim_matches(|c| c == '\'' || c == '"');
                 if Path::new(clean).exists() {
@@ -679,25 +714,41 @@ async fn record_worker_failure(
     )
     .await?;
 
+    let (target_status, human_note) = crate::human_gates::classify_work_failure(err_msg);
     sup.db
         .upsert_with(SCHEMA_WORK_ITEM, item_id, None, |existing| {
-            let mut r = existing.map(|e| e.record.clone()).unwrap_or_else(|| json!({}));
+            let mut r = existing
+                .map(|e| e.record.clone())
+                .unwrap_or_else(|| json!({}));
             if r.get("work_status").and_then(|v| v.as_str()) != Some("rejected") {
-                r["work_status"] = json!("needs_attention");
+                r["work_status"] = json!(target_status);
             }
             r["updated_at"] = json!(now);
             r
         })
         .await?;
 
+    let ledger_status = if target_status == "waiting_on_founder" {
+        "attention"
+    } else {
+        "info"
+    };
     let _ = sup
         .log_ledger(
             "COO",
             "WORKER_EXECUTION_FAILED",
             item_id,
-            "rejected",
-            &format!("Execution halted on `{}`: {}", item_id, err_msg),
-            json!({ "item_id": item_id, "error": err_msg }),
+            ledger_status,
+            &format!(
+                "Execution halted on `{}` ({}): {}",
+                item_id, target_status, err_msg
+            ),
+            json!({
+                "item_id": item_id,
+                "target_status": target_status,
+                "guidance": human_note,
+                "error": err_msg,
+            }),
         )
         .await;
     Ok(())
@@ -712,15 +763,30 @@ pub async fn drive_work_item_pipeline(
         return Ok(());
     };
 
-    let title = wi.record.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let title = wi
+        .record
+        .get("title")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
     let work_kind = wi
         .record
         .get("work_kind")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    let domain = wi.record.get("domain").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let summary = wi.record.get("summary").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let domain = wi
+        .record
+        .get("domain")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let summary = wi
+        .record
+        .get("summary")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
     let signal = wi
         .record
         .get("validation_signal")
@@ -807,11 +873,14 @@ pub async fn drive_work_item_pipeline(
         })
         .unwrap_or("")
         .to_string();
-    let already_cto_approved = wi.record.get("cto_verdict").and_then(|v| v.as_str()) == Some("approved")
+    let already_cto_approved = wi.record.get("cto_verdict").and_then(|v| v.as_str())
+        == Some("approved")
         && !prev_ceo_brief.is_empty()
         && !prev_cto_route.is_empty();
 
-    let (ceo_brief, ceo_route_label, cto_reply, cto_route_label) = if already_cto_approved && run_coding_worker {
+    let (ceo_brief, ceo_route_label, cto_reply, cto_route_label) = if already_cto_approved
+        && run_coding_worker
+    {
         // Resume directly at Stage 3 (`Worktree Worker`) when Stage 1 & Stage 2 already approved this item!
         let prev_cto_notes = wi
             .record
@@ -832,7 +901,12 @@ pub async fn drive_work_item_pipeline(
             }),
         )
         .await?;
-        (prev_ceo_brief, prev_ceo_route, prev_cto_notes, prev_cto_route)
+        (
+            prev_ceo_brief,
+            prev_ceo_route,
+            prev_cto_notes,
+            prev_cto_route,
+        )
     } else if let Some((fast_brief, fast_cto)) =
         crate::review_actions::can_fast_track_bugfix(item_id, &work_kind, &domain, &summary)
     {
@@ -845,7 +919,11 @@ pub async fn drive_work_item_pipeline(
         sup.db
             .upsert_with(SCHEMA_WORK_ITEM, item_id, None, |cur| {
                 let mut r = cur.map(|c| c.record.clone()).unwrap_or_else(|| json!({}));
-                r["work_status"] = json!(if run_coding_worker { "executing" } else { "active" });
+                r["work_status"] = json!(if run_coding_worker {
+                    "executing"
+                } else {
+                    "active"
+                });
                 r["cto_verdict"] = json!("approved");
                 r["cto_notes"] = json!(format!("[deterministic-fast-track] {}", fast_cto));
                 r["updated_at"] = json!(now);
@@ -950,7 +1028,10 @@ pub async fn drive_work_item_pipeline(
             owner_agent, title, domain, venue_desc, summary, signal, repo_ctx
         );
 
-        let ceo_res = sup.router.dispatch("CEO", "fast", &ceo_prompt, 60_000).await?;
+        let ceo_res = sup
+            .router
+            .dispatch("CEO", "fast", &ceo_prompt, 60_000)
+            .await?;
         let ceo_route_label = format!("{}/{}", ceo_res.selected_provider, ceo_res.selected_model);
         let ceo_brief = ceo_res.reply.trim().to_string();
 
@@ -970,7 +1051,10 @@ pub async fn drive_work_item_pipeline(
             "CEO_LLM_SCOPED",
             item_id,
             "ok",
-            &format!("Scoped '{}' via `{}` for `{}`", title, ceo_route_label, owner_agent),
+            &format!(
+                "Scoped '{}' via `{}` for `{}`",
+                title, ceo_route_label, owner_agent
+            ),
             json!({ "item_id": item_id, "route": ceo_route_label, "brief": ceo_brief }),
         )
         .await?;
@@ -987,7 +1071,10 @@ pub async fn drive_work_item_pipeline(
             .map(|d| {
                 format!(
                     "### {}\n{}",
-                    d.record.get("doc_slug").and_then(|v| v.as_str()).unwrap_or(""),
+                    d.record
+                        .get("doc_slug")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(""),
                     d.record
                         .get("body_markdown")
                         .and_then(|v| v.as_str())
@@ -1010,7 +1097,10 @@ pub async fn drive_work_item_pipeline(
             title, domain, venue_desc, signal, ceo_brief, contracts_text
         );
 
-        let cto_res = sup.router.dispatch("CTO", "fast", &cto_prompt, 60_000).await?;
+        let cto_res = sup
+            .router
+            .dispatch("CTO", "fast", &cto_prompt, 60_000)
+            .await?;
         let cto_route_label = format!("{}/{}", cto_res.selected_provider, cto_res.selected_model);
         let cto_reply = cto_res.reply.trim().to_string();
         let is_rejected = cto_reply.to_ascii_uppercase().starts_with("REJECTED");
@@ -1052,7 +1142,11 @@ pub async fn drive_work_item_pipeline(
         sup.db
             .upsert_with(SCHEMA_WORK_ITEM, item_id, None, |cur| {
                 let mut r = cur.map(|c| c.record.clone()).unwrap_or_else(|| json!({}));
-                r["work_status"] = json!(if run_coding_worker { "executing" } else { "active" });
+                r["work_status"] = json!(if run_coding_worker {
+                    "executing"
+                } else {
+                    "active"
+                });
                 r["cto_verdict"] = json!("approved");
                 r["cto_notes"] = json!(format!("[{}] {}", cto_route_label, cto_reply));
                 r["updated_at"] = json!(now);
@@ -1105,8 +1199,14 @@ pub async fn drive_work_item_pipeline(
     )
     .await?;
 
-    let (_, base_sha, _) =
-        run_shell_cmd("/usr/bin/git", &["rev-parse", "HEAD"], Some(&wt_path), false, 5_000).await?;
+    let (_, base_sha, _) = run_shell_cmd(
+        "/usr/bin/git",
+        &["rev-parse", "HEAD"],
+        Some(&wt_path),
+        false,
+        5_000,
+    )
+    .await?;
 
     let is_lastdb_core = target.slug == "lastdb";
     let build_constraint = if is_lastdb_core {
@@ -1149,16 +1249,29 @@ pub async fn drive_work_item_pipeline(
         "WORKER_DISPATCHED",
         item_id,
         "info",
-        &format!("Dispatched coding worker in `{}` on branch `{}`", wt_str, branch_name),
+        &format!(
+            "Dispatched coding worker in `{}` on branch `{}`",
+            wt_str, branch_name
+        ),
         json!({ "worktree": wt_str, "branch": branch_name }),
     )
     .await?;
 
     let worker_res = sup
         .router
-        .dispatch_in_dir(&owner_agent, "normal", &worker_prompt, Some(&wt_str), true, 300_000)
+        .dispatch_in_dir(
+            &owner_agent,
+            "normal",
+            &worker_prompt,
+            Some(&wt_str),
+            true,
+            300_000,
+        )
         .await?;
-    let worker_route_label = format!("{}/{}", worker_res.selected_provider, worker_res.selected_model);
+    let worker_route_label = format!(
+        "{}/{}",
+        worker_res.selected_provider, worker_res.selected_model
+    );
 
     // ---------------------------------------------------------
     // STAGE 4: Post-Edit CTO Diff Guard, Commit, and PR / Local Merge
@@ -1171,12 +1284,20 @@ pub async fn drive_work_item_pipeline(
         5_000,
     )
     .await?;
-    let (_, cur_head, _) =
-        run_shell_cmd("/usr/bin/git", &["rev-parse", "HEAD"], Some(&wt_path), false, 5_000).await?;
+    let (_, cur_head, _) = run_shell_cmd(
+        "/usr/bin/git",
+        &["rev-parse", "HEAD"],
+        Some(&wt_path),
+        false,
+        5_000,
+    )
+    .await?;
 
     if status_porcelain.is_empty() && cur_head == base_sha {
         if let Some(idx) = worker_res.reply.find("ALREADY_FIXED:") {
-            let evidence = worker_res.reply[idx + "ALREADY_FIXED:".len()..].trim().to_string();
+            let evidence = worker_res.reply[idx + "ALREADY_FIXED:".len()..]
+                .trim()
+                .to_string();
             let now_fin = now_rfc3339();
             sup.db
                 .upsert_with(SCHEMA_WORK_ITEM, item_id, None, |cur| {
@@ -1233,7 +1354,8 @@ pub async fn drive_work_item_pipeline(
                     {
                         crate::probes::invalidate_papercut_probe_cache();
                         if pc_ok {
-                            closed_pc_suffix = format!(" · closed `{}` as fixed (`{}`)", pc_slug, fixed_by);
+                            closed_pc_suffix =
+                                format!(" · closed `{}` as fixed (`{}`)", pc_slug, fixed_by);
                         }
                     }
                 }
@@ -1301,7 +1423,9 @@ pub async fn drive_work_item_pipeline(
         {
             return Ok(());
         }
-        return Err("Coding worker exited cleanly without modifying any files in the worktree".into());
+        return Err(
+            "Coding worker exited cleanly without modifying any files in the worktree".into(),
+        );
     }
 
     if !status_porcelain.is_empty() {
@@ -1345,7 +1469,10 @@ pub async fn drive_work_item_pipeline(
     )
     .await?;
     if !staged_check.is_empty() {
-        let commit_msg = format!("feat: {}\n\nWorkItem: {}\nRouted-Via: {}", title, item_id, worker_route_label);
+        let commit_msg = format!(
+            "feat: {}\n\nWorkItem: {}\nRouted-Via: {}",
+            title, item_id, worker_route_label
+        );
         let (cok, cout, cerr) = run_shell_cmd(
             "/usr/bin/git",
             &["commit", "-m", &commit_msg],
@@ -1429,12 +1556,7 @@ pub async fn drive_work_item_pipeline(
         }
 
         let pr_url = prout.lines().last().unwrap_or(&prout).trim().to_string();
-        let pr_num = pr_url
-            .rsplit('/')
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_string();
+        let pr_num = pr_url.rsplit('/').next().unwrap_or("").trim().to_string();
 
         // Arm auto-merge (non-fatal if branch protection doesn't require queue)
         if !pr_num.is_empty() {
@@ -1487,7 +1609,10 @@ pub async fn drive_work_item_pipeline(
             "PR_OPENED",
             item_id,
             "approved",
-            &format!("Opened PR {} via `{}` (commit `{}`)", pr_url, worker_route_label, commit_sha),
+            &format!(
+                "Opened PR {} via `{}` (commit `{}`)",
+                pr_url, worker_route_label, commit_sha
+            ),
             json!({ "pr_url": pr_url, "commit": commit_sha, "route": worker_route_label }),
         )
         .await?;
@@ -1526,7 +1651,7 @@ pub async fn drive_work_item_pipeline(
         }
 
         let mut landed_where = format!("branch `{}` ({})", branch_name, commit_sha);
-                let (mok, _, _) = run_shell_cmd(
+        let (mok, _, _) = run_shell_cmd(
             "/usr/bin/git",
             &["merge", "--ff-only", &branch_name],
             Some(&target.local_dir),
@@ -1611,7 +1736,11 @@ pub async fn drive_work_item_pipeline(
 
 /// Stage 4 gates for lastcorp's own source (UI JS syntax, UI size cap, LastDB read rules, full
 /// `cargo build`). Runs in the worktree before anything leaves the machine.
-pub(crate) async fn stage4_self_gates(wt_path: &Path, item_id: &str, commit_sha: &str) -> Result<String, String> {
+pub(crate) async fn stage4_self_gates(
+    wt_path: &Path,
+    item_id: &str,
+    commit_sha: &str,
+) -> Result<String, String> {
     let wt_str = wt_path.to_string_lossy().to_string();
     // Gate 1: Verify `<script>` JS syntax in `src/ui.html` via `node --check` so broken UI JS can never merge!
     let ui_file = wt_path.join("src/ui.html");
@@ -1625,14 +1754,18 @@ pub(crate) async fn stage4_self_gates(wt_path: &Path, item_id: &str, commit_sha:
                 )
                 );
             }
-            if let (Some(s_open), Some(s_close)) = (ui_html.rfind("<script>"), ui_html.rfind("</script>")) {
+            if let (Some(s_open), Some(s_close)) =
+                (ui_html.rfind("<script>"), ui_html.rfind("</script>"))
+            {
                 if s_close > s_open + 8 {
                     let js_code = &ui_html[s_open + 8..s_close];
-                    let tmp_js = std::env::temp_dir().join(format!("lastcorp-ui-gate-{}.js", item_id));
+                    let tmp_js =
+                        std::env::temp_dir().join(format!("lastcorp-ui-gate-{}.js", item_id));
                     if tokio::fs::write(&tmp_js, js_code).await.is_ok() {
                         let tmp_str = tmp_js.to_string_lossy().to_string();
                         let (js_ok, js_out, js_err) =
-                            run_shell_cmd("node", &["--check", &tmp_str], None, false, 8_000).await?;
+                            run_shell_cmd("node", &["--check", &tmp_str], None, false, 8_000)
+                                .await?;
                         let _ = tokio::fs::remove_file(&tmp_js).await;
                         if !js_ok {
                             return Err(format!(
@@ -1656,18 +1789,18 @@ pub(crate) async fn stage4_self_gates(wt_path: &Path, item_id: &str, commit_sha:
     // Gate 2: Full `cargo build` (reusing warm target cache) so both Rust compilation and `~/.local/bin/last-corp` binary stay green!
     let mut signal_out = format!("Committed {} in worktree {}", commit_sha, wt_str);
     if wt_path.join("Cargo.toml").exists() {
-        let (bld_ok, bld_out, bld_err) = run_shell_cmd(
-            "cargo",
-            &["build"],
-            Some(wt_path),
-            false,
-            90_000,
-        )
-        .await?;
+        let (bld_ok, bld_out, bld_err) =
+            run_shell_cmd("cargo", &["build"], Some(wt_path), false, 90_000).await?;
         if !bld_ok {
-            return Err(format!("Stage 4 `cargo build` gate failed in worktree: {} {}", bld_out, bld_err));
+            return Err(format!(
+                "Stage 4 `cargo build` gate failed in worktree: {} {}",
+                bld_out, bld_err
+            ));
         }
-        signal_out = format!("cargo build + node --check green on commit `{}`", commit_sha);
+        signal_out = format!(
+            "cargo build + node --check green on commit `{}`",
+            commit_sha
+        );
     }
 
     Ok(signal_out)
@@ -1854,7 +1987,8 @@ pub async fn poll_open_worker_prs(
                             .chars()
                             .take(7)
                             .collect();
-                        crate::autonomy::record_self_improve_ship(&sup.db, &merge_sha, &title).await;
+                        crate::autonomy::record_self_improve_ship(&sup.db, &merge_sha, &title)
+                            .await;
                     }
                     let now = now_rfc3339();
                     let _ = sup
@@ -2012,7 +2146,8 @@ pub async fn poll_open_worker_prs(
                         let failed_names: Vec<String> = checks
                             .iter()
                             .filter_map(|c| {
-                                let conc = c.get("conclusion").and_then(|s| s.as_str()).unwrap_or("");
+                                let conc =
+                                    c.get("conclusion").and_then(|s| s.as_str()).unwrap_or("");
                                 if conc == "FAILURE" {
                                     c.get("name")
                                         .and_then(|s| s.as_str())
@@ -2096,7 +2231,12 @@ async fn repair_red_worker_pr(
     .await;
     let _ = run_shell_cmd(
         "/usr/bin/git",
-        &["checkout", "-B", &branch_name, &format!("origin/{}", branch_name)],
+        &[
+            "checkout",
+            "-B",
+            &branch_name,
+            &format!("origin/{}", branch_name),
+        ],
         Some(&wt_path),
         false,
         10_000,
@@ -2190,7 +2330,10 @@ async fn repair_red_worker_pr(
             5_000,
         )
         .await?;
-        let route_lbl = format!("{}/{}", route_res.selected_provider, route_res.selected_model);
+        let route_lbl = format!(
+            "{}/{}",
+            route_res.selected_provider, route_res.selected_model
+        );
         let _ = upsert_worker_run(
             sup,
             item_id,
@@ -2277,8 +2420,14 @@ async fn heal_conflicting_worker_pr(
     .await
     .unwrap_or((false, String::new(), String::new()));
 
-    let (_, base_sha, _) =
-        run_shell_cmd("/usr/bin/git", &["rev-parse", "HEAD"], Some(&wt_path), false, 5_000).await?;
+    let (_, base_sha, _) = run_shell_cmd(
+        "/usr/bin/git",
+        &["rev-parse", "HEAD"],
+        Some(&wt_path),
+        false,
+        5_000,
+    )
+    .await?;
 
     let is_lastdb_core = target.slug == "lastdb";
     let build_rule = if is_lastdb_core {
@@ -2314,7 +2463,10 @@ async fn heal_conflicting_worker_pr(
         .dispatch_in_dir(guardian_id, "normal", &prompt, Some(&wt_str), true, 240_000)
         .await
         .map_err(|e| e.to_string())?;
-    let route_lbl = format!("{}/{}", route_res.selected_provider, route_res.selected_model);
+    let route_lbl = format!(
+        "{}/{}",
+        route_res.selected_provider, route_res.selected_model
+    );
 
     let (_, dirty, _) = run_shell_cmd(
         "/usr/bin/git",

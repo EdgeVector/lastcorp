@@ -245,17 +245,22 @@ pub async fn save_agent_loops(
 ) -> Result<(), LastDbError> {
     let now = now_rfc3339();
     let body = serde_json::to_string_pretty(loops).unwrap_or_else(|_| "[]".to_string());
-    db.upsert_with(SCHEMA_AGENT_DOC, agent_id, Some(SELF_LOOPS_DOC_SLUG), |_| {
-        json!({
-            "owner_id": agent_id,
-            "doc_slug": SELF_LOOPS_DOC_SLUG,
-            "title": format!("{} — Self-Wakeups & Recurring Loops", agent_id),
-            "doc_kind": "schedule",
-            "body_markdown": body,
-            "updated_by_agent": updated_by,
-            "updated_at": now,
-        })
-    })
+    db.upsert_with(
+        SCHEMA_AGENT_DOC,
+        agent_id,
+        Some(SELF_LOOPS_DOC_SLUG),
+        |_| {
+            json!({
+                "owner_id": agent_id,
+                "doc_slug": SELF_LOOPS_DOC_SLUG,
+                "title": format!("{} — Self-Wakeups & Recurring Loops", agent_id),
+                "doc_kind": "schedule",
+                "body_markdown": body,
+                "updated_by_agent": updated_by,
+                "updated_at": now,
+            })
+        },
+    )
     .await?;
     Ok(())
 }
@@ -369,7 +374,8 @@ pub async fn toggle_or_delete_agent_loop(
     } else if let Some(item) = loops.iter_mut().find(|l| l.loop_id == loop_id) {
         item.enabled = !item.enabled;
         if item.enabled {
-            item.next_wake_epoch = now_epoch_secs() + item.interval_secs.max(MIN_LOOP_INTERVAL_SECS);
+            item.next_wake_epoch =
+                now_epoch_secs() + item.interval_secs.max(MIN_LOOP_INTERVAL_SECS);
         }
     }
     save_agent_loops(&sup.db, agent_id, &loops, actor).await?;
@@ -420,13 +426,7 @@ pub fn directive_prompt_instructions(agent_id: &str, existing_loops: &[SelfWakeu
                 };
                 format!(
                     "- `{}` [{} · {} `{}` · runs={} · {}]\n  Self-prompt: {}",
-                    l.loop_id,
-                    status,
-                    l.mode,
-                    l.cadence_label,
-                    l.run_count,
-                    due_in,
-                    l.self_prompt
+                    l.loop_id, status, l.mode, l.cadence_label, l.run_count, due_in, l.self_prompt
                 )
             })
             .collect::<Vec<_>>()
@@ -470,10 +470,7 @@ fn parse_kv_fields(inner: &str) -> HashMap<String, String> {
     let mut map = HashMap::new();
     for part in inner.split('|') {
         if let Some((k, v)) = part.split_once('=') {
-            map.insert(
-                k.trim().to_ascii_lowercase(),
-                v.trim().to_string(),
-            );
+            map.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
         }
     }
     map
@@ -494,7 +491,8 @@ pub fn parse_agent_directives(reply: &str) -> (String, Vec<AgentDirective>) {
                     .or_else(|| kv.get("interval"))
                     .map(String::as_str)
                     .unwrap_or("1h");
-                let (secs, label) = parse_duration_secs(dur_raw).unwrap_or((3600, "1h".to_string()));
+                let (secs, label) =
+                    parse_duration_secs(dur_raw).unwrap_or((3600, "1h".to_string()));
                 let slug = kv.get("id").map(String::as_str).unwrap_or("kpi-loop");
                 let prompt = kv.get("prompt").cloned().unwrap_or_default();
                 if !prompt.is_empty() {
@@ -517,7 +515,8 @@ pub fn parse_agent_directives(reply: &str) -> (String, Vec<AgentDirective>) {
                     .or_else(|| kv.get("every"))
                     .map(String::as_str)
                     .unwrap_or("30m");
-                let (secs, label) = parse_duration_secs(dur_raw).unwrap_or((1800, "30m".to_string()));
+                let (secs, label) =
+                    parse_duration_secs(dur_raw).unwrap_or((1800, "30m".to_string()));
                 let slug = kv.get("id").map(String::as_str).unwrap_or("followup");
                 let prompt = kv.get("prompt").cloned().unwrap_or_default();
                 if !prompt.is_empty() {
@@ -549,11 +548,14 @@ pub fn parse_agent_directives(reply: &str) -> (String, Vec<AgentDirective>) {
             if let Some(inner) = rest.strip_suffix("]]") {
                 let kv = parse_kv_fields(inner);
                 let parse_b = |k: &str| -> Option<bool> {
-                    kv.get(k).map(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "on" | "yes"))
+                    kv.get(k).map(|v| {
+                        matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "on" | "yes")
+                    })
                 };
                 directives.push(AgentDirective::TuneAutonomy {
                     autonomy_enabled: parse_b("autonomy_enabled").or_else(|| parse_b("enabled")),
-                    recursive_self_improve: parse_b("recursive_self_improve").or_else(|| parse_b("rsi")),
+                    recursive_self_improve: parse_b("recursive_self_improve")
+                        .or_else(|| parse_b("rsi")),
                     auto_dispatch_workers: parse_b("auto_dispatch_workers"),
                     auto_triage_papercuts: parse_b("auto_triage_papercuts"),
                     auto_review_prs: parse_b("auto_review_prs"),
@@ -632,7 +634,10 @@ pub fn parse_agent_directives(reply: &str) -> (String, Vec<AgentDirective>) {
             if let Some(inner) = rest.strip_suffix("]]") {
                 let kv = parse_kv_fields(inner);
                 if let Some(en) = kv.get("enabled") {
-                    let enabled = matches!(en.to_ascii_lowercase().as_str(), "true" | "1" | "on" | "yes");
+                    let enabled = matches!(
+                        en.to_ascii_lowercase().as_str(),
+                        "true" | "1" | "on" | "yes"
+                    );
                     directives.push(AgentDirective::SetAutonomy { enabled });
                     continue;
                 }
@@ -657,7 +662,10 @@ pub fn parse_agent_directives(reply: &str) -> (String, Vec<AgentDirective>) {
                 if !domain.is_empty() && !title.is_empty() {
                     let owner = kv.get("owner").cloned().filter(|s| !s.is_empty());
                     let signal = kv.get("signal").cloned().unwrap_or_else(|| {
-                        format!("GitHub Actions ci-required green on PR + live verification in {}", domain)
+                        format!(
+                            "GitHub Actions ci-required green on PR + live verification in {}",
+                            domain
+                        )
                     });
                     let summary = kv.get("summary").cloned().unwrap_or_else(|| title.clone());
                     directives.push(AgentDirective::DispatchWork {
@@ -903,7 +911,10 @@ pub async fn execute_agent_directives(
                 let reconciled = crate::autonomy::reconcile_papercut_work_items(sup).await;
                 let requeued = requeue_stalled_work(sup, target).await;
                 if !reconciled.is_empty() {
-                    receipts.push(format!("reconciled {} already-fixed item(s)", reconciled.len()));
+                    receipts.push(format!(
+                        "reconciled {} already-fixed item(s)",
+                        reconciled.len()
+                    ));
                 }
                 if !requeued.is_empty() {
                     receipts.push(format!("re-queued `{}`", requeued.join("`, `")));
@@ -979,7 +990,11 @@ async fn requeue_stalled_work(sup: &CompanySupervisor, target: &str) -> Vec<Stri
             .and_then(Value::as_str)
             .unwrap_or(&w.key.hash)
             .to_string();
-        let status = w.record.get("work_status").and_then(Value::as_str).unwrap_or("");
+        let status = w
+            .record
+            .get("work_status")
+            .and_then(Value::as_str)
+            .unwrap_or("");
         if status != "needs_attention" {
             continue;
         }
@@ -1053,7 +1068,10 @@ pub async fn run_due_self_wakeups(
 
     // Check daily LLM cap if configured (> 0)
     let aut_st = read_autonomy_state(&sup.db).await;
-    if force_loop_id.is_none() && aut_st.daily_llm_cap > 0 && aut_st.calls_today >= aut_st.daily_llm_cap {
+    if force_loop_id.is_none()
+        && aut_st.daily_llm_cap > 0
+        && aut_st.calls_today >= aut_st.daily_llm_cap
+    {
         return Vec::new();
     }
 
@@ -1074,7 +1092,8 @@ pub async fn run_due_self_wakeups(
 
         // Advance `next_wake_epoch` immediately before LLM call so overlapping wakes cannot double-fire
         let started_s = now_epoch_secs();
-        loops[idx].next_wake_epoch = started_s + current_loop.interval_secs.max(MIN_LOOP_INTERVAL_SECS);
+        loops[idx].next_wake_epoch =
+            started_s + current_loop.interval_secs.max(MIN_LOOP_INTERVAL_SECS);
         if current_loop.mode == "once" && force_loop_id.is_none() {
             loops[idx].enabled = false;
         }
@@ -1087,7 +1106,10 @@ pub async fn run_due_self_wakeups(
         if let Some(pos) = loops.iter().position(|l| l.loop_id == lid) {
             loops[pos].run_count = current_loop.run_count + 1;
             loops[pos].last_run_at = Some(now_rfc3339());
-            loops[pos].last_route = outcome.get("route").and_then(Value::as_str).map(String::from);
+            loops[pos].last_route = outcome
+                .get("route")
+                .and_then(Value::as_str)
+                .map(String::from);
             loops[pos].last_summary = outcome
                 .get("summary")
                 .and_then(Value::as_str)
@@ -1174,8 +1196,16 @@ async fn execute_single_self_wakeup(
     let mut work_lines = Vec::new();
     for w in open_items.iter().take(20) {
         let iid = crate::work_index::item_id(w);
-        let st = w.record.get("work_status").and_then(Value::as_str).unwrap_or("");
-        let owner = w.record.get("owner_agent").and_then(Value::as_str).unwrap_or("");
+        let st = w
+            .record
+            .get("work_status")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let owner = w
+            .record
+            .get("owner_agent")
+            .and_then(Value::as_str)
+            .unwrap_or("");
         let dom = w.record.get("domain").and_then(Value::as_str).unwrap_or("");
         let title = w.record.get("title").and_then(Value::as_str).unwrap_or("");
         let run = runs_map.get(iid);
@@ -1224,16 +1254,24 @@ async fn execute_single_self_wakeup(
         .map(|a| {
             format!(
                 "- {} `{}`: {}",
-                a.record.get("created_at").and_then(Value::as_str).unwrap_or(""),
-                a.record.get("action_type").and_then(Value::as_str).unwrap_or(""),
-                a.record.get("summary").and_then(Value::as_str).unwrap_or("")
+                a.record
+                    .get("created_at")
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+                a.record
+                    .get("action_type")
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+                a.record
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
             )
         })
         .collect::<Vec<_>>()
         .join("\n");
 
-    let roi_summary =
-        crate::autonomy::summarize_subsystem_effectiveness(&open_items, &aut_state);
+    let roi_summary = crate::autonomy::summarize_subsystem_effectiveness(&open_items, &aut_state);
     let kpi_scorecard_section = if is_kpi_exec {
         let targets = crate::kpi_targets::parse_kpi_targets_doc(kpi_targets_raw);
         let scorecard =
@@ -1397,7 +1435,10 @@ async fn execute_single_self_wakeup(
 
     let mut journal_sections: Vec<String> = vec![entry_header];
     if !prior_journal.trim().is_empty() {
-        for old in prior_journal.split("\n\n---\n\n").take(MAX_JOURNAL_ENTRIES - 1) {
+        for old in prior_journal
+            .split("\n\n---\n\n")
+            .take(MAX_JOURNAL_ENTRIES - 1)
+        {
             let trimmed = old.trim();
             if !trimmed.is_empty() {
                 journal_sections.push(trimmed.to_string());
@@ -1407,21 +1448,29 @@ async fn execute_single_self_wakeup(
     let updated_journal = journal_sections.join("\n\n---\n\n");
     let _ = sup
         .db
-        .upsert_with(SCHEMA_AGENT_DOC, agent_id, Some(LOOP_JOURNAL_DOC_SLUG), |_| {
-            json!({
-                "owner_id": agent_id,
-                "doc_slug": LOOP_JOURNAL_DOC_SLUG,
-                "title": format!("{} — Self-Loop KPI & Execution Journal", agent_id),
-                "doc_kind": "journal",
-                "body_markdown": updated_journal,
-                "updated_by_agent": agent_id,
-                "updated_at": now_iso,
-            })
-        })
+        .upsert_with(
+            SCHEMA_AGENT_DOC,
+            agent_id,
+            Some(LOOP_JOURNAL_DOC_SLUG),
+            |_| {
+                json!({
+                    "owner_id": agent_id,
+                    "doc_slug": LOOP_JOURNAL_DOC_SLUG,
+                    "title": format!("{} — Self-Loop KPI & Execution Journal", agent_id),
+                    "doc_kind": "journal",
+                    "body_markdown": updated_journal,
+                    "updated_by_agent": agent_id,
+                    "updated_at": now_iso,
+                })
+            },
+        )
         .await;
 
     let _ = state_json;
-    let first_line = summary_text.lines().next().unwrap_or("Completed self-wakeup");
+    let first_line = summary_text
+        .lines()
+        .next()
+        .unwrap_or("Completed self-wakeup");
     let _ = sup
         .log_ledger(
             agent_id,

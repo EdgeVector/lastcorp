@@ -41,7 +41,9 @@ async fn git(wt: &Path, args: &[&str]) -> Option<String> {
     cmd.arg("-C").arg(wt).args(args);
     cmd.kill_on_drop(true);
     match tokio::time::timeout(Duration::from_secs(10), cmd.output()).await {
-        Ok(Ok(out)) if out.status.success() => Some(String::from_utf8_lossy(&out.stdout).to_string()),
+        Ok(Ok(out)) if out.status.success() => {
+            Some(String::from_utf8_lossy(&out.stdout).to_string())
+        }
         _ => None,
     }
 }
@@ -54,7 +56,10 @@ fn parse_allowlist(text: &str) -> HashMap<String, usize> {
             continue;
         }
         let mut parts = line.split_whitespace();
-        if let (Some(p), Some(n)) = (parts.next(), parts.next().and_then(|n| n.parse::<usize>().ok())) {
+        if let (Some(p), Some(n)) = (
+            parts.next(),
+            parts.next().and_then(|n| n.parse::<usize>().ok()),
+        ) {
             out.insert(p.to_string(), n);
         }
     }
@@ -112,13 +117,19 @@ pub async fn lastdb_read_gate(wt: &Path) -> Result<(), String> {
         None => problems.push("could not diff the protected LastDB files against main".to_string()),
     }
 
-    let worker_src = tokio::fs::read_to_string(wt.join("src/worker.rs")).await.unwrap_or_default();
+    let worker_src = tokio::fs::read_to_string(wt.join("src/worker.rs"))
+        .await
+        .unwrap_or_default();
     if !worker_src.contains(concat!("read_gate::lastdb_read", "_gate(")) {
         problems.push("src/worker.rs no longer runs the Stage 4 LastDB read gate".to_string());
     }
 
     // The allowlist may only go down: caps come from the base, and a raised count fails.
-    let current = parse_allowlist(&tokio::fs::read_to_string(wt.join(ALLOWLIST)).await.unwrap_or_default());
+    let current = parse_allowlist(
+        &tokio::fs::read_to_string(wt.join(ALLOWLIST))
+            .await
+            .unwrap_or_default(),
+    );
     let caps = match git(wt, &["show", &format!("{}:{}", base, ALLOWLIST)]).await {
         Some(text) => parse_allowlist(&text),
         None => current.clone(),
@@ -126,7 +137,10 @@ pub async fn lastdb_read_gate(wt: &Path) -> Result<(), String> {
     for (file, n) in &current {
         let cap = caps.get(file).copied().unwrap_or(0);
         if *n > cap {
-            problems.push(format!("{} raises {} from {} to {}", ALLOWLIST, file, cap, n));
+            problems.push(format!(
+                "{} raises {} from {} to {}",
+                ALLOWLIST, file, cap, n
+            ));
         }
     }
 
@@ -145,7 +159,13 @@ pub async fn lastdb_read_gate(wt: &Path) -> Result<(), String> {
     let changes_call = concat!(".changes", "(");
     let read_one_call = concat!(".read", "_one(");
     let copy_markers: [&str; 7] = [
-        "static ", "OnceLock", "LazyLock", "lazy_static", "Mutex<", "RwLock<", "DashMap",
+        "static ",
+        "OnceLock",
+        "LazyLock",
+        "lazy_static",
+        "Mutex<",
+        "RwLock<",
+        "DashMap",
     ];
     let record_type = concat!("Stored", "Record");
 

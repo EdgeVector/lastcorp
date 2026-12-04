@@ -57,7 +57,13 @@ pub fn can_fast_track_bugfix(
         return None;
     }
 
-    let first_line: String = sum.lines().next().unwrap_or(sum).chars().take(220).collect();
+    let first_line: String = sum
+        .lines()
+        .next()
+        .unwrap_or(sum)
+        .chars()
+        .take(220)
+        .collect();
     let synthesized_ceo_brief = format!(
         "- Target `{}`: trace and resolve the reported papercut symptom (`{}`).\n\
          - Inspect `origin/main` first; if already fixed upstream, leave the worktree clean and reply with `ALREADY_FIXED: <PR/commit> | <proof>`.\n\
@@ -78,7 +84,9 @@ pub fn can_fast_track_bugfix(
 /// never trigger code revisions or external PR comments.
 pub fn extract_actionable_defect(reply: &str) -> Option<String> {
     let trimmed = reply.trim();
-    if trimmed.to_ascii_uppercase().starts_with("VERDICT: READY") || trimmed.contains("WAITING_ON_CI") {
+    if trimmed.to_ascii_uppercase().starts_with("VERDICT: READY")
+        || trimmed.contains("WAITING_ON_CI")
+    {
         return None;
     }
     if !trimmed.contains("ACTIONABLE_DEFECT:") {
@@ -212,7 +220,11 @@ async fn run_self_pr_revision(
     let pr_prefix = format!("{}#{}@", repo, pr.number);
     let rev_key = format!("{}{}", pr_prefix, rev_token);
 
-    if initial_followups.revised_pr_revs.iter().any(|k| k == &rev_key) {
+    if initial_followups
+        .revised_pr_revs
+        .iter()
+        .any(|k| k == &rev_key)
+    {
         return None;
     }
     let prior_revs_for_pr = initial_followups
@@ -395,7 +407,10 @@ async fn provision_reviewfix_worktree(
     )
     .await?;
     if !fok {
-        return Err(format!("git fetch origin {} failed: {} {}", branch, fout, ferr));
+        return Err(format!(
+            "git fetch origin {} failed: {} {}",
+            branch, fout, ferr
+        ));
     }
 
     let (cok, cout, cerr) = run_shell_cmd(
@@ -471,7 +486,10 @@ async fn execute_reviewfix_in_worktree(
     .await?;
 
     // Guard against clobbering if another healer already advanced the remote branch past `pr.head_sha`.
-    if pr.head_sha.len() >= 7 && !base_sha.starts_with(&pr.head_sha) && !pr.head_sha.starts_with(&base_sha) {
+    if pr.head_sha.len() >= 7
+        && !base_sha.starts_with(&pr.head_sha)
+        && !pr.head_sha.starts_with(&base_sha)
+    {
         return Ok(None);
     }
 
@@ -518,7 +536,10 @@ async fn execute_reviewfix_in_worktree(
         )
         .await
         .map_err(|e| e.to_string())?;
-    let worker_route = format!("{}/{}", route_res.selected_provider, route_res.selected_model);
+    let worker_route = format!(
+        "{}/{}",
+        route_res.selected_provider, route_res.selected_model
+    );
 
     let (_, status_porcelain, _) = run_shell_cmd(
         "/usr/bin/git",
@@ -585,7 +606,9 @@ async fn execute_reviewfix_in_worktree(
             && !dline.starts_with("+++")
             && (dline.contains(attr_test) || dline.contains(attr_tokio_test))
         {
-            return Err("Review-fix diff guard blocked prohibited test attribute in diff".to_string());
+            return Err(
+                "Review-fix diff guard blocked prohibited test attribute in diff".to_string(),
+            );
         }
     }
 
@@ -717,7 +740,11 @@ async fn run_external_pr_comment(
                 let mut st = parse_followup_state(
                     existing.and_then(|e| e.record.get("body_markdown").and_then(|v| v.as_str())),
                 );
-                if let Some(rec) = st.external_pr_comments.iter_mut().find(|c| c.pr_id == pr_id) {
+                if let Some(rec) = st
+                    .external_pr_comments
+                    .iter_mut()
+                    .find(|c| c.pr_id == pr_id)
+                {
                     if rec.comment_count < MAX_COMMENTS_PER_PR
                         && !pr.head_sha.is_empty()
                         && rec.last_head_sha != pr.head_sha

@@ -150,7 +150,10 @@ fn meaningful_tokens(title: &str) -> HashSet<String> {
         .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|w| {
             let is_hex_sha = w.len() >= 7 && w.chars().all(|c| c.is_ascii_hexdigit());
-            w.len() > 2 && !w.chars().all(|c| c.is_ascii_digit()) && !is_hex_sha && !STOP.contains(w)
+            w.len() > 2
+                && !w.chars().all(|c| c.is_ascii_digit())
+                && !is_hex_sha
+                && !STOP.contains(w)
         })
         .map(String::from)
         .collect()
@@ -160,7 +163,10 @@ fn comp_family(comp: &str) -> &str {
     comp.split(['-', '_', '/']).next().unwrap_or(comp)
 }
 
-fn pick_better_canonical<'a>(a: &'a OpenPapercutRow, b: &'a OpenPapercutRow) -> &'a OpenPapercutRow {
+fn pick_better_canonical<'a>(
+    a: &'a OpenPapercutRow,
+    b: &'a OpenPapercutRow,
+) -> &'a OpenPapercutRow {
     let key_a = (
         sev_rank(&a.sev),
         std::cmp::Reverse(a.seen),
@@ -182,10 +188,7 @@ fn pick_better_canonical<'a>(a: &'a OpenPapercutRow, b: &'a OpenPapercutRow) -> 
 /// 1. Retires open papercuts targeting retired/paused systems or external non-repo sandboxes.
 /// 2. Deduplicates overlapping open papercuts into the canonical highest-signal record.
 /// 3. Expires stale one-off `P3`s (`seen=1`, `>14d` old) and promotes recurring `P3`s (`seen>=2`) to `P2`.
-pub async fn run_papercut_backlog_groomer(
-    sup: &CompanySupervisor,
-    force_now: bool,
-) -> GroomReport {
+pub async fn run_papercut_backlog_groomer(sup: &CompanySupervisor, force_now: bool) -> GroomReport {
     if !force_now {
         let Ok(mut guard) = groomer_cooldown().lock() else {
             return GroomReport::default();
@@ -247,7 +250,10 @@ pub async fn run_papercut_backlog_groomer(
 
     let mut by_norm: HashMap<String, Vec<&OpenPapercutRow>> = HashMap::new();
     for r in &active_rows {
-        by_norm.entry(normalize_title_key(&r.title)).or_default().push(*r);
+        by_norm
+            .entry(normalize_title_key(&r.title))
+            .or_default()
+            .push(*r);
     }
 
     for grp in by_norm.values() {
