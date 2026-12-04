@@ -3506,10 +3506,12 @@ async fn invoke_provider_cli(
         }
     }
     let home = crate::config_env::home_dir();
+    let cargo_home = format!("{}/.cargo", home);
     let shared_cargo_target = shared_cargo_target_for_cwd(&home, cwd);
     let portal_git_dir = portal_git_add_dir_for_write(write_access, cwd);
     let mut cmd = Command::new(&bin);
     cmd.env("PATH", standard_path_env());
+    cmd.env("CARGO_HOME", &cargo_home);
     // Never default to $HOME (avoids macOS TCC protected-folder scans on ~/Documents or ~/Desktop).
     cmd.current_dir(cwd.unwrap_or("/tmp"));
     if let Some(ref target_dir) = shared_cargo_target {
@@ -3567,6 +3569,9 @@ async fn invoke_provider_cli(
             if let Some(ref target_dir) = shared_cargo_target {
                 cmd.args(["--add-dir", target_dir]);
             }
+            if write_access && Path::new(&cargo_home).exists() {
+                cmd.args(["--add-dir", &cargo_home]);
+            }
             cmd.args([
                 "--add-dir",
                 "/tmp",
@@ -3592,11 +3597,15 @@ async fn invoke_provider_cli(
             if let Some(tok) = resolve_claude_oauth_token().await {
                 cmd.env("CLAUDE_CODE_OAUTH_TOKEN", tok);
             }
-            // Pass --safe-mode + --dangerously-skip-permissions + --permission-mode bypassPermissions on ALL calls
-            // so headless Claude never prompts for permissions even on read-only CEO/CTO/PR-review turns.
+            // Configure unattended headless Claude while keeping CLAUDE.md workspace instructions
+            // and PreToolUse safety hooks (agent-guards) enabled.
             cmd.args([
                 "-p",
-                "--safe-mode",
+                "--no-chrome",
+                "--strict-mcp-config",
+                "--no-session-persistence",
+                "--permission-prompts",
+                "none",
                 "--permission-mode",
                 "bypassPermissions",
                 "--dangerously-skip-permissions",
@@ -3611,6 +3620,13 @@ async fn invoke_provider_cli(
                 if let Some(ref target_dir) = shared_cargo_target {
                     cmd.args(["--add-dir", target_dir]);
                 }
+                if Path::new(&cargo_home).exists() {
+                    cmd.args(["--add-dir", &cargo_home]);
+                }
+            } else {
+                // Pure reasoning/executive/chat/review dispatches already receive grounded telemetry
+                // in the prompt and must never spawn shell or filesystem tools.
+                cmd.args(["--tools", ""]);
             }
             cmd.args(["--model", model, "--", prompt]);
         }
@@ -3640,6 +3656,9 @@ async fn invoke_provider_cli(
             }
             if let Some(ref target_dir) = shared_cargo_target {
                 cmd.args(["--add-dir", target_dir]);
+            }
+            if write_access && Path::new(&cargo_home).exists() {
+                cmd.args(["--add-dir", &cargo_home]);
             }
             cmd.args(["-p", prompt]);
         }
