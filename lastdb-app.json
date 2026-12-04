@@ -1,6 +1,6 @@
 {
   "app_id": "lastcorp",
-  "version": "0.5.2",
+  "version": "0.5.3",
   "source": "https://github.com/EdgeVector/lastcorp.git",
   "metadata": {
     "display_name": "LastCorp",
@@ -39,7 +39,9 @@
     "post_install": []
   },
   "audience": "public",
-  "dependencies": [],
+  "dependencies": {
+    "papercuts": "^0.4.1"
+  },
   "access": {
     "read": [
       "lastcorp/AgentRegistry",

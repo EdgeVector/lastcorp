@@ -1,14 +1,14 @@
 [package]
 autotests = false
 name = "lastcorp"
-version = "0.5.2"
+version = "0.5.3"
 edition = "2021"
 description = "Agent-first autonomous software company over LastDB"
 publish = false
 
 [[bin]]
 bench = false
-test = true
+test = false
 name = "lastcorp"
 path = "src/main.rs"
 

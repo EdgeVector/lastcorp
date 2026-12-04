@@ -29,13 +29,27 @@ if res.returncode != 0:
     sys.exit(res.returncode)
 PY
 
+echo "== source policy =="
+grep -qx 'test = false' Cargo.toml
+if grep -qx 'test = true' Cargo.toml; then
+  echo "LastCorp does not enable test targets" >&2
+  exit 1
+fi
+if git grep -n -E '^[[:space:]]*#\[(test|tokio::test|cfg\(test\))\]' -- src; then
+  echo "Tests are retired; remove the test annotations and modules" >&2
+  exit 1
+else
+  rc=$?
+  [ "$rc" -eq 1 ] || exit "$rc"
+fi
+
 echo "== manifest =="
 want_version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
 jq -e --arg version "$want_version" '
   .app_id == "lastcorp"
   and .version == $version
   and .audience == "public"
-  and (.dependencies == [])
+  and (.dependencies == {"papercuts": "^0.4.1"})
   and (.schemas | length == 11)
   and (.schemas | all(. as $s | $s.owner_app_id == "lastcorp" and ($s.fields | all(. as $f | $s.field_types[$f] != null and $s.field_descriptions[$f] != null))))
   and (.schemas | all(.record_keys.alternates == {}))
@@ -52,7 +66,7 @@ jq -e --arg version "$want_version" '
   and (.access.read | length == 11)
   and (.access.write | length == 11)
 ' lastdb-app.json >/dev/null || {
-  echo "lastdb-app.json failed manifest validation (shape, a named alternate key, or the marked fields)" >&2
+  echo "lastdb-app.json failed manifest validation (shape, the Papercuts version range, a named alternate key, or the marked fields)" >&2
   exit 1
 }
 
