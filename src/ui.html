@@ -966,6 +966,36 @@
       cursor: not-allowed;
     }
 
+    .stop-chat-btn {
+      padding: 6px 12px;
+      border-radius: 999px;
+      background: rgba(239, 68, 68, 0.12);
+      border: 1px solid rgba(239, 68, 68, 0.36);
+      color: #f87171;
+      font-size: 12px;
+      font-weight: 600;
+      transition: background 0.12s, border-color 0.12s;
+    }
+    .stop-chat-btn:hover {
+      background: rgba(239, 68, 68, 0.22);
+      border-color: rgba(239, 68, 68, 0.55);
+    }
+
+    .thinking-stop-btn {
+      margin-left: 4px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      background: rgba(239, 68, 68, 0.12);
+      border: 1px solid rgba(239, 68, 68, 0.34);
+      color: #f87171;
+      font-size: 11px;
+      font-weight: 600;
+      transition: background 0.12s;
+    }
+    .thinking-stop-btn:hover {
+      background: rgba(239, 68, 68, 0.22);
+    }
+
     /* Scrollable Content Views (Agent Work, Docs, Shipped, Digest) */
     .scroll-stage {
       flex: 1;
@@ -1425,6 +1455,7 @@
               ></textarea>
               <div class="composer-controls">
                 <button type="button" class="deep-toggle on" id="deep-llm-toggle" onclick="toggleDeepLlm()" title="Route via live LLM + peer consultation">Deep LLM</button>
+                <button type="button" class="stop-chat-btn" id="chat-stop-btn" hidden onclick="stopSelectedAgentChat()" title="Stop current response (Esc)">Stop ■</button>
                 <button type="submit" class="send-btn" id="chat-send-btn">Send ↑</button>
               </div>
             </form>
@@ -1661,7 +1692,8 @@
       overview: null,
       shipped: null,
       agentDetails: {},
-      pendingChats: {},            // agentId -> { message, startedAt, tempId }
+      pendingChats: {},            // agentId -> { seq, message, messages, startedAt, controller, superseded, abortedByUser }
+      chatTurnSeq: 0,
       lastRenderedThreadKey: '',
       pageVersions: { overview: '', shipped: '', agent: '' },
       dogfoodDocCache: null,
@@ -2081,10 +2113,7 @@
       const pauseBtn = document.getElementById('agent-pause-btn');
       if (pauseBtn) pauseBtn.textContent = isPaused ? 'Resume' : 'Pause';
 
-      const inputEl = document.getElementById('chat-input');
-      if (inputEl && document.activeElement !== inputEl) {
-        inputEl.placeholder = `Message ${meta.name}…`;
-      }
+      syncComposerControls(meta);
 
       for (const btn of document.querySelectorAll('[data-agent-tab]')) {
         btn.classList.toggle('active', btn.getAttribute('data-agent-tab') === ui.agentTab);
@@ -2206,20 +2235,25 @@
 
       ui.lastRenderedThreadKey = threadKey;
 
-      // Deduplicate optimistic bubble once server persisted the Founder message
+      // Deduplicate optimistic bubbles once server persisted the Founder message(s)
       const messages = [...serverThread];
       if (pending) {
-        const alreadyInServer = serverThread.slice(-3).some(
-          m => m.sender_id === 'FOUNDER' && String(m.body || '').trim() === pending.message.trim()
-        );
-        if (!alreadyInServer) {
-          messages.push({
-            msg_id: pending.tempId,
-            sender_id: 'FOUNDER',
-            body: pending.message,
-            created_at: new Date(pending.startedAt).toISOString(),
-            _optimistic: true,
-          });
+        const pendingItems = Array.isArray(pending.messages) && pending.messages.length
+          ? pending.messages
+          : [{ text: pending.message, startedAt: pending.startedAt, tempId: pending.tempId || `opt-${pending.startedAt}` }];
+        for (const item of pendingItems) {
+          const alreadyInServer = serverThread.slice(-8).some(
+            m => m.sender_id === 'FOUNDER' && String(m.body || '').trim() === String(item.text || '').trim()
+          );
+          if (!alreadyInServer) {
+            messages.push({
+              msg_id: item.tempId,
+              sender_id: 'FOUNDER',
+              body: item.text,
+              created_at: new Date(item.startedAt).toISOString(),
+              _optimistic: true,
+            });
+          }
         }
       }
 
@@ -2259,6 +2293,7 @@
               <div class="thinking-bubble">
                 <span class="thinking-dots"><span></span><span></span><span></span></span>
                 <span id="pending-thinking-label">${esc(meta.name)} is thinking… ${elapsed}s</span>
+                <button type="button" class="thinking-stop-btn" onclick="stopAgentChat('${esc(meta.id)}')" title="Stop response">Stop ■</button>
               </div>
             </div>
           `);
@@ -2303,11 +2338,69 @@
       el.style.height = Math.min(150, el.scrollHeight) + 'px';
     }
 
+    function syncComposerControls(metaOverride = null) {
+      const agentId = ui.selectedAgentId;
+      const meta = metaOverride || friendlyMeta(agentId);
+      const isPending = Boolean(ui.pendingChats[agentId]);
+      const stopBtn = document.getElementById('chat-stop-btn');
+      if (stopBtn) stopBtn.hidden = !isPending;
+      const sendBtn = document.getElementById('chat-send-btn');
+      if (sendBtn) {
+        sendBtn.disabled = false;
+        sendBtn.textContent = isPending ? 'Interrupt ↑' : 'Send ↑';
+        sendBtn.title = isPending
+          ? `Interrupt ${meta.name} and send this message`
+          : `Send message to ${meta.name}`;
+      }
+      const inputEl = document.getElementById('chat-input');
+      if (inputEl) {
+        inputEl.placeholder = isPending
+          ? `Send another message to interrupt ${meta.name}…`
+          : `Message ${meta.name}…`;
+      }
+    }
+
     function handleChatKeydown(e) {
       if (e.key === 'Enter' && !e.shiftKey) {
         e.preventDefault();
         submitAgentChat(e);
+      } else if (e.key === 'Escape' && ui.pendingChats[ui.selectedAgentId]) {
+        const inp = document.getElementById('chat-input');
+        if (!inp || !inp.value.trim()) {
+          e.preventDefault();
+          stopSelectedAgentChat();
+        }
       }
+    }
+
+    function stopSelectedAgentChat() {
+      if (ui.selectedAgentId) {
+        stopAgentChat(ui.selectedAgentId);
+      }
+    }
+
+    async function stopAgentChat(agentId) {
+      const pending = ui.pendingChats[agentId];
+      if (pending) {
+        pending.abortedByUser = true;
+        if (pending.controller) {
+          try { pending.controller.abort(); } catch (_) {}
+        }
+        delete ui.pendingChats[agentId];
+      }
+      syncComposerControls();
+      renderSidebar();
+      renderAgentWorkspace(true);
+
+      try {
+        await fetch(`/api/agents/${encodeURIComponent(agentId)}/chat/cancel`, { method: 'POST' });
+        await loadAgentDetail(agentId);
+      } catch (_) {}
+      const meta = friendlyMeta(agentId);
+      showToast(`Stopped ${meta.name}`);
+      syncComposerControls();
+      renderSidebar();
+      renderAgentWorkspace(true);
     }
 
     function toggleDeepLlm() {
@@ -2329,41 +2422,75 @@
       const inp = document.getElementById('chat-input');
       const text = (inp?.value || '').trim();
       const agentId = ui.selectedAgentId;
-      if (!text || !agentId || ui.pendingChats[agentId]) return;
+      if (!text || !agentId) return;
 
       inp.value = '';
       inp.style.height = 'auto';
 
-      ui.pendingChats[agentId] = {
+      const nowMs = Date.now();
+      const prev = ui.pendingChats[agentId];
+      const priorOptimistic = prev && Array.isArray(prev.messages) ? prev.messages : [];
+      if (prev) {
+        prev.superseded = true;
+        if (prev.controller) {
+          try { prev.controller.abort(); } catch (_) {}
+        }
+      }
+
+      const mySeq = ++ui.chatTurnSeq;
+      const controller = new AbortController();
+      const myEntry = {
+        seq: mySeq,
         message: text,
-        startedAt: Date.now(),
-        tempId: `opt-${Date.now()}`,
+        messages: [
+          ...priorOptimistic,
+          { text, startedAt: nowMs, tempId: `opt-${nowMs}-${mySeq}` },
+        ],
+        startedAt: nowMs,
+        tempId: `opt-${nowMs}-${mySeq}`,
+        controller,
+        superseded: false,
+        abortedByUser: false,
       };
+      ui.pendingChats[agentId] = myEntry;
+
+      syncComposerControls();
       ensureThinkingTicker();
       renderSidebar();
       renderAgentWorkspace(true);
-
-      const sendBtn = document.getElementById('chat-send-btn');
-      if (sendBtn) sendBtn.disabled = true;
 
       try {
         const resp = await fetch(`/api/agents/${encodeURIComponent(agentId)}/chat`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ message: text, use_llm: ui.useDeepLlm }),
+          signal: controller.signal,
         });
         if (!resp.ok) {
-          const err = await resp.json().catch(() => ({}));
-          showToast(err?.error?.message || `Chat failed (${resp.status})`);
+          if (!myEntry.superseded && !myEntry.abortedByUser) {
+            const err = await resp.json().catch(() => ({}));
+            showToast(err?.error?.message || `Chat failed (${resp.status})`);
+          }
+        } else {
+          const payload = await resp.json().catch(() => ({}));
+          if (payload?.interrupted && ui.pendingChats[agentId]?.seq !== mySeq) {
+            return;
+          }
         }
-        await loadAgentDetail(agentId);
+        if (ui.pendingChats[agentId]?.seq === mySeq) {
+          await loadAgentDetail(agentId);
+        }
       } catch (err) {
-        showToast(`Network error: ${err.message || err}`);
+        if (err?.name !== 'AbortError' && !myEntry.superseded && !myEntry.abortedByUser) {
+          showToast(`Network error: ${err.message || err}`);
+        }
       } finally {
-        delete ui.pendingChats[agentId];
-        if (sendBtn) sendBtn.disabled = false;
-        renderSidebar();
-        renderAgentWorkspace(true);
+        if (ui.pendingChats[agentId]?.seq === mySeq) {
+          delete ui.pendingChats[agentId];
+          syncComposerControls();
+          renderSidebar();
+          renderAgentWorkspace(true);
+        }
       }
     }
 

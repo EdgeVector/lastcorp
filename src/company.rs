@@ -92,12 +92,16 @@ pub struct AgentControl {
     pub stopped: Arc<AtomicBool>,
 }
 
+pub type ActiveChatMap =
+    Arc<tokio::sync::Mutex<HashMap<String, (u64, tokio::sync::watch::Sender<bool>)>>>;
+
 #[derive(Clone)]
 pub struct CompanySupervisor {
     pub db: LastDbClient,
     pub router: AgentRouter,
     pub workers: WorkerCoordinator,
     pub agents: Arc<RwLock<HashMap<String, AgentControl>>>,
+    pub active_chats: ActiveChatMap,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -141,6 +145,39 @@ impl CompanySupervisor {
             router,
             workers,
             agents: Arc::new(RwLock::new(HashMap::new())),
+            active_chats: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+        }
+    }
+
+    async fn begin_chat_turn(&self, agent_id: &str) -> (u64, tokio::sync::watch::Receiver<bool>) {
+        let mut guard = self.active_chats.lock().await;
+        let next_gen = if let Some((prev_gen, prev_tx)) = guard.remove(agent_id) {
+            let _ = prev_tx.send(true);
+            prev_gen.wrapping_add(1).max(1)
+        } else {
+            1
+        };
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        guard.insert(agent_id.to_string(), (next_gen, tx));
+        (next_gen, rx)
+    }
+
+    async fn finish_chat_turn(&self, agent_id: &str, turn_gen: u64) {
+        let mut guard = self.active_chats.lock().await;
+        if guard.get(agent_id).is_some_and(|(g, _)| *g == turn_gen) {
+            guard.remove(agent_id);
+        }
+    }
+
+    /// Immediately cancels any in-flight Founder chat turn for `agent_id`, dropping its LLM
+    /// subprocess (`kill_on_drop`) and suppressing any stale reply write.
+    pub async fn cancel_agent_chat(&self, agent_id: &str) -> bool {
+        let mut guard = self.active_chats.lock().await;
+        if let Some((_, tx)) = guard.remove(agent_id) {
+            let _ = tx.send(true);
+            true
+        } else {
+            false
         }
     }
 
@@ -2288,21 +2325,67 @@ impl CompanySupervisor {
 
         let thread_id = format!("founder--{}", agent_id);
         let msg_trimmed = user_message.trim();
+        let (turn_gen, mut cancel_rx) = self.begin_chat_turn(agent_id).await;
 
-        // 1. Persist Founder's message in the agent's CommMessage inbox.
-        self.post_message(
-            agent_id,
-            &thread_id,
-            "FOUNDER",
-            agent_id,
-            "chat",
-            "Founder Direct Message",
-            msg_trimmed,
-            "processed",
-            "",
-        )
-        .await?;
+        // 1. Persist Founder's message in the agent's CommMessage inbox immediately so
+        //    even if a subsequent message interrupts this turn, the full sequence is preserved.
+        if let Err(e) = self
+            .post_message(
+                agent_id,
+                &thread_id,
+                "FOUNDER",
+                agent_id,
+                "chat",
+                "Founder Direct Message",
+                msg_trimmed,
+                "processed",
+                "",
+            )
+            .await
+        {
+            self.finish_chat_turn(agent_id, turn_gen).await;
+            return Err(e);
+        }
 
+        let turn_outcome = tokio::select! {
+            biased;
+            _ = cancel_rx.changed() => None,
+            res = self.compute_and_persist_agent_chat_reply(
+                agent_id,
+                state_rec,
+                &thread_id,
+                msg_trimmed,
+                use_llm_override,
+            ) => Some(res),
+        };
+        self.finish_chat_turn(agent_id, turn_gen).await;
+
+        match turn_outcome {
+            Some(res) => res,
+            None => {
+                let thread_msgs = self
+                    .db
+                    .read_range(SCHEMA_COMM_MESSAGE, &thread_id, None, Some("thread_id"), 50)
+                    .await
+                    .unwrap_or_default();
+                Ok(json!({
+                    "agent_id": agent_id,
+                    "interrupted": true,
+                    "reply": Value::Null,
+                    "thread": thread_msgs.into_iter().map(|r| r.record).collect::<Vec<_>>(),
+                }))
+            }
+        }
+    }
+
+    async fn compute_and_persist_agent_chat_reply(
+        &self,
+        agent_id: &str,
+        state_rec: StoredRecord,
+        thread_id: &str,
+        msg_trimmed: &str,
+        use_llm_override: bool,
+    ) -> Result<Value, LastDbError> {
         let cfg = self
             .db
             .read_one(SCHEMA_COMPANY_CONFIG, "settings", None)
@@ -2571,7 +2654,7 @@ impl CompanySupervisor {
             };
             let prior_thread = self
                 .db
-                .read_range(SCHEMA_COMM_MESSAGE, &thread_id, None, Some("thread_id"), 12)
+                .read_range(SCHEMA_COMM_MESSAGE, thread_id, None, Some("thread_id"), 12)
                 .await
                 .unwrap_or_default();
 
@@ -2707,7 +2790,7 @@ impl CompanySupervisor {
         // 3. Persist agent's reply in CommMessage + log interaction to ActionLedger.
         self.post_message(
             "FOUNDER",
-            &thread_id,
+            thread_id,
             agent_id,
             "FOUNDER",
             "reply",
@@ -2733,7 +2816,7 @@ impl CompanySupervisor {
 
         let thread_msgs = self
             .db
-            .read_range(SCHEMA_COMM_MESSAGE, &thread_id, None, Some("thread_id"), 50)
+            .read_range(SCHEMA_COMM_MESSAGE, thread_id, None, Some("thread_id"), 50)
             .await?;
 
         Ok(json!({
@@ -3154,8 +3237,30 @@ impl CompanySupervisor {
         let existing_loops = crate::schedules::extract_loops_from_docs(docs);
         let loop_instructions =
             crate::schedules::directive_prompt_instructions(agent_id, &existing_loops);
-        let base_prompt =
-            build_agent_context_prompt(agent_id, state, &effective_docs, recent_actions, question);
+        let consecutive_founder_interrupt = prior_thread.len() >= 2
+            && [0usize, 1usize].into_iter().all(|idx| {
+                prior_thread[idx]
+                    .record
+                    .get("sender_id")
+                    .or_else(|| prior_thread[idx].record.get("from_agent"))
+                    .and_then(Value::as_str)
+                    == Some("FOUNDER")
+            });
+        let effective_question = if consecutive_founder_interrupt {
+            format!(
+                "[Note: The Founder sent an earlier message and then interrupted your turn before you finished replying to send this follow-up/correction. Consider the consecutive [FOUNDER] messages in RECENT CONVERSATION THREAD together, prioritizing this latest message where it updates or changes direction.]\n{}",
+                question
+            )
+        } else {
+            question.to_string()
+        };
+        let base_prompt = build_agent_context_prompt(
+            agent_id,
+            state,
+            &effective_docs,
+            recent_actions,
+            &effective_question,
+        );
         format!(
             "You are `{}` of The Last Corporation speaking directly with the Founder (Tom).\n\
              Give a sharp, candid, executive-caliber answer grounded strictly in the real company-wide telemetry below:\n\
