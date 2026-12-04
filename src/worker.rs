@@ -2040,7 +2040,7 @@ pub async fn poll_open_worker_prs(
     guardian_id: &str,
     work_items: &[crate::lastdb::StoredRecord],
 ) {
-    crate::verify_and_map::run_post_merge_workflow_verifier(sup, guardian_id, &[]).await;
+    crate::verify_and_map::observe_post_merge_workflows(sup, guardian_id, &[]).await;
     let open: Vec<&crate::lastdb::StoredRecord> = work_items
         .iter()
         .filter(|wi| {

@@ -37,6 +37,12 @@ Ordinary commands such as `status`, `agents` and `inspect` do not requeue execut
 
 Inspect the work and establish that its original owner and children have stopped before choosing an existing explicit work action. Automatic recovery requires durable attempt ownership, child liveness evidence and one conditional write of the original WorkItem and WorkerRun revisions; this release does not claim that evidence or rewrite legacy attempts.
 
+## Papercut qualification
+
+Green post-merge CI is a prerequisite and a source fact. It does not verify an app's original symptom. Generic workflow observers record CI outcomes and leave Papercuts state, existing pending qualification and work execution state unchanged. Cached upstream-fix claims cannot reclose a newer or reopened papercut.
+
+`VERIFY_PAPERCUT` directives are advisory qualification requests, including directives from older saved prompts. They record a request without closing a record. Qualification requires the original app command in its original environment, the exact installed/source version and the actual result. An authorized operator can then use the native `papercut close --state verified` command explicitly. Fresh source fixes may still be recorded as `fixed`; that state does not claim original-symptom verification.
+
 ## Environment Variables (Optional)
 
 - `LASTDB_HOME`: Custom LastDB home directory (defaults to `~/.lastdb`).

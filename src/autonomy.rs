@@ -1007,112 +1007,9 @@ pub async fn reconcile_papercut_work_items(sup: &CompanySupervisor) -> Vec<Strin
         resolved_ids.push(item_id);
     }
 
-    // Reverse self-sufficiency sync: if a `pc-*` WorkItem already completed with
-    // `"Verified already fixed upstream"` in its WorkerRun signal, ensure the underlying
-    // `papercut` record is closed (`--state fixed`) instead of dangling open.
-    if let Ok(done) = crate::work_index::done_items(&sup.db, Some(40)).await {
-        let pc_done: Vec<&crate::lastdb::StoredRecord> = done
-            .iter()
-            .filter(|w| {
-                let iid = crate::work_index::item_id(w);
-                iid.starts_with("pc-")
-                    && w.record.get("work_status").and_then(Value::as_str) == Some("completed")
-            })
-            .collect();
-        let done_ids: Vec<&str> = pc_done
-            .iter()
-            .map(|w| crate::work_index::item_id(w))
-            .collect();
-        if let Ok(runs_map) = crate::work_index::worker_runs_for(&sup.db, &done_ids).await {
-            for wi in pc_done {
-                let iid = crate::work_index::item_id(wi);
-                let Some(run) = runs_map.get(iid) else {
-                    continue;
-                };
-                let sig = run
-                    .record
-                    .get("signal_output")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                if !sig.starts_with("Verified already fixed upstream")
-                    || sig.contains(" · closed `")
-                {
-                    continue;
-                }
-                let summary = wi
-                    .record
-                    .get("summary")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let Some(slug) = extract_papercut_slug(summary, iid, &st.triaged_papercuts) else {
-                    continue;
-                };
-                let Some(detail) = probe_papercut_detail(&slug).await else {
-                    continue;
-                };
-                if detail.state.trim() != "open" {
-                    continue;
-                }
-                let domain = wi
-                    .record
-                    .get("domain")
-                    .and_then(Value::as_str)
-                    .unwrap_or("main");
-                let sha = run
-                    .record
-                    .get("commit_sha")
-                    .and_then(Value::as_str)
-                    .unwrap_or("HEAD");
-                let fixed_by = format!("{} {}", domain, sha);
-                let owner = wi
-                    .record
-                    .get("owner_agent")
-                    .and_then(Value::as_str)
-                    .unwrap_or("AppEcosystemGuardian");
-                let home = crate::config_env::home_dir();
-                let mut cmd = Command::new("papercut");
-                cmd.args([
-                    "close",
-                    &slug,
-                    "--state",
-                    "fixed",
-                    "--evidence",
-                    sig,
-                    "--fixed-by",
-                    &fixed_by,
-                ]);
-                cmd.env(
-                    "PATH",
-                    format!(
-                        "{}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
-                        home
-                    ),
-                );
-                cmd.kill_on_drop(true);
-                if let Ok(Ok(out)) =
-                    tokio::time::timeout(Duration::from_secs(8), cmd.output()).await
-                {
-                    if out.status.success() {
-                        crate::probes::invalidate_papercut_probe_cache();
-                        let _ = sup
-                            .log_ledger(
-                                owner,
-                                "PAPERCUT_CLOSED_FIXED",
-                                &slug,
-                                "approved",
-                                &format!(
-                                    "Self-closed dangling open papercut `{}` after upstream main verification (`{}`)",
-                                    slug, fixed_by
-                                ),
-                                json!({ "papercut_slug": slug, "item_id": iid, "fixed_by": fixed_by }),
-                            )
-                            .await;
-                        resolved_ids.push(iid.to_string());
-                    }
-                }
-            }
-        }
-    }
+    // Completed WorkerRun claims are retained as source evidence only. An old
+    // "already fixed upstream" string cannot close a current open/reopened
+    // papercut: it has no authority over that record's newer sightings/revision.
 
     resolved_ids
 }
@@ -1610,17 +1507,10 @@ pub async fn run_autonomous_papercut_intake(
         };
 
         let owner = guardian_for_papercut(&target_repo, &detail.component);
-        let validation_signal = if target_repo.to_ascii_lowercase().ends_with("/lastdb") {
-            format!(
-                "GitHub Actions CI green on PR + live symptom verification for `{}`",
-                slug
-            )
-        } else {
-            format!(
-                "GitHub Actions ci-required green on PR + live CLI/app verification for `{}`",
-                slug
-            )
-        };
+        let validation_signal = format!(
+            "CI prerequisite: gh run list -R {} --branch main --limit 10; original-symptom qualification for `{}` remains pending until its exact command, environment, installed/source version and actual result are recorded",
+            target_repo, slug
+        );
 
         let summary = format!(
             "Auto-ingested `{}` (`{}` · component `{}`). Symptom: {}{}",

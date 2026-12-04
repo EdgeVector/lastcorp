@@ -1,6 +1,6 @@
 use crate::company::CompanySupervisor;
-use crate::schemas::{SCHEMA_WORKER_RUN, SCHEMA_WORK_ITEM};
-use crate::time_util::{now_rfc3339, parse_rfc3339_secs};
+use crate::schemas::SCHEMA_WORK_ITEM;
+use crate::time_util::parse_rfc3339_secs;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -265,23 +265,15 @@ async fn latest_completed_workflow_green(
     None
 }
 
-async fn close_papercut_verified_or_retired(
-    slug: &str,
-    state: &str,
-    verified_by: Option<&str>,
-    evidence: &str,
-) -> bool {
+async fn retire_dismissed_papercut(slug: &str, evidence: &str) -> bool {
     let home = crate::config_env::home_dir();
     let mut cmd = Command::new("papercut");
     cmd.arg("close")
         .arg(slug)
         .arg("--state")
-        .arg(state)
+        .arg("retired")
         .arg("--evidence")
         .arg(evidence);
-    if let Some(vb) = verified_by {
-        cmd.arg("--verified-by").arg(vb);
-    }
     cmd.env(
         "PATH",
         format!(
@@ -309,14 +301,7 @@ pub async fn close_dismissed_work_item_papercut(
     if let Some(slug) =
         crate::autonomy::extract_papercut_slug(summary, item_id, &st.triaged_papercuts)
     {
-        if close_papercut_verified_or_retired(
-            &slug,
-            "retired",
-            None,
-            "Dismissed by Founder in LastCorp workspace",
-        )
-        .await
-        {
+        if retire_dismissed_papercut(&slug, "Dismissed by Founder in LastCorp workspace").await {
             crate::probes::invalidate_papercut_probe_cache();
         }
     }
@@ -327,8 +312,8 @@ pub async fn close_dismissed_work_item_papercut(
 ///    (or promotes true human-credential gates into `waiting_on_founder`) so internal stalls never
 ///    shout red `ATTENTION` at the Founder.
 /// 2. Checks paused CI/workflow items against the live GitHub Actions workflow on `main`: as soon
-///    as a newer completed run on `main` succeeds, closes the linked papercut (`verified`) and
-///    auto-clears the `WorkItem` (`completed`).
+///    as a newer completed run on `main` succeeds, records workflow recovery as a source
+///    fact. Original-symptom qualification remains pending; no item or papercut is closed.
 pub async fn reconcile_human_gates_and_recovered_workflows(
     sup: &CompanySupervisor,
     force_now: bool,
@@ -360,7 +345,6 @@ pub async fn reconcile_human_gates_and_recovered_workflows(
 
     // Step 1: Always migrate any remaining legacy `needs_attention` records immediately into either
     // `waiting_on_founder` (true human gate) or `agent_paused` (quiet Guardian-managed state).
-    let now_iso = now_rfc3339();
     for wi in &paused_items {
         if wi.record.get("work_status").and_then(Value::as_str) != Some("needs_attention") {
             continue;
@@ -399,7 +383,6 @@ pub async fn reconcile_human_gates_and_recovered_workflows(
 
     let aut_st = crate::autonomy::read_autonomy_state(&sup.db).await;
     let mut wf_cache: HashMap<(String, String), Option<WorkflowCheck>> = HashMap::new();
-    let mut cleared_ids = Vec::new();
 
     for wi in paused_items {
         let iid = crate::work_index::item_id(wi).to_string();
@@ -456,69 +439,29 @@ pub async fn reconcile_human_gates_and_recovered_workflows(
             continue;
         }
 
-        let proof_note = format!(
-            "Auto-cleared: `{}` workflow `{}` is now green on `main` ({})",
-            gh_repo, wf_name, run_url
-        );
-
-        if let Some(slug) =
-            crate::autonomy::extract_papercut_slug(summary, &iid, &aut_st.triaged_papercuts)
-        {
-            let verified_by = format!("workflow '{}' green on main ({})", wf_name, run_url);
-            if close_papercut_verified_or_retired(
-                &slug,
-                "verified",
-                Some(&verified_by),
-                &proof_note,
-            )
-            .await
-            {
-                crate::probes::invalidate_papercut_probe_cache();
-            }
-        }
-
-        let _ = sup
-            .db
-            .upsert_with(SCHEMA_WORK_ITEM, &iid, None, |cur| {
-                let mut r = cur.map(|c| c.record.clone()).unwrap_or_else(|| json!({}));
-                r["work_status"] = json!("completed");
-                r["updated_at"] = json!(now_iso);
-                r
-            })
-            .await;
-
-        let _ = sup
-            .db
-            .upsert_with(SCHEMA_WORKER_RUN, &iid, None, |cur| {
-                let mut r = cur
-                    .map(|c| c.record.clone())
-                    .unwrap_or_else(|| json!({ "item_id": iid }));
-                r["exec_stage"] = json!("verified");
-                r["last_error"] = json!("");
-                r["signal_output"] = json!(proof_note);
-                r["updated_at"] = json!(now_iso);
-                r
-            })
-            .await;
-
+        let papercut_slug =
+            crate::autonomy::extract_papercut_slug(summary, &iid, &aut_st.triaged_papercuts);
         let _ = sup
             .log_ledger(
                 &owner,
-                "WORK_AUTO_CLEARED_GREEN",
+                "WORKFLOW_RECOVERY_OBSERVED",
                 &iid,
-                "ok",
-                &proof_note,
+                "info",
+                &format!(
+                    "Observed green workflow `{wf_name}` on `{gh_repo}`; original-symptom qualification is not established by this CI observation; current work/papercut state is unchanged"
+                ),
                 json!({
                     "item_id": iid,
+                    "papercut_slug": papercut_slug,
                     "repo": gh_repo,
                     "workflow": wf_name,
                     "workflow_url": run_url,
+                    "qualification": "not_established_by_ci_observation",
+                    "state_changed": false,
                 }),
             )
             .await;
-
-        cleared_ids.push(iid);
     }
 
-    cleared_ids
+    Vec::new()
 }
