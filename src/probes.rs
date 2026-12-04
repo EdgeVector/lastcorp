@@ -92,7 +92,12 @@ pub struct PrDiffSnapshot {
     pub diff_excerpt: String,
 }
 
-async fn run_cmd_timeout(program: &str, args: &[&str], clear_gh_tokens: bool, timeout_ms: u64) -> Option<String> {
+async fn run_cmd_timeout(
+    program: &str,
+    args: &[&str],
+    clear_gh_tokens: bool,
+    timeout_ms: u64,
+) -> Option<String> {
     let mut cmd = Command::new(program);
     cmd.args(args);
     if program == "lastdb" {
@@ -106,7 +111,10 @@ async fn run_cmd_timeout(program: &str, args: &[&str], clear_gh_tokens: bool, ti
     let base_path = env::var("PATH").unwrap_or_default();
     cmd.env(
         "PATH",
-        format!("{}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:{}", home, base_path),
+        format!(
+            "{}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:{}",
+            home, base_path
+        ),
     );
     if clear_gh_tokens {
         cmd.env_remove("GH_TOKEN");
@@ -151,7 +159,10 @@ pub async fn probe_lastdb_node() -> NodeSignal {
 
     let ops_json = crate::lastdb::ops_json(Duration::from_secs(5)).await.ok();
     if let Some(ops_json) = ops_json {
-        sig.uptime_secs = ops_json.get("uptime_secs").and_then(Value::as_u64).unwrap_or(0);
+        sig.uptime_secs = ops_json
+            .get("uptime_secs")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
         if let Some(calls) = ops_json.get("calls").and_then(|v| v.as_array()) {
             let mut caller_totals: Vec<(u64, String)> = Vec::new();
             for row in calls {
@@ -225,7 +236,8 @@ pub async fn probe_lastdb_apps() -> AppsSignal {
     let mut sig = AppsSignal::default();
     // Note: `lastdb app status` exits non-zero when kanban/situations are inactive,
     // while still printing the complete JSON array on stdout.
-    let Some(stdout) = run_cmd_timeout("lastdb", &["app", "status", "--json"], false, 4000).await else {
+    let Some(stdout) = run_cmd_timeout("lastdb", &["app", "status", "--json"], false, 4000).await
+    else {
         return sig;
     };
     let json_slice = match (stdout.find('['), stdout.rfind(']')) {
@@ -251,7 +263,8 @@ pub async fn probe_lastdb_apps() -> AppsSignal {
         if ((name == "kanban" || name == "situations") && state == "inactive")
             || name == "last-stack"
         {
-            sig.intentionally_inactive.push(format!("{} ({})", name, state));
+            sig.intentionally_inactive
+                .push(format!("{} ({})", name, state));
         } else if state == "current" {
             sig.active_healthy.push(name);
         } else {
@@ -400,7 +413,8 @@ pub async fn probe_open_p2_papercuts(limit: usize) -> Vec<String> {
 /// Fetches `fixed` papercut slugs so post-merge verification can promote soaked fixes whose
 /// target repository's `main` workflows are green from `fixed` to `verified`.
 pub async fn probe_fixed_papercuts(limit: usize) -> Vec<String> {
-    let Some(list) = run_cmd_timeout("papercut", &["list", "--state", "fixed"], false, 3500).await else {
+    let Some(list) = run_cmd_timeout("papercut", &["list", "--state", "fixed"], false, 3500).await
+    else {
         return Vec::new();
     };
     list.lines()
@@ -413,7 +427,8 @@ pub async fn probe_fixed_papercuts(limit: usize) -> Vec<String> {
 
 /// Checks if `lastcorp` itself has any open papercut filed against it.
 pub async fn count_open_lastcorp_papercuts() -> usize {
-    let Some(list) = run_cmd_timeout("papercut", &["list", "--state", "open"], false, 3500).await else {
+    let Some(list) = run_cmd_timeout("papercut", &["list", "--state", "open"], false, 3500).await
+    else {
         return 0;
     };
     list.lines()
@@ -712,21 +727,24 @@ pub async fn probe_github_pr_diff(repo: &str, pr_number: u64) -> Option<PrDiffSn
                 || status.eq_ignore_ascii_case("FAILURE")
                 || status.eq_ignore_ascii_case("ERROR")
             {
-                failed_checks.push(format!("{} ({})", name, if conclusion.is_empty() { status } else { conclusion }));
+                failed_checks.push(format!(
+                    "{} ({})",
+                    name,
+                    if conclusion.is_empty() {
+                        status
+                    } else {
+                        conclusion
+                    }
+                ));
             } else {
                 pending_checks += 1;
             }
         }
     }
 
-    let diff_raw = run_cmd_timeout(
-        "gh",
-        &["pr", "diff", &num_str, "-R", repo],
-        true,
-        12_000,
-    )
-    .await
-    .unwrap_or_default();
+    let diff_raw = run_cmd_timeout("gh", &["pr", "diff", &num_str, "-R", repo], true, 12_000)
+        .await
+        .unwrap_or_default();
     let diff_excerpt: String = diff_raw.chars().take(8500).collect();
     let body: String = meta
         .get("body")
@@ -806,11 +824,20 @@ fn classify_worker_run_failure(last_error: &str) -> &'static str {
         || err.contains("error[e")
     {
         WORK_RUN_CAUSE_BUILD_FAILURE
-    } else if err.contains("cargo test") || err.contains("test failed") || err.contains("assertion") {
+    } else if err.contains("cargo test") || err.contains("test failed") || err.contains("assertion")
+    {
         WORK_RUN_CAUSE_TEST_FAILURE
-    } else if err.contains("lastdb") || err.contains("read_gate") || err.contains("read gate") || err.contains("read-allowlist") {
+    } else if err.contains("lastdb")
+        || err.contains("read_gate")
+        || err.contains("read gate")
+        || err.contains("read-allowlist")
+    {
         WORK_RUN_CAUSE_LASTDB_FAILURE
-    } else if err.contains("gh pr") || err.contains("github") || err.contains("pull request") || err.contains("push rejected") {
+    } else if err.contains("gh pr")
+        || err.contains("github")
+        || err.contains("pull request")
+        || err.contains("push rejected")
+    {
         WORK_RUN_CAUSE_PR_FAILURE
     } else {
         WORK_RUN_CAUSE_UNCLASSIFIED

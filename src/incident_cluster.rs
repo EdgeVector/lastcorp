@@ -211,11 +211,7 @@ pub async fn can_dispatch_domain_now(
                 return false;
             }
             if let Some(ref wf) = cand_wf {
-                let existing_title = w
-                    .record
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
+                let existing_title = w.record.get("title").and_then(Value::as_str).unwrap_or("");
                 if extract_ci_workflow_from_title(existing_title).as_deref() == Some(wf.as_str()) {
                     return false;
                 }
@@ -312,11 +308,7 @@ pub fn should_defer_downstream_cloud_symptom(
 
     let mut best_match: Option<(u8, String)> = None;
     for w in open_work {
-        let up_domain = w
-            .record
-            .get("domain")
-            .and_then(Value::as_str)
-            .unwrap_or("");
+        let up_domain = w.record.get("domain").and_then(Value::as_str).unwrap_or("");
         if !is_upstream_cloud_root_repo(up_domain) {
             continue;
         }
@@ -343,7 +335,8 @@ pub fn should_defer_downstream_cloud_symptom(
                     .and_then(parse_any_rfc3339_secs)
             })
             .unwrap_or(0);
-        if up_ts == 0 || now_epoch_secs.saturating_sub(up_ts) > UPSTREAM_CLOUD_INCIDENT_WINDOW_SECS {
+        if up_ts == 0 || now_epoch_secs.saturating_sub(up_ts) > UPSTREAM_CLOUD_INCIDENT_WINDOW_SECS
+        {
             continue;
         }
 
@@ -360,8 +353,8 @@ pub fn should_defer_downstream_cloud_symptom(
             .unwrap_or("");
 
         let same_sig = detect_shared_cloud_signature(up_title, up_summary) == Some(sig);
-        let upstream_root_fix =
-            same_sig || is_active_upstream_deploy_or_relay_fix(up_domain, up_title, up_summary, up_kind);
+        let upstream_root_fix = same_sig
+            || is_active_upstream_deploy_or_relay_fix(up_domain, up_title, up_summary, up_kind);
         if !upstream_root_fix {
             continue;
         }
@@ -418,7 +411,9 @@ pub fn should_defer_for_open_high_sev_papercuts(
             .copied()
             .and_then(parse_any_rfc3339_secs)
             .unwrap_or(0);
-        if ts_secs == 0 || now_epoch_secs.saturating_sub(ts_secs) > UPSTREAM_CLOUD_INCIDENT_WINDOW_SECS {
+        if ts_secs == 0
+            || now_epoch_secs.saturating_sub(ts_secs) > UPSTREAM_CLOUD_INCIDENT_WINDOW_SECS
+        {
             continue;
         }
         let up_title = cols.get(6).copied().unwrap_or(line.as_str());
@@ -428,7 +423,9 @@ pub fn should_defer_for_open_high_sev_papercuts(
             "EdgeVector/lastdb"
         };
         let same_sig = detect_shared_cloud_signature(up_title, slug) == Some(sig);
-        if same_sig || is_active_upstream_deploy_or_relay_fix(up_domain, up_title, slug, "papercut_fix") {
+        if same_sig
+            || is_active_upstream_deploy_or_relay_fix(up_domain, up_title, slug, "papercut_fix")
+        {
             return Some((slug.to_string(), sig.to_string()));
         }
     }

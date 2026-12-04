@@ -174,8 +174,7 @@ fn route_caller_error_budget_state(request_count: u64, error_rate_pct: f64) -> &
 /// logs already read for the Router overview. No Router or LastDB read occurs
 /// here.
 pub fn summarize_router_caller_impact(route_logs: &[Value]) -> RouterCallerImpactSummary {
-    let mut stats: std::collections::HashMap<String, (u64, u64)> =
-        std::collections::HashMap::new();
+    let mut stats: std::collections::HashMap<String, (u64, u64)> = std::collections::HashMap::new();
 
     for log in route_logs {
         let caller = log
@@ -185,7 +184,10 @@ pub fn summarize_router_caller_impact(route_logs: &[Value]) -> RouterCallerImpac
             .unwrap_or("unknown");
         let entry = stats.entry(caller.to_string()).or_insert((0, 0));
         entry.0 += 1;
-        if !matches!(log.get("outcome").and_then(Value::as_str), Some("ok" | "failover_ok")) {
+        if !matches!(
+            log.get("outcome").and_then(Value::as_str),
+            Some("ok" | "failover_ok")
+        ) {
             entry.1 += 1;
         }
     }
@@ -194,16 +196,18 @@ pub fn summarize_router_caller_impact(route_logs: &[Value]) -> RouterCallerImpac
     let total_failed_request_impact = stats.values().map(|(_, failed)| failed).sum();
     let mut callers: Vec<RouterCallerImpact> = stats
         .into_iter()
-        .map(|(caller, (request_volume, failed_request_impact))| RouterCallerImpact {
-            caller,
-            request_volume,
-            failed_request_impact,
-            error_rate_pct: if request_volume > 0 {
-                ((failed_request_impact as f64 / request_volume as f64) * 1000.0).round() / 10.0
-            } else {
-                0.0
+        .map(
+            |(caller, (request_volume, failed_request_impact))| RouterCallerImpact {
+                caller,
+                request_volume,
+                failed_request_impact,
+                error_rate_pct: if request_volume > 0 {
+                    ((failed_request_impact as f64 / request_volume as f64) * 1000.0).round() / 10.0
+                } else {
+                    0.0
+                },
             },
-        })
+        )
         .collect();
     callers.sort_by(|left, right| {
         right
@@ -258,13 +262,20 @@ pub fn summarize_recent_failover_decisions(route_logs: &[Value]) -> Vec<Failover
             .and_then(Value::as_str)
             .filter(|value| !value.is_empty())
             .unwrap_or("unknown");
-        let attempts_json = log.get("attempts_json").and_then(Value::as_str).unwrap_or("[]");
+        let attempts_json = log
+            .get("attempts_json")
+            .and_then(Value::as_str)
+            .unwrap_or("[]");
         let attempts: Vec<Value> = serde_json::from_str(attempts_json).unwrap_or_default();
 
         for attempt in attempts {
-            let failed_provider = attempt.get("provider").and_then(Value::as_str).unwrap_or("");
+            let failed_provider = attempt
+                .get("provider")
+                .and_then(Value::as_str)
+                .unwrap_or("");
             let outcome = attempt.get("outcome").and_then(Value::as_str).unwrap_or("");
-            if failed_provider.is_empty() || failed_provider == selected_provider || outcome == "ok" {
+            if failed_provider.is_empty() || failed_provider == selected_provider || outcome == "ok"
+            {
                 continue;
             }
             let reason = attempt
@@ -327,12 +338,21 @@ pub fn summarize_provider_telemetry(
     summarize_provider_routes(route_logs)
         .into_iter()
         .map(|metrics| {
-            let last_observed_age = metrics.last_request_at.as_deref().and_then(parse_rfc3339_secs)
-                .map(|observed_secs| now_secs.saturating_sub(observed_secs).min(ROUTER_TELEMETRY_AGE_CAP_SECS));
+            let last_observed_age = metrics
+                .last_request_at
+                .as_deref()
+                .and_then(parse_rfc3339_secs)
+                .map(|observed_secs| {
+                    now_secs
+                        .saturating_sub(observed_secs)
+                        .min(ROUTER_TELEMETRY_AGE_CAP_SECS)
+                });
             let confidence = match last_observed_age {
                 None => "no_samples",
                 Some(age) if age >= ROUTER_TELEMETRY_STALE_AFTER_SECS => "stale",
-                Some(_) if metrics.request_count < ROUTER_TELEMETRY_MIN_CONFIDENT_SAMPLES => "low_sample",
+                Some(_) if metrics.request_count < ROUTER_TELEMETRY_MIN_CONFIDENT_SAMPLES => {
+                    "low_sample"
+                }
                 Some(_) => "high",
             };
             ProviderTelemetrySummary {
@@ -371,7 +391,8 @@ pub fn summarize_stale_provider_telemetry(
     }
 
     let mut order = Vec::new();
-    let mut telemetry: std::collections::HashMap<String, Telemetry> = std::collections::HashMap::new();
+    let mut telemetry: std::collections::HashMap<String, Telemetry> =
+        std::collections::HashMap::new();
 
     for log in route_logs {
         let Some(observed_at) = log
@@ -386,11 +407,17 @@ pub fn summarize_stale_provider_telemetry(
             .and_then(Value::as_str)
             .filter(|value| !value.is_empty())
             .unwrap_or("unknown");
-        let attempts_json = log.get("attempts_json").and_then(Value::as_str).unwrap_or("[]");
+        let attempts_json = log
+            .get("attempts_json")
+            .and_then(Value::as_str)
+            .unwrap_or("[]");
         let attempts: Vec<Value> = serde_json::from_str(attempts_json).unwrap_or_default();
 
         for attempt in attempts {
-            let provider = attempt.get("provider").and_then(Value::as_str).unwrap_or("");
+            let provider = attempt
+                .get("provider")
+                .and_then(Value::as_str)
+                .unwrap_or("");
             let outcome = attempt.get("outcome").and_then(Value::as_str).unwrap_or("");
             if provider.is_empty() || outcome.starts_with("skipped_") {
                 continue;
@@ -408,18 +435,23 @@ pub fn summarize_stale_provider_telemetry(
         }
     }
 
-    order.into_iter().filter_map(|provider| {
-        let telemetry = telemetry.remove(&provider)?;
-        let observed_secs = parse_rfc3339_secs(&telemetry.last_observed_at)?;
-        let telemetry_age_secs = now_secs.saturating_sub(observed_secs);
-        (telemetry_age_secs >= ROUTER_TELEMETRY_STALE_AFTER_SECS).then(|| StaleProviderTelemetry {
-            provider,
-            last_observed_at: telemetry.last_observed_at,
-            telemetry_age_secs,
-            affected_caller_count: telemetry.affected_callers.len() as u64,
-            affected_caller_ids: telemetry.affected_callers,
+    order
+        .into_iter()
+        .filter_map(|provider| {
+            let telemetry = telemetry.remove(&provider)?;
+            let observed_secs = parse_rfc3339_secs(&telemetry.last_observed_at)?;
+            let telemetry_age_secs = now_secs.saturating_sub(observed_secs);
+            (telemetry_age_secs >= ROUTER_TELEMETRY_STALE_AFTER_SECS).then(|| {
+                StaleProviderTelemetry {
+                    provider,
+                    last_observed_at: telemetry.last_observed_at,
+                    telemetry_age_secs,
+                    affected_caller_count: telemetry.affected_callers.len() as u64,
+                    affected_caller_ids: telemetry.affected_callers,
+                }
+            })
         })
-    }).collect()
+        .collect()
 }
 
 /// Recent provider quality compared with its older route-history baseline.
@@ -457,13 +489,20 @@ pub fn summarize_provider_quality_deltas(route_logs: &[Value]) -> Vec<ProviderQu
     }
 
     let mut order = Vec::new();
-    let mut stats: std::collections::HashMap<String, ProviderSamples> = std::collections::HashMap::new();
+    let mut stats: std::collections::HashMap<String, ProviderSamples> =
+        std::collections::HashMap::new();
 
     for log in route_logs {
-        let attempts_json = log.get("attempts_json").and_then(Value::as_str).unwrap_or("[]");
+        let attempts_json = log
+            .get("attempts_json")
+            .and_then(Value::as_str)
+            .unwrap_or("[]");
         let attempts: Vec<Value> = serde_json::from_str(attempts_json).unwrap_or_default();
         for attempt in attempts {
-            let provider = attempt.get("provider").and_then(Value::as_str).unwrap_or("");
+            let provider = attempt
+                .get("provider")
+                .and_then(Value::as_str)
+                .unwrap_or("");
             let outcome = attempt.get("outcome").and_then(Value::as_str).unwrap_or("");
             if provider.is_empty() || outcome.starts_with("skipped_") {
                 continue;
@@ -488,40 +527,43 @@ pub fn summarize_provider_quality_deltas(route_logs: &[Value]) -> Vec<ProviderQu
         }
     }
 
-    order.into_iter().filter_map(|provider| {
-        let samples = stats.remove(&provider)?;
-        if samples.baseline.count == 0 {
-            return None;
-        }
-        let success_rate = |sample: &Sample| {
-            ((sample.successes as f64 / sample.count as f64) * 1000.0).round() / 10.0
-        };
-        let average_latency = |sample: &Sample| {
-            (sample.latency_count > 0).then(|| sample.latency_sum / sample.latency_count)
-        };
-        let recent_success_rate_pct = success_rate(&samples.recent);
-        let baseline_success_rate_pct = success_rate(&samples.baseline);
-        let recent_avg_latency_ms = average_latency(&samples.recent);
-        let baseline_avg_latency_ms = average_latency(&samples.baseline);
-        let success_rate_delta_pct_points =
-            ((recent_success_rate_pct - baseline_success_rate_pct) * 10.0).round() / 10.0;
-        let latency_delta_ms = recent_avg_latency_ms
-            .zip(baseline_avg_latency_ms)
-            .map(|(recent, baseline)| recent as i64 - baseline as i64);
-        Some(ProviderQualityDelta {
-            provider,
-            recent_sample_size: samples.recent.count,
-            baseline_sample_size: samples.baseline.count,
-            recent_success_rate_pct,
-            baseline_success_rate_pct,
-            success_rate_delta_pct_points,
-            recent_avg_latency_ms,
-            baseline_avg_latency_ms,
-            latency_delta_ms,
-            is_regressing: success_rate_delta_pct_points < 0.0
-                || latency_delta_ms.is_some_and(|delta| delta > 0),
+    order
+        .into_iter()
+        .filter_map(|provider| {
+            let samples = stats.remove(&provider)?;
+            if samples.baseline.count == 0 {
+                return None;
+            }
+            let success_rate = |sample: &Sample| {
+                ((sample.successes as f64 / sample.count as f64) * 1000.0).round() / 10.0
+            };
+            let average_latency = |sample: &Sample| {
+                (sample.latency_count > 0).then(|| sample.latency_sum / sample.latency_count)
+            };
+            let recent_success_rate_pct = success_rate(&samples.recent);
+            let baseline_success_rate_pct = success_rate(&samples.baseline);
+            let recent_avg_latency_ms = average_latency(&samples.recent);
+            let baseline_avg_latency_ms = average_latency(&samples.baseline);
+            let success_rate_delta_pct_points =
+                ((recent_success_rate_pct - baseline_success_rate_pct) * 10.0).round() / 10.0;
+            let latency_delta_ms = recent_avg_latency_ms
+                .zip(baseline_avg_latency_ms)
+                .map(|(recent, baseline)| recent as i64 - baseline as i64);
+            Some(ProviderQualityDelta {
+                provider,
+                recent_sample_size: samples.recent.count,
+                baseline_sample_size: samples.baseline.count,
+                recent_success_rate_pct,
+                baseline_success_rate_pct,
+                success_rate_delta_pct_points,
+                recent_avg_latency_ms,
+                baseline_avg_latency_ms,
+                latency_delta_ms,
+                is_regressing: success_rate_delta_pct_points < 0.0
+                    || latency_delta_ms.is_some_and(|delta| delta > 0),
+            })
         })
-    }).collect()
+        .collect()
 }
 
 /// A provider's current traffic share next to its recent-history baseline
@@ -547,7 +589,9 @@ pub struct ProviderTrafficShareTrend {
 /// "recent" sample and older "baseline" sample used for quality and latency
 /// trends, then compare each provider's share of the fleet-wide recent total
 /// against its share of the fleet-wide baseline total.
-pub fn summarize_provider_traffic_share_trends(route_logs: &[Value]) -> Vec<ProviderTrafficShareTrend> {
+pub fn summarize_provider_traffic_share_trends(
+    route_logs: &[Value],
+) -> Vec<ProviderTrafficShareTrend> {
     #[derive(Default)]
     struct Counts {
         recent: u64,
@@ -559,10 +603,16 @@ pub fn summarize_provider_traffic_share_trends(route_logs: &[Value]) -> Vec<Prov
         std::collections::HashMap::new();
 
     for log in route_logs {
-        let attempts_json = log.get("attempts_json").and_then(Value::as_str).unwrap_or("[]");
+        let attempts_json = log
+            .get("attempts_json")
+            .and_then(Value::as_str)
+            .unwrap_or("[]");
         let attempts: Vec<Value> = serde_json::from_str(attempts_json).unwrap_or_default();
         for attempt in attempts {
-            let provider = attempt.get("provider").and_then(Value::as_str).unwrap_or("");
+            let provider = attempt
+                .get("provider")
+                .and_then(Value::as_str)
+                .unwrap_or("");
             let outcome = attempt.get("outcome").and_then(Value::as_str).unwrap_or("");
             if provider.is_empty() || outcome.starts_with("skipped_") {
                 continue;
@@ -579,8 +629,14 @@ pub fn summarize_provider_traffic_share_trends(route_logs: &[Value]) -> Vec<Prov
         }
     }
 
-    let total_recent: u64 = counts_by_provider.values().map(|counts| counts.recent).sum();
-    let total_baseline: u64 = counts_by_provider.values().map(|counts| counts.baseline).sum();
+    let total_recent: u64 = counts_by_provider
+        .values()
+        .map(|counts| counts.recent)
+        .sum();
+    let total_baseline: u64 = counts_by_provider
+        .values()
+        .map(|counts| counts.baseline)
+        .sum();
 
     order
         .into_iter()
@@ -598,7 +654,8 @@ pub fn summarize_provider_traffic_share_trends(route_logs: &[Value]) -> Vec<Prov
             };
             let current_share_pct = share_pct(counts.recent, total_recent);
             let baseline_share_pct = share_pct(counts.baseline, total_baseline);
-            let share_delta_pct_points = ((current_share_pct - baseline_share_pct) * 10.0).round() / 10.0;
+            let share_delta_pct_points =
+                ((current_share_pct - baseline_share_pct) * 10.0).round() / 10.0;
             Some(ProviderTrafficShareTrend {
                 provider,
                 current_share_pct,
@@ -688,10 +745,16 @@ pub fn summarize_provider_latency_trends(route_logs: &[Value]) -> Vec<ProviderLa
         std::collections::HashMap::new();
 
     for log in route_logs {
-        let attempts_json = log.get("attempts_json").and_then(Value::as_str).unwrap_or("[]");
+        let attempts_json = log
+            .get("attempts_json")
+            .and_then(Value::as_str)
+            .unwrap_or("[]");
         let attempts: Vec<Value> = serde_json::from_str(attempts_json).unwrap_or_default();
         for attempt in attempts {
-            let provider = attempt.get("provider").and_then(Value::as_str).unwrap_or("");
+            let provider = attempt
+                .get("provider")
+                .and_then(Value::as_str)
+                .unwrap_or("");
             let outcome = attempt.get("outcome").and_then(Value::as_str).unwrap_or("");
             let Some(latency_ms) = attempt.get("latency_ms").and_then(Value::as_u64) else {
                 continue;
@@ -717,10 +780,10 @@ pub fn summarize_provider_latency_trends(route_logs: &[Value]) -> Vec<ProviderLa
         .into_iter()
         .filter_map(|provider| {
             let samples = samples_by_provider.remove(&provider)?;
-            let recent_avg_latency_ms = (samples.recent_count > 0)
-                .then(|| samples.recent_sum / samples.recent_count);
-            let baseline_avg_latency_ms = (samples.baseline_count > 0)
-                .then(|| samples.baseline_sum / samples.baseline_count);
+            let recent_avg_latency_ms =
+                (samples.recent_count > 0).then(|| samples.recent_sum / samples.recent_count);
+            let baseline_avg_latency_ms =
+                (samples.baseline_count > 0).then(|| samples.baseline_sum / samples.baseline_count);
             let latency_delta_ms = recent_avg_latency_ms
                 .zip(baseline_avg_latency_ms)
                 .map(|(recent, baseline)| recent as i64 - baseline as i64);
@@ -754,31 +817,43 @@ pub fn summarize_provider_routes(route_logs: &[Value]) -> Vec<ProviderRouteSumma
     }
 
     let mut order = Vec::new();
-    let mut stats: std::collections::HashMap<String, ProviderStat> = std::collections::HashMap::new();
+    let mut stats: std::collections::HashMap<String, ProviderStat> =
+        std::collections::HashMap::new();
 
     for log in route_logs {
         let created_at = log
             .get("created_at")
             .and_then(|value| value.as_str())
             .filter(|value| !value.is_empty());
-        let attempts_json = log.get("attempts_json").and_then(|value| value.as_str()).unwrap_or("[]");
+        let attempts_json = log
+            .get("attempts_json")
+            .and_then(|value| value.as_str())
+            .unwrap_or("[]");
         let attempts: Vec<Value> = serde_json::from_str(attempts_json).unwrap_or_default();
         for attempt in attempts {
-            let provider = attempt.get("provider").and_then(|value| value.as_str()).unwrap_or("");
-            let outcome = attempt.get("outcome").and_then(|value| value.as_str()).unwrap_or("");
+            let provider = attempt
+                .get("provider")
+                .and_then(|value| value.as_str())
+                .unwrap_or("");
+            let outcome = attempt
+                .get("outcome")
+                .and_then(|value| value.as_str())
+                .unwrap_or("");
             if provider.is_empty() || outcome.starts_with("skipped_") {
                 continue;
             }
             if !stats.contains_key(provider) {
                 order.push(provider.to_string());
             }
-            let stat = stats.entry(provider.to_string()).or_insert_with(|| ProviderStat {
-                request_count: 0,
-                success_count: 0,
-                latency_sum: 0,
-                latency_count: 0,
-                last_request_at: None,
-            });
+            let stat = stats
+                .entry(provider.to_string())
+                .or_insert_with(|| ProviderStat {
+                    request_count: 0,
+                    success_count: 0,
+                    latency_sum: 0,
+                    latency_count: 0,
+                    last_request_at: None,
+                });
             stat.request_count += 1;
             // Route logs are newest first, so the first actual attempt gives
             // this provider's latest observed request time.
@@ -803,7 +878,8 @@ pub fn summarize_provider_routes(route_logs: &[Value]) -> Vec<ProviderRouteSumma
                 request_count: stat.request_count,
                 success_count: stat.success_count,
                 success_rate_pct: if stat.request_count > 0 {
-                    ((stat.success_count as f64 / stat.request_count as f64) * 1000.0).round() / 10.0
+                    ((stat.success_count as f64 / stat.request_count as f64) * 1000.0).round()
+                        / 10.0
                 } else {
                     0.0
                 },
@@ -822,7 +898,10 @@ pub fn summarize_provider_routes(route_logs: &[Value]) -> Vec<ProviderRouteSumma
 
 /// Aggregate caller-to-provider routing facts from the existing route log.
 /// Callers and providers retain their first-seen (newest-log) order.
-pub fn summarize_route_callers(route_logs: &[Value], providers: &[Value]) -> Vec<RouteCallerSummary> {
+pub fn summarize_route_callers(
+    route_logs: &[Value],
+    providers: &[Value],
+) -> Vec<RouteCallerSummary> {
     struct CallerStat {
         request_count: u64,
         current_provider: Option<String>,
@@ -880,17 +959,25 @@ pub fn summarize_route_callers(route_logs: &[Value], providers: &[Value]) -> Vec
             if stat.current_provider.is_none() {
                 stat.current_provider = Some(provider.to_string());
             }
-            if !stat.selected_providers.iter().any(|known| known == provider) {
+            if !stat
+                .selected_providers
+                .iter()
+                .any(|known| known == provider)
+            {
                 stat.selected_providers.push(provider.to_string());
             }
         }
-        if matches!(log.get("outcome").and_then(|value| value.as_str()), Some("ok" | "failover_ok")) {
+        if matches!(
+            log.get("outcome").and_then(|value| value.as_str()),
+            Some("ok" | "failover_ok")
+        ) {
             stat.success_count += 1;
         }
-        if let Some(latency_ms) = log
-            .get("latency_ms")
-            .and_then(|value| value.as_u64().or_else(|| value.as_str().and_then(|value| value.parse().ok())))
-        {
+        if let Some(latency_ms) = log.get("latency_ms").and_then(|value| {
+            value
+                .as_u64()
+                .or_else(|| value.as_str().and_then(|value| value.parse().ok()))
+        }) {
             // Route logs are newest first, so the first observed value is the
             // caller's current latency-budget state.
             if stat.latest_latency_ms.is_none() {
@@ -957,13 +1044,15 @@ pub fn summarize_route_callers(route_logs: &[Value], providers: &[Value]) -> Vec
                             .then_with(|| left_id.cmp(right_id))
                     });
                 let success_rate_pct = if stat.request_count > 0 {
-                    ((stat.success_count as f64 / stat.request_count as f64) * 1000.0).round() / 10.0
+                    ((stat.success_count as f64 / stat.request_count as f64) * 1000.0).round()
+                        / 10.0
                 } else {
                     0.0
                 };
                 let failed_request_count = stat.request_count.saturating_sub(stat.success_count);
                 let error_rate_pct = if stat.request_count > 0 {
-                    ((failed_request_count as f64 / stat.request_count as f64) * 1000.0).round() / 10.0
+                    ((failed_request_count as f64 / stat.request_count as f64) * 1000.0).round()
+                        / 10.0
                 } else {
                     0.0
                 };
@@ -972,7 +1061,10 @@ pub fn summarize_route_callers(route_logs: &[Value], providers: &[Value]) -> Vec
                     .is_some_and(|latency_ms| latency_ms > ROUTER_LATENCY_BUDGET_MS);
                 RouteCallerSummary {
                     caller,
-                    tier: stat.latest_tier.clone().unwrap_or_else(|| "unknown".to_string()),
+                    tier: stat
+                        .latest_tier
+                        .clone()
+                        .unwrap_or_else(|| "unknown".to_string()),
                     request_count: stat.request_count,
                     current_provider: stat.current_provider.clone(),
                     recommended_provider_id: stat.current_provider,
@@ -1025,7 +1117,8 @@ pub fn summarize_route_callers(route_logs: &[Value], providers: &[Value]) -> Vec
 pub fn summarize_provider_dependents(
     route_logs: &[Value],
 ) -> std::collections::HashMap<String, Vec<String>> {
-    let mut dependents: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+    let mut dependents: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
     let mut observed_callers = std::collections::HashSet::new();
 
     for log in route_logs {
@@ -1084,9 +1177,7 @@ pub fn summarize_provider_fallback_coverage_gaps(
             let fallback_ready = provider
                 .get("fallback_ready")
                 .and_then(Value::as_bool)
-                .unwrap_or_else(|| {
-                    healthy_count > usize::from(provider_is_healthy(provider))
-                });
+                .unwrap_or_else(|| healthy_count > usize::from(provider_is_healthy(provider)));
             let affected_callers = dependents.get(provider_id)?.clone();
 
             (!fallback_ready).then_some(ProviderFallbackCoverageGap {
@@ -1190,10 +1281,16 @@ pub fn summarize_provider_sla_breaches(route_logs: &[Value]) -> Vec<ProviderSlaB
         std::collections::HashMap::new();
 
     for log in route_logs {
-        let attempts_json = log.get("attempts_json").and_then(Value::as_str).unwrap_or("[]");
+        let attempts_json = log
+            .get("attempts_json")
+            .and_then(Value::as_str)
+            .unwrap_or("[]");
         let attempts: Vec<Value> = serde_json::from_str(attempts_json).unwrap_or_default();
         for attempt in attempts {
-            let provider = attempt.get("provider").and_then(Value::as_str).unwrap_or("");
+            let provider = attempt
+                .get("provider")
+                .and_then(Value::as_str)
+                .unwrap_or("");
             let outcome = attempt.get("outcome").and_then(Value::as_str).unwrap_or("");
             if provider.is_empty() || outcome.starts_with("skipped_") {
                 continue;
@@ -1216,10 +1313,11 @@ pub fn summarize_provider_sla_breaches(route_logs: &[Value]) -> Vec<ProviderSlaB
                     .entry(("error".to_string(), compact_sla_breach_cause(cause)))
                     .or_insert(0) += 1;
             }
-            if let Some(latency_ms) = attempt
-                .get("latency_ms")
-                .and_then(|value| value.as_u64().or_else(|| value.as_str().and_then(|value| value.parse().ok())))
-            {
+            if let Some(latency_ms) = attempt.get("latency_ms").and_then(|value| {
+                value
+                    .as_u64()
+                    .or_else(|| value.as_str().and_then(|value| value.parse().ok()))
+            }) {
                 stat.latency_total_ms += latency_ms;
                 stat.latency_sample_count += 1;
                 if latency_ms > ROUTER_LATENCY_BUDGET_MS {
@@ -1254,18 +1352,23 @@ pub fn summarize_provider_sla_breaches(route_logs: &[Value]) -> Vec<ProviderSlaB
                     (kind == "error" && success_rate_breached)
                         || (kind == "latency" && latency_breached)
                 })
-                .max_by(|((left_kind, left_cause), left_count), ((right_kind, right_cause), right_count)| {
-                    left_count
-                        .cmp(right_count)
-                        .then_with(|| right_kind.cmp(left_kind))
-                        .then_with(|| right_cause.cmp(left_cause))
-                })
-                .map(|((breach_kind, cause), affected_request_volume)| ProviderSlaBreachSummary {
-                    provider,
-                    breach_kind,
-                    cause,
-                    affected_request_volume,
-                })
+                .max_by(
+                    |((left_kind, left_cause), left_count),
+                     ((right_kind, right_cause), right_count)| {
+                        left_count
+                            .cmp(right_count)
+                            .then_with(|| right_kind.cmp(left_kind))
+                            .then_with(|| right_cause.cmp(left_cause))
+                    },
+                )
+                .map(
+                    |((breach_kind, cause), affected_request_volume)| ProviderSlaBreachSummary {
+                        provider,
+                        breach_kind,
+                        cause,
+                        affected_request_volume,
+                    },
+                )
         })
         .collect()
 }
@@ -1334,10 +1437,11 @@ pub fn summarize_provider_aggregates(
     configured_providers: &[Value],
     provider_health: &[ProviderHealthSummary],
 ) -> RouterProviderAggregates {
-    let health_by_provider: std::collections::HashMap<&str, &ProviderHealthSummary> = provider_health
-        .iter()
-        .map(|health| (health.provider.as_str(), health))
-        .collect();
+    let health_by_provider: std::collections::HashMap<&str, &ProviderHealthSummary> =
+        provider_health
+            .iter()
+            .map(|health| (health.provider.as_str(), health))
+            .collect();
     let mut healthy_provider_count = 0;
     let mut degraded_provider_count = 0;
     let mut unavailable_provider_count = 0;
@@ -1361,8 +1465,14 @@ pub fn summarize_provider_aggregates(
             _ => unavailable_provider_count += 1,
         }
     }
-    let request_count = provider_health.iter().map(|provider| provider.request_count).sum::<u64>();
-    let success_count = provider_health.iter().map(|provider| provider.success_count).sum::<u64>();
+    let request_count = provider_health
+        .iter()
+        .map(|provider| provider.request_count)
+        .sum::<u64>();
+    let success_count = provider_health
+        .iter()
+        .map(|provider| provider.success_count)
+        .sum::<u64>();
     let latency_sample_count = provider_health
         .iter()
         .map(|provider| provider.latency_sample_count)
@@ -1434,18 +1544,31 @@ pub struct ProviderCallerTierTraffic {
 /// Split each provider's real attempts across the caller tiers that generated
 /// them. Failed attempts remain traffic because they consumed provider
 /// capacity; skipped attempts do not represent a provider call.
-pub fn summarize_provider_caller_tier_traffic(route_logs: &[Value]) -> Vec<ProviderCallerTierTraffic> {
+pub fn summarize_provider_caller_tier_traffic(
+    route_logs: &[Value],
+) -> Vec<ProviderCallerTierTraffic> {
     let mut provider_order = Vec::new();
-    let mut tier_order: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+    let mut tier_order: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
     let mut tier_counts: std::collections::HashMap<String, std::collections::HashMap<String, u64>> =
         std::collections::HashMap::new();
 
     for log in route_logs {
-        let tier = log.get("tier").and_then(Value::as_str).filter(|value| !value.is_empty()).unwrap_or("unknown");
-        let attempts_json = log.get("attempts_json").and_then(Value::as_str).unwrap_or("[]");
+        let tier = log
+            .get("tier")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("unknown");
+        let attempts_json = log
+            .get("attempts_json")
+            .and_then(Value::as_str)
+            .unwrap_or("[]");
         let attempts: Vec<Value> = serde_json::from_str(attempts_json).unwrap_or_default();
         for attempt in attempts {
-            let provider = attempt.get("provider").and_then(Value::as_str).unwrap_or("");
+            let provider = attempt
+                .get("provider")
+                .and_then(Value::as_str)
+                .unwrap_or("");
             let outcome = attempt.get("outcome").and_then(Value::as_str).unwrap_or("");
             if provider.is_empty() || outcome.starts_with("skipped_") {
                 continue;
@@ -1493,24 +1616,43 @@ pub fn summarize_router_traffic(
     provider_health: &[ProviderHealthSummary],
     route_logs: &[Value],
 ) -> RouterTrafficSummary {
-    let request_count = provider_health.iter().map(|provider| provider.request_count).sum::<u64>();
-    let success_count = provider_health.iter().map(|provider| provider.success_count).sum::<u64>();
-    let latency_sample_count = provider_health.iter().map(|provider| provider.latency_sample_count).sum::<u64>();
-    let latency_total_ms = provider_health.iter().map(|provider| provider.latency_total_ms).sum::<u64>();
-    let health_by_provider: std::collections::HashMap<&str, &ProviderHealthSummary> = provider_health
+    let request_count = provider_health
         .iter()
-        .map(|provider| (provider.provider.as_str(), provider))
-        .collect();
+        .map(|provider| provider.request_count)
+        .sum::<u64>();
+    let success_count = provider_health
+        .iter()
+        .map(|provider| provider.success_count)
+        .sum::<u64>();
+    let latency_sample_count = provider_health
+        .iter()
+        .map(|provider| provider.latency_sample_count)
+        .sum::<u64>();
+    let latency_total_ms = provider_health
+        .iter()
+        .map(|provider| provider.latency_total_ms)
+        .sum::<u64>();
+    let health_by_provider: std::collections::HashMap<&str, &ProviderHealthSummary> =
+        provider_health
+            .iter()
+            .map(|provider| (provider.provider.as_str(), provider))
+            .collect();
     let mut provider_order = Vec::new();
 
     for provider in configured_providers {
-        let provider_id = provider.get("provider_id").and_then(Value::as_str).unwrap_or("");
+        let provider_id = provider
+            .get("provider_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
         if !provider_id.is_empty() && !provider_order.iter().any(|known| known == provider_id) {
             provider_order.push(provider_id.to_string());
         }
     }
     for provider in provider_health {
-        if !provider_order.iter().any(|known| known == &provider.provider) {
+        if !provider_order
+            .iter()
+            .any(|known| known == &provider.provider)
+        {
             provider_order.push(provider.provider.clone());
         }
     }
@@ -1578,7 +1720,8 @@ pub fn summarize_router_traffic(
                 caller_count: coverage.caller_count,
                 caller_request_count: coverage.caller_request_count,
                 callers_with_healthy_fallback: coverage.callers_with_healthy_fallback,
-                caller_requests_with_healthy_fallback: coverage.caller_requests_with_healthy_fallback,
+                caller_requests_with_healthy_fallback: coverage
+                    .caller_requests_with_healthy_fallback,
                 callers_without_healthy_fallback,
                 caller_requests_without_healthy_fallback,
                 healthy_fallback_coverage_pct: if coverage.caller_request_count > 0 {
@@ -1602,7 +1745,8 @@ pub fn summarize_router_traffic(
             request_count: provider.request_count,
             traffic_share_pct: provider.traffic_share_pct,
             risk_threshold_pct: ROUTER_TRAFFIC_CONCENTRATION_WARNING_PCT,
-            concentration_risk: provider.traffic_share_pct >= ROUTER_TRAFFIC_CONCENTRATION_WARNING_PCT,
+            concentration_risk: provider.traffic_share_pct
+                >= ROUTER_TRAFFIC_CONCENTRATION_WARNING_PCT,
         });
     let concentrated_provider = dominant_provider
         .as_ref()
@@ -1725,8 +1869,7 @@ pub fn with_provider_fallback_readiness(providers: &[Value]) -> Vec<Value> {
         .iter()
         .cloned()
         .map(|mut provider| {
-            let fallback_ready = healthy_count
-                > usize::from(provider_is_healthy(&provider));
+            let fallback_ready = healthy_count > usize::from(provider_is_healthy(&provider));
             if let Some(fields) = provider.as_object_mut() {
                 fields.insert("fallback_ready".to_string(), Value::Bool(fallback_ready));
             }
@@ -1784,31 +1927,37 @@ pub fn recommend_healthiest_provider(
         })
         .collect();
 
-    candidates.sort_by(|(left_provider, left_metrics), (right_provider, right_metrics)| {
-        let left_success = left_metrics.map(|value| value.success_rate_pct).unwrap_or(0.0);
-        let right_success = right_metrics.map(|value| value.success_rate_pct).unwrap_or(0.0);
-        let left_latency = left_metrics
-            .filter(|value| value.request_count > 0)
-            .map(|value| value.avg_latency_ms)
-            .unwrap_or(u64::MAX);
-        let right_latency = right_metrics
-            .filter(|value| value.request_count > 0)
-            .map(|value| value.avg_latency_ms)
-            .unwrap_or(u64::MAX);
-        let left_id = left_provider
-            .get("provider_id")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let right_id = right_provider
-            .get("provider_id")
-            .and_then(Value::as_str)
-            .unwrap_or("");
+    candidates.sort_by(
+        |(left_provider, left_metrics), (right_provider, right_metrics)| {
+            let left_success = left_metrics
+                .map(|value| value.success_rate_pct)
+                .unwrap_or(0.0);
+            let right_success = right_metrics
+                .map(|value| value.success_rate_pct)
+                .unwrap_or(0.0);
+            let left_latency = left_metrics
+                .filter(|value| value.request_count > 0)
+                .map(|value| value.avg_latency_ms)
+                .unwrap_or(u64::MAX);
+            let right_latency = right_metrics
+                .filter(|value| value.request_count > 0)
+                .map(|value| value.avg_latency_ms)
+                .unwrap_or(u64::MAX);
+            let left_id = left_provider
+                .get("provider_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let right_id = right_provider
+                .get("provider_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
 
-        right_success
-            .total_cmp(&left_success)
-            .then_with(|| left_latency.cmp(&right_latency))
-            .then_with(|| left_id.cmp(right_id))
-    });
+            right_success
+                .total_cmp(&left_success)
+                .then_with(|| left_latency.cmp(&right_latency))
+                .then_with(|| left_id.cmp(right_id))
+        },
+    );
 
     let Some((provider, metric)) = candidates.into_iter().next() else {
         return RouterRecommendation {
@@ -1868,18 +2017,29 @@ pub fn summarize_latency_budget_breaches(route_logs: &[Value]) -> RouterLatencyB
     let mut affected_providers = Vec::new();
 
     for log in route_logs {
-        let attempts_json = log.get("attempts_json").and_then(|value| value.as_str()).unwrap_or("[]");
+        let attempts_json = log
+            .get("attempts_json")
+            .and_then(|value| value.as_str())
+            .unwrap_or("[]");
         let attempts: Vec<Value> = serde_json::from_str(attempts_json).unwrap_or_default();
         for attempt in attempts.iter().rev() {
-            let provider = attempt.get("provider").and_then(|value| value.as_str()).unwrap_or("");
-            let outcome = attempt.get("outcome").and_then(|value| value.as_str()).unwrap_or("");
-            if provider.is_empty() || outcome.starts_with("skipped_") || observed.contains(provider) {
+            let provider = attempt
+                .get("provider")
+                .and_then(|value| value.as_str())
+                .unwrap_or("");
+            let outcome = attempt
+                .get("outcome")
+                .and_then(|value| value.as_str())
+                .unwrap_or("");
+            if provider.is_empty() || outcome.starts_with("skipped_") || observed.contains(provider)
+            {
                 continue;
             }
-            let Some(observed_latency_ms) = attempt
-                .get("latency_ms")
-                .and_then(|value| value.as_u64().or_else(|| value.as_str().and_then(|value| value.parse().ok())))
-            else {
+            let Some(observed_latency_ms) = attempt.get("latency_ms").and_then(|value| {
+                value
+                    .as_u64()
+                    .or_else(|| value.as_str().and_then(|value| value.parse().ok()))
+            }) else {
                 continue;
             };
             observed.insert(provider.to_string());
@@ -1916,7 +2076,10 @@ pub fn summarize_provider_failures(route_logs: &[Value]) -> Vec<ProviderFailureS
     let mut stats: std::collections::HashMap<String, Stat> = std::collections::HashMap::new();
 
     for log in route_logs {
-        let attempts_json = log.get("attempts_json").and_then(|v| v.as_str()).unwrap_or("[]");
+        let attempts_json = log
+            .get("attempts_json")
+            .and_then(|v| v.as_str())
+            .unwrap_or("[]");
         let attempts: Vec<Value> = serde_json::from_str(attempts_json).unwrap_or_default();
         // Route logs are newest-first, while attempts within a route are recorded
         // oldest-first. Reverse the attempts so the derived state starts from the
@@ -2157,7 +2320,10 @@ fn should_auto_enable_agy(rec: &Value, agy_installed: bool) -> bool {
     if is_manually_disabled(rec) {
         return false;
     }
-    let status = rec.get("credit_status").and_then(Value::as_str).unwrap_or("");
+    let status = rec
+        .get("credit_status")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     agy_installed || matches!(status, "has_credits" | "auth_ready")
 }
 
@@ -2226,29 +2392,29 @@ impl AgentRouter {
                         return rec;
                     }
                     json!({
-                            "provider_id": p.id,
-                            "display_name": p.display_name,
-                            "binary_path": bin_path,
-                            "priority_rank": p.rank.to_string(),
-                            "enabled": if default_enabled { "true" } else { "false" },
-                            "credit_status": initial_status,
-                            "fast_model": p.fast_model,
-                            "normal_model": p.normal_model,
-                            "hard_model": p.hard_model,
-                            "auth_source": p.auth_source,
-                            "remaining_note": if !has_bin {
-                                "CLI binary not found on PATH"
-                            } else {
-                                "Installed · click Probe Credits to verify live balance"
-                            },
-                            "cooldown_until": "",
-                            "total_calls": "0",
-                            "success_calls": "0",
-                            "failover_count": "0",
-                            "last_latency_ms": "0",
-                            "last_checked_at": now,
-                            "last_error": "",
-                        })
+                        "provider_id": p.id,
+                        "display_name": p.display_name,
+                        "binary_path": bin_path,
+                        "priority_rank": p.rank.to_string(),
+                        "enabled": if default_enabled { "true" } else { "false" },
+                        "credit_status": initial_status,
+                        "fast_model": p.fast_model,
+                        "normal_model": p.normal_model,
+                        "hard_model": p.hard_model,
+                        "auth_source": p.auth_source,
+                        "remaining_note": if !has_bin {
+                            "CLI binary not found on PATH"
+                        } else {
+                            "Installed · click Probe Credits to verify live balance"
+                        },
+                        "cooldown_until": "",
+                        "total_calls": "0",
+                        "success_calls": "0",
+                        "failover_count": "0",
+                        "last_latency_ms": "0",
+                        "last_checked_at": now,
+                        "last_error": "",
+                    })
                 })
                 .await?;
         }
@@ -2288,7 +2454,9 @@ impl AgentRouter {
 
             self.db
                 .upsert_with(SCHEMA_PROVIDER_CREDIT, &pid, None, |existing| {
-                    let mut rec = existing.map(|e| e.record.clone()).unwrap_or_else(|| json!({}));
+                    let mut rec = existing
+                        .map(|e| e.record.clone())
+                        .unwrap_or_else(|| json!({}));
                     let manual_disabled = is_manually_disabled(&rec);
                     let preserved_note = |msg: &str| {
                         if manual_disabled {
@@ -2357,8 +2525,9 @@ impl AgentRouter {
                 if let Ok((healed, _)) = self
                     .db
                     .upsert_with(SCHEMA_PROVIDER_CREDIT, "agy", None, |existing| {
-                        let mut rec =
-                            existing.map(|e| e.record.clone()).unwrap_or_else(|| obj.clone());
+                        let mut rec = existing
+                            .map(|e| e.record.clone())
+                            .unwrap_or_else(|| obj.clone());
                         if should_auto_enable_agy(&rec, agy_installed) {
                             rec["enabled"] = json!("true");
                         }
@@ -2478,7 +2647,8 @@ impl AgentRouter {
         let prompt = "Reply with the exact single word READY and nothing else.";
 
         let t0 = Instant::now();
-        let exec_res = invoke_provider_cli(provider_id, &fast_model, prompt, None, false, 35_000).await;
+        let exec_res =
+            invoke_provider_cli(provider_id, &fast_model, prompt, None, false, 35_000).await;
         let elapsed_ms = t0.elapsed().as_millis() as u64;
 
         let updated = match exec_res {
@@ -2486,7 +2656,10 @@ impl AgentRouter {
                 self.record_provider_success(
                     provider_id,
                     elapsed_ms,
-                    &format!("Live credit probe OK via `{}` ({}ms)", fast_model, elapsed_ms),
+                    &format!(
+                        "Live credit probe OK via `{}` ({}ms)",
+                        fast_model, elapsed_ms
+                    ),
                 )
                 .await?;
                 self.write_route_log(
@@ -2599,15 +2772,8 @@ impl AgentRouter {
         let mut failover_occurred = false;
 
         for p in &providers {
-            let pid = p
-                .get("provider_id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let enabled = p
-                .get("enabled")
-                .and_then(|v| v.as_str())
-                .unwrap_or("true")
-                == "true";
+            let pid = p.get("provider_id").and_then(|v| v.as_str()).unwrap_or("");
+            let enabled = p.get("enabled").and_then(|v| v.as_str()).unwrap_or("true") == "true";
             let status = p
                 .get("credit_status")
                 .and_then(|v| v.as_str())
@@ -2809,7 +2975,9 @@ impl AgentRouter {
             let rank = (idx + 1).to_string();
             self.db
                 .upsert_with(SCHEMA_PROVIDER_CREDIT, id, None, |existing| {
-                    let mut rec = existing.map(|e| e.record.clone()).unwrap_or_else(|| json!({}));
+                    let mut rec = existing
+                        .map(|e| e.record.clone())
+                        .unwrap_or_else(|| json!({}));
                     rec["priority_rank"] = json!(rank);
                     rec
                 })
@@ -2843,7 +3011,9 @@ impl AgentRouter {
         let (stored, _) = self
             .db
             .upsert_with(SCHEMA_PROVIDER_CREDIT, provider_id, None, |existing| {
-                let mut rec = existing.map(|e| e.record.clone()).unwrap_or_else(|| json!({}));
+                let mut rec = existing
+                    .map(|e| e.record.clone())
+                    .unwrap_or_else(|| json!({}));
                 match action {
                     "enable" => {
                         apply_enabled_override(&mut rec, true, note.as_deref());
@@ -2854,10 +3024,11 @@ impl AgentRouter {
                     "mark_exhausted" => {
                         rec["credit_status"] = json!("exhausted");
                         rec["cooldown_until"] = json!(six_hours_later);
-                        let base_note = note
-                            .clone()
-                            .unwrap_or_else(|| "Marked out of credits by Founder (6h cooldown)".to_string());
-                        rec["remaining_note"] = json!(preserve_manual_disabled_tag(&rec, &base_note));
+                        let base_note = note.clone().unwrap_or_else(|| {
+                            "Marked out of credits by Founder (6h cooldown)".to_string()
+                        });
+                        rec["remaining_note"] =
+                            json!(preserve_manual_disabled_tag(&rec, &base_note));
                     }
                     "mark_has_credits" => {
                         rec["enabled"] = json!("true");
@@ -2917,7 +3088,9 @@ impl AgentRouter {
         let now = now_rfc3339();
         self.db
             .upsert_with(SCHEMA_PROVIDER_CREDIT, provider_id, None, |existing| {
-                let mut rec = existing.map(|e| e.record.clone()).unwrap_or_else(|| json!({}));
+                let mut rec = existing
+                    .map(|e| e.record.clone())
+                    .unwrap_or_else(|| json!({}));
                 let total = parse_u64_field(&rec, "total_calls") + 1;
                 let succ = parse_u64_field(&rec, "success_calls") + 1;
                 rec["credit_status"] = json!("has_credits");
@@ -2956,7 +3129,9 @@ impl AgentRouter {
                 format_rfc3339_secs(now_s + 15 * 60),
                 format!("Rate-limited / at capacity (15m cooldown): {}", msg),
             ),
-            CallFailureKind::AuthError(msg) => ("auth_error", String::new(), format!("Auth error: {}", msg)),
+            CallFailureKind::AuthError(msg) => {
+                ("auth_error", String::new(), format!("Auth error: {}", msg))
+            }
             CallFailureKind::Transient(msg) => (
                 "rate_limited",
                 format_rfc3339_secs(now_s + 5 * 60),
@@ -2966,7 +3141,9 @@ impl AgentRouter {
 
         self.db
             .upsert_with(SCHEMA_PROVIDER_CREDIT, provider_id, None, |existing| {
-                let mut rec = existing.map(|e| e.record.clone()).unwrap_or_else(|| json!({}));
+                let mut rec = existing
+                    .map(|e| e.record.clone())
+                    .unwrap_or_else(|| json!({}));
                 let total = parse_u64_field(&rec, "total_calls") + 1;
                 let fails = parse_u64_field(&rec, "failover_count") + 1;
                 rec["credit_status"] = json!(new_status);
@@ -3116,9 +3293,7 @@ fn resolve_binary_path(provider_id: &str) -> Option<String> {
             candidates.push(p);
         }
     }
-    candidates
-        .into_iter()
-        .find(|p| Path::new(p).exists())
+    candidates.into_iter().find(|p| Path::new(p).exists())
 }
 
 /// Resolve Claude subscription OAuth token from env or LastSecrets at point of use.
@@ -3165,7 +3340,9 @@ async fn check_provider_auth_zero_token(provider_id: &str) -> (String, bool, Str
             cmd.args(["login", "status"]);
             cmd.env("PATH", standard_path_env());
             cmd.kill_on_drop(true);
-            if let Ok(Ok(out)) = tokio::time::timeout(Duration::from_millis(3500), cmd.output()).await {
+            if let Ok(Ok(out)) =
+                tokio::time::timeout(Duration::from_millis(3500), cmd.output()).await
+            {
                 let combined = format!(
                     "{} {}",
                     String::from_utf8_lossy(&out.stdout),
@@ -3175,7 +3352,8 @@ async fn check_provider_auth_zero_token(provider_id: &str) -> (String, bool, Str
                     return (
                         bin,
                         true,
-                        "ChatGPT login verified · click Probe Credits to test live quota".to_string(),
+                        "ChatGPT login verified · click Probe Credits to test live quota"
+                            .to_string(),
                     );
                 }
                 return (bin, false, truncate_clean(&combined, 120));
@@ -3192,7 +3370,9 @@ async fn check_provider_auth_zero_token(provider_id: &str) -> (String, bool, Str
                 cmd.env("CLAUDE_CODE_OAUTH_TOKEN", t);
             }
             cmd.kill_on_drop(true);
-            if let Ok(Ok(out)) = tokio::time::timeout(Duration::from_millis(4000), cmd.output()).await {
+            if let Ok(Ok(out)) =
+                tokio::time::timeout(Duration::from_millis(4000), cmd.output()).await
+            {
                 let stdout = String::from_utf8_lossy(&out.stdout);
                 if stdout.contains("\"loggedIn\":true") || stdout.contains("\"loggedIn\": true") {
                     let src = if tok.is_some() {
@@ -3200,12 +3380,17 @@ async fn check_provider_auth_zero_token(provider_id: &str) -> (String, bool, Str
                     } else {
                         "Keychain OAuth verified"
                     };
-                    return (bin, true, format!("{} · click Probe Credits to test live quota", src));
+                    return (
+                        bin,
+                        true,
+                        format!("{} · click Probe Credits to test live quota", src),
+                    );
                 }
                 return (
                     bin,
                     false,
-                    "Claude OAuth not logged in (check lastsecrets://claude-code-oauth-token)".to_string(),
+                    "Claude OAuth not logged in (check lastsecrets://claude-code-oauth-token)"
+                        .to_string(),
                 );
             }
             (bin, tok.is_some(), "Claude CLI installed".to_string())
@@ -3225,7 +3410,9 @@ async fn check_provider_auth_zero_token(provider_id: &str) -> (String, bool, Str
 }
 
 async fn reset_dirty_worktree(dir: &str) {
-    if let Err(e) = crate::config_env::refuse_install_tree(Path::new(dir), "git reset --hard / clean") {
+    if let Err(e) =
+        crate::config_env::refuse_install_tree(Path::new(dir), "git reset --hard / clean")
+    {
         eprintln!("{}", e);
         return;
     }
@@ -3495,11 +3682,8 @@ async fn invoke_provider_cli(
         drop(child.stdin.take());
     }
 
-    let wait_res = tokio::time::timeout(
-        Duration::from_millis(timeout_ms),
-        child.wait_with_output(),
-    )
-    .await;
+    let wait_res =
+        tokio::time::timeout(Duration::from_millis(timeout_ms), child.wait_with_output()).await;
 
     let out = match wait_res {
         Ok(Ok(o)) => o,
@@ -3587,7 +3771,9 @@ fn classify_cli_failure(combined: &str, exit_ok: bool) -> Option<CallFailureKind
     ];
     for pat in usage_limit_phrases {
         if lower.contains(pat) {
-            return Some(CallFailureKind::Exhausted(extract_relevant_line(combined, pat)));
+            return Some(CallFailureKind::Exhausted(extract_relevant_line(
+                combined, pat,
+            )));
         }
     }
 
@@ -3603,7 +3789,9 @@ fn classify_cli_failure(combined: &str, exit_ok: bool) -> Option<CallFailureKind
     ];
     for pat in auth_phrases {
         if lower.contains(pat) {
-            return Some(CallFailureKind::AuthError(extract_relevant_line(combined, pat)));
+            return Some(CallFailureKind::AuthError(extract_relevant_line(
+                combined, pat,
+            )));
         }
     }
 
@@ -3647,10 +3835,7 @@ fn strip_spinner_noise(s: &str) -> String {
 }
 
 fn truncate_clean(s: &str, max_chars: usize) -> String {
-    let single_line = s
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let single_line = s.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut chars = single_line.chars();
     let prefix: String = chars.by_ref().take(max_chars).collect();
     if chars.next().is_some() {

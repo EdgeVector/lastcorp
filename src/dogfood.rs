@@ -121,7 +121,10 @@ pub async fn run_dogfooder_guardian_cycle(
         .get("status")
         .and_then(Value::as_str)
         .unwrap_or("unknown");
-    let elapsed_ms = report.get("elapsed_ms").and_then(Value::as_u64).unwrap_or(0);
+    let elapsed_ms = report
+        .get("elapsed_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     let issues = report
         .get("issues")
         .and_then(Value::as_array)
@@ -150,11 +153,18 @@ pub async fn run_dogfooder_guardian_cycle(
         let auto_st = read_autonomy_state(&sup.db).await;
         if explicit_wake || (auto_st.autonomy_enabled && auto_st.recursive_self_improve) {
             // Open items only (busy check and already-active check both look at unfinished items).
-            let all_work = crate::work_index::open_items(&sup.db).await.unwrap_or_default();
+            let all_work = crate::work_index::open_items(&sup.db)
+                .await
+                .unwrap_or_default();
             let last_corp_busy = all_work.iter().any(|w| {
                 let dom = w.record.get("domain").and_then(Value::as_str).unwrap_or("");
-                let st = w.record.get("work_status").and_then(Value::as_str).unwrap_or("");
-                let is_lc = dom.eq_ignore_ascii_case("last-corp") || dom.ends_with("last-corp-rust");
+                let st = w
+                    .record
+                    .get("work_status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let is_lc =
+                    dom.eq_ignore_ascii_case("last-corp") || dom.ends_with("last-corp-rust");
                 is_lc && matches!(st, "proposed" | "cto_review" | "executing" | "active")
             });
 
@@ -247,7 +257,10 @@ pub async fn run_dogfooder_guardian_cycle(
             .join("\n")
     };
     let fix_line = match &auto_fix_dispatched {
-        Some(wid) => format!("\n- **Auto-Fix Dispatched**: `{}` -> `LastCorpGuardian`", wid),
+        Some(wid) => format!(
+            "\n- **Auto-Fix Dispatched**: `{}` -> `LastCorpGuardian`",
+            wid
+        ),
         None => String::new(),
     };
     let new_section = format!(
@@ -302,25 +315,38 @@ pub async fn run_dogfooder_guardian_cycle(
             Some(DOGFOOD_LOG_SLUG),
             |_| {
                 json!({
-                        "owner_id": DOGFOOD_AGENT_ID,
-                        "doc_slug": DOGFOOD_LOG_SLUG,
-                        "title": "LastCorpDogfooder — Continuous Headless Browser UX Audit Log",
-                        "doc_kind": "audit",
-                        "body_markdown": updated_log,
-                        "updated_by_agent": DOGFOOD_AGENT_ID,
-                        "updated_at": now,
-                    })
+                    "owner_id": DOGFOOD_AGENT_ID,
+                    "doc_slug": DOGFOOD_LOG_SLUG,
+                    "title": "LastCorpDogfooder — Continuous Headless Browser UX Audit Log",
+                    "doc_kind": "audit",
+                    "body_markdown": updated_log,
+                    "updated_by_agent": DOGFOOD_AGENT_ID,
+                    "updated_at": now,
+                })
             },
         )
         .await;
 
-    let health = if issue_count == 0 { "healthy" } else { "attention" };
-    let focus = if let Some(ref wid) = auto_fix_dispatched {
-        format!("Dispatched UI auto-fix `{}` for {} detected UX issue(s)", wid, issue_count)
-    } else if issue_count == 0 {
-        format!("Headless Chromium UX audit GREEN ({} views · 1280px/1440px · dark/light)", views_checked)
+    let health = if issue_count == 0 {
+        "healthy"
     } else {
-        format!("Tracking {} live UI/UX issue(s) across Command Center", issue_count)
+        "attention"
+    };
+    let focus = if let Some(ref wid) = auto_fix_dispatched {
+        format!(
+            "Dispatched UI auto-fix `{}` for {} detected UX issue(s)",
+            wid, issue_count
+        )
+    } else if issue_count == 0 {
+        format!(
+            "Headless Chromium UX audit GREEN ({} views · 1280px/1440px · dark/light)",
+            views_checked
+        )
+    } else {
+        format!(
+            "Tracking {} live UI/UX issue(s) across Command Center",
+            issue_count
+        )
     };
     let summary = if issue_count == 0 {
         format!(

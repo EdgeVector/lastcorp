@@ -1863,7 +1863,7 @@
         const isOwner = w.owner_agent === agentId;
         const isRequester = w.requested_by === agentId && agentId !== 'CEO';
         const isCtoGate = agentId === 'CTO' && (w.cto_verdict === 'rejected' || w.work_status === 'cto_review');
-        const isCeoActive = agentId === 'CEO' && ['executing', 'pr_open', 'waiting_on_founder', 'needs_attention'].includes(w.work_status);
+        const isCeoActive = agentId === 'CEO' && ['executing', 'pr_open', 'waiting_on_founder'].includes(w.work_status);
         if (!isOwner && !isRequester && !isCtoGate && !isCeoActive) continue;
 
         seenWorkIds.add(w.item_id);
@@ -1876,11 +1876,13 @@
         else if (status === 'pr_open') { kind = 'active'; pillCls = 'blue'; badge = run.pr_number ? `OPEN PR #${run.pr_number}` : 'PR OPEN'; }
         else if (status === 'executing') { kind = 'active'; pillCls = 'blue'; badge = 'CODING'; }
         else if (status === 'waiting_on_founder') { kind = 'active'; pillCls = 'amber'; badge = 'NEEDS YOU'; }
-        else if (status === 'needs_attention' || status === 'rejected') { kind = 'active'; pillCls = 'red'; badge = status === 'rejected' ? 'REJECTED' : 'ATTENTION'; }
+        else if (status === 'agent_paused' || status === 'needs_attention') { kind = 'active'; pillCls = 'neutral'; badge = 'PAUSED · AUTO'; }
+        else if (status === 'rejected') { kind = 'shipped'; pillCls = 'neutral'; badge = 'DISMISSED'; }
 
         list.push({
           uid: `wi-${w.item_id}`,
           item_id: w.item_id,
+          owner_agent: w.owner_agent || agentId,
           kind,
           pillCls,
           badge,
@@ -1890,9 +1892,11 @@
           pr_url: run.pr_url && run.pr_url.startsWith('http') ? run.pr_url : '',
           commit_sha: run.commit_sha || '',
           summary: w.summary || '',
+          founder_action: w.founder_action || '',
           blocker: w.blocker_reason || '',
+          last_error: run.last_error || '',
           diff_stat: run.diff_stat || '',
-          signal: run.signal_output || w.validation_signal || '',
+          signal: (run.signal_output || w.validation_signal || '').replace(/\[auto-retry-\d+\]\s*/g, '').trim(),
           ceo_brief: run.ceo_brief || '',
           cto_notes: w.cto_notes || '',
           work_status: status,
@@ -2030,12 +2034,14 @@
         return;
       }
       const top = waiting[0];
+      const isResumeGate = Boolean(top.worker_run && top.worker_run.last_error);
+      const actionHint = top.founder_action || 'Your approval is needed before LastCorp proceeds.';
       banner.hidden = false;
       document.getElementById('founder-banner-text').innerHTML =
-        `<strong>Needs your decision (${waiting.length}):</strong> ${esc(top.title || top.item_id)}`;
+        `<strong>Needs you (${waiting.length}):</strong> ${esc(top.title || top.item_id)} — <span style="opacity:0.9;">${esc(actionHint)}</span>`;
       document.getElementById('founder-banner-actions').innerHTML = `
-        <button type="button" class="quiet-btn success" onclick="actOnWorkItem('${esc(top.item_id)}', 'approve')">Approve</button>
-        <button type="button" class="quiet-btn danger" onclick="actOnWorkItem('${esc(top.item_id)}', 'reject')">Reject</button>
+        <button type="button" class="quiet-btn success" onclick="actOnWorkItem('${esc(top.item_id)}', '${isResumeGate ? 'resume' : 'approve'}')">${isResumeGate ? 'I Fixed It — Resume' : 'Approve'}</button>
+        <button type="button" class="quiet-btn danger" onclick="actOnWorkItem('${esc(top.item_id)}', 'dismiss')">Dismiss</button>
       `;
     }
 
@@ -2402,6 +2408,17 @@
       else renderAgentWorkPanel();
     }
 
+    function askGuardianAboutItem(ownerId, title) {
+      const target = ownerId || 'CEO';
+      selectAgent(target);
+      switchAgentTab('chat');
+      const input = document.getElementById('chat-input');
+      if (input) {
+        input.value = `Regarding "${title}": `;
+        input.focus();
+      }
+    }
+
     function renderAgentWorkPanel() {
       const listEl = document.getElementById('agent-work-list');
       if (!listEl) return;
@@ -2420,8 +2437,10 @@
 
       listEl.innerHTML = items.map(it => {
         const open = ui.expandedIds.has(it.uid);
-        const canApprove = it.work_status === 'waiting_on_founder';
-        const canRetry = it.work_status === 'needs_attention';
+        const isNeedsYou = it.work_status === 'waiting_on_founder';
+        const isPausedAuto = it.work_status === 'agent_paused' || it.work_status === 'needs_attention';
+        const isResumeGate = isNeedsYou && Boolean(it.last_error);
+        const hasTechDetails = Boolean(it.ceo_brief || it.diff_stat || it.signal || it.last_error);
         return `
           <div class="item-card">
             <div class="item-card-head" onclick="toggleExpandCard('${esc(it.uid)}')">
@@ -2442,19 +2461,37 @@
             </div>
             ${open ? `
               <div class="item-card-expanded">
-                ${it.blocker ? `<div style="color:var(--warning);font-weight:500;">Blocker: ${esc(it.blocker)}</div>` : ''}
-                ${it.summary ? `<div>${renderMarkdown(it.summary)}</div>` : ''}
-                ${it.ceo_brief ? `<div><strong>Implementation Brief</strong><div class="mono-box">${esc(it.ceo_brief)}</div></div>` : ''}
-                ${it.diff_stat ? `<div><strong>Diff Stat</strong><div class="mono-box">${esc(it.diff_stat)}</div></div>` : ''}
-                ${it.signal ? `<div><strong>Verification Proof</strong><div class="mono-box">${esc(it.signal)}</div></div>` : ''}
-                ${(canApprove || canRetry) ? `
-                  <div style="display:flex;gap:8px;">
-                    ${canApprove ? `
-                      <button type="button" class="quiet-btn success" onclick="actOnWorkItem('${esc(it.item_id)}', 'approve')">Approve</button>
-                      <button type="button" class="quiet-btn danger" onclick="actOnWorkItem('${esc(it.item_id)}', 'reject')">Reject</button>
-                    ` : ''}
-                    ${canRetry ? `<button type="button" class="quiet-btn primary" onclick="actOnWorkItem('${esc(it.item_id)}', 'approve')">Retry Pipeline</button>` : ''}
+                ${isNeedsYou ? `
+                  <div style="padding:10px 12px;border-radius:8px;background:var(--bg);border:1px solid var(--warning);">
+                    <div style="font-weight:600;color:var(--warning);margin-bottom:4px;">What's needed from you</div>
+                    <div>${esc(it.founder_action || 'Approve to proceed, or Dismiss to skip this item.')}</div>
                   </div>
+                  <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                    <button type="button" class="quiet-btn success" onclick="actOnWorkItem('${esc(it.item_id)}', '${isResumeGate ? 'resume' : 'approve'}')">${isResumeGate ? 'I Fixed It — Resume' : 'Approve'}</button>
+                    <button type="button" class="quiet-btn danger" onclick="actOnWorkItem('${esc(it.item_id)}', 'dismiss')">Dismiss / Ignore</button>
+                    <button type="button" class="quiet-btn" onclick="askGuardianAboutItem('${esc(it.owner_agent || ui.selectedAgentId)}', '${esc(it.title)}')">Talk to Guardian</button>
+                  </div>
+                ` : ''}
+                ${isPausedAuto ? `
+                  <div style="padding:10px 12px;border-radius:8px;background:var(--bg);border:1px solid var(--border);color:var(--muted);">
+                    ${esc(it.founder_action || 'No action needed from you — Guardian is monitoring live checks and will clear this automatically once green.')}
+                  </div>
+                  <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                    <button type="button" class="quiet-btn" onclick="actOnWorkItem('${esc(it.item_id)}', 'dismiss')">Dismiss</button>
+                    <button type="button" class="quiet-btn" onclick="askGuardianAboutItem('${esc(it.owner_agent || ui.selectedAgentId)}', '${esc(it.title)}')">Give Hint in Chat</button>
+                  </div>
+                ` : ''}
+                ${it.summary ? `<div>${renderMarkdown(it.summary)}</div>` : ''}
+                ${hasTechDetails ? `
+                  <details style="font-size:12px;color:var(--muted);">
+                    <summary style="cursor:pointer;user-select:none;">Technical details</summary>
+                    <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px;">
+                      ${it.last_error ? `<div><strong>Last Worker Note</strong><div class="mono-box">${esc(it.last_error)}</div></div>` : ''}
+                      ${it.diff_stat ? `<div><strong>Diff Stat</strong><div class="mono-box">${esc(it.diff_stat)}</div></div>` : ''}
+                      ${it.signal ? `<div><strong>Target Check</strong><div class="mono-box">${esc(it.signal)}</div></div>` : ''}
+                      ${it.ceo_brief ? `<div><strong>Internal Scope</strong><div class="mono-box">${esc(it.ceo_brief)}</div></div>` : ''}
+                    </div>
+                  </details>
                 ` : ''}
               </div>
             ` : ''}

@@ -38,7 +38,10 @@ pub fn format_rfc3339_secs(secs: u64) -> String {
     let mm = (rem % 3600) / 60;
     let ss = rem % 60;
     let (year, month, day) = civil_from_days(days);
-    format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", year, month, day, hh, mm, ss)
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        year, month, day, hh, mm, ss
+    )
 }
 
 /// UTC instant with milliseconds: `YYYY-MM-DDTHH:MM:SS.mmmZ` (fixed width, always three
@@ -66,7 +69,14 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
 /// Parses the fixed `YYYY-MM-DDTHH:MM:SSZ` shape produced by `format_rfc3339_secs`.
 pub fn parse_rfc3339_secs(s: &str) -> Option<u64> {
     let b = s.as_bytes();
-    if b.len() != 20 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' || b[16] != b':' || b[19] != b'Z' {
+    if b.len() != 20
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || b[10] != b'T'
+        || b[13] != b':'
+        || b[16] != b':'
+        || b[19] != b'Z'
+    {
         return None;
     }
     let year: i64 = s.get(0..4)?.parse().ok()?;

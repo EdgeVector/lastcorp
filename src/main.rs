@@ -5,6 +5,7 @@ mod company;
 mod config_env;
 mod dogfood;
 mod failure_intake;
+mod human_gates;
 mod incident_cluster;
 mod kpi_targets;
 mod lastdb;
@@ -94,7 +95,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             let _ = std::fs::write(&pid_file, format!("{}\n", std::process::id()));
 
-            println!("Bootstrapping LastCorporation schemas & roster on {} ...", db.socket_path());
+            println!(
+                "Bootstrapping LastCorporation schemas & roster on {} ...",
+                db.socket_path()
+            );
             sup.bootstrap().await?;
             sup.start_all_loops().await?;
             println!("The Last Corporation is live at http://{}", addr);
@@ -112,7 +116,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             let waiting = work
                 .iter()
-                .filter(|w| w.record.get("work_status").and_then(|v| v.as_str()) == Some("waiting_on_founder"))
+                .filter(|w| {
+                    w.record.get("work_status").and_then(|v| v.as_str())
+                        == Some("waiting_on_founder")
+                })
                 .count();
             let active = work
                 .iter()
@@ -124,11 +131,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("  Change seq    : #{}", changes.head);
             println!(
                 "  Credit mode   : {}",
-                cfg.and_then(|c| c.record.get("credit_mode").and_then(|v| v.as_str()).map(String::from))
+                cfg.and_then(|c| c
+                    .record
+                    .get("credit_mode")
+                    .and_then(|v| v.as_str())
+                    .map(String::from))
                     .unwrap_or_else(|| "lean".to_string())
             );
             println!("  Agents        : {}", agents.len());
-            println!("  Active work   : {} ({} waiting on Founder)", active, waiting);
+            println!(
+                "  Active work   : {} ({} waiting on Founder)",
+                active, waiting
+            );
             Ok(())
         }
         "agents" => {
@@ -139,11 +153,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "AGENT", "TIER", "SIGNAL", "CYCLES", "CURRENT FOCUS"
             );
             for s in states {
-                let id = s.record.get("agent_id").and_then(|v| v.as_str()).unwrap_or("");
+                let id = s
+                    .record
+                    .get("agent_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
                 let tier = s.record.get("tier").and_then(|v| v.as_str()).unwrap_or("");
-                let sig = s.record.get("health_signal").and_then(|v| v.as_str()).unwrap_or("");
-                let cyc = s.record.get("cycle_count").and_then(|v| v.as_str()).unwrap_or("0");
-                let foc = s.record.get("current_focus").and_then(|v| v.as_str()).unwrap_or("");
+                let sig = s
+                    .record
+                    .get("health_signal")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let cyc = s
+                    .record
+                    .get("cycle_count")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("0");
+                let foc = s
+                    .record
+                    .get("current_focus")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
                 println!("{:<22} {:<10} {:<10} {:<8} {}", id, tier, sig, cyc, foc);
             }
             Ok(())
@@ -158,34 +188,77 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 eprintln!("error: agent '{}' not found", agent_id);
                 std::process::exit(1);
             };
-            let docs = db.read_range(SCHEMA_AGENT_DOC, agent_id, None, None, 20).await?;
+            let docs = db
+                .read_range(SCHEMA_AGENT_DOC, agent_id, None, None, 20)
+                .await?;
             let ledger = db
                 .read_range(SCHEMA_ACTION_LEDGER, agent_id, None, Some("actor_id"), 15)
                 .await?;
 
-            println!("=== {} ({}) ===", agent_id, st.record.get("title").and_then(|v| v.as_str()).unwrap_or(""));
-            println!("Mission : {}", st.record.get("mission").and_then(|v| v.as_str()).unwrap_or(""));
-            println!("Focus   : {}", st.record.get("current_focus").and_then(|v| v.as_str()).unwrap_or(""));
-            println!("Signal  : {} — {}",
-                st.record.get("health_signal").and_then(|v| v.as_str()).unwrap_or(""),
-                st.record.get("last_signal_summary").and_then(|v| v.as_str()).unwrap_or("")
+            println!(
+                "=== {} ({}) ===",
+                agent_id,
+                st.record
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+            );
+            println!(
+                "Mission : {}",
+                st.record
+                    .get("mission")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+            );
+            println!(
+                "Focus   : {}",
+                st.record
+                    .get("current_focus")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+            );
+            println!(
+                "Signal  : {} — {}",
+                st.record
+                    .get("health_signal")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(""),
+                st.record
+                    .get("last_signal_summary")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
             );
             println!("\n--- Documents ({}) ---", docs.len());
             for d in docs {
                 println!(
                     "[{}] {} (updated {})",
-                    d.record.get("doc_slug").and_then(|v| v.as_str()).unwrap_or(""),
+                    d.record
+                        .get("doc_slug")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(""),
                     d.record.get("title").and_then(|v| v.as_str()).unwrap_or(""),
-                    d.record.get("updated_at").and_then(|v| v.as_str()).unwrap_or("")
+                    d.record
+                        .get("updated_at")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
                 );
             }
             println!("\n--- Recent Ledger Entries ({}) ---", ledger.len());
             for l in ledger.into_iter().take(10) {
                 println!(
                     "  {}  {:<20} {}",
-                    l.record.get("created_at").and_then(|v| v.as_str()).unwrap_or(""),
-                    l.record.get("action_type").and_then(|v| v.as_str()).unwrap_or(""),
-                    l.record.get("summary").and_then(|v| v.as_str()).unwrap_or("")
+                    l.record
+                        .get("created_at")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(""),
+                    l.record
+                        .get("action_type")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(""),
+                    l.record
+                        .get("summary")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
                 );
             }
             Ok(())
@@ -213,7 +286,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
         "hire" => {
-            let Some(domain) = parse_flag(&args, "--domain").or_else(|| args.get(1).cloned()) else {
+            let Some(domain) = parse_flag(&args, "--domain").or_else(|| args.get(1).cloned())
+            else {
                 eprintln!("usage: last-corp hire --domain <REPO_OR_DOMAIN> [--id <AGENT_ID>] [--title <TITLE>]");
                 std::process::exit(2);
             };
@@ -281,7 +355,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             println!(
                 "{}",
-                rec.get("body_markdown").and_then(|v| v.as_str()).unwrap_or("")
+                rec.get("body_markdown")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
             );
             Ok(())
         }
@@ -301,11 +377,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             for r in rows {
                 println!(
                     "{}  {:<18} {:<20} [{}] {}",
-                    r.record.get("created_at").and_then(|v| v.as_str()).unwrap_or(""),
-                    r.record.get("actor_id").and_then(|v| v.as_str()).unwrap_or(""),
-                    r.record.get("action_type").and_then(|v| v.as_str()).unwrap_or(""),
-                    r.record.get("verdict").and_then(|v| v.as_str()).unwrap_or(""),
-                    r.record.get("summary").and_then(|v| v.as_str()).unwrap_or("")
+                    r.record
+                        .get("created_at")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(""),
+                    r.record
+                        .get("actor_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(""),
+                    r.record
+                        .get("action_type")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(""),
+                    r.record
+                        .get("verdict")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(""),
+                    r.record
+                        .get("summary")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
                 );
             }
             Ok(())
@@ -318,14 +409,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let providers = sup.router.list_providers().await?;
                     println!(
                         "{:<5} {:<10} {:<14} {:<8} {:<10} {:<24} {:<8} {}",
-                        "RANK", "PROVIDER", "CREDITS", "ENABLED", "FALLBACK", "NORMAL MODEL", "CALLS", "NOTE"
+                        "RANK",
+                        "PROVIDER",
+                        "CREDITS",
+                        "ENABLED",
+                        "FALLBACK",
+                        "NORMAL MODEL",
+                        "CALLS",
+                        "NOTE"
                     );
                     for p in providers {
                         println!(
                             "#{:<4} {:<10} {:<14} {:<8} {:<10} {:<24} {:<8} {}",
-                            p.get("priority_rank").and_then(|v| v.as_str()).unwrap_or(""),
+                            p.get("priority_rank")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or(""),
                             p.get("provider_id").and_then(|v| v.as_str()).unwrap_or(""),
-                            p.get("credit_status").and_then(|v| v.as_str()).unwrap_or(""),
+                            p.get("credit_status")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or(""),
                             p.get("enabled").and_then(|v| v.as_str()).unwrap_or(""),
                             if p.get("fallback_ready").and_then(|v| v.as_bool()) == Some(true) {
                                 "ready"
@@ -335,10 +437,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             p.get("normal_model").and_then(|v| v.as_str()).unwrap_or(""),
                             format!(
                                 "{}/{}",
-                                p.get("success_calls").and_then(|v| v.as_str()).unwrap_or("0"),
+                                p.get("success_calls")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("0"),
                                 p.get("total_calls").and_then(|v| v.as_str()).unwrap_or("0")
                             ),
-                            p.get("remaining_note").and_then(|v| v.as_str()).unwrap_or("")
+                            p.get("remaining_note")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
                         );
                     }
                 }
@@ -350,11 +456,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         for p in providers {
                             println!(
                                 "#{:<2} {:<8} -> {:<14} ({}ms) {}",
-                                p.get("priority_rank").and_then(|v| v.as_str()).unwrap_or(""),
+                                p.get("priority_rank")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or(""),
                                 p.get("provider_id").and_then(|v| v.as_str()).unwrap_or(""),
-                                p.get("credit_status").and_then(|v| v.as_str()).unwrap_or(""),
-                                p.get("last_latency_ms").and_then(|v| v.as_str()).unwrap_or("0"),
-                                p.get("remaining_note").and_then(|v| v.as_str()).unwrap_or("")
+                                p.get("credit_status")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or(""),
+                                p.get("last_latency_ms")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("0"),
+                                p.get("remaining_note")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
                             );
                         }
                     } else {
@@ -388,18 +502,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 "run" => {
                     let Some(prompt) = args.get(2) else {
-                        eprintln!("usage: last-corp router run \"<PROMPT>\" [--tier fast|normal|hard]");
+                        eprintln!(
+                            "usage: last-corp router run \"<PROMPT>\" [--tier fast|normal|hard]"
+                        );
                         std::process::exit(2);
                     };
                     let tier = parse_flag(&args, "--tier").unwrap_or_else(|| "normal".to_string());
                     let res = sup.router.dispatch("CLI", &tier, prompt, 55_000).await?;
                     println!(
                         "[{}/{} · {} · {}ms]\n{}",
-                        res.selected_provider, res.selected_model, res.outcome, res.latency_ms, res.reply
+                        res.selected_provider,
+                        res.selected_model,
+                        res.outcome,
+                        res.latency_ms,
+                        res.reply
                     );
                 }
                 _ => {
-                    eprintln!("unknown router subcommand '{}'. Use status|probe|order|mark|run", action);
+                    eprintln!(
+                        "unknown router subcommand '{}'. Use status|probe|order|mark|run",
+                        action
+                    );
                     std::process::exit(2);
                 }
             }
@@ -473,7 +596,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     println!("{}", serde_json::to_string_pretty(&st)?);
                 }
                 "reconcile" => {
-                    let resolved = autonomy::reconcile_papercut_work_items(&sup).await;
+                    let mut resolved =
+                        human_gates::reconcile_human_gates_and_recovered_workflows(&sup, true)
+                            .await;
+                    let more = autonomy::reconcile_papercut_work_items(&sup).await;
+                    for id in more {
+                        if !resolved.contains(&id) {
+                            resolved.push(id);
+                        }
+                    }
                     println!(
                         "{}",
                         serde_json::to_string_pretty(&serde_json::json!({
@@ -487,15 +618,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     println!("{}", serde_json::to_string_pretty(&report)?);
                 }
                 "tick" => {
-                    println!("Running 1 bounded autonomous pass (papercut intake + open PR review)...");
+                    println!(
+                        "Running 1 bounded autonomous pass (papercut intake + open PR review)..."
+                    );
                     let res = autonomy::run_manual_autonomy_pass(&sup).await?;
                     println!("{}", serde_json::to_string_pretty(&res)?);
                 }
                 "self-improve" => {
-                    println!("Triggering CEO -> LastCorpGuardian Recursive Self-Improvement cycle...");
+                    println!(
+                        "Triggering CEO -> LastCorpGuardian Recursive Self-Improvement cycle..."
+                    );
                     match autonomy::run_ceo_recursive_self_improvement(&sup, true).await? {
                         Some(w) => println!("{}", serde_json::to_string_pretty(&w)?),
-                        None => println!("Skipped: a last-corp self-improvement work item is already in flight."),
+                        None => println!(
+                            "Skipped: a last-corp self-improvement work item is already in flight."
+                        ),
                     }
                 }
                 _ => {
@@ -516,7 +653,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             let matches_kind = |d: &serde_json::Value| -> bool {
                 let cat = d.get("category").and_then(|v| v.as_str()).unwrap_or("");
-                let is_pc = d.get("is_papercut").and_then(|v| v.as_bool()).unwrap_or(false);
+                let is_pc = d
+                    .get("is_papercut")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 match kind_filter.as_str() {
                     "prs" | "external_pr" => cat == "external_pr",
                     "upgrades" | "self_upgrade" => cat == "self_upgrade",
@@ -637,7 +777,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     eprintln!("usage: lastcorp loops cancel <AGENT_ID> <LOOP_ID>");
                     std::process::exit(2);
                 };
-                let left = schedules::toggle_or_delete_agent_loop(&sup, aid, lid, true, "FOUNDER").await?;
+                let left =
+                    schedules::toggle_or_delete_agent_loop(&sup, aid, lid, true, "FOUNDER").await?;
                 println!("{}", serde_json::to_string_pretty(&left)?);
                 return Ok(());
             }
@@ -734,9 +875,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn parse_flag(args: &[String], flag: &str) -> Option<String> {
-    args.windows(2)
-        .find(|w| w[0] == flag)
-        .map(|w| w[1].clone())
+    args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
 }
 
 fn print_shipped_row(d: &serde_json::Value) {

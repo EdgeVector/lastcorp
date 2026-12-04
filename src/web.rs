@@ -1,17 +1,20 @@
+use crate::change_watch::{PageSpec, ReadCtx, READ_CTX};
 use crate::company::{
     default_guardian_spec_for_domain, guardian_attention_score, guardian_heartbeat_is_overdue,
-    guardian_pr_merge_readiness, guardian_pr_review_state_totals,
-    work_attention_reasons, work_item_is_active, work_item_is_blocked, work_item_needs_attention,
-    CompanySupervisor, HireSpec, NewWorkRequest,
-    GUARDIAN_HEARTBEAT_OVERDUE_CADENCES, GUARDIAN_PR_REVIEW_RESPONSE_WINDOW_SECS,
+    guardian_pr_merge_readiness, guardian_pr_review_state_totals, work_attention_reasons,
+    work_item_is_active, work_item_is_blocked, work_item_needs_attention, CompanySupervisor,
+    HireSpec, NewWorkRequest, GUARDIAN_HEARTBEAT_OVERDUE_CADENCES,
+    GUARDIAN_PR_REVIEW_RESPONSE_WINDOW_SECS,
 };
-use crate::change_watch::{PageSpec, ReadCtx, READ_CTX};
 use crate::lastdb::{LastDbError, StoredRecord};
 use crate::probes::probe_github_prs_batched;
 use crate::router::{
-    provider_health_state, recommend_healthiest_provider, summarize_latency_budget_breaches, summarize_provider_dependents,
-    summarize_provider_aggregates, summarize_provider_fallback_coverage_gaps, summarize_provider_health, summarize_route_callers, summarize_recent_failover_decisions,
-    summarize_provider_sla_breaches, summarize_router_availability, summarize_router_caller_impact, summarize_router_traffic, summarize_stale_provider_telemetry, summarize_provider_telemetry,
+    provider_health_state, recommend_healthiest_provider, summarize_latency_budget_breaches,
+    summarize_provider_aggregates, summarize_provider_dependents,
+    summarize_provider_fallback_coverage_gaps, summarize_provider_health,
+    summarize_provider_sla_breaches, summarize_provider_telemetry,
+    summarize_recent_failover_decisions, summarize_route_callers, summarize_router_availability,
+    summarize_router_caller_impact, summarize_router_traffic, summarize_stale_provider_telemetry,
     with_provider_fallback_readiness, ProviderHealthSummary, RouteCallerSummary,
 };
 use crate::schemas::*;
@@ -51,14 +54,16 @@ fn split_two(
     }
 }
 
-
 pub fn build_router(sup: CompanySupervisor) -> Router {
     Router::new()
         .route("/", get(serve_ui))
         .route("/api/overview", get(api_overview))
         .route("/api/shipped", get(api_shipped))
         .route("/api/changes", get(api_changes))
-        .route("/api/diagnostics/work-run-integrity", get(api_work_run_integrity))
+        .route(
+            "/api/diagnostics/work-run-integrity",
+            get(api_work_run_integrity),
+        )
         .route(
             "/api/work/diagnostics/failure-concentrations",
             get(api_work_failure_concentrations),
@@ -77,13 +82,19 @@ pub fn build_router(sup: CompanySupervisor) -> Router {
         .route("/api/router", get(api_router_state))
         .route("/api/router/probe", post(api_router_probe))
         .route("/api/router/order", post(api_router_order))
-        .route("/api/router/provider/{id}", post(api_router_provider_update))
+        .route(
+            "/api/router/provider/{id}",
+            post(api_router_provider_update),
+        )
         .route("/api/router/dispatch", post(api_router_dispatch))
         .route("/api/kpis", get(api_get_kpis).post(api_update_kpis))
         .route("/api/autonomy", post(api_update_autonomy))
         .route("/api/autonomy/tick", post(api_autonomy_tick))
         .route("/api/autonomy/self-improve", post(api_self_improve_now))
-        .layer(axum::middleware::from_fn_with_state(sup.clone(), dashboard_read_ctx))
+        .layer(axum::middleware::from_fn_with_state(
+            sup.clone(),
+            dashboard_read_ctx,
+        ))
         .with_state(sup)
 }
 
@@ -167,7 +178,9 @@ async fn work_run_integrity_diagnostics(
                 .or_default()
                 .push(item_id.to_string());
         }
-        let exec_stage = run.and_then(|r| r.record.get("exec_stage")).and_then(Value::as_str);
+        let exec_stage = run
+            .and_then(|r| r.record.get("exec_stage"))
+            .and_then(Value::as_str);
         let last_error = run
             .and_then(|r| r.record.get("last_error"))
             .and_then(Value::as_str)
@@ -180,7 +193,9 @@ async fn work_run_integrity_diagnostics(
                     .unwrap_or(false)
             })
             .unwrap_or(false);
-        if let Some((cause, summary)) = crate::probes::work_run_root_cause(exec_stage, last_error, is_stalled) {
+        if let Some((cause, summary)) =
+            crate::probes::work_run_root_cause(exec_stage, last_error, is_stalled)
+        {
             likely_causes.push(WorkRunDiagnostic {
                 item_id: item_id.to_string(),
                 owner_agent,
@@ -221,7 +236,10 @@ async fn api_work_failure_concentrations(
     let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for diagnostic in diagnostics.likely_root_causes {
         let root_cause = normalize_ledger_pattern_part(&diagnostic.summary);
-        groups.entry(root_cause).or_default().push(diagnostic.item_id);
+        groups
+            .entry(root_cause)
+            .or_default()
+            .push(diagnostic.item_id);
     }
 
     let mut failure_concentrations: Vec<WorkFailureConcentration> = groups
@@ -337,16 +355,16 @@ fn recurring_failure_patterns(ledger: &[Value]) -> Vec<Value> {
         *counts.entry((actor, action)).or_insert(0) += 1;
     }
 
-    let mut patterns: Vec<((String, String), u64)> = counts
-        .into_iter()
-        .filter(|(_, count)| *count > 1)
-        .collect();
-    patterns.sort_by(|((actor_a, action_a), count_a), ((actor_b, action_b), count_b)| {
-        count_b
-            .cmp(count_a)
-            .then_with(|| actor_a.cmp(actor_b))
-            .then_with(|| action_a.cmp(action_b))
-    });
+    let mut patterns: Vec<((String, String), u64)> =
+        counts.into_iter().filter(|(_, count)| *count > 1).collect();
+    patterns.sort_by(
+        |((actor_a, action_a), count_a), ((actor_b, action_b), count_b)| {
+            count_b
+                .cmp(count_a)
+                .then_with(|| actor_a.cmp(actor_b))
+                .then_with(|| action_a.cmp(action_b))
+        },
+    );
     patterns
         .into_iter()
         .take(MAX_RECURRING_FAILURE_PATTERNS)
@@ -368,14 +386,25 @@ fn add_ledger_failure_cluster_context(ledger: &mut [Value]) {
     // from the bounded ledger page that this overview already read.
     let mut verdict_counts: HashMap<(String, String), BTreeMap<String, u64>> = HashMap::new();
     for entry in ledger.iter() {
-        let verdict = entry.get("verdict").and_then(Value::as_str)
-            .map(normalize_ledger_pattern_part).unwrap_or_default();
-        if verdict != "rejected" && verdict != "error" { continue; }
-        let action = entry.get("action_type").and_then(Value::as_str)
-            .map(normalize_ledger_pattern_part).unwrap_or_else(|| "unknown action".to_owned());
-        let detail = entry.get("summary").and_then(Value::as_str)
+        let verdict = entry
+            .get("verdict")
+            .and_then(Value::as_str)
+            .map(normalize_ledger_pattern_part)
+            .unwrap_or_default();
+        if verdict != "rejected" && verdict != "error" {
+            continue;
+        }
+        let action = entry
+            .get("action_type")
+            .and_then(Value::as_str)
+            .map(normalize_ledger_pattern_part)
+            .unwrap_or_else(|| "unknown action".to_owned());
+        let detail = entry
+            .get("summary")
+            .and_then(Value::as_str)
             .or_else(|| entry.get("target_id").and_then(Value::as_str))
-            .map(normalize_ledger_pattern_part).unwrap_or_else(|| "no detail recorded".to_owned());
+            .map(normalize_ledger_pattern_part)
+            .unwrap_or_else(|| "no detail recorded".to_owned());
         *verdict_counts
             .entry((action, detail))
             .or_default()
@@ -384,14 +413,25 @@ fn add_ledger_failure_cluster_context(ledger: &mut [Value]) {
     }
 
     for entry in ledger.iter_mut() {
-        let verdict = entry.get("verdict").and_then(Value::as_str)
-            .map(normalize_ledger_pattern_part).unwrap_or_default();
-        if verdict != "rejected" && verdict != "error" { continue; }
-        let action = entry.get("action_type").and_then(Value::as_str)
-            .map(normalize_ledger_pattern_part).unwrap_or_else(|| "unknown action".to_owned());
-        let detail = entry.get("summary").and_then(Value::as_str)
+        let verdict = entry
+            .get("verdict")
+            .and_then(Value::as_str)
+            .map(normalize_ledger_pattern_part)
+            .unwrap_or_default();
+        if verdict != "rejected" && verdict != "error" {
+            continue;
+        }
+        let action = entry
+            .get("action_type")
+            .and_then(Value::as_str)
+            .map(normalize_ledger_pattern_part)
+            .unwrap_or_else(|| "unknown action".to_owned());
+        let detail = entry
+            .get("summary")
+            .and_then(Value::as_str)
             .or_else(|| entry.get("target_id").and_then(Value::as_str))
-            .map(normalize_ledger_pattern_part).unwrap_or_else(|| "no detail recorded".to_owned());
+            .map(normalize_ledger_pattern_part)
+            .unwrap_or_else(|| "no detail recorded".to_owned());
         let cluster_verdict_totals = verdict_counts
             .get(&(action.clone(), detail.clone()))
             .cloned()
@@ -427,12 +467,14 @@ fn ledger_actor_verdict_counts(ledger: &[Value]) -> Vec<Value> {
     }
 
     let mut rows: Vec<((String, String), u64)> = counts.into_iter().collect();
-    rows.sort_by(|((actor_a, verdict_a), count_a), ((actor_b, verdict_b), count_b)| {
-        actor_a
-            .cmp(actor_b)
-            .then_with(|| verdict_a.cmp(verdict_b))
-            .then_with(|| count_b.cmp(count_a))
-    });
+    rows.sort_by(
+        |((actor_a, verdict_a), count_a), ((actor_b, verdict_b), count_b)| {
+            actor_a
+                .cmp(actor_b)
+                .then_with(|| verdict_a.cmp(verdict_b))
+                .then_with(|| count_b.cmp(count_a))
+        },
+    );
     rows.into_iter()
         .map(|((actor_id, verdict), count)| {
             json!({
@@ -447,7 +489,10 @@ fn ledger_actor_verdict_counts(ledger: &[Value]) -> Vec<Value> {
 /// `attention` and `rejected` are the two documented ActionLedger verdicts
 /// that signal unfinished follow-up; `ok`, `approved`, and `info` are closed.
 fn is_actionable_ledger_verdict(verdict: &str) -> bool {
-    matches!(normalize_ledger_pattern_part(verdict).as_str(), "attention" | "rejected")
+    matches!(
+        normalize_ledger_pattern_part(verdict).as_str(),
+        "attention" | "rejected"
+    )
 }
 
 /// Recent approve/reject/escalate ActionLedger totals per Guardian actor, for
@@ -517,11 +562,18 @@ fn guardian_ledger_failure_totals_by_actor(ledger: &[Value]) -> HashMap<String, 
 fn unowned_actionable_ledger_counts_by_actor(ledger: &[Value]) -> HashMap<String, u64> {
     let mut counts: HashMap<String, u64> = HashMap::new();
     for entry in ledger {
-        let verdict = entry.get("verdict").and_then(Value::as_str).unwrap_or_default();
+        let verdict = entry
+            .get("verdict")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         if !is_actionable_ledger_verdict(verdict) {
             continue;
         }
-        if entry.get("related_work_item_id").and_then(Value::as_str).is_some() {
+        if entry
+            .get("related_work_item_id")
+            .and_then(Value::as_str)
+            .is_some()
+        {
             continue;
         }
         let Some(actor_id) = entry
@@ -588,7 +640,8 @@ fn unowned_escalation_ledger_age_summary(ledger: &[Value], now_secs: u64) -> Val
         } else {
             under_hour += 1;
         }
-        oldest_age_secs = Some(oldest_age_secs.map_or(age_secs, |oldest: u64| oldest.max(age_secs)));
+        oldest_age_secs =
+            Some(oldest_age_secs.map_or(age_secs, |oldest: u64| oldest.max(age_secs)));
     }
 
     json!({
@@ -720,8 +773,7 @@ fn add_ledger_work_context(ledger: &mut [Value], work_items: &[Value]) {
         entry["related_work_item_id"] = json!(work_item_id);
         entry["related_work_owner_agent"] = json!(work_owner);
         entry["related_work_unowned"] = json!(work_owner.is_none());
-        entry["related_work_status"] =
-            work_item.get("work_status").cloned().unwrap_or(Value::Null);
+        entry["related_work_status"] = work_item.get("work_status").cloned().unwrap_or(Value::Null);
         entry["related_work_repository"] = json!(ledger_work_repository(work_item));
         entry["related_work_title"] = work_item.get("title").cloned().unwrap_or(Value::Null);
         entry["related_work_domain"] = work_item.get("domain").cloned().unwrap_or(Value::Null);
@@ -732,8 +784,7 @@ fn add_ledger_work_context(ledger: &mut [Value], work_items: &[Value]) {
 /// has already read and correlated this ledger page, so this remains a
 /// presentation-only projection with no additional database read.
 fn add_work_linked_ledger_counts(work_items: &mut [Value], ledger: &[Value]) {
-    let mut counts_by_work: HashMap<String, (u64, u64, BTreeMap<String, u64>)> =
-        HashMap::new();
+    let mut counts_by_work: HashMap<String, (u64, u64, BTreeMap<String, u64>)> = HashMap::new();
     for entry in ledger {
         let Some(work_item_id) = entry
             .get("related_work_item_id")
@@ -749,9 +800,8 @@ fn add_work_linked_ledger_counts(work_items: &mut [Value], ledger: &[Value]) {
             .map(normalize_ledger_pattern_part)
             .filter(|verdict| !verdict.is_empty())
             .unwrap_or_else(|| "info".to_string());
-        let (event_count, failure_count, verdict_counts) = counts_by_work
-            .entry(work_item_id.to_string())
-            .or_default();
+        let (event_count, failure_count, verdict_counts) =
+            counts_by_work.entry(work_item_id.to_string()).or_default();
         *event_count += 1;
         if matches!(verdict.as_str(), "rejected" | "error") {
             *failure_count += 1;
@@ -764,9 +814,8 @@ fn add_work_linked_ledger_counts(work_items: &mut [Value], ledger: &[Value]) {
             .get("item_id")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        let (event_count, failure_count, verdict_counts) = counts_by_work
-            .remove(work_item_id)
-            .unwrap_or_default();
+        let (event_count, failure_count, verdict_counts) =
+            counts_by_work.remove(work_item_id).unwrap_or_default();
         work_item["linked_ledger_event_count"] = json!(event_count);
         work_item["linked_ledger_failure_count"] = json!(failure_count);
         work_item["linked_ledger_verdict_counts"] = json!(verdict_counts);
@@ -779,10 +828,8 @@ fn add_work_linked_ledger_counts(work_items: &mut [Value], ledger: &[Value]) {
 /// is presentation-only and adds no LastDB read or persisted field.
 fn add_work_stalled_failure_flags(work_items: &mut [Value]) {
     for work_item in work_items {
-        let is_stalled = work_item
-            .get("work_status")
-            .and_then(Value::as_str)
-            == Some("needs_attention");
+        let is_stalled =
+            work_item.get("work_status").and_then(Value::as_str) == Some("needs_attention");
         let failure_count = work_item
             .get("linked_ledger_failure_count")
             .and_then(Value::as_u64)
@@ -821,7 +868,10 @@ fn pending_autonomy_approvals(work_items: &[Value], digest: Option<&Value>) -> V
     let mut included_work_ids = std::collections::HashSet::new();
 
     for decision in digest_decisions {
-        let item_id = decision.get("item_id").and_then(Value::as_str).unwrap_or("");
+        let item_id = decision
+            .get("item_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
         if let Some(work_item) = waiting_work.get(item_id) {
             included_work_ids.insert(item_id.to_string());
             approvals.push(json!({
@@ -853,7 +903,10 @@ fn pending_autonomy_approvals(work_items: &[Value], digest: Option<&Value>) -> V
     }
 
     for work_item in waiting_work.values() {
-        let item_id = work_item.get("item_id").and_then(Value::as_str).unwrap_or("");
+        let item_id = work_item
+            .get("item_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
         if item_id.is_empty() || !included_work_ids.insert(item_id.to_string()) {
             continue;
         }
@@ -887,7 +940,10 @@ fn autonomy_approval_age_summary(approvals: &[Value], now_secs: u64) -> Value {
             continue;
         };
         let age_secs = now_secs.saturating_sub(requested_secs);
-        if oldest.as_ref().is_none_or(|(oldest_age, _, _)| age_secs > *oldest_age) {
+        if oldest
+            .as_ref()
+            .is_none_or(|(oldest_age, _, _)| age_secs > *oldest_age)
+        {
             oldest = Some((
                 age_secs,
                 requested_at.to_string(),
@@ -1066,7 +1122,8 @@ fn guardian_owned_work_rollups(
         let Some(owner) = work_item.get("owner_agent").and_then(Value::as_str) else {
             continue;
         };
-        let Some((active, completed, rejected, blocked, needs_attention)) = counts.get_mut(owner) else {
+        let Some((active, completed, rejected, blocked, needs_attention)) = counts.get_mut(owner)
+        else {
             continue;
         };
         if work_item_is_active(work_item) {
@@ -1091,19 +1148,21 @@ fn guardian_owned_work_rollups(
 
     counts
         .into_iter()
-        .map(|(owner, (active, completed, rejected, blocked, needs_attention))| {
-            (
-                owner,
-                json!({
-                    "active": active,
-                    "blocked": blocked,
-                    "needs_attention": needs_attention,
-                    "completed": completed,
-                    "rejected": rejected,
-                    "total": active + completed + rejected,
-                }),
-            )
-        })
+        .map(
+            |(owner, (active, completed, rejected, blocked, needs_attention))| {
+                (
+                    owner,
+                    json!({
+                        "active": active,
+                        "blocked": blocked,
+                        "needs_attention": needs_attention,
+                        "completed": completed,
+                        "rejected": rejected,
+                        "total": active + completed + rejected,
+                    }),
+                )
+            },
+        )
         .collect()
 }
 
@@ -1167,16 +1226,16 @@ async fn api_overview(
         // not create more LastDB reads or polling paths.
         crate::work_index::open_items(&sup.db),
         crate::work_index::done_items(&sup.db, Some(OVERVIEW_DONE_WORK_ITEM_LIMIT)),
+        sup.db.read_range_page(
+            SCHEMA_ACTION_LEDGER,
+            "GLOBAL",
+            None,
+            None,
+            ledger_cursor,
+            ledger_limit,
+        ),
         sup.db
-            .read_range_page(
-                SCHEMA_ACTION_LEDGER,
-                "GLOBAL",
-                None,
-                None,
-                ledger_cursor,
-                ledger_limit,
-            ),
-        sup.db.read_range(SCHEMA_AGENT_DOC, "GLOBAL", None, None, 20),
+            .read_range(SCHEMA_AGENT_DOC, "GLOBAL", None, None, 20),
         sup.db.read_keys(&[
             (SCHEMA_COMPANY_CONFIG, "settings", None),
             (SCHEMA_DAILY_DIGEST, "LATEST", None),
@@ -1375,7 +1434,10 @@ async fn api_overview(
             "unknown": 0_u64,
         });
         for (_, pr) in &repo_prs {
-            if matches!(pr.review_decision.as_str(), "APPROVED" | "CHANGES_REQUESTED") {
+            if matches!(
+                pr.review_decision.as_str(),
+                "APPROVED" | "CHANGES_REQUESTED"
+            ) {
                 continue;
             }
             let bucket = match parse_rfc3339_secs(&pr.updated_at)
@@ -1389,22 +1451,20 @@ async fn api_overview(
                 Some(_) => "over_24h",
                 None => "unknown",
             };
-            review_age_buckets[bucket] = json!(
-                review_age_buckets[bucket].as_u64().unwrap_or(0) + 1
-            );
+            review_age_buckets[bucket] =
+                json!(review_age_buckets[bucket].as_u64().unwrap_or(0) + 1);
         }
         let oldest_pending = repo_prs
             .iter()
             .filter(|(_, pr)| {
-                !matches!(pr.review_decision.as_str(), "APPROVED" | "CHANGES_REQUESTED")
+                !matches!(
+                    pr.review_decision.as_str(),
+                    "APPROVED" | "CHANGES_REQUESTED"
+                )
             })
             .filter_map(|(repo, pr)| {
                 parse_rfc3339_secs(&pr.updated_at).map(|updated_at_secs| {
-                    (
-                        now_secs.saturating_sub(updated_at_secs),
-                        repo.as_str(),
-                        pr,
-                    )
+                    (now_secs.saturating_sub(updated_at_secs), repo.as_str(), pr)
                 })
             })
             .max_by_key(|(age_secs, _, _)| *age_secs);
@@ -1442,10 +1502,16 @@ async fn api_overview(
         });
 
         guardian_review_state_totals["pending"] = json!(
-            guardian_review_state_totals["pending"].as_u64().unwrap_or(0) + totals.pending
+            guardian_review_state_totals["pending"]
+                .as_u64()
+                .unwrap_or(0)
+                + totals.pending
         );
         guardian_review_state_totals["approved"] = json!(
-            guardian_review_state_totals["approved"].as_u64().unwrap_or(0) + totals.approved
+            guardian_review_state_totals["approved"]
+                .as_u64()
+                .unwrap_or(0)
+                + totals.approved
         );
         guardian_review_state_totals["changes_requested"] = json!(
             guardian_review_state_totals["changes_requested"]
@@ -1454,7 +1520,10 @@ async fn api_overview(
                 + totals.changes_requested
         );
         guardian_pr_merge_readiness_totals["ready"] = json!(
-            guardian_pr_merge_readiness_totals["ready"].as_u64().unwrap_or(0) + merge_readiness.ready
+            guardian_pr_merge_readiness_totals["ready"]
+                .as_u64()
+                .unwrap_or(0)
+                + merge_readiness.ready
         );
         guardian_pr_merge_readiness_totals["waiting_review"] = json!(
             guardian_pr_merge_readiness_totals["waiting_review"]
@@ -1463,7 +1532,10 @@ async fn api_overview(
                 + merge_readiness.waiting_review
         );
         guardian_pr_merge_readiness_totals["blocked"] = json!(
-            guardian_pr_merge_readiness_totals["blocked"].as_u64().unwrap_or(0) + merge_readiness.blocked
+            guardian_pr_merge_readiness_totals["blocked"]
+                .as_u64()
+                .unwrap_or(0)
+                + merge_readiness.blocked
         );
     }
 
@@ -1492,17 +1564,18 @@ async fn api_overview(
     } else {
         guardian_review_pending_total as f64 / guardian_review_team_size as f64
     };
-    let guardian_review_highest_load = guardian_review_loads.into_iter().max_by(|(left, left_count), (right, right_count)| {
-        left_count
-            .cmp(right_count)
-            .then_with(|| {
-                right
-                    .get("agent_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .cmp(left.get("agent_id").and_then(Value::as_str).unwrap_or(""))
-            })
-    });
+    let guardian_review_highest_load =
+        guardian_review_loads
+            .into_iter()
+            .max_by(|(left, left_count), (right, right_count)| {
+                left_count.cmp(right_count).then_with(|| {
+                    right
+                        .get("agent_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .cmp(left.get("agent_id").and_then(Value::as_str).unwrap_or(""))
+                })
+            });
     let guardian_review_load_imbalance = match guardian_review_highest_load {
         Some((guardian, pending_count)) => json!({
             "guardian_id": guardian.get("agent_id").and_then(Value::as_str).unwrap_or(""),
@@ -1551,12 +1624,11 @@ async fn api_overview(
                 .to_string();
             obj["revision"] = json!(w.revision);
             let worker_run = runs_map.remove(&wid).unwrap_or(Value::Null);
-            let status = obj
+            let mut status = obj
                 .get("work_status")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
-            let approval_needed = status == "waiting_on_founder";
             // Finished WorkItems are supplied by the bounded, newest-first
             // `done_items` index read above. Preserve their stored shape while
             // adding a presentation timestamp for outcome-window filtering.
@@ -1571,7 +1643,8 @@ async fn api_overview(
                 .into_iter()
                 .find_map(|field| obj.get(field).and_then(Value::as_str))
                 .map(str::trim)
-                .filter(|value| !value.is_empty());
+                .filter(|value| !value.is_empty())
+                .map(String::from);
                 if let Some(terminal_at) = terminal_at {
                     obj["terminal_at"] = json!(terminal_at);
                 }
@@ -1580,24 +1653,54 @@ async fn api_overview(
                 .get("cto_notes")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
-                .trim();
+                .trim()
+                .to_string();
             let worker_error = worker_run
                 .get("last_error")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .trim();
 
+            let work_kind = obj
+                .get("work_kind")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let title_str = obj
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if status == "needs_attention" {
+                let (mapped_status, _) = crate::human_gates::classify_work_failure(worker_error);
+                status = mapped_status.to_string();
+                obj["work_status"] = json!(status);
+            }
+            let approval_needed = status == "waiting_on_founder";
+            if let Some(founder_action) = crate::human_gates::describe_card_for_founder(
+                &status,
+                &work_kind,
+                &title_str,
+                worker_error,
+                &cto_notes,
+            ) {
+                obj["founder_action"] = json!(founder_action);
+            }
+
             // WorkItem has no persisted blocker field. Expose the current reason
             // already recorded by the CTO review or the linked WorkerRun instead.
             let blocker_reason = match status.as_str() {
-                "needs_attention" if !worker_error.is_empty() => Some(worker_error),
-                "needs_attention" if !cto_notes.is_empty() => Some(cto_notes),
-                "rejected" if !cto_notes.is_empty() => Some(cto_notes),
+                "waiting_on_founder" => obj.get("founder_action").and_then(Value::as_str).or(Some(
+                    "Founder approval is required before this work can proceed.",
+                )),
+                "rejected" if !cto_notes.is_empty() => Some(cto_notes.as_str()),
                 "rejected" if !worker_error.is_empty() => Some(worker_error),
-                "waiting_on_founder" => Some("Founder approval is required before this work can proceed."),
                 _ => None,
             };
-            if let Some(reason) = blocker_reason {
+            let blocker_owned = blocker_reason.map(String::from);
+            if let Some(reason) = blocker_owned {
                 obj["blocker_reason"] = json!(reason);
             }
             // Approval is an existing WorkItem state, not persisted UI state.
@@ -1682,7 +1785,10 @@ async fn api_overview(
                 )
         })
         .map(|w| {
-            let owner_agent = w.get("owner_agent").and_then(Value::as_str).filter(|o| !o.is_empty());
+            let owner_agent = w
+                .get("owner_agent")
+                .and_then(Value::as_str)
+                .filter(|o| !o.is_empty());
             json!({
                 "item_id": w.get("item_id").and_then(Value::as_str).unwrap_or(""),
                 "title": w.get("title").and_then(Value::as_str).unwrap_or(""),
@@ -1696,7 +1802,8 @@ async fn api_overview(
             })
         })
         .collect();
-    blocker_ownership.sort_by_key(|b| std::cmp::Reverse(b.get("age_secs").and_then(Value::as_u64).unwrap_or(0)));
+    blocker_ownership
+        .sort_by_key(|b| std::cmp::Reverse(b.get("age_secs").and_then(Value::as_u64).unwrap_or(0)));
 
     // Keep ownership alert data derived from the overview batch. WorkItem does
     // not need new persisted fields for Command to route unowned work to a
@@ -1766,10 +1873,11 @@ async fn api_overview(
             {
                 *merged_pr_counts.entry(owner.to_string()).or_insert(0) += 1
             }
-            "needs_attention" | "rejected" => {
-                *needs_attention_counts.entry(owner.to_string()).or_insert(0) += 1
+            "waiting_on_founder" => {
+                *needs_attention_counts.entry(owner.to_string()).or_insert(0) += 1;
+                *pending_counts.entry(owner.to_string()).or_insert(0) += 1;
             }
-            "proposed" | "cto_review" | "active" | "executing" | "waiting_on_founder" => {
+            "proposed" | "cto_review" | "active" | "executing" => {
                 *pending_counts.entry(owner.to_string()).or_insert(0) += 1
             }
             _ => {}
@@ -1848,7 +1956,12 @@ async fn api_overview(
                 left.get("guardian_id")
                     .and_then(Value::as_str)
                     .unwrap_or("")
-                    .cmp(right.get("guardian_id").and_then(Value::as_str).unwrap_or(""))
+                    .cmp(
+                        right
+                            .get("guardian_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or(""),
+                    )
             })
     });
 
@@ -1926,7 +2039,9 @@ async fn api_overview(
                     .and_then(Value::as_str)
                     .and_then(parse_rfc3339_secs)
             })
-            .map_or(true, |current_timestamp| entry_timestamp > current_timestamp);
+            .map_or(true, |current_timestamp| {
+                entry_timestamp > current_timestamp
+            });
         if replace {
             latest_ledger_by_actor.insert(actor_id.to_string(), entry);
         }
@@ -1976,7 +2091,12 @@ async fn api_overview(
                 left.get("guardian_name")
                     .and_then(Value::as_str)
                     .unwrap_or("")
-                    .cmp(right.get("guardian_name").and_then(Value::as_str).unwrap_or(""))
+                    .cmp(
+                        right
+                            .get("guardian_name")
+                            .and_then(Value::as_str)
+                            .unwrap_or(""),
+                    )
             })
     });
     let recurring_failure_patterns = recurring_failure_patterns(&ledger);
@@ -1993,7 +2113,8 @@ async fn api_overview(
         .filter(|entry| entry.get("related_work_unowned").and_then(Value::as_bool) == Some(true))
         .count();
     let unowned_escalation_ledger_event_count = unowned_escalation_ledger_event_count(&ledger);
-    let unowned_escalation_ledger_age_summary = unowned_escalation_ledger_age_summary(&ledger, now_secs);
+    let unowned_escalation_ledger_age_summary =
+        unowned_escalation_ledger_age_summary(&ledger, now_secs);
     let ledger_actor_verdict_counts = ledger_actor_verdict_counts(&ledger);
     let unowned_actionable_ledger_counts = unowned_actionable_ledger_counts_by_actor(&ledger);
     let guardian_ledger_verdict_totals = guardian_ledger_verdict_totals_by_actor(&ledger);
@@ -2006,8 +2127,10 @@ async fn api_overview(
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
-        agent["unowned_actionable_ledger_count"] =
-            json!(unowned_actionable_ledger_counts.get(&id).copied().unwrap_or(0));
+        agent["unowned_actionable_ledger_count"] = json!(unowned_actionable_ledger_counts
+            .get(&id)
+            .copied()
+            .unwrap_or(0));
         let (approve, reject, escalate) = guardian_ledger_verdict_totals
             .get(&id)
             .copied()
@@ -2089,18 +2212,30 @@ async fn api_overview(
                     .get("pending_count")
                     .and_then(Value::as_u64)
                     .unwrap_or(0)
-                    .cmp(&left.get("pending_count").and_then(Value::as_u64).unwrap_or(0))
+                    .cmp(
+                        &left
+                            .get("pending_count")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0),
+                    )
             })
             .then_with(|| {
                 left.get("guardian_name")
                     .and_then(Value::as_str)
                     .unwrap_or("")
-                    .cmp(right.get("guardian_name").and_then(Value::as_str).unwrap_or(""))
+                    .cmp(
+                        right
+                            .get("guardian_name")
+                            .and_then(Value::as_str)
+                            .unwrap_or(""),
+                    )
             })
     });
     let pending_autonomy_approvals = pending_autonomy_approvals(&work_items, digest_val.as_ref());
-    let autonomy_approval_summary = autonomy_approval_age_summary(&pending_autonomy_approvals, now_secs);
-    let digest_approval_escalation = crate::autonomy::digest_approval_escalation(&pending_autonomy_approvals);
+    let autonomy_approval_summary =
+        autonomy_approval_age_summary(&pending_autonomy_approvals, now_secs);
+    let digest_approval_escalation =
+        crate::autonomy::digest_approval_escalation(&pending_autonomy_approvals);
     // The Digest is already part of this overview response. Attach the approval
     // projection that was derived from the existing bounded Work and Digest
     // reads so Digest clients need no extra LastDB request to render it.
@@ -2130,9 +2265,15 @@ async fn api_overview(
     let router_provider_health = summarize_provider_health(&route_logs);
     let router_provider_sla_breaches = summarize_provider_sla_breaches(&route_logs);
     let router_provider_telemetry = summarize_provider_telemetry(&route_logs, now_epoch_secs());
-    let providers = with_router_provider_health_state(&providers, &router_provider_health, &router_provider_telemetry);
-    let router_provider_aggregates = summarize_provider_aggregates(&providers, &router_provider_health);
-    let router_traffic_summary = summarize_router_traffic(&providers, &router_provider_health, &route_logs);
+    let providers = with_router_provider_health_state(
+        &providers,
+        &router_provider_health,
+        &router_provider_telemetry,
+    );
+    let router_provider_aggregates =
+        summarize_provider_aggregates(&providers, &router_provider_health);
+    let router_traffic_summary =
+        summarize_router_traffic(&providers, &router_provider_health, &route_logs);
     let router_caller_summary = router_caller_response(&route_logs, &providers);
     let router_provider_error_budget_impact =
         summarize_provider_error_budget_impact(&router_caller_summary);
@@ -2144,11 +2285,13 @@ async fn api_overview(
         &router_provider_error_budget_impact,
     );
     let router_caller_impact_summary = summarize_router_caller_impact(&route_logs);
-    let router_provider_fallback_coverage_gaps = summarize_provider_fallback_coverage_gaps(&providers, &route_logs);
+    let router_provider_fallback_coverage_gaps =
+        summarize_provider_fallback_coverage_gaps(&providers, &route_logs);
     let router_recent_failover_decisions = summarize_recent_failover_decisions(&route_logs);
     let router_availability = summarize_router_availability(&providers);
     let router_recommendation = recommend_healthiest_provider(&providers, &route_logs);
-    let router_stale_provider_telemetry = summarize_stale_provider_telemetry(&route_logs, now_epoch_secs());
+    let router_stale_provider_telemetry =
+        summarize_stale_provider_telemetry(&route_logs, now_epoch_secs());
     // Keep the original aggregate list for existing API consumers, and expose
     // status-specific sets so the Work tabs can switch synchronously without
     // asking the server for another view of the same indexed batch.
@@ -2250,8 +2393,7 @@ async fn api_overview(
     // Keep this read-time Router projection outside the already-large overview
     // JSON macro so the response remains below serde_json's macro recursion limit.
     response["router_caller_impact_summary"] = json!(router_caller_impact_summary);
-    Json(response)
-    .into_response()
+    Json(response).into_response()
 }
 
 /// Attach the current route-risk escalation context to caller error-budget
@@ -2326,10 +2468,11 @@ fn with_router_provider_health_state(
         .iter()
         .map(|health| (health.provider.as_str(), health))
         .collect();
-    let telemetry_by_provider: HashMap<&str, &crate::router::ProviderTelemetrySummary> = provider_telemetry
-        .iter()
-        .map(|telemetry| (telemetry.provider.as_str(), telemetry))
-        .collect();
+    let telemetry_by_provider: HashMap<&str, &crate::router::ProviderTelemetrySummary> =
+        provider_telemetry
+            .iter()
+            .map(|telemetry| (telemetry.provider.as_str(), telemetry))
+            .collect();
 
     providers
         .iter()
@@ -2342,16 +2485,26 @@ fn with_router_provider_health_state(
             let health_state = provider
                 .get("provider_id")
                 .and_then(Value::as_str)
-                .map(|provider_id| provider_health_state(
-                    &provider,
-                    health_by_provider.get(provider_id).copied(),
-                ))
+                .map(|provider_id| {
+                    provider_health_state(&provider, health_by_provider.get(provider_id).copied())
+                })
                 .unwrap_or("unavailable");
             if let Some(fields) = provider.as_object_mut() {
                 fields.insert("health_state".to_string(), json!(health_state));
-                fields.insert("sample_count".to_string(), json!(telemetry.map(|value| value.sample_count).unwrap_or(0)));
-                fields.insert("last_observed_age".to_string(), json!(telemetry.and_then(|value| value.last_observed_age)));
-                fields.insert("confidence".to_string(), json!(telemetry.map(|value| value.confidence.as_str()).unwrap_or("no_samples")));
+                fields.insert(
+                    "sample_count".to_string(),
+                    json!(telemetry.map(|value| value.sample_count).unwrap_or(0)),
+                );
+                fields.insert(
+                    "last_observed_age".to_string(),
+                    json!(telemetry.and_then(|value| value.last_observed_age)),
+                );
+                fields.insert(
+                    "confidence".to_string(),
+                    json!(telemetry
+                        .map(|value| value.confidence.as_str())
+                        .unwrap_or("no_samples")),
+                );
             }
             provider
         })
@@ -2430,7 +2583,10 @@ fn compute_router_provider_summary(
         crate::router::summarize_provider_caller_tier_traffic(route_logs)
             .into_iter()
             .fold(HashMap::new(), |mut by_provider, traffic| {
-                by_provider.entry(traffic.provider.clone()).or_default().push(traffic);
+                by_provider
+                    .entry(traffic.provider.clone())
+                    .or_default()
+                    .push(traffic);
                 by_provider
             });
     let latency_breaches: HashMap<&str, &crate::router::ProviderLatencyBudgetBreach> =
@@ -2440,10 +2596,11 @@ fn compute_router_provider_summary(
             .map(|breach| (breach.provider.as_str(), breach))
             .collect();
     let dependents = summarize_provider_dependents(route_logs);
-    let telemetry_by_provider: HashMap<&str, &crate::router::ProviderTelemetrySummary> = provider_telemetry
-        .iter()
-        .map(|telemetry| (telemetry.provider.as_str(), telemetry))
-        .collect();
+    let telemetry_by_provider: HashMap<&str, &crate::router::ProviderTelemetrySummary> =
+        provider_telemetry
+            .iter()
+            .map(|telemetry| (telemetry.provider.as_str(), telemetry))
+            .collect();
 
     order
         .into_iter()
@@ -2643,7 +2800,9 @@ fn legacy_changed(head: u64, combined: &str, after: Option<u64>) -> Option<bool>
     let mut map = legacy_versions().lock().unwrap_or_else(|e| e.into_inner());
     map.entry(head).or_insert_with(|| combined.to_string());
     while map.len() > LEGACY_VERSION_HEADS {
-        let Some(first) = map.keys().next().copied() else { break };
+        let Some(first) = map.keys().next().copied() else {
+            break;
+        };
         map.remove(&first);
     }
     let after = after?;
@@ -3047,10 +3206,7 @@ async fn api_update_config(
 }
 
 async fn api_router_state(State(sup): State<CompanySupervisor>) -> impl IntoResponse {
-    let (p_res, r_res) = tokio::join!(
-        sup.router.list_providers(),
-        sup.router.list_route_logs(40),
-    );
+    let (p_res, r_res) = tokio::join!(sup.router.list_providers(), sup.router.list_route_logs(40),);
     match p_res {
         Ok(providers) => {
             let providers = with_provider_fallback_readiness(&providers);
@@ -3058,10 +3214,17 @@ async fn api_router_state(State(sup): State<CompanySupervisor>) -> impl IntoResp
             let router_latency_budget = summarize_latency_budget_breaches(&route_logs);
             let router_provider_health = summarize_provider_health(&route_logs);
             let router_provider_sla_breaches = summarize_provider_sla_breaches(&route_logs);
-            let router_provider_telemetry = summarize_provider_telemetry(&route_logs, now_epoch_secs());
-            let providers = with_router_provider_health_state(&providers, &router_provider_health, &router_provider_telemetry);
-            let router_provider_aggregates = summarize_provider_aggregates(&providers, &router_provider_health);
-            let router_traffic_summary = summarize_router_traffic(&providers, &router_provider_health, &route_logs);
+            let router_provider_telemetry =
+                summarize_provider_telemetry(&route_logs, now_epoch_secs());
+            let providers = with_router_provider_health_state(
+                &providers,
+                &router_provider_health,
+                &router_provider_telemetry,
+            );
+            let router_provider_aggregates =
+                summarize_provider_aggregates(&providers, &router_provider_health);
+            let router_traffic_summary =
+                summarize_router_traffic(&providers, &router_provider_health, &route_logs);
             let router_caller_summary = router_caller_response(&route_logs, &providers);
             let router_provider_error_budget_impact =
                 summarize_provider_error_budget_impact(&router_caller_summary);
@@ -3073,11 +3236,13 @@ async fn api_router_state(State(sup): State<CompanySupervisor>) -> impl IntoResp
                 &router_provider_error_budget_impact,
             );
             let router_caller_impact_summary = summarize_router_caller_impact(&route_logs);
-            let router_provider_fallback_coverage_gaps = summarize_provider_fallback_coverage_gaps(&providers, &route_logs);
+            let router_provider_fallback_coverage_gaps =
+                summarize_provider_fallback_coverage_gaps(&providers, &route_logs);
             let router_recent_failover_decisions = summarize_recent_failover_decisions(&route_logs);
             let router_availability = summarize_router_availability(&providers);
             let router_recommendation = recommend_healthiest_provider(&providers, &route_logs);
-            let router_stale_provider_telemetry = summarize_stale_provider_telemetry(&route_logs, now_epoch_secs());
+            let router_stale_provider_telemetry =
+                summarize_stale_provider_telemetry(&route_logs, now_epoch_secs());
             Json(json!({
                 "providers": providers,
                 "route_logs": route_logs,

@@ -74,12 +74,22 @@ pub fn complete_work_fields(schema: &str, record: &mut Value) {
 
 /// Every open item (through `finished`, hash `false`), optionally of one owner (prefix
 /// `[<owner>]`), in order: owner, then item id.
-async fn open_all(db: &LastDbClient, owner: Option<&str>) -> Result<Vec<StoredRecord>, LastDbError> {
+async fn open_all(
+    db: &LastDbClient,
+    owner: Option<&str>,
+) -> Result<Vec<StoredRecord>, LastDbError> {
     let mut out = Vec::new();
     let mut cursor: Option<String> = None;
     loop {
         let page = db
-            .read_range_page(SCHEMA_WORK_ITEM, OPEN, owner, Some(FINISHED), cursor.as_deref(), RANGE_PAGE)
+            .read_range_page(
+                SCHEMA_WORK_ITEM,
+                OPEN,
+                owner,
+                Some(FINISHED),
+                cursor.as_deref(),
+                RANGE_PAGE,
+            )
             .await?;
         out.extend(page.records);
         match page.next_cursor {
@@ -91,16 +101,26 @@ async fn open_all(db: &LastDbClient, owner: Option<&str>) -> Result<Vec<StoredRe
 }
 
 /// Finished items through the sorted field `finished_at`, newest first, at most `limit`.
-async fn finished_all(db: &LastDbClient, limit: Option<usize>) -> Result<Vec<StoredRecord>, LastDbError> {
+async fn finished_all(
+    db: &LastDbClient,
+    limit: Option<usize>,
+) -> Result<Vec<StoredRecord>, LastDbError> {
     let mut out = Vec::new();
     let mut cursor: Option<String> = None;
     loop {
-        let want = limit.map(|l| l.saturating_sub(out.len())).unwrap_or(RANGE_PAGE);
+        let want = limit
+            .map(|l| l.saturating_sub(out.len()))
+            .unwrap_or(RANGE_PAGE);
         if want == 0 {
             break;
         }
         let page = db
-            .read_sorted_page(SCHEMA_WORK_ITEM, FINISHED_AT, cursor.as_deref(), want.min(RANGE_PAGE))
+            .read_sorted_page(
+                SCHEMA_WORK_ITEM,
+                FINISHED_AT,
+                cursor.as_deref(),
+                want.min(RANGE_PAGE),
+            )
             .await?;
         out.extend(page.records);
         match page.next_cursor {
@@ -117,12 +137,18 @@ pub async fn open_items(db: &LastDbClient) -> Result<Vec<StoredRecord>, LastDbEr
 }
 
 /// Open WorkItems owned by `owner`.
-pub async fn owner_open_items(db: &LastDbClient, owner: &str) -> Result<Vec<StoredRecord>, LastDbError> {
+pub async fn owner_open_items(
+    db: &LastDbClient,
+    owner: &str,
+) -> Result<Vec<StoredRecord>, LastDbError> {
     open_all(db, Some(owner)).await
 }
 
 /// Finished WorkItems (completed or rejected), newest first, at most `limit` (all with None).
-pub async fn done_items(db: &LastDbClient, limit: Option<usize>) -> Result<Vec<StoredRecord>, LastDbError> {
+pub async fn done_items(
+    db: &LastDbClient,
+    limit: Option<usize>,
+) -> Result<Vec<StoredRecord>, LastDbError> {
     finished_all(db, limit).await
 }
 
@@ -135,7 +161,11 @@ pub async fn all_items(db: &LastDbClient) -> Result<Vec<StoredRecord>, LastDbErr
     let mut seen = HashSet::new();
     let mut out = open?;
     out.retain(|w| seen.insert(w.key.hash.clone()));
-    out.extend(done?.into_iter().filter(|w| seen.insert(w.key.hash.clone())));
+    out.extend(
+        done?
+            .into_iter()
+            .filter(|w| seen.insert(w.key.hash.clone())),
+    );
     Ok(out)
 }
 
@@ -145,11 +175,18 @@ pub async fn worker_runs_for(
     item_ids: &[&str],
 ) -> Result<HashMap<String, StoredRecord>, LastDbError> {
     let mut seen = HashSet::new();
-    let ids: Vec<&str> = item_ids.iter().copied().filter(|id| !id.is_empty() && seen.insert(*id)).collect();
+    let ids: Vec<&str> = item_ids
+        .iter()
+        .copied()
+        .filter(|id| !id.is_empty() && seen.insert(*id))
+        .collect();
     if ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let keys: Vec<(&str, &str, Option<&str>)> = ids.iter().map(|id| (SCHEMA_WORKER_RUN, *id, None)).collect();
+    let keys: Vec<(&str, &str, Option<&str>)> = ids
+        .iter()
+        .map(|id| (SCHEMA_WORKER_RUN, *id, None))
+        .collect();
     let runs = db.read_keys(&keys).await?;
     Ok(ids
         .into_iter()

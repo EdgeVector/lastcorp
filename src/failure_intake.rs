@@ -973,12 +973,7 @@ pub async fn run_proactive_ci_failure_intake(
 
         let summary = format!(
             "Proactively filed P1 CI papercut for `{}` `{}` (run `{}`: `{}` / `{}`) -> `{}`",
-            repo,
-            run.workflow_name,
-            run.database_id,
-            failed_job,
-            failed_step,
-            papercut_ans
+            repo, run.workflow_name, run.database_id, failed_job, failed_step, papercut_ans
         );
         let _ = sup
             .log_ledger(
