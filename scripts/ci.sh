@@ -44,6 +44,13 @@ else
   rc=$?
   [ "$rc" -eq 1 ] || exit "$rc"
 fi
+if git grep -n -i -E '(^|[^[:alpha:]])t[o]m([^[:alpha:]]|$)|t[o]mtang|/Us[e]rs/|/ho[m]e/[a-z][a-z0-9_-]+/' -- src scripts README.md; then
+  echo "Hardcoded personal names or machine-specific home paths are not allowed" >&2
+  exit 1
+else
+  rc=$?
+  [ "$rc" -eq 1 ] || exit "$rc"
+fi
 
 echo "== manifest =="
 want_version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"

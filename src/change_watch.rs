@@ -1,6 +1,6 @@
 //! Dashboard change detection: counters only, no records.
 //!
-//! last-corp keeps no copy of LastDB records (Tom, 2026-11-28,
+//! last-corp keeps no copy of LastDB records (2026-11-28,
 //! `decision-2026-11-28-last-corp-keeps-no-copy-of-lastdb-records`). LastDB's warm set is the
 //! only cache; every read goes to LastDB by key or by range, batched (see `lastdb.rs`).
 //!

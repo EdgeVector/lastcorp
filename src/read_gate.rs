@@ -1,6 +1,6 @@
 //! Stage 4 LastDB read gate for `last-corp-rust` self-improvement changes.
 //!
-//! The rule (Tom, 2026-11-28, `decision-2026-11-28-last-corp-keeps-no-copy-of-lastdb-records`):
+//! The rule (2026-11-28, `decision-2026-11-28-last-corp-keeps-no-copy-of-lastdb-records`):
 //! last-corp keeps no copy of LastDB records and memoizes no LastDB reads; LastDB's warm set
 //! is the only cache. Read by key or by range in batches (`lastdb.rs`), never re-read a whole
 //! schema per request, poll or loop iteration when a key or range read would do, and never
