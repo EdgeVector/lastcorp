@@ -2223,9 +2223,9 @@ const DEFAULT_PROVIDERS: &[ProviderSeed] = &[
         id: "codex",
         display_name: "Codex CLI (ChatGPT Subscription)",
         rank: 1,
-        fast_model: "gpt-5.6-luna",
-        normal_model: "gpt-5.6-terra",
-        hard_model: "gpt-5.6-sol",
+        fast_model: "gpt-6-luna",
+        normal_model: "gpt-6.1-terra",
+        hard_model: "gpt-6.2-sol",
         auth_source: "chatgpt-login",
     },
     ProviderSeed {
@@ -2256,6 +2256,196 @@ const DEFAULT_PROVIDERS: &[ProviderSeed] = &[
         auth_source: "grok-cli-session",
     },
 ];
+
+/// Stored model value meaning "use the newest model this provider offers".
+/// Any other stored value is a model the user pinned.
+pub const AUTO_MODEL: &str = "auto";
+
+/// Codex defaults written by releases before 0.5.13. They were seeded, never
+/// chosen, and kept codex on the 5.6 generation after newer models shipped, so
+/// they are treated as `auto`. A model the user wants to keep from this list
+/// can still be selected by choosing it again with `lastcorp router model`.
+const LEGACY_SEEDED_MODELS: &[(&str, &str)] = &[
+    ("codex", "gpt-5.6-luna"),
+    ("codex", "gpt-5.6-terra"),
+    ("codex", "gpt-5.6-sol"),
+];
+
+const CODEX_CATALOG_TTL: Duration = Duration::from_secs(600);
+const CODEX_CATALOG_RETRY: Duration = Duration::from_secs(60);
+
+/// One entry of `codex debug models`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodexModel {
+    pub slug: String,
+    /// `visibility == "list"`: offered to the user. Hidden entries are
+    /// internal or retired models.
+    pub listed: bool,
+}
+
+static CODEX_CATALOG: std::sync::Mutex<Option<(Instant, Vec<CodexModel>)>> =
+    std::sync::Mutex::new(None);
+
+fn seed_model(seed: &ProviderSeed, fallback: &'static str) -> &'static str {
+    if seed.id == "codex" {
+        AUTO_MODEL
+    } else {
+        fallback
+    }
+}
+
+fn normalize_model_choice(choice: &str) -> String {
+    let v = choice.trim();
+    if v.eq_ignore_ascii_case(AUTO_MODEL) {
+        AUTO_MODEL.to_string()
+    } else {
+        v.to_string()
+    }
+}
+
+fn tier_model_key(tier: &str) -> &'static str {
+    match tier {
+        "fast" => "fast_model",
+        "hard" => "hard_model",
+        _ => "normal_model",
+    }
+}
+
+fn seed_for(provider_id: &str) -> Option<&'static ProviderSeed> {
+    DEFAULT_PROVIDERS.iter().find(|s| s.id == provider_id)
+}
+
+fn fallback_model(provider_id: &str, tier: &str) -> String {
+    seed_for(provider_id)
+        .map(|s| match tier {
+            "fast" => s.fast_model,
+            "hard" => s.hard_model,
+            _ => s.normal_model,
+        })
+        .unwrap_or("")
+        .to_string()
+}
+
+/// True when the stored value asks for the newest available model.
+pub fn is_auto_model(provider_id: &str, stored: &str) -> bool {
+    let v = stored.trim();
+    v.is_empty()
+        || v.eq_ignore_ascii_case(AUTO_MODEL)
+        || LEGACY_SEEDED_MODELS
+            .iter()
+            .any(|(p, m)| *p == provider_id && v == *m)
+}
+
+/// Splits `gpt-6.1-terra` into (`[6, 1]`, `terra`).
+fn parse_codex_slug(slug: &str) -> Option<(Vec<u32>, &str)> {
+    let rest = slug.strip_prefix("gpt-")?;
+    let (version, family) = rest.rsplit_once('-')?;
+    let parts: Option<Vec<u32>> = version.split('.').map(|n| n.parse().ok()).collect();
+    let parts = parts?;
+    if parts.is_empty() || family.is_empty() {
+        return None;
+    }
+    Some((parts, family))
+}
+
+fn codex_tier_family(tier: &str) -> &'static str {
+    match tier {
+        "fast" => "luna",
+        "hard" => "sol",
+        _ => "terra",
+    }
+}
+
+/// Newest listed model of the family that serves `tier`, by numeric version
+/// (6.2 beats 6.1 beats 6). Hidden entries are never chosen.
+pub fn newest_codex_model(catalog: &[CodexModel], tier: &str) -> Option<String> {
+    let family = codex_tier_family(tier);
+    catalog
+        .iter()
+        .filter(|m| m.listed)
+        .filter_map(|m| {
+            let (version, fam) = parse_codex_slug(&m.slug)?;
+            (fam == family).then(|| (version, m.slug.clone()))
+        })
+        .max_by(|a, b| a.0.cmp(&b.0))
+        .map(|(_, slug)| slug)
+}
+
+fn parse_codex_catalog(raw: &str) -> Vec<CodexModel> {
+    let Ok(v) = serde_json::from_str::<Value>(raw) else {
+        return Vec::new();
+    };
+    let models = v
+        .get("models")
+        .and_then(Value::as_array)
+        .or_else(|| v.as_array());
+    models
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|m| {
+                    let slug = m.get("slug").and_then(Value::as_str)?.to_string();
+                    let listed = m.get("visibility").and_then(Value::as_str) == Some("list");
+                    Some(CodexModel { slug, listed })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The models this Codex login can use, from `codex debug models`. Cached;
+/// empty when Codex is missing or the call fails.
+pub async fn codex_catalog() -> Vec<CodexModel> {
+    if let Ok(guard) = CODEX_CATALOG.lock() {
+        if let Some((at, models)) = guard.as_ref() {
+            let ttl = if models.is_empty() {
+                CODEX_CATALOG_RETRY
+            } else {
+                CODEX_CATALOG_TTL
+            };
+            if at.elapsed() < ttl {
+                return models.clone();
+            }
+        }
+    }
+    let models = fetch_codex_catalog().await;
+    if let Ok(mut guard) = CODEX_CATALOG.lock() {
+        *guard = Some((Instant::now(), models.clone()));
+    }
+    models
+}
+
+async fn fetch_codex_catalog() -> Vec<CodexModel> {
+    let Some(bin) = resolve_binary_path("codex") else {
+        return Vec::new();
+    };
+    let mut cmd = Command::new(bin);
+    cmd.args(["debug", "models"])
+        .env("PATH", standard_path_env())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    match tokio::time::timeout(Duration::from_secs(15), cmd.output()).await {
+        Ok(Ok(out)) if out.status.success() => {
+            parse_codex_catalog(&String::from_utf8_lossy(&out.stdout))
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// The model a call will actually use for `tier`: the user's pinned model, or
+/// for `auto` the newest one the provider offers.
+pub async fn effective_model(provider_id: &str, tier: &str, stored: &str) -> String {
+    if !is_auto_model(provider_id, stored) {
+        return stored.trim().to_string();
+    }
+    if provider_id == "codex" {
+        if let Some(m) = newest_codex_model(&codex_catalog().await, tier) {
+            return m;
+        }
+    }
+    fallback_model(provider_id, tier)
+}
 
 #[derive(Clone)]
 pub struct AgentRouter {
@@ -2398,9 +2588,9 @@ impl AgentRouter {
                         "priority_rank": p.rank.to_string(),
                         "enabled": if default_enabled { "true" } else { "false" },
                         "credit_status": initial_status,
-                        "fast_model": p.fast_model,
-                        "normal_model": p.normal_model,
-                        "hard_model": p.hard_model,
+                        "fast_model": seed_model(p, p.fast_model),
+                        "normal_model": seed_model(p, p.normal_model),
+                        "hard_model": seed_model(p, p.hard_model),
                         "auth_source": p.auth_source,
                         "remaining_note": if !has_bin {
                             "CLI binary not found on PATH"
@@ -2569,6 +2759,27 @@ impl AgentRouter {
         self.sync_from_db().await
     }
 
+    /// `list_providers` plus `<tier>_model_effective` (the model a call would
+    /// use now) and `<tier>_model_auto` for each tier. Read-only: these extra
+    /// fields are not stored.
+    pub async fn list_providers_detailed(&self) -> Result<Vec<Value>, LastDbError> {
+        let mut providers = self.list_providers().await?;
+        for p in providers.iter_mut() {
+            let id = p
+                .get("provider_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            for tier in ["fast", "normal", "hard"] {
+                let key = tier_model_key(tier);
+                let stored = p.get(key).and_then(Value::as_str).unwrap_or("").to_string();
+                p[format!("{}_effective", key)] = json!(effective_model(&id, tier, &stored).await);
+                p[format!("{}_auto", key)] = json!(is_auto_model(&id, &stored));
+            }
+        }
+        Ok(providers)
+    }
+
     /// Returns `true` when the `#1` ranked enabled provider is in cooldown, `exhausted`, or
     /// `rate_limited`, or when fewer than 2 enabled providers are currently ready
     /// (`has_credits` / `auth_ready` and not in cooldown).
@@ -2638,12 +2849,15 @@ impl AgentRouter {
             });
         };
 
-        let fast_model = cur
-            .record
-            .get("fast_model")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
+        let fast_model = effective_model(
+            provider_id,
+            "fast",
+            cur.record
+                .get("fast_model")
+                .and_then(|v| v.as_str())
+                .unwrap_or(""),
+        )
+        .await;
         let prompt = "Reply with the exact single word READY and nothing else.";
 
         let t0 = Instant::now();
@@ -2821,16 +3035,14 @@ impl AgentRouter {
                 continue;
             }
 
-            let model_key = match tier {
-                "fast" => "fast_model",
-                "hard" => "hard_model",
-                _ => "normal_model",
-            };
-            let model = p
-                .get(model_key)
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
+            let model = effective_model(
+                pid,
+                tier,
+                p.get(tier_model_key(tier))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(""),
+            )
+            .await;
 
             let leg_t0 = Instant::now();
             match invoke_provider_cli(pid, &model, prompt, cwd, write_access, timeout_ms).await {
@@ -3049,17 +3261,17 @@ impl AgentRouter {
                 }
                 if let Some(fm) = &fast_model {
                     if !fm.trim().is_empty() {
-                        rec["fast_model"] = json!(fm.trim());
+                        rec["fast_model"] = json!(normalize_model_choice(fm));
                     }
                 }
                 if let Some(nm) = &normal_model {
                     if !nm.trim().is_empty() {
-                        rec["normal_model"] = json!(nm.trim());
+                        rec["normal_model"] = json!(normalize_model_choice(nm));
                     }
                 }
                 if let Some(hm) = &hard_model {
                     if !hm.trim().is_empty() {
-                        rec["hard_model"] = json!(hm.trim());
+                        rec["hard_model"] = json!(normalize_model_choice(hm));
                     }
                 }
                 rec["last_checked_at"] = json!(now);

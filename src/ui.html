@@ -3046,12 +3046,13 @@
                       <span class="pill ${healthy ? 'green' : (enabled ? 'amber' : 'neutral')}">${esc(enabled ? (p.credit_status || 'ready') : 'disabled')}</span>
                     </div>
                     <div style="font-size:12px;color:var(--text-secondary);margin-top:3px;">
-                      Model: <code>${esc(p.normal_model || 'default')}</code> · Calls: ${esc(p.success_calls || '0')}/${esc(p.total_calls || '0')} · Last: ${esc(p.last_latency_ms || '—')} ms
+                      Model: <code>${esc(p.normal_model_effective || p.normal_model || 'default')}</code>${p.normal_model_auto ? ' <span title="Newest model this provider offers. Use Model to pin one.">(auto)</span>' : ''} · Calls: ${esc(p.success_calls || '0')}/${esc(p.total_calls || '0')} · Last: ${esc(p.last_latency_ms || '—')} ms
                     </div>
                   </div>
                   <div style="display:flex;gap:6px;">
                     ${idx > 0 ? `<button type="button" class="quiet-btn" onclick="moveProvider(${idx}, -1)" title="Move up">↑</button>` : ''}
                     ${idx < providers.length - 1 ? `<button type="button" class="quiet-btn" onclick="moveProvider(${idx}, 1)" title="Move down">↓</button>` : ''}
+                    <button type="button" class="quiet-btn" onclick="setProviderModel('${esc(p.provider_id)}', '${esc(p.normal_model_auto ? 'auto' : (p.normal_model || 'auto'))}', '${esc(p.normal_model_effective || '')}')" title="Choose the model for this provider">Model</button>
                     <button type="button" class="quiet-btn" onclick="toggleProviderEnabled('${esc(p.provider_id)}', ${enabled})">${enabled ? 'Disable' : 'Enable'}</button>
                   </div>
                 </div>
@@ -3287,6 +3288,26 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ order: ids }),
       });
+      await loadOverview();
+      if (ui.diagOpen) renderDiagnostics();
+    }
+
+    async function setProviderModel(providerId, current, effective) {
+      const answer = window.prompt(
+        `Model for ${providerId} (default tier).\n` +
+        `Type "auto" to always use the newest model it offers` +
+        (effective ? ` (now: ${effective}).` : '.') +
+        `\nCLI: lastcorp router models ${providerId} lists what is available.`,
+        current || 'auto');
+      if (answer === null) return;
+      const choice = answer.trim();
+      if (!choice) return;
+      const resp = await fetch(`/api/router/provider/${encodeURIComponent(providerId)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'update_models', normal_model: choice }),
+      });
+      if (!resp.ok) window.alert('Could not save the model choice.');
       await loadOverview();
       if (ui.diagOpen) renderDiagnostics();
     }
