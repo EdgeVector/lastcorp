@@ -1241,7 +1241,7 @@ async fn api_overview(
             (SCHEMA_COMPANY_CONFIG, "settings", None),
             (SCHEMA_DAILY_DIGEST, "LATEST", None),
         ]),
-        sup.router.list_providers(),
+        sup.router.list_providers_detailed(),
         sup.router.list_route_logs(35),
     );
     let (cfg_res, digest_res) = split_two(keyed_res);
@@ -3215,7 +3215,7 @@ async fn api_update_config(
 }
 
 async fn api_router_state(State(sup): State<CompanySupervisor>) -> impl IntoResponse {
-    let (p_res, r_res) = tokio::join!(sup.router.list_providers(), sup.router.list_route_logs(40),);
+    let (p_res, r_res) = tokio::join!(sup.router.list_providers_detailed(), sup.router.list_route_logs(40),);
     match p_res {
         Ok(providers) => {
             let providers = with_provider_fallback_readiness(&providers);

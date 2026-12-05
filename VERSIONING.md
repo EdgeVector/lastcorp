@@ -12,6 +12,8 @@ The ordinary Papercuts subsystem requires `papercuts: ^0.4.1`; its minimum stays
 
 Version 0.5.11 separates generic CI observations and advisory verification requests from original-symptom qualification. Those observers no longer close papercuts or overwrite work state from stale evidence. Existing explicit native qualification and fresh source-fix records remain available. Existing stored prompts, records, schedules and cadences are not rewritten.
 
+Version 0.5.13 lets each provider tier use `auto`, the newest model the provider offers, and adds `lastcorp router models` and `lastcorp router model`. Codex's catalog comes from `codex debug models`. Stored `gpt-5.6-*` Codex values from earlier seeding are treated as `auto`. The release changes no schema, key layout, stored data format, SDK or runtime dependency; stored records are not rewritten.
+
 An incompatible public change increments the experimental minor version after compatibility review. Compatible fixes, documentation and release tooling increment the patch. Experimental status does not permit data loss.
 
 ## Version sources and release evidence

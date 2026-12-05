@@ -1,6 +1,6 @@
 {
   "app_id": "lastcorp",
-  "version": "0.5.12",
+  "version": "0.5.13",
   "source": "https://github.com/EdgeVector/lastcorp.git",
   "metadata": {
     "display_name": "LastCorp",

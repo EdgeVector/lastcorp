@@ -31,6 +31,20 @@ lastcorp shipped                        # Chronological feed of merged PRs & aud
 lastcorp dogfood                        # Headless browser UX & layout check
 ```
 
+## Choosing models
+
+Each provider has three tiers: `fast`, `normal` and `hard`. A tier set to `auto` uses the newest model the provider offers. For Codex that is read from `codex debug models`: the newest listed model of the `luna` (fast), `terra` (normal) and `sol` (hard) families, so a new `gpt-6.2-sol` is used without a LastCorp update. Hidden models are never chosen. If the catalog cannot be read, LastCorp falls back to built-in defaults. Claude's `haiku`, `sonnet` and `opus` already follow the latest release.
+
+```bash
+lastcorp router models                      # each tier's model, and what Codex offers
+lastcorp router model codex hard gpt-6.1-sol   # pin one tier
+lastcorp router model codex all auto            # back to the newest available
+```
+
+The web workspace has a **Model** button on each provider for the default tier. Any model you name is used as typed. Codex models that the catalog does not list are refused by the command.
+
+Codex records written before 0.5.13 hold `gpt-5.6-luna`, `gpt-5.6-terra` and `gpt-5.6-sol`. These were seeded defaults, so they are treated as `auto`; to keep one, choose it again with `lastcorp router model`.
+
 ## Interrupted work
 
 Ordinary commands such as `status`, `agents` and `inspect` do not requeue executing work. Server startup reports existing executing items and preserves their WorkItem and WorkerRun records. The current records cannot prove that an older process or its agent children stopped, so automatic interrupted-run recovery is disabled. A stale timestamp, a PID check or an empty new process is not proof of abandonment.

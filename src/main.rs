@@ -408,7 +408,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let action = args.get(1).map(|s| s.as_str()).unwrap_or("status");
             match action {
                 "status" => {
-                    let providers = sup.router.list_providers().await?;
+                    let providers = sup.router.list_providers_detailed().await?;
                     println!(
                         "{:<5} {:<10} {:<14} {:<8} {:<10} {:<24} {:<8} {}",
                         "RANK",
@@ -436,7 +436,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             } else {
                                 "none"
                             },
-                            p.get("normal_model").and_then(|v| v.as_str()).unwrap_or(""),
+                            model_label(&p, "normal_model"),
                             format!(
                                 "{}/{}",
                                 p.get("success_calls")
@@ -490,6 +490,85 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .filter_map(|p| p.get("provider_id").and_then(|v| v.as_str()))
                         .collect();
                     println!("Updated sequence: {}", names.join(" -> "));
+                }
+                "models" => {
+                    let only = args.get(2).map(|s| s.as_str());
+                    let providers = sup.router.list_providers_detailed().await?;
+                    for p in providers {
+                        let id = p.get("provider_id").and_then(|v| v.as_str()).unwrap_or("");
+                        if only.is_some_and(|o| o != id) {
+                            continue;
+                        }
+                        println!("{}", id);
+                        for tier in ["fast", "normal", "hard"] {
+                            println!(
+                                "  {:<7} {}",
+                                tier,
+                                model_label(&p, &format!("{}_model", tier))
+                            );
+                        }
+                        if id == "codex" {
+                            let catalog = router::codex_catalog().await;
+                            if catalog.is_empty() {
+                                println!("  available: unknown (could not run `codex debug models`)");
+                            } else {
+                                let listed: Vec<&str> = catalog
+                                    .iter()
+                                    .filter(|m| m.listed)
+                                    .map(|m| m.slug.as_str())
+                                    .collect();
+                                println!("  available: {}", listed.join(", "));
+                            }
+                        }
+                    }
+                }
+                "model" => {
+                    let usage = "usage: lastcorp router model <provider> <fast|normal|hard|all> <MODEL|auto>\n  auto = use the newest model the provider offers (see `lastcorp router models`)";
+                    if args.len() < 5 {
+                        eprintln!("{}", usage);
+                        std::process::exit(2);
+                    }
+                    let (provider, tier, choice) = (args[2].as_str(), args[3].as_str(), args[4].as_str());
+                    if !["fast", "normal", "hard", "all"].contains(&tier) {
+                        eprintln!("{}", usage);
+                        std::process::exit(2);
+                    }
+                    if provider == "codex" && !router::is_auto_model(provider, choice) {
+                        let catalog = router::codex_catalog().await;
+                        if !catalog.is_empty() && !catalog.iter().any(|m| m.slug == choice) {
+                            eprintln!(
+                                "codex does not offer `{}`. Available: {}",
+                                choice,
+                                catalog
+                                    .iter()
+                                    .filter(|m| m.listed)
+                                    .map(|m| m.slug.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            );
+                            std::process::exit(2);
+                        }
+                    }
+                    let pick = |t: &str| (tier == "all" || tier == t).then(|| choice.to_string());
+                    sup.router
+                        .update_provider(
+                            provider,
+                            "update_models",
+                            None,
+                            pick("fast"),
+                            pick("normal"),
+                            pick("hard"),
+                        )
+                        .await?;
+                    let providers = sup.router.list_providers_detailed().await?;
+                    if let Some(p) = providers
+                        .iter()
+                        .find(|p| p.get("provider_id").and_then(|v| v.as_str()) == Some(provider))
+                    {
+                        for t in ["fast", "normal", "hard"] {
+                            println!("{:<7} {}", t, model_label(p, &format!("{}_model", t)));
+                        }
+                    }
                 }
                 "mark" => {
                     if args.len() < 4 {
@@ -928,8 +1007,24 @@ fn print_help() {
            lastcorp router status                Show LLM harnesses, credit status & sequence\n\
            lastcorp router probe [all|<ID>]      Run live credit probes across CLIs\n\
            lastcorp router order <p1,p2,p3,p4>   Reorder active LLM failover sequence\n\
+           lastcorp router models [<ID>]         Show each tier's model (auto = newest available)\n\
+           lastcorp router model <ID> <tier|all> <MODEL|auto>  Pin a model, or `auto` for the newest\n\
            lastcorp router run \"<PROMPT>\"        Dispatch a prompt via the credit-aware router\n\
            lastcorp loops [<AGENT_ID>|run|cancel] Inspect or run agent-authored self-wakeup loops\n\
            lastcorp autonomy [status|enable|tick|reconcile|upgrade-apps] Inspect or tune autonomy guardrails"
     );
+}
+
+/// `auto → gpt-6.1-terra` for an auto tier, or the pinned model name.
+fn model_label(p: &serde_json::Value, key: &str) -> String {
+    let stored = p.get(key).and_then(|v| v.as_str()).unwrap_or("");
+    let effective = p
+        .get(format!("{}_effective", key))
+        .and_then(|v| v.as_str())
+        .unwrap_or(stored);
+    if p.get(format!("{}_auto", key)).and_then(|v| v.as_bool()) == Some(true) {
+        format!("auto → {}", effective)
+    } else {
+        effective.to_string()
+    }
 }
