@@ -3763,6 +3763,10 @@ async fn invoke_provider_cli(
                 "--model",
                 model,
                 "--skip-git-repo-check",
+                "--disable",
+                "browser_use",
+                "--disable",
+                "computer_use",
                 "-c",
                 "sandbox_workspace_write.network_access=true",
                 "-c",
@@ -3772,6 +3776,12 @@ async fn invoke_provider_cli(
                 "-c",
                 reasoning_cfg,
             ]);
+            if !write_access {
+                // Non-coding synthesis/chat/review/self-loop turns already receive grounded host
+                // telemetry in the prompt; disabling shell execution avoids Seatbelt read-only
+                // socket/network blocks on ~/.lastdb/data/folddb.sock and api.github.com.
+                cmd.args(["--disable", "shell_tool", "--disable", "unified_exec"]);
+            }
             if let Some(dir) = cwd {
                 cmd.args(["--add-dir", dir]);
             }

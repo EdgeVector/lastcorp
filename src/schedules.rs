@@ -1652,11 +1652,12 @@ async fn execute_single_self_wakeup(
         .and_then(|r| r.record.get("body_markdown"))
         .and_then(Value::as_str);
 
-    let (node, apps, papercuts, aut_state) = tokio::join!(
+    let (node, apps, papercuts, aut_state, repo_workflow_pulse) = tokio::join!(
         probe_lastdb_node(),
         probe_lastdb_apps(),
         probe_papercuts(),
         read_autonomy_state(&sup.db),
+        collect_agent_repo_workflow_pulse(&state_json),
     );
 
     let open_items = open_work_res.unwrap_or_default();
@@ -1775,11 +1776,13 @@ async fn execute_single_self_wakeup(
              {}\
              === SUBSYSTEM EFFECTIVENESS & SELF-REGULATION SCORECARD ===\n{}\n\n\
              === LIVE INFRASTRUCTURE, KPI & AUTONOMY TELEMETRY ===\n\
+             (Collected directly on the host by the LastCorp supervisor right before this wakeup — evaluate these live facts directly; do NOT claim socket or network permission errors.)\n\
              - Primary Node: serving=`{}` · build=`{}` · cloud_sync=`{}` · requests=`{}` · slowest_ms=`{:.1}`\n\
              - Installed Apps: `{}` healthy ({}) · degraded=`{}`\n\
              - Papercuts KPI: `{}` open total (`{}` open P0/P1) · `{}` fixed/verified\n\
              - Open P0/P1 Papercuts:\n{}\n\
              - Autonomy Engine: enabled=`{}` · auto_dispatch_workers=`{}` · auto_triage_papercuts=`{}` · recursive_self_improve=`{}` · calls_today=`{}`\n\
+             - Owned / Active GitHub Repositories & Main Workflows:\n{}\n\
              - Shipped Delivery Summary:\n{}\n\n\
              === OPEN / IN-FLIGHT / STALLED WORK ITEMS ({}) ===\n{}\n\n\
              === YOUR GOALS & WORKING MEMORY ===\nGoals:\n{}\n\nWorking Memory:\n{}\n\nRecent Actions:\n{}\n\n\
@@ -1831,6 +1834,7 @@ async fn execute_single_self_wakeup(
             aut_state.auto_triage_papercuts,
             aut_state.recursive_self_improve,
             aut_state.calls_today,
+            repo_workflow_pulse,
             shipped_summary,
             open_items.len(),
             if work_lines.is_empty() { "- None open.".to_string() } else { work_lines.join("\n") },
@@ -1994,6 +1998,128 @@ fn extract_consult_pairs(reply: &str, self_id: &str) -> Vec<(String, String)> {
         }
     }
     out
+}
+
+async fn fetch_recent_main_runs_summary(repo: &str) -> String {
+    let home = crate::config_env::home_dir();
+    let mut cmd = tokio::process::Command::new("gh");
+    cmd.args([
+        "run",
+        "list",
+        "-R",
+        repo,
+        "--branch",
+        "main",
+        "--limit",
+        "4",
+        "--json",
+        "workflowName,status,conclusion,createdAt",
+    ]);
+    cmd.env(
+        "PATH",
+        format!(
+            "{}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+            home
+        ),
+    );
+    cmd.env_remove("GH_TOKEN");
+    cmd.env_remove("GITHUB_TOKEN");
+    cmd.kill_on_drop(true);
+
+    let Ok(Ok(out)) = tokio::time::timeout(std::time::Duration::from_secs(6), cmd.output()).await
+    else {
+        return "main workflows: timeout".to_string();
+    };
+    if !out.status.success() {
+        return "main workflows: unavailable".to_string();
+    }
+    let Ok(runs) = serde_json::from_slice::<Vec<Value>>(&out.stdout) else {
+        return "main workflows: parse error".to_string();
+    };
+    if runs.is_empty() {
+        return "main workflows: none".to_string();
+    }
+    let items: Vec<String> = runs
+        .iter()
+        .take(3)
+        .map(|r| {
+            let wf = r
+                .get("workflowName")
+                .and_then(Value::as_str)
+                .unwrap_or("workflow");
+            let st = r.get("status").and_then(Value::as_str).unwrap_or("");
+            let conc = r.get("conclusion").and_then(Value::as_str).unwrap_or("");
+            let verdict = if st.eq_ignore_ascii_case("completed") && !conc.is_empty() {
+                conc
+            } else {
+                st
+            };
+            format!("{}={}", wf, verdict)
+        })
+        .collect();
+    format!("main runs [{}]", items.join(", "))
+}
+
+async fn collect_agent_repo_workflow_pulse(state_json: &Value) -> String {
+    const DEFAULT_ACTIVE_REPOS: [&str; 7] = [
+        "EdgeVector/lastdb",
+        "EdgeVector/exemem-infra",
+        "EdgeVector/schema-infra",
+        "EdgeVector/lastcorp",
+        "EdgeVector/people",
+        "EdgeVector/fold_db_website",
+        "EdgeVector/edgevectorlabs-website",
+    ];
+
+    let mut repos: Vec<String> = match state_json.get("owned_repos") {
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|r| !r.is_empty() && !r.contains('*') && r.contains('/'))
+            .map(String::from)
+            .collect(),
+        Some(Value::String(s)) => s
+            .split(',')
+            .map(str::trim)
+            .filter(|r| !r.is_empty() && !r.contains('*') && r.contains('/'))
+            .map(String::from)
+            .collect(),
+        _ => Vec::new(),
+    };
+    if repos.is_empty() {
+        repos = DEFAULT_ACTIVE_REPOS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+    }
+    repos.truncate(8);
+
+    let pr_map = crate::probes::probe_github_prs_batched(&repos).await;
+    let mut handles = Vec::new();
+    for repo in &repos {
+        let r_clone = repo.clone();
+        handles.push(tokio::spawn(async move {
+            let wf = fetch_recent_main_runs_summary(&r_clone).await;
+            (r_clone, wf)
+        }));
+    }
+
+    let mut lines = Vec::new();
+    for h in handles {
+        if let Ok((repo, wf_summary)) = h.await {
+            let open_prs = pr_map.get(&repo).map(|v| v.len()).unwrap_or(0);
+            lines.push(format!(
+                "  - `{}`: open_prs=`{}` · {}",
+                repo, open_prs, wf_summary
+            ));
+        }
+    }
+    if lines.is_empty() {
+        "  (none)".to_string()
+    } else {
+        lines.join("\n")
+    }
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {

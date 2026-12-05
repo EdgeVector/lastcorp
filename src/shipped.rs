@@ -124,6 +124,23 @@ fn normalize_upgrade_title(raw: &str) -> String {
     s.trim().to_ascii_lowercase()
 }
 
+/// Returns `true` when a completed WorkItem's `signal_output` indicates it resolved WITHOUT
+/// merging its PR or landing a new self-upgrade commit (e.g. closed/superseded PR, auto-cleared
+/// workflow, upstream-reconciled papercut, or retired item).
+fn non_merged_completion(signal: &str) -> bool {
+    let trimmed = signal.trim();
+    if trimmed.contains("MERGED on ") || trimmed.contains("MERGED in ") {
+        return false;
+    }
+    trimmed.contains("closed (superseded")
+        || trimmed.starts_with("[ci-repair-attempted]")
+        || trimmed.starts_with("[conflict-healer-attempted]")
+        || trimmed.starts_with("Auto-cleared:")
+        || trimmed.starts_with("Reconciled with ")
+        || trimmed.starts_with("Verified already fixed upstream")
+        || trimmed.starts_with("[retired by")
+}
+
 pub async fn collect_shipped_report(db: &LastDbClient) -> Result<Value, LastDbError> {
     // Open WorkItems plus the newest finished ones (`finished_at`), and their WorkerRuns by key.
     let (open_res, done_res, ledger_records, autonomy, commits) = tokio::join!(
@@ -217,9 +234,11 @@ pub async fn collect_shipped_report(db: &LastDbClient) -> Result<Value, LastDbEr
             || owner == "LastCorpGuardian";
 
         let has_github_pr = pr_url.starts_with("https://github.com/") || !pr_number.is_empty();
+        let closed_without_merge =
+            work_status == "completed" && non_merged_completion(signal_output);
         if !is_last_corp
             && has_github_pr
-            && (work_status == "completed" || work_status == "pr_open")
+            && (work_status == "pr_open" || (work_status == "completed" && !closed_without_merge))
         {
             let is_merged = work_status == "completed";
             let kind = if is_merged {
@@ -259,7 +278,7 @@ pub async fn collect_shipped_report(db: &LastDbClient) -> Result<Value, LastDbEr
             continue;
         }
 
-        if is_last_corp && work_status == "completed" {
+        if is_last_corp && work_status == "completed" && !closed_without_merge {
             let rsi_n = extract_rsi_num(title);
             let norm_title = normalize_upgrade_title(title);
             let git_match = commits.iter().find(|c| {
@@ -269,51 +288,53 @@ pub async fn collect_shipped_report(db: &LastDbClient) -> Result<Value, LastDbEr
                     || normalize_upgrade_title(&c.subject) == norm_title
             });
 
-            if let Some(gm) = git_match {
-                matched_full_shas.insert(gm.full_sha.clone());
-                if let Some(n) = gm.rsi_num {
+            if !run_sha.is_empty() || git_match.is_some() {
+                if let Some(gm) = git_match {
+                    matched_full_shas.insert(gm.full_sha.clone());
+                    if let Some(n) = gm.rsi_num {
+                        matched_rsi_nums.insert(n);
+                    }
+                }
+                if let Some(n) = rsi_n {
                     matched_rsi_nums.insert(n);
                 }
-            }
-            if let Some(n) = rsi_n {
-                matched_rsi_nums.insert(n);
-            }
-            matched_upgrade_titles.insert(norm_title);
+                matched_upgrade_titles.insert(norm_title);
 
-            let final_sha = if !run_sha.is_empty() {
-                short_sha(run_sha)
-            } else {
-                git_match.map(|c| c.short_sha.clone()).unwrap_or_default()
-            };
-            let (ts, ts_epoch) = if let Some(gm) = git_match.filter(|c| c.committed_epoch > 0) {
-                (gm.committed_at.as_str(), gm.committed_epoch)
-            } else {
-                (updated_at, parse_rfc3339_secs(updated_at).unwrap_or(0))
-            };
+                let final_sha = if !run_sha.is_empty() {
+                    short_sha(run_sha)
+                } else {
+                    git_match.map(|c| c.short_sha.clone()).unwrap_or_default()
+                };
+                let (ts, ts_epoch) = if let Some(gm) = git_match.filter(|c| c.committed_epoch > 0) {
+                    (gm.committed_at.as_str(), gm.committed_epoch)
+                } else {
+                    (updated_at, parse_rfc3339_secs(updated_at).unwrap_or(0))
+                };
 
-            deliveries.push(json!({
-                "id": item_id,
-                "work_item_id": item_id,
-                "kind": "self_upgrade",
-                "category": "self_upgrade",
-                "is_papercut": false,
-                "badge": "SELF-UPGRADE MERGED",
-                "verdict": "merged",
-                "timestamp": ts,
-                "timestamp_epoch": ts_epoch,
-                "actor": if owner.is_empty() { "LastCorpGuardian" } else { owner },
-                "domain": "last-corp-rust",
-                "title": title,
-                "commit_sha": final_sha,
-                "pr_url": "",
-                "pr_number": "",
-                "route": primary_route,
-                "pipeline_routes": pipeline_routes,
-                "signal": signal_output,
-                "diff_stat": diff_stat,
-                "details": worker_summary,
-            }));
-            continue;
+                deliveries.push(json!({
+                    "id": item_id,
+                    "work_item_id": item_id,
+                    "kind": "self_upgrade",
+                    "category": "self_upgrade",
+                    "is_papercut": false,
+                    "badge": "SELF-UPGRADE MERGED",
+                    "verdict": "merged",
+                    "timestamp": ts,
+                    "timestamp_epoch": ts_epoch,
+                    "actor": if owner.is_empty() { "LastCorpGuardian" } else { owner },
+                    "domain": "last-corp-rust",
+                    "title": title,
+                    "commit_sha": final_sha,
+                    "pr_url": "",
+                    "pr_number": "",
+                    "route": primary_route,
+                    "pipeline_routes": pipeline_routes,
+                    "signal": signal_output,
+                    "diff_stat": diff_stat,
+                    "details": worker_summary,
+                }));
+                continue;
+            }
         }
 
         // Scoped P0/P1 papercuts that went through autonomous intake + CEO/CTO review
