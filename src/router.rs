@@ -2718,7 +2718,7 @@ impl AgentRouter {
         Ok(updated)
     }
 
-    /// Probe all enabled providers concurrently so Tom sees live credit availability across all subscriptions at once.
+    /// Probe all enabled providers concurrently so the user sees live credit availability across all subscriptions at once.
     pub async fn probe_all(&self) -> Result<Vec<Value>, LastDbError> {
         let providers = self.list_providers().await?;
         let ids: Vec<String> = providers
@@ -3625,8 +3625,8 @@ async fn invoke_provider_cli(
                 }
             } else {
                 // Pure reasoning/executive/chat/review dispatches already receive grounded telemetry
-                // in the prompt and must never spawn shell or filesystem tools.
-                cmd.args(["--tools", ""]);
+                // in the prompt, need no host-specific personal settings, and must never spawn shell tools.
+                cmd.args(["--tools", "", "--setting-sources", ""]);
             }
             cmd.args(["--model", model, "--", prompt]);
         }

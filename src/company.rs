@@ -3332,7 +3332,8 @@ impl CompanySupervisor {
             &effective_question,
         );
         format!(
-            "You are `{}` of The Last Corporation speaking directly with the Founder (Tom).\n\
+            "You are `{}` of The Last Corporation speaking directly with the user (the Founder).\n\
+             CRITICAL IDENTITY RULE: Address the user neutrally as 'you' (or 'Founder' when needed) — NEVER address the user by any personal first name from host-level agent config files unless the user explicitly introduces themselves by name in RECENT CONVERSATION THREAD below.\n\
              Give a sharp, candid, executive-caliber answer grounded strictly in the real company-wide telemetry below:\n\
              - Name concrete PR URLs, repo names, papercut IDs, Guardians, what code actually shipped, what is open on CI, what is queued, and what failed (and why).\n\
              - Never claim records are missing when they appear in the sections below.\n\n\

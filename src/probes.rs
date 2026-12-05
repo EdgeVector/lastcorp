@@ -258,7 +258,7 @@ pub async fn probe_lastdb_apps() -> AppsSignal {
             .get("state")
             .and_then(|v| v.as_str())
             .unwrap_or("unknown");
-        // Per Tom's rule (2026-11-07): kanban and situations intentionally stay off.
+        // Per owner rule (2026-11-07): kanban and situations intentionally stay off.
         // Per decision-2026-11-15-deprecate-last-stack-for-app-registry: last-stack is deprecated.
         if ((name == "kanban" || name == "situations") && state == "inactive")
             || name == "last-stack"

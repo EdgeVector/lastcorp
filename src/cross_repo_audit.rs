@@ -42,11 +42,7 @@ fn resolve_edgevector_workspace_dir() -> PathBuf {
             return p;
         }
     }
-    let home_ws = PathBuf::from(format!("{}/code/edgevector", crate::config_env::home_dir()));
-    if home_ws.exists() {
-        return home_ws;
-    }
-    PathBuf::from("/Users/tomtang/code/edgevector")
+    PathBuf::from(format!("{}/code/edgevector", crate::config_env::home_dir()))
 }
 
 async fn read_ufr_checklist_snippet(workspace_dir: &Path) -> String {
@@ -58,9 +54,10 @@ async fn read_ufr_checklist_snippet(workspace_dir: &Path) -> String {
         }
     }
     candidates.push(workspace_dir.join("config/unified-failure-review.toml"));
-    candidates.push(PathBuf::from(
-        "/Users/tomtang/code/edgevector/config/unified-failure-review.toml",
-    ));
+    candidates.push(PathBuf::from(format!(
+        "{}/code/edgevector/config/unified-failure-review.toml",
+        crate::config_env::home_dir()
+    )));
 
     for path in candidates {
         if let Ok(raw) = tokio::fs::read_to_string(&path).await {
