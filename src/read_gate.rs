@@ -99,12 +99,20 @@ pub async fn lastdb_read_gate(wt: &Path) -> Result<(), String> {
     }
     let mut problems: Vec<String> = Vec::new();
 
-    // Compare against the point this change branched from `main`.
-    let base = git(wt, &["merge-base", "main", "HEAD"])
+    // Compare against `origin/main` first (falling back to local `main`) so a lagging local
+    // `main` ref on the host checkout never makes upstream commits appear as worker edits.
+    let base = match git(wt, &["merge-base", "origin/main", "HEAD"])
         .await
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "main".to_string());
+    {
+        Some(sha) => sha,
+        None => git(wt, &["merge-base", "main", "HEAD"])
+            .await
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "main".to_string()),
+    };
 
     let mut diff_args = vec!["diff", "--name-only", base.as_str(), "--"];
     diff_args.extend(PROTECTED.iter().copied());

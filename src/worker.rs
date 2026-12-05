@@ -526,6 +526,14 @@ async fn provision_isolated_worktree(
                 let bare = target.local_dir.join(sub);
                 if bare.exists() {
                     let _ = tokio::fs::remove_file(bare.join("FETCH_HEAD")).await;
+                    let _ = run_shell_cmd(
+                        "/usr/bin/git",
+                        &["worktree", "prune"],
+                        Some(&bare),
+                        false,
+                        5_000,
+                    )
+                    .await;
                     let (bok, _, _) = run_shell_cmd(
                         "/usr/bin/git",
                         &["worktree", "add", "-B", &branch, &wt_str, "HEAD"],
@@ -566,6 +574,15 @@ async fn provision_isolated_worktree(
     }
 
     // Standard git repo (either GitHub-backed or local-only)
+    let _ = run_shell_cmd(
+        "/usr/bin/git",
+        &["worktree", "prune"],
+        Some(&target.local_dir),
+        false,
+        5_000,
+    )
+    .await;
+
     let base_ref: String = if target.github_repo.is_some() {
         let _ = run_shell_cmd(
             "/usr/bin/git",
@@ -575,6 +592,39 @@ async fn provision_isolated_worktree(
             30_000,
         )
         .await;
+        // Best-effort fast-forward of local `main` when `local_dir` is cleanly checked out on `main`.
+        if let Ok((true, cur_branch, _)) = run_shell_cmd(
+            "/usr/bin/git",
+            &["symbolic-ref", "--short", "HEAD"],
+            Some(&target.local_dir),
+            false,
+            3_000,
+        )
+        .await
+        {
+            if cur_branch.trim() == "main" {
+                if let Ok((true, dirty, _)) = run_shell_cmd(
+                    "/usr/bin/git",
+                    &["status", "--porcelain"],
+                    Some(&target.local_dir),
+                    false,
+                    3_000,
+                )
+                .await
+                {
+                    if dirty.trim().is_empty() {
+                        let _ = run_shell_cmd(
+                            "/usr/bin/git",
+                            &["merge", "--ff-only", "origin/main"],
+                            Some(&target.local_dir),
+                            false,
+                            5_000,
+                        )
+                        .await;
+                    }
+                }
+            }
+        }
         "origin/main".to_string()
     } else {
         let (_, head_sha, _) = run_shell_cmd(
@@ -613,7 +663,7 @@ async fn provision_isolated_worktree(
     }
 
     let wt_str = wt_path.to_string_lossy().to_string();
-    let (ok, out, err) = run_shell_cmd(
+    let (mut ok, mut out, mut err) = run_shell_cmd(
         "/usr/bin/git",
         &["worktree", "add", "-B", &branch, &wt_str, &base_ref],
         Some(&target.local_dir),
@@ -621,6 +671,44 @@ async fn provision_isolated_worktree(
         20_000,
     )
     .await?;
+    if !ok {
+        let combined = format!("{} {}", out, err);
+        if let Some((_, after)) = combined.split_once("is already used by worktree at '") {
+            if let Some((existing_wt, _)) = after.split_once('\'') {
+                let existing_path = PathBuf::from(existing_wt.trim());
+                if existing_path.starts_with(&wt_root) {
+                    let _ = run_shell_cmd(
+                        "/usr/bin/git",
+                        &["worktree", "remove", "--force", existing_wt.trim()],
+                        Some(&target.local_dir),
+                        false,
+                        10_000,
+                    )
+                    .await;
+                    let _ = tokio::fs::remove_dir_all(&existing_path).await;
+                    let _ = run_shell_cmd(
+                        "/usr/bin/git",
+                        &["worktree", "prune"],
+                        Some(&target.local_dir),
+                        false,
+                        5_000,
+                    )
+                    .await;
+                    let retry = run_shell_cmd(
+                        "/usr/bin/git",
+                        &["worktree", "add", "-B", &branch, &wt_str, &base_ref],
+                        Some(&target.local_dir),
+                        true,
+                        20_000,
+                    )
+                    .await?;
+                    ok = retry.0;
+                    out = retry.1;
+                    err = retry.2;
+                }
+            }
+        }
+    }
     if !ok {
         return Err(format!("git worktree add failed: {} {}", out, err));
     }
