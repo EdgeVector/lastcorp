@@ -133,8 +133,8 @@ fn non_merged_completion(signal: &str) -> bool {
         return false;
     }
     trimmed.contains("closed (superseded")
-        || trimmed.starts_with("[ci-repair-attempted]")
-        || trimmed.starts_with("[conflict-healer-attempted]")
+        || trimmed.starts_with("[ci-repair-attempted")
+        || trimmed.starts_with("[conflict-healer-attempted")
         || trimmed.starts_with("Auto-cleared:")
         || trimmed.starts_with("Reconciled with ")
         || trimmed.starts_with("Verified already fixed upstream")

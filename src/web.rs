@@ -89,6 +89,21 @@ pub fn build_router(sup: CompanySupervisor) -> Router {
         )
         .route("/api/router/dispatch", post(api_router_dispatch))
         .route("/api/kpis", get(api_get_kpis).post(api_update_kpis))
+        .route(
+            "/api/north-stars",
+            get(api_list_north_stars).post(api_upsert_north_star),
+        )
+        .route("/api/north-stars/drive", post(api_drive_north_star))
+        .route("/api/qualifications", get(api_list_qualifications))
+        .route("/api/qualifications/run", post(api_run_qualifications))
+        .route("/api/alerts", get(api_list_alerts))
+        .route("/api/alerts/run", post(api_run_alerts))
+        .route("/api/ecosystem-dogfood", get(api_get_ecosystem_dogfood))
+        .route(
+            "/api/ecosystem-dogfood/run",
+            post(api_run_ecosystem_dogfood),
+        )
+        .route("/api/work/chain", post(api_create_work_chain))
         .route("/api/autonomy", post(api_update_autonomy))
         .route("/api/autonomy/tick", post(api_autonomy_tick))
         .route("/api/autonomy/self-improve", post(api_self_improve_now))
@@ -1614,6 +1629,23 @@ async fn api_overview(
             .collect()
     };
 
+    let mut dep_blockers_map: HashMap<String, Vec<String>> = work_list
+        .iter()
+        .filter_map(|w| {
+            let sum = w
+                .record
+                .get("summary")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let blockers = crate::rollout_chains::unresolved_dependencies(sum, &work_list, &[]);
+            if blockers.is_empty() {
+                None
+            } else {
+                Some((crate::work_index::item_id(w).to_string(), blockers))
+            }
+        })
+        .collect();
+
     let mut work_items: Vec<Value> = work_list
         .into_iter()
         .map(|w| {
@@ -1624,6 +1656,9 @@ async fn api_overview(
                 .unwrap_or(&w.key.hash)
                 .to_string();
             obj["revision"] = json!(w.revision);
+            if let Some(blockers) = dep_blockers_map.remove(&wid) {
+                obj["unresolved_dependencies"] = json!(blockers);
+            }
             let worker_run = runs_map.remove(&wid).unwrap_or(Value::Null);
             let mut status = obj
                 .get("work_status")
@@ -3410,6 +3445,93 @@ async fn api_self_improve_now(State(sup): State<CompanySupervisor>) -> impl Into
             "reason": "A last-corp self-improvement cycle is already running in flight (single-flight guard active)."
         }))
         .into_response(),
+        Err(e) => err_response(e).into_response(),
+    }
+}
+
+async fn api_list_north_stars(State(sup): State<CompanySupervisor>) -> impl IntoResponse {
+    let goals = crate::north_star::list_north_stars(&sup.db).await;
+    Json(json!({ "north_stars": goals })).into_response()
+}
+
+async fn api_upsert_north_star(
+    State(sup): State<CompanySupervisor>,
+    Json(goal): Json<crate::north_star::NorthStarGoal>,
+) -> impl IntoResponse {
+    match crate::north_star::upsert_north_star(&sup, goal, "FOUNDER").await {
+        Ok(goals) => Json(json!({ "ok": true, "north_stars": goals })).into_response(),
+        Err(e) => err_response(e).into_response(),
+    }
+}
+
+async fn api_drive_north_star(State(sup): State<CompanySupervisor>) -> impl IntoResponse {
+    match crate::north_star::run_proactive_north_star_driver(&sup, true).await {
+        Ok(res) => Json(res).into_response(),
+        Err(e) => err_response(e).into_response(),
+    }
+}
+
+async fn api_list_qualifications(State(sup): State<CompanySupervisor>) -> impl IntoResponse {
+    let dossiers = crate::qualification_runner::list_qualification_dossiers(&sup.db).await;
+    Json(json!({ "count": dossiers.len(), "dossiers": dossiers })).into_response()
+}
+
+#[derive(Deserialize, Default)]
+struct RunQualificationReq {
+    slug: Option<String>,
+}
+
+async fn api_run_qualifications(
+    State(sup): State<CompanySupervisor>,
+    body: Option<Json<RunQualificationReq>>,
+) -> impl IntoResponse {
+    let slug = body.and_then(|Json(r)| r.slug);
+    let res = crate::qualification_runner::run_isolated_qualification_pass(
+        &sup,
+        slug.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+    )
+    .await;
+    Json(res).into_response()
+}
+
+async fn api_list_alerts(State(sup): State<CompanySupervisor>) -> impl IntoResponse {
+    let surfaces = crate::rollout_chains::read_live_alert_matrix(&sup.db).await;
+    Json(json!({ "surfaces": surfaces })).into_response()
+}
+
+async fn api_run_alerts(State(sup): State<CompanySupervisor>) -> impl IntoResponse {
+    let surfaces = crate::rollout_chains::run_live_production_signal_intake(&sup, true).await;
+    Json(json!({ "surfaces": surfaces })).into_response()
+}
+
+async fn api_get_ecosystem_dogfood(State(sup): State<CompanySupervisor>) -> impl IntoResponse {
+    let report = crate::ecosystem_dogfood::read_latest_ecosystem_dogfood(&sup.db).await;
+    Json(json!({ "report": report })).into_response()
+}
+
+async fn api_run_ecosystem_dogfood(State(sup): State<CompanySupervisor>) -> impl IntoResponse {
+    let report = crate::ecosystem_dogfood::run_ecosystem_journey_dogfood(&sup, true).await;
+    Json(json!({ "report": report })).into_response()
+}
+
+#[derive(Deserialize)]
+struct CreateWorkChainReq {
+    steps: Vec<crate::rollout_chains::ChainStepSpec>,
+    requested_by: Option<String>,
+}
+
+async fn api_create_work_chain(
+    State(sup): State<CompanySupervisor>,
+    Json(req): Json<CreateWorkChainReq>,
+) -> impl IntoResponse {
+    let actor = req
+        .requested_by
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("FOUNDER");
+    match crate::rollout_chains::create_rollout_chain(&sup, req.steps, actor).await {
+        Ok(items) => Json(json!({ "ok": true, "items": items })).into_response(),
         Err(e) => err_response(e).into_response(),
     }
 }

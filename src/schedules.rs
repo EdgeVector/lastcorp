@@ -112,6 +112,15 @@ pub enum AgentDirective {
     NotifyFounder {
         message: String,
     },
+    UpsertNorthStar {
+        id: String,
+        title: String,
+        target_domain: String,
+        owner_agent: String,
+        target_metric: String,
+        enabled: bool,
+    },
+    ChainStep(crate::rollout_chains::ChainStepSpec),
 }
 
 pub fn sanitize_loop_slug(raw: &str) -> String {
@@ -1046,6 +1055,112 @@ pub fn parse_agent_directives(reply: &str) -> (String, Vec<AgentDirective>) {
                     continue;
                 }
             }
+        } else if let Some(rest) = trimmed.strip_prefix("[[NORTH_STAR:") {
+            if let Some(inner) = rest.strip_suffix("]]") {
+                let kv = parse_kv_fields(inner);
+                let title = kv.get("title").cloned().unwrap_or_default();
+                if !title.is_empty() && !title.starts_with('<') {
+                    let id = kv
+                        .get("id")
+                        .map(|s| sanitize_loop_slug(s))
+                        .map(|s| {
+                            if s.starts_with("ns-") {
+                                s
+                            } else {
+                                format!("ns-{}", s)
+                            }
+                        })
+                        .unwrap_or_else(|| format!("ns-{}", sanitize_loop_slug(&title)));
+                    let target_domain = kv
+                        .get("domain")
+                        .map(|s| clean_token(s))
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "EdgeVector/*".to_string());
+                    let owner_agent = kv
+                        .get("owner")
+                        .map(|s| clean_token(s))
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "AppEcosystemGuardian".to_string());
+                    let target_metric = kv
+                        .get("target")
+                        .or_else(|| kv.get("metric"))
+                        .cloned()
+                        .unwrap_or_else(|| "verified green live signal".to_string());
+                    let enabled = kv.get("enabled").map(|v| clean_token(v)).is_none_or(|v| {
+                        !matches!(v.to_ascii_lowercase().as_str(), "false" | "0" | "off")
+                    });
+                    directives.push(AgentDirective::UpsertNorthStar {
+                        id,
+                        title,
+                        target_domain,
+                        owner_agent,
+                        target_metric,
+                        enabled,
+                    });
+                    continue;
+                }
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("[[CHAIN_WORK:") {
+            if let Some(inner) = rest.strip_suffix("]]") {
+                let kv = parse_kv_fields(inner);
+                let domain = kv.get("domain").map(|s| clean_token(s)).unwrap_or_default();
+                let title = kv.get("title").cloned().unwrap_or_default();
+                if !domain.is_empty()
+                    && !domain.starts_with('<')
+                    && !title.is_empty()
+                    && !title.starts_with('<')
+                {
+                    let alias = kv
+                        .get("alias")
+                        .or_else(|| kv.get("id"))
+                        .map(|s| clean_token(s))
+                        .unwrap_or_default();
+                    let depends_on: Vec<String> = kv
+                        .get("depends_on")
+                        .map(|raw| {
+                            raw.split(',')
+                                .map(clean_token)
+                                .filter(|s| !s.is_empty() && !s.starts_with('<'))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let work_kind = kv
+                        .get("kind")
+                        .or_else(|| kv.get("work_kind"))
+                        .map(|s| clean_token(s))
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "feature".to_string());
+                    let owner_agent = kv.get("owner").map(|s| clean_token(s)).unwrap_or_default();
+                    let validation_signal = kv
+                        .get("signal")
+                        .map(|s| unwrap_single_backticks(s))
+                        .filter(|s| signal_has_concrete_token(s))
+                        .unwrap_or_else(|| {
+                            format!(
+                                "CI prerequisite: gh run list -R {} --branch main --limit 10; live qualification pending",
+                                domain
+                            )
+                        });
+                    let summary = kv
+                        .get("summary")
+                        .cloned()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| title.clone());
+                    directives.push(AgentDirective::ChainStep(
+                        crate::rollout_chains::ChainStepSpec {
+                            alias,
+                            depends_on,
+                            title,
+                            work_kind,
+                            domain,
+                            owner_agent,
+                            summary,
+                            validation_signal,
+                        },
+                    ));
+                    continue;
+                }
+            }
         } else if let Some(rest) = trimmed.strip_prefix("[[NOTIFY_FOUNDER:") {
             if let Some(inner) = rest.strip_suffix("]]") {
                 let msg = inner.trim().to_string();
@@ -1070,6 +1185,7 @@ pub async fn execute_agent_directives(
     from_background_loop: bool,
 ) -> Vec<String> {
     let mut receipts = Vec::new();
+    let mut pending_chain_steps: Vec<crate::rollout_chains::ChainStepSpec> = Vec::new();
     for dir in directives {
         match dir {
             AgentDirective::UpsertLoop {
@@ -1438,6 +1554,44 @@ pub async fn execute_agent_directives(
                     receipts.push("notified Founder".to_string());
                 }
             }
+            AgentDirective::UpsertNorthStar {
+                id,
+                title,
+                target_domain,
+                owner_agent,
+                target_metric,
+                enabled,
+            } => {
+                let goal = crate::north_star::NorthStarGoal {
+                    id: id.clone(),
+                    title: title.clone(),
+                    target_domain: target_domain.clone(),
+                    owner_agent: owner_agent.clone(),
+                    target_metric: target_metric.clone(),
+                    enabled: *enabled,
+                    last_driven_epoch: 0,
+                    last_driven_at: String::new(),
+                    shipped_count: 0,
+                    last_slice_item_id: String::new(),
+                    last_metric_summary: String::new(),
+                };
+                if crate::north_star::upsert_north_star(sup, goal, agent_id)
+                    .await
+                    .is_ok()
+                {
+                    receipts.push(format!("upserted North Star `{}`", id));
+                }
+            }
+            AgentDirective::ChainStep(spec) => {
+                pending_chain_steps.push(spec.clone());
+            }
+        }
+    }
+    if !pending_chain_steps.is_empty() {
+        if let Ok(created) =
+            crate::rollout_chains::create_rollout_chain(sup, pending_chain_steps, agent_id).await
+        {
+            receipts.push(format!("created {}-step rollout chain", created.len()));
         }
     }
     receipts

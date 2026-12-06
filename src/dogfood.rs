@@ -403,6 +403,8 @@ pub async fn run_dogfooder_guardian_cycle(
             .await;
     }
 
+    let _ = crate::ecosystem_dogfood::run_ecosystem_journey_dogfood(sup, explicit_wake).await;
+
     Ok(json!({
         "agent": DOGFOOD_AGENT_ID,
         "summary": summary,

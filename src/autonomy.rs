@@ -1868,6 +1868,13 @@ pub async fn run_autonomous_approved_work_dispatcher(
             continue;
         }
 
+        if crate::rollout_chains::check_item_dependencies_ready(sup, summary, &all_work)
+            .await
+            .is_err()
+        {
+            continue;
+        }
+
         if !crate::incident_cluster::can_dispatch_domain_now(sup, domain, &all_work, title).await {
             continue;
         }
