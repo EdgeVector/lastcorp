@@ -3215,7 +3215,10 @@ async fn api_update_config(
 }
 
 async fn api_router_state(State(sup): State<CompanySupervisor>) -> impl IntoResponse {
-    let (p_res, r_res) = tokio::join!(sup.router.list_providers_detailed(), sup.router.list_route_logs(40),);
+    let (p_res, r_res) = tokio::join!(
+        sup.router.list_providers_detailed(),
+        sup.router.list_route_logs(40),
+    );
     match p_res {
         Ok(providers) => {
             let providers = with_provider_fallback_readiness(&providers);

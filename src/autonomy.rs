@@ -817,13 +817,14 @@ pub fn extract_papercut_slug(
         .split(|c: char| c.is_whitespace() || matches!(c, '`' | '(' | ')' | '[' | ']' | ',' | ';'))
     {
         if token.starts_with("papercut-") && token.len() > 12 {
-            return Some(token.to_string());
+            let bare = token.split('#').next().unwrap_or(token);
+            return Some(bare.to_string());
         }
     }
     triaged_papercuts
         .iter()
         .find(|s| stable_papercut_item_id(s) == item_id)
-        .cloned()
+        .map(|s| s.split('#').next().unwrap_or(s.as_str()).to_string())
 }
 
 /// Status written when a papercut WorkItem is retired because its repo or component is paused.
