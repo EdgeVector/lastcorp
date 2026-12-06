@@ -40,7 +40,7 @@ jobs:
         with:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
           persist-credentials: false
-      - uses: EdgeVector/.github/app-publish@f43b89d777e430813d42982cb4dcf8dfa1a176b6
+      - uses: EdgeVector/.github/app-publish@43927ef4518fff6208eb1c47ae3ea65b69f7f3c7
         with:
           channel: next
           publish-key: ${{ secrets.LASTDB_PUBLISH_KEY }}
@@ -61,7 +61,7 @@ jobs:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: EdgeVector/.github/app-promote-stable@f43b89d777e430813d42982cb4dcf8dfa1a176b6
+      - uses: EdgeVector/.github/app-promote-stable@43927ef4518fff6208eb1c47ae3ea65b69f7f3c7
         with:
           publish-key: ${{ secrets.LASTDB_PUBLISH_KEY }}
           skip-if-unchanged: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.skip_if_unchanged) || 'true' }}
