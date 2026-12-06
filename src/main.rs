@@ -5,16 +5,21 @@ mod company;
 mod config_env;
 mod cross_repo_audit;
 mod dogfood;
+mod ecosystem_dogfood;
 mod failure_intake;
 mod human_gates;
 mod incident_cluster;
 mod kpi_targets;
 mod lastdb;
+mod north_star;
 mod papercut_groomer;
+mod pr_shepherd;
 mod probes;
+mod qualification_runner;
 mod read_gate;
 mod reroute;
 mod review_actions;
+mod rollout_chains;
 mod router;
 mod schedules;
 mod schemas;
@@ -951,6 +956,51 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             Ok(())
         }
+        "north-stars" => {
+            let sub = args.get(1).map(String::as_str).unwrap_or("list");
+            if sub == "drive" {
+                let res = north_star::run_proactive_north_star_driver(&sup, true).await?;
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                let goals = north_star::list_north_stars(&sup.db).await;
+                println!("{}", serde_json::to_string_pretty(&goals)?);
+            }
+            Ok(())
+        }
+        "qualifications" => {
+            let sub = args.get(1).map(String::as_str).unwrap_or("list");
+            if sub == "run" {
+                let target_slug = args.get(2).map(String::as_str);
+                let res =
+                    qualification_runner::run_isolated_qualification_pass(&sup, target_slug).await;
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                let dossiers = qualification_runner::list_qualification_dossiers(&sup.db).await;
+                println!("{}", serde_json::to_string_pretty(&dossiers)?);
+            }
+            Ok(())
+        }
+        "alerts" => {
+            let sub = args.get(1).map(String::as_str).unwrap_or("list");
+            let matrix = if sub == "run" {
+                rollout_chains::run_live_production_signal_intake(&sup, true).await
+            } else {
+                rollout_chains::read_live_alert_matrix(&sup.db).await
+            };
+            println!("{}", serde_json::to_string_pretty(&matrix)?);
+            Ok(())
+        }
+        "eco-dogfood" => {
+            let sub = args.get(1).map(String::as_str).unwrap_or("list");
+            if sub == "run" {
+                let rep = ecosystem_dogfood::run_ecosystem_journey_dogfood(&sup, true).await;
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            } else {
+                let rep = ecosystem_dogfood::read_latest_ecosystem_dogfood(&sup.db).await;
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            }
+            Ok(())
+        }
         other => {
             eprintln!("unknown subcommand '{}'. Run `lastcorp --help`.", other);
             std::process::exit(2);
@@ -1014,6 +1064,10 @@ fn print_help() {
            lastcorp router model <ID> <tier|all> <MODEL|auto>  Pin a model, or `auto` for the newest\n\
            lastcorp router run \"<PROMPT>\"        Dispatch a prompt via the credit-aware router\n\
            lastcorp loops [<AGENT_ID>|run|cancel] Inspect or run agent-authored self-wakeup loops\n\
+           lastcorp north-stars [list|drive]     List CEO North Stars or drive one slice now\n\
+           lastcorp qualifications [list|run]    List or run isolated lastdb-dev qualification passes\n\
+           lastcorp alerts [list|run]            Inspect or probe live production surface matrix\n\
+           lastcorp eco-dogfood [list|run]       Inspect or run clean-room multi-user ecosystem journeys\n\
            lastcorp autonomy [status|enable|tick|reconcile|upgrade-apps] Inspect or tune autonomy guardrails"
     );
 }

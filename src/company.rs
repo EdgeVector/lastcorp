@@ -1043,6 +1043,9 @@ impl CompanySupervisor {
 
         // Drive continuous Recursive Self-Improvement of `last-corp` via `LastCorpGuardian`!
         let _ = crate::autonomy::run_ceo_recursive_self_improvement(self, false).await;
+        // Seed and proactively drive company North-Star goals whenever P0/P1 queues are clear!
+        let _ = crate::north_star::ensure_default_north_stars(&self.db).await;
+        let _ = crate::north_star::run_proactive_north_star_driver(self, false).await;
 
         Ok(json!({ "agent": "CEO", "summary": summary }))
     }
@@ -1402,6 +1405,7 @@ impl CompanySupervisor {
         let cycle_papercuts = if agent_id == "AppEcosystemGuardian" {
             let _ = crate::app_currency::run_installed_app_currency_pass(self, false, false).await;
             let _ = crate::papercut_groomer::run_papercut_backlog_groomer(self, false).await;
+            let _ = crate::qualification_runner::run_isolated_qualification_pass(self, None).await;
             let pc = probe_papercuts().await;
             let _ = crate::autonomy::run_autonomous_papercut_intake(self, Some(&pc)).await;
             Some(pc)
@@ -1410,6 +1414,9 @@ impl CompanySupervisor {
         };
         if agent_id == "LastCorpGuardian" {
             let _ = crate::autonomy::evaluate_guardian_self_sufficiency(self, agent_id).await;
+        }
+        if agent_id == "ObservabilityGuardian" {
+            let _ = crate::rollout_chains::run_live_production_signal_intake(self, false).await;
         }
         let _ =
             crate::failure_intake::run_proactive_ci_failure_intake(self, agent_id, &repos).await;
