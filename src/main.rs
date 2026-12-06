@@ -510,11 +510,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         if id == "codex" {
                             let catalog = router::codex_catalog().await;
                             if catalog.is_empty() {
-                                println!("  available: unknown (could not run `codex debug models`)");
+                                println!(
+                                    "  available: unknown (could not run `codex debug models`)"
+                                );
                             } else {
                                 let listed: Vec<&str> = catalog
                                     .iter()
-                                    .filter(|m| m.listed)
+                                    .filter(|m| router::codex_model_selectable(m))
                                     .map(|m| m.slug.as_str())
                                     .collect();
                                 println!("  available: {}", listed.join(", "));
@@ -528,7 +530,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         eprintln!("{}", usage);
                         std::process::exit(2);
                     }
-                    let (provider, tier, choice) = (args[2].as_str(), args[3].as_str(), args[4].as_str());
+                    let (provider, tier, choice) =
+                        (args[2].as_str(), args[3].as_str(), args[4].as_str());
                     if !["fast", "normal", "hard", "all"].contains(&tier) {
                         eprintln!("{}", usage);
                         std::process::exit(2);
@@ -541,7 +544,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 choice,
                                 catalog
                                     .iter()
-                                    .filter(|m| m.listed)
+                                    .filter(|m| router::codex_model_selectable(m))
                                     .map(|m| m.slug.as_str())
                                     .collect::<Vec<_>>()
                                     .join(", ")

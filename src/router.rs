@@ -2223,9 +2223,9 @@ const DEFAULT_PROVIDERS: &[ProviderSeed] = &[
         id: "codex",
         display_name: "Codex CLI (ChatGPT Subscription)",
         rank: 1,
-        fast_model: "gpt-6-luna",
-        normal_model: "gpt-6.1-terra",
-        hard_model: "gpt-6.2-sol",
+        fast_model: "gpt-5.6-luna",
+        normal_model: "gpt-5.6-terra",
+        hard_model: "gpt-5.6-sol",
         auth_source: "chatgpt-login",
     },
     ProviderSeed {
@@ -2356,19 +2356,36 @@ fn codex_tier_family(tier: &str) -> &'static str {
     }
 }
 
-/// Newest listed model of the family that serves `tier`, by numeric version
-/// (6.2 beats 6.1 beats 6). Hidden entries are never chosen.
+/// True when a `codex debug models` entry is a user-selectable model: either
+/// `visibility == "list"` or a tiered `gpt-<version>-{luna,terra,sol}` model
+/// in the account's accessible catalog (`codex debug models` marks `terra` and
+/// `sol` hidden from the TUI picker while serving them on CLI/API).
+pub fn codex_model_selectable(m: &CodexModel) -> bool {
+    m.listed
+        || matches!(
+            parse_codex_slug(&m.slug),
+            Some((_, "luna" | "terra" | "sol"))
+        )
+}
+
+/// Newest accessible model of the family that serves `tier`, by numeric version
+/// (preferring `visibility == "list"` entries when present for that family, and
+/// otherwise selecting the newest accessible `gpt-<version>-<family>` entry in
+/// `codex debug models`).
 pub fn newest_codex_model(catalog: &[CodexModel], tier: &str) -> Option<String> {
     let family = codex_tier_family(tier);
-    catalog
-        .iter()
-        .filter(|m| m.listed)
-        .filter_map(|m| {
-            let (version, fam) = parse_codex_slug(&m.slug)?;
-            (fam == family).then(|| (version, m.slug.clone()))
-        })
-        .max_by(|a, b| a.0.cmp(&b.0))
-        .map(|(_, slug)| slug)
+    let pick = |only_listed: bool| {
+        catalog
+            .iter()
+            .filter(|m| !only_listed || m.listed)
+            .filter_map(|m| {
+                let (version, fam) = parse_codex_slug(&m.slug)?;
+                (fam == family).then(|| (version, m.slug.clone()))
+            })
+            .max_by(|a, b| a.0.cmp(&b.0))
+            .map(|(_, slug)| slug)
+    };
+    pick(true).or_else(|| pick(false))
 }
 
 fn parse_codex_catalog(raw: &str) -> Vec<CodexModel> {

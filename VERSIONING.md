@@ -16,6 +16,8 @@ Version 0.5.13 lets each provider tier use `auto`, the newest model the provider
 
 Version 0.5.14 disables shell and desktop tool invocation on non-coding Codex synthesis turns while injecting live repository workflow telemetry into scheduled self-loops, excludes closed/superseded pull requests and retired items from merged delivery counters, and prunes stale worktree branch registrations on retries. The release changes no schema, key layout, stored data format, SDK or runtime dependency.
 
+Version 0.5.15 selects accessible `terra` and `sol` models from `codex debug models` when Codex hides them from its TUI list, replaces nonexistent `gpt-6*` offline fallbacks with `gpt-5.6-*`, and strips `#rN` sighting suffixes when closing reopened papercuts on pull request merge. The release changes no schema, key layout, stored data format, SDK or runtime dependency.
+
 An incompatible public change increments the experimental minor version after compatibility review. Compatible fixes, documentation and release tooling increment the patch. Experimental status does not permit data loss.
 
 ## Version sources and release evidence

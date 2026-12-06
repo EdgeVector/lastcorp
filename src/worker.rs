@@ -2277,11 +2277,11 @@ pub async fn poll_open_worker_prs(
 
                     let mut closed_pc_note = String::new();
                     if item_id.starts_with("pc-") {
-                        if let Some(pc_slug) = autonomy_st
-                            .triaged_papercuts
-                            .iter()
-                            .find(|s| crate::autonomy::stable_papercut_item_id(s) == item_id)
-                        {
+                        if let Some(pc_slug) = crate::autonomy::extract_papercut_slug(
+                            &summary,
+                            &item_id,
+                            &autonomy_st.triaged_papercuts,
+                        ) {
                             let fixed_by = format!("{} #{}", gh_repo, pr_num);
                             let evidence = format!(
                                 "Autonomous PR https://github.com/{}/pull/{} merged to main",
@@ -2291,7 +2291,7 @@ pub async fn poll_open_worker_prs(
                                 "papercut",
                                 &[
                                     "close",
-                                    pc_slug,
+                                    &pc_slug,
                                     "--state",
                                     "fixed",
                                     "--evidence",
@@ -2312,7 +2312,7 @@ pub async fn poll_open_worker_prs(
                                         .log_ledger(
                                             guardian_id,
                                             "PAPERCUT_CLOSED_FIXED",
-                                            pc_slug,
+                                            &pc_slug,
                                             "approved",
                                             &format!(
                                                 "Closed papercut `{}` (`--state fixed`) after `{}` merged",
@@ -2329,7 +2329,7 @@ pub async fn poll_open_worker_prs(
                                         sup,
                                         guardian_id,
                                         &item_id,
-                                        pc_slug,
+                                        &pc_slug,
                                         &gh_repo,
                                         &pr_num,
                                     )
