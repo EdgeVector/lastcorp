@@ -8,28 +8,31 @@ on:
   workflow_dispatch:
     inputs:
       channel:
-        description: "Registry channel to publish to"
+        description: "Target track: auto (next then Homebrew-qualified stable), next, or stable"
+        required: true
         type: choice
-        options: [next, stable]
-        default: next
+        options: [auto, next, stable]
+        default: auto
       skip_if_unchanged:
-        description: "Skip when the manifest version is already listed on the target channel"
+        description: "Skip a channel when the manifest version is already listed on it"
+        required: false
         type: boolean
-        default: false
+        default: true
 
 permissions:
   contents: read
   checks: read
+  actions: read
 
 concurrency:
   group: publish-app-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  publish:
-    name: Publish to LastDB app registry
+  publish-next:
+    name: Publish to next
     # app-ci-rules-ok: registry publish runs only from protected main after compatibility CI passes
-    if: ${{ (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'main') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') }}
+    if: ${{ (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'main') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && (inputs.channel == 'auto' || inputs.channel == 'next')) }}
     runs-on: macos-15
     timeout-minutes: 10
     steps:
@@ -37,9 +40,29 @@ jobs:
         with:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
           persist-credentials: false
-      - uses: EdgeVector/.github/app-publish@62d8bea3b769b4913197b4b993509bbee2deeca8
+      - uses: EdgeVector/.github/app-publish@f43b89d777e430813d42982cb4dcf8dfa1a176b6
         with:
-          channel: ${{ github.event_name == 'workflow_dispatch' && inputs.channel || 'next' }}
+          channel: next
+          publish-key: ${{ secrets.LASTDB_PUBLISH_KEY }}
+          skip-if-unchanged: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.skip_if_unchanged) || 'true' }}
+          require-main-tip: ${{ github.event_name == 'workflow_run' && 'true' || 'false' }}
+          require-check-name: ${{ github.event_name == 'workflow_dispatch' && 'ci-required' || '' }}
+
+  promote-stable:
+    name: Qualify on Homebrew stable and promote
+    needs: publish-next
+    # app-ci-rules-ok: stable promotion runs only from protected main after publish-next succeeds or on explicit stable dispatch
+    if: ${{ always() && ((github.event_name == 'workflow_run' && github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'main' && needs.publish-next.result == 'success') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && (inputs.channel == 'stable' || (inputs.channel == 'auto' && needs.publish-next.result == 'success')))) }}
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: EdgeVector/.github/app-promote-stable@f43b89d777e430813d42982cb4dcf8dfa1a176b6
+        with:
           publish-key: ${{ secrets.LASTDB_PUBLISH_KEY }}
           skip-if-unchanged: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.skip_if_unchanged) || 'true' }}
           require-main-tip: ${{ github.event_name == 'workflow_run' && 'true' || 'false' }}
