@@ -47,9 +47,9 @@ Codex records written before 0.5.13 hold `gpt-5.6-luna`, `gpt-5.6-terra` and `gp
 
 ## Interrupted work
 
-Ordinary commands such as `status`, `agents` and `inspect` do not requeue executing work. Server startup reports existing executing items and preserves their WorkItem and WorkerRun records. The current records cannot prove that an older process or its agent children stopped, so automatic interrupted-run recovery is disabled. A stale timestamp, a PID check or an empty new process is not proof of abandonment.
+Ordinary commands such as `status`, `agents` and `inspect` do not requeue executing work. Server startup requeues only an interrupted `worktree_coding` attempt: its provider process belongs to the prior daemon task and is killed when that task drops. Other executing stages remain unchanged because they do not have that ownership proof.
 
-Inspect the work and establish that its original owner and children have stopped before choosing an existing explicit work action. Automatic recovery requires durable attempt ownership, child liveness evidence and one conditional write of the original WorkItem and WorkerRun revisions; this release does not claim that evidence or rewrite legacy attempts.
+The recovered WorkItem returns to `active` and its WorkerRun returns to `queued`, so the owning Guardian can dispatch a fresh isolated worker. This also lets papercut reconciliation inspect a previously blocked work item again.
 
 ## Papercut qualification
 

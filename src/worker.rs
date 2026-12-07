@@ -2099,32 +2099,84 @@ pub(crate) async fn stage4_self_gates(
     Ok(signal_out)
 }
 
-/// A fresh process cannot infer whether an existing execution's owner (or an
-/// agent child) is still alive. The current records contain no durable attempt
-/// ownership or child provenance. Preserve both records and report the unknown
-/// state once at explicit server startup; ordinary bootstrap never recovers work.
+/// Requeue coding work interrupted by a LastCorp daemon restart.
 ///
-/// Recovery may return only when the exact attempt's owner and children are
-/// proven stopped and both originally observed revisions can be changed in one
-/// conditional batch. A PID, timestamp or this process's empty in-flight set is
-/// not that proof. Existing explicit work actions remain the operator's choice.
-pub async fn report_unverified_executions(db: &crate::lastdb::LastDbClient) {
+/// The coding provider is a child of the task that owns its `worktree_coding`
+/// stage and is configured with `kill_on_drop`. Once that daemon has exited,
+/// that task and its provider process are gone. Other `executing` stages have
+/// no equivalent ownership proof and remain untouched.
+pub async fn recover_interrupted_worktree_coding_runs(db: &crate::lastdb::LastDbClient) {
     let items = match crate::work_index::open_items(db).await {
         Ok(items) => items,
         Err(_) => {
             eprintln!(
-                "Executing work could not be inspected at startup; attempt liveness remains unknown and no automatic requeue was performed."
+                "Interrupted coding work could not be inspected at startup; no automatic recovery was performed."
             );
             return;
         }
     };
-    let count = items
+    let item_ids: Vec<&str> = items
         .iter()
         .filter(|wi| wi.record.get("work_status").and_then(Value::as_str) == Some("executing"))
-        .count();
+        .map(crate::work_index::item_id)
+        .collect();
+    let runs = match crate::work_index::worker_runs_for(db, &item_ids).await {
+        Ok(runs) => runs,
+        Err(_) => {
+            eprintln!(
+                "Interrupted coding work could not be inspected at startup; no automatic recovery was performed."
+            );
+            return;
+        }
+    };
+
+    let now = now_rfc3339();
+    let mut count = 0usize;
+    for wi in items {
+        if wi.record.get("work_status").and_then(Value::as_str) != Some("executing") {
+            continue;
+        }
+        let item_id = crate::work_index::item_id(&wi);
+        let is_interrupted_coding = runs
+            .get(item_id)
+            .and_then(|run| run.record.get("exec_stage"))
+            .and_then(Value::as_str)
+            == Some("worktree_coding");
+        if !is_interrupted_coding {
+            continue;
+        }
+        if db
+            .upsert_with(SCHEMA_WORK_ITEM, item_id, None, |cur| {
+                let mut record = cur.map(|r| r.record.clone()).unwrap_or_else(|| json!({}));
+                if record.get("work_status").and_then(Value::as_str) == Some("executing") {
+                    record["work_status"] = json!("active");
+                    record["updated_at"] = json!(now);
+                }
+                record
+            })
+            .await
+            .is_err()
+        {
+            continue;
+        }
+        let _ = db
+            .upsert_with(SCHEMA_WORKER_RUN, item_id, None, |cur| {
+                let mut record = cur.map(|r| r.record.clone()).unwrap_or_else(|| {
+                    json!({
+                        "item_id": item_id,
+                    })
+                });
+                record["exec_stage"] = json!("queued");
+                record["worktree_path"] = json!("");
+                record["updated_at"] = json!(now);
+                record
+            })
+            .await;
+        count += 1;
+    }
     if count > 0 {
         eprintln!(
-            "Preserved {count} executing work item(s): attempt-owner and child liveness are unverified; no automatic requeue was performed. Inspect the work and its owner before an explicit work action."
+            "Requeued {count} interrupted worktree coding item(s) after the prior daemon exited."
         );
     }
 }
