@@ -64,9 +64,6 @@ jobs:
       - uses: EdgeVector/.github/app-promote-stable@92f2df6dc59ae8abee0f046c31d20fed15a2a157
         with:
           publish-key: ${{ secrets.LASTDB_PUBLISH_KEY }}
-          source-app-id: ${{ secrets.EDGEVECTOR_APP_ID }}
-          source-app-private-key: ${{ secrets.EDGEVECTOR_APP_PRIVATE_KEY }}
-          source-token: ${{ secrets.APP_SOURCE_TOKEN || secrets.APP_SOURCE_READ_TOKEN || secrets.GH_PAT }}
           skip-if-unchanged: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.skip_if_unchanged) || 'true' }}
           require-main-tip: ${{ github.event_name == 'workflow_run' && 'true' || 'false' }}
           require-check-name: ${{ github.event_name == 'workflow_dispatch' && 'ci-required' || '' }}
