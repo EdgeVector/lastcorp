@@ -469,7 +469,7 @@ fn eval_registry(res: Result<(bool, String, String), String>) -> (bool, String) 
 }
 
 async fn check_all_surfaces(checked_at: &str) -> Vec<ProductionSurfaceStatus> {
-    let web_args: Vec<&str> = "-fsSIL --max-time 6 https://lastdb.io/"
+    let web_args: Vec<&str> = "-fsSIL --max-time 6 https://lastdb.com/"
         .split(' ')
         .collect();
     let reg_args: Vec<&str> = "app list --env prod --channel stable --json"
@@ -535,7 +535,7 @@ async fn check_all_surfaces(checked_at: &str) -> Vec<ProductionSurfaceStatus> {
         ),
         (
             "lastdb-io-web",
-            "lastdb.io Website",
+            "lastdb.com Website",
             "WebsiteGuardian",
             "EdgeVector/fold_db_website",
             eval_web(web_res),
