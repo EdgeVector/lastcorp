@@ -18,7 +18,7 @@ use crate::router::{
     with_provider_fallback_readiness, ProviderHealthSummary, RouteCallerSummary,
 };
 use crate::schemas::*;
-use crate::time_util::{now_epoch_secs, parse_rfc3339_secs, today_ymd};
+use crate::time_util::{now_epoch_secs, now_rfc3339, parse_rfc3339_secs, today_ymd};
 use crate::worker::current_stage_duration;
 use axum::{
     extract::{Path, Query, State},
@@ -78,6 +78,8 @@ pub fn build_router(sup: CompanySupervisor) -> Router {
         .route("/api/agents/{id}/loops", post(api_agent_loops_action))
         .route("/api/work", post(api_create_work))
         .route("/api/work/{id}/action", post(api_work_action))
+        .route("/api/work/{id}/retry", post(api_work_retry))
+        .route("/api/work/{id}/dismiss", post(api_work_dismiss))
         .route("/api/digest/compile", post(api_compile_digest))
         .route("/api/config", post(api_update_config))
         .route("/api/router", get(api_router_state))
@@ -3222,6 +3224,301 @@ async fn api_work_action(
         Ok(val) => Json(val).into_response(),
         Err(e) => err_response(e).into_response(),
     }
+}
+
+#[derive(Deserialize, Default)]
+struct DismissWorkReq {
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+async fn read_work_and_run(
+    sup: &CompanySupervisor,
+    item_id: &str,
+) -> Result<(Option<StoredRecord>, Option<StoredRecord>), LastDbError> {
+    let keys = [
+        (SCHEMA_WORK_ITEM, item_id, None),
+        (SCHEMA_WORKER_RUN, item_id, None),
+    ];
+    let (work_res, run_res) = split_two(sup.db.read_keys(&keys).await);
+    Ok((work_res?, run_res?))
+}
+
+async fn cleanup_worktree_dir_if_safe(wt_raw: &str) -> bool {
+    let wt = wt_raw.trim();
+    if wt.is_empty()
+        || wt == "cross-repo-audit"
+        || !wt.contains("/.fkanban/worktrees/")
+        || wt.contains("..")
+    {
+        return false;
+    }
+    let wt_path = std::path::Path::new(wt);
+    if crate::config_env::refuse_install_tree(wt_path, "dismiss worktree cleanup").is_err() {
+        return false;
+    }
+    if !wt_path.is_dir() {
+        return false;
+    }
+    tokio::fs::remove_dir_all(wt_path).await.is_ok()
+}
+
+async fn api_work_retry(
+    State(sup): State<CompanySupervisor>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let item_id = id.trim().to_string();
+    let (work_opt, run_opt) = match read_work_and_run(&sup, &item_id).await {
+        Ok(pair) => pair,
+        Err(e) => return err_response(e).into_response(),
+    };
+    let Some(work_rec) = work_opt else {
+        return err_response(LastDbError {
+            status: 404,
+            code: "not_found".to_string(),
+            message: format!("work item {} not found", item_id),
+            index: None,
+            reason: None,
+        })
+        .into_response();
+    };
+    let owner_agent = work_rec
+        .record
+        .get("owner_agent")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let prev_status = work_rec
+        .record
+        .get("work_status")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let now = now_rfc3339();
+
+    let updated_work = match sup
+        .db
+        .upsert_with(SCHEMA_WORK_ITEM, &item_id, None, |existing| {
+            let mut r = existing
+                .map(|e| e.record.clone())
+                .unwrap_or_else(|| json!({ "item_id": item_id }));
+            r["work_status"] = json!("active");
+            r["finished"] = json!(false);
+            r["finished_at"] = Value::Null;
+            r["updated_at"] = json!(now);
+            r
+        })
+        .await
+    {
+        Ok((stored, _)) => stored.record,
+        Err(e) => return err_response(e).into_response(),
+    };
+
+    let updated_run = if run_opt.is_some() {
+        match sup
+            .db
+            .upsert_with(SCHEMA_WORKER_RUN, &item_id, None, |existing| {
+                let mut r = existing
+                    .map(|e| e.record.clone())
+                    .unwrap_or_else(|| json!({ "item_id": item_id }));
+                r["exec_stage"] = json!("queued");
+                r["last_error"] = json!("");
+                r["updated_at"] = json!(now);
+                r
+            })
+            .await
+        {
+            Ok((stored, _)) => Some(stored.record),
+            Err(e) => return err_response(e).into_response(),
+        }
+    } else {
+        None
+    };
+
+    if let Err(e) = sup
+        .log_ledger(
+            "FOUNDER",
+            "WORK_RETRY_TRIGGERED",
+            &item_id,
+            "info",
+            &format!("Founder triggered UI retry for {}", item_id),
+            json!({
+                "item_id": item_id,
+                "owner_agent": owner_agent,
+                "previous_status": prev_status,
+            }),
+        )
+        .await
+    {
+        return err_response(e).into_response();
+    }
+
+    let bg_sup = sup.clone();
+    let bg_owner = owner_agent.clone();
+    tokio::spawn(async move {
+        if !bg_owner.is_empty() {
+            bg_sup.wake_agent(&bg_owner).await;
+        } else {
+            bg_sup.wake_agent("CEO").await;
+        }
+        let _ = crate::autonomy::run_manual_autonomy_pass(&bg_sup).await;
+    });
+
+    Json(json!({
+        "ok": true,
+        "item_id": item_id,
+        "work_item": updated_work,
+        "worker_run": updated_run,
+    }))
+    .into_response()
+}
+
+async fn api_work_dismiss(
+    State(sup): State<CompanySupervisor>,
+    Path(id): Path<String>,
+    body: Option<Json<DismissWorkReq>>,
+) -> impl IntoResponse {
+    let item_id = id.trim().to_string();
+    let req = body.map(|Json(r)| r).unwrap_or_default();
+    let (work_opt, run_opt) = match read_work_and_run(&sup, &item_id).await {
+        Ok(pair) => pair,
+        Err(e) => return err_response(e).into_response(),
+    };
+    let Some(work_rec) = work_opt else {
+        return err_response(LastDbError {
+            status: 404,
+            code: "not_found".to_string(),
+            message: format!("work item {} not found", item_id),
+            index: None,
+            reason: None,
+        })
+        .into_response();
+    };
+
+    let reason = req
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    let note = req.note.as_deref().map(str::trim).unwrap_or("").to_string();
+    let next_status = if reason == "resolved_upstream" {
+        "completed"
+    } else {
+        "rejected"
+    };
+    let summary = work_rec
+        .record
+        .get("summary")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let now = now_rfc3339();
+
+    if next_status == "rejected" {
+        crate::human_gates::close_dismissed_work_item_papercut(&sup, &item_id, &summary).await;
+    }
+
+    let wt_removed = match run_opt
+        .as_ref()
+        .and_then(|r| r.record.get("worktree_path"))
+        .and_then(Value::as_str)
+    {
+        Some(wt) => cleanup_worktree_dir_if_safe(wt).await,
+        None => false,
+    };
+
+    let updated_work = match sup
+        .db
+        .upsert_with(SCHEMA_WORK_ITEM, &item_id, None, |existing| {
+            let mut r = existing
+                .map(|e| e.record.clone())
+                .unwrap_or_else(|| json!({ "item_id": item_id }));
+            r["work_status"] = json!(next_status);
+            r["finished"] = json!(true);
+            r["finished_at"] = json!(now);
+            r["updated_at"] = json!(now);
+            let extra_note = if !note.is_empty() {
+                note.clone()
+            } else if reason == "resolved_upstream" {
+                "Dismissed from UI (resolved_upstream)".to_string()
+            } else {
+                String::new()
+            };
+            if !extra_note.is_empty() {
+                let prev = r.get("cto_notes").and_then(Value::as_str).unwrap_or("").trim();
+                r["cto_notes"] = json!(if prev.is_empty() {
+                    extra_note
+                } else {
+                    format!("{} · {}", prev, extra_note)
+                });
+            }
+            r
+        })
+        .await
+    {
+        Ok((stored, _)) => stored.record,
+        Err(e) => return err_response(e).into_response(),
+    };
+
+    let updated_run = if run_opt.is_some() {
+        match sup
+            .db
+            .upsert_with(SCHEMA_WORKER_RUN, &item_id, None, |existing| {
+                let mut r = existing
+                    .map(|e| e.record.clone())
+                    .unwrap_or_else(|| json!({ "item_id": item_id }));
+                r["exec_stage"] = json!("cancelled");
+                r["worktree_path"] = json!("");
+                r["updated_at"] = json!(now);
+                if next_status == "completed"
+                    && r.get("signal_output")
+                        .and_then(Value::as_str)
+                        .is_none_or(|s| s.trim().is_empty())
+                {
+                    r["signal_output"] = json!("Resolved upstream (dismissed from UI)");
+                }
+                r
+            })
+            .await
+        {
+            Ok((stored, _)) => Some(stored.record),
+            Err(e) => return err_response(e).into_response(),
+        }
+    } else {
+        None
+    };
+
+    if let Err(e) = sup
+        .log_ledger(
+            "FOUNDER",
+            "WORK_DISMISSED",
+            &item_id,
+            "info",
+            &format!("Founder dismissed {} from UI", item_id),
+            json!({
+                "item_id": item_id,
+                "reason": reason,
+                "work_status": next_status,
+                "worktree_removed": wt_removed,
+            }),
+        )
+        .await
+    {
+        return err_response(e).into_response();
+    }
+
+    Json(json!({
+        "ok": true,
+        "item_id": item_id,
+        "work_item": updated_work,
+        "worker_run": updated_run,
+        "worktree_removed": wt_removed,
+    }))
+    .into_response()
 }
 
 async fn api_compile_digest(State(sup): State<CompanySupervisor>) -> impl IntoResponse {

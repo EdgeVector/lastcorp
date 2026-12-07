@@ -1,12 +1,12 @@
 use crate::company::CompanySupervisor;
 use crate::lastdb::LastDbError;
-use crate::schemas::{SCHEMA_AGENT_DOC, SCHEMA_WORKER_RUN, SCHEMA_WORK_ITEM};
-use crate::time_util::{now_rfc3339, parse_rfc3339_secs};
+use crate::schemas::{SCHEMA_WORKER_RUN, SCHEMA_WORK_ITEM};
+use crate::time_util::{now_epoch_secs, now_rfc3339, parse_rfc3339_secs};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 use tokio::process::Command;
 use tokio::sync::Mutex;
@@ -15,6 +15,79 @@ use tokio::sync::Mutex;
 /// pipeline duration signal on that same threshold so the API and UI agree on
 /// when an active stage needs attention.
 pub const WORK_STALE_AFTER_SECS: u64 = 7 * 24 * 60 * 60;
+/// Coding workers in `worktree_coding` should complete or fail well under 40 minutes;
+/// surface aging/stalled stage alerts after 2,400 seconds instead of waiting 7 days.
+pub const WORKTREE_CODING_STALE_AFTER_SECS: u64 = 2_400;
+const ORPHAN_EXECUTING_MIN_AGE_SECS: u64 = 45;
+const TRANSIENT_PAUSE_REQUEUE_MIN_AGE_SECS: u64 = 600;
+
+static ACTIVE_IN_PROCESS_WORKERS: OnceLock<StdMutex<HashSet<String>>> = OnceLock::new();
+
+fn active_in_process_workers() -> &'static StdMutex<HashSet<String>> {
+    ACTIVE_IN_PROCESS_WORKERS.get_or_init(|| StdMutex::new(HashSet::new()))
+}
+
+/// Returns true when `item_id` is currently executing `drive_work_item_pipeline`
+/// inside this running `lastcorp serve` process.
+pub fn is_worker_active_in_process(item_id: &str) -> bool {
+    active_in_process_workers()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(item_id)
+}
+
+struct ActiveWorkerGuard {
+    item_id: String,
+    owns_entry: bool,
+}
+
+impl ActiveWorkerGuard {
+    fn enter(item_id: &str) -> Self {
+        let mut guard = active_in_process_workers()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let owns_entry = guard.insert(item_id.to_string());
+        Self {
+            item_id: item_id.to_string(),
+            owns_entry,
+        }
+    }
+}
+
+impl Drop for ActiveWorkerGuard {
+    fn drop(&mut self) {
+        if self.owns_entry {
+            let mut guard = active_in_process_workers()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.remove(&self.item_id);
+        }
+    }
+}
+
+struct InFlightGuard {
+    in_flight: Arc<Mutex<HashSet<String>>>,
+    item_id: String,
+    active: bool,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        if let Ok(mut guard) = self.in_flight.try_lock() {
+            guard.remove(&self.item_id);
+        } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let in_flight = self.in_flight.clone();
+            let item_id = self.item_id.clone();
+            handle.spawn(async move {
+                let mut guard = in_flight.lock().await;
+                guard.remove(&item_id);
+            });
+        }
+    }
+}
 
 /// Derive the current status/pipeline-stage age without adding a persisted
 /// field.
@@ -55,13 +128,25 @@ pub fn current_stage_duration(work_item: &Value, worker_run: &Value, now_secs: u
         work_item.get("work_status").and_then(Value::as_str),
         Some("completed" | "rejected")
     );
-    let overdue = active && duration_secs.is_some_and(|age| age >= WORK_STALE_AFTER_SECS);
+    let threshold_secs = if stage == "worktree_coding" {
+        WORKTREE_CODING_STALE_AFTER_SECS
+    } else {
+        WORK_STALE_AFTER_SECS
+    };
+    let overdue = active
+        && duration_secs.is_some_and(|age| {
+            if stage == "worktree_coding" {
+                age > threshold_secs
+            } else {
+                age >= threshold_secs
+            }
+        });
 
     json!({
         "stage": stage,
         "started_at": started_at,
         "duration_secs": duration_secs,
-        "aging_threshold_secs": WORK_STALE_AFTER_SECS,
+        "aging_threshold_secs": threshold_secs,
         "is_aging": overdue,
         "overdue": overdue,
     })
@@ -88,6 +173,9 @@ impl WorkerCoordinator {
     }
 
     pub async fn is_running(&self, item_id: &str) -> bool {
+        if is_worker_active_in_process(item_id) {
+            return true;
+        }
         let guard = self.in_flight.lock().await;
         guard.contains(item_id)
     }
@@ -109,14 +197,19 @@ impl WorkerCoordinator {
                 guard.insert(item_id.clone());
             }
 
-            let in_flight_ref = self.in_flight.clone();
+            let active_guard = ActiveWorkerGuard::enter(&item_id);
+            let in_flight_guard = InFlightGuard {
+                in_flight: self.in_flight.clone(),
+                item_id: item_id.clone(),
+                active: true,
+            };
             tokio::spawn(async move {
+                let _active_guard = active_guard;
+                let _in_flight_guard = in_flight_guard;
                 let res = drive_work_item_pipeline(&sup, &item_id, run_coding_worker).await;
                 if let Err(e) = res {
                     let _ = record_worker_failure(&sup, &item_id, &e.to_string()).await;
                 }
-                let mut guard = in_flight_ref.lock().await;
-                guard.remove(&item_id);
             });
             true
         })
@@ -851,9 +944,13 @@ pub async fn drive_work_item_pipeline(
     item_id: &str,
     run_coding_worker: bool,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let _active_worker_guard = ActiveWorkerGuard::enter(item_id);
     let Some(wi) = sup.db.read_one(SCHEMA_WORK_ITEM, item_id, None).await? else {
         return Ok(());
     };
+    if auto_complete_if_papercut_resolved(sup, &wi.record).await {
+        return Ok(());
+    }
 
     let title = wi
         .record
@@ -973,17 +1070,8 @@ pub async fn drive_work_item_pipeline(
         .as_ref()
         .and_then(|r| r.record.get("signal_output"))
         .and_then(|v| v.as_str())
-        .map(|s| {
-            if s.contains("[auto-retry-2]") {
-                "[auto-retry-2]"
-            } else if s.contains("[auto-retry-1]") {
-                "[auto-retry-1]"
-            } else {
-                ""
-            }
-        })
-        .unwrap_or("")
-        .to_string();
+        .map(extract_retry_tags)
+        .unwrap_or_default();
     let already_cto_approved = wi.record.get("cto_verdict").and_then(|v| v.as_str())
         == Some("approved")
         && !prev_ceo_brief.is_empty()
@@ -1130,7 +1218,7 @@ pub async fn drive_work_item_pipeline(
                 "commit_sha": "",
                 "diff_stat": "",
                 "pr_url": "",
-                "signal_output": "",
+                "signal_output": preserved_retry_tag,
                 "last_error": "",
             }),
         )
@@ -1186,7 +1274,7 @@ pub async fn drive_work_item_pipeline(
         // ---------------------------------------------------------
         let global_contracts = sup
             .db
-            .read_range(SCHEMA_AGENT_DOC, "GLOBAL", None, None, 10)
+            .read_range(crate::schemas::SCHEMA_AGENT_DOC, "GLOBAL", None, None, 10)
             .await?;
         let contracts_text = global_contracts
             .iter()
@@ -1474,6 +1562,9 @@ pub async fn drive_work_item_pipeline(
     // ---------------------------------------------------------
     // STAGE 3: Isolated Git Worktree Provisioning + LLM Coding Worker
     // ---------------------------------------------------------
+    if auto_complete_if_papercut_resolved(sup, &wi.record).await {
+        return Ok(());
+    }
     let target = resolve_or_clone_repo_target(&domain).await?;
     let (wt_path, branch_name) = provision_isolated_worktree(&target, item_id).await?;
     let wt_str = wt_path.to_string_lossy().to_string();
@@ -2099,12 +2190,922 @@ pub(crate) async fn stage4_self_gates(
     Ok(signal_out)
 }
 
+fn extract_retry_tags(signal_output: &str) -> String {
+    let mut tags = Vec::new();
+    if signal_output.contains("[auto-retry-2]") {
+        tags.push("[auto-retry-2]");
+    } else if signal_output.contains("[auto-retry-1]") {
+        tags.push("[auto-retry-1]");
+    }
+    if signal_output.contains("[transient-retry-2]") {
+        tags.push("[transient-retry-2]");
+    } else if signal_output.contains("[transient-retry-1]") {
+        tags.push("[transient-retry-1]");
+    }
+    tags.join(" ")
+}
+
+fn parse_timestamp_secs(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(ts) = parse_rfc3339_secs(trimmed) {
+        return Some(ts);
+    }
+    if let (Some(dot), true) = (trimmed.find('.'), trimmed.ends_with('Z')) {
+        let normalized = format!("{}Z", &trimmed[..dot]);
+        return parse_rfc3339_secs(&normalized);
+    }
+    None
+}
+
+fn latest_activity_secs(work_item: &Value, worker_run: Option<&Value>) -> Option<u64> {
+    let wi_updated = work_item
+        .get("updated_at")
+        .and_then(Value::as_str)
+        .and_then(parse_timestamp_secs);
+    let run_updated = worker_run
+        .and_then(|r| r.get("updated_at"))
+        .and_then(Value::as_str)
+        .and_then(parse_timestamp_secs);
+    match (wi_updated, run_updated) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => work_item
+            .get("created_at")
+            .and_then(Value::as_str)
+            .and_then(parse_timestamp_secs),
+    }
+}
+
+fn infer_github_repo_for_domain(domain: &str) -> Option<String> {
+    let trimmed = domain.trim();
+    if trimmed.is_empty() || trimmed.contains('*') || trimmed.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if is_self_domain(&lower) {
+        return Some(format!("{}/lastcorp", crate::config_env::self_repo_org()));
+    }
+    if let Some((org, slug)) = trimmed.split_once('/') {
+        let (o, s) = (org.trim(), slug.trim());
+        if !o.is_empty() && !s.is_empty() && !s.contains('/') {
+            return Some(format!("{}/{}", o, s));
+        }
+    } else if let Ok(default_org) = env::var("LASTCORP_GITHUB_ORG") {
+        let o = default_org.trim();
+        if !o.is_empty() {
+            return Some(format!("{}/{}", o, trimmed));
+        }
+    }
+    resolve_repo_target(trimmed)
+        .ok()
+        .and_then(|t| t.github_repo)
+}
+
+pub(crate) fn strip_pc_regression_suffix(item_id: &str) -> &str {
+    if let Some((prefix, suffix)) = item_id.rsplit_once("-r") {
+        if !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()) {
+            return prefix;
+        }
+    }
+    item_id
+}
+
+pub(crate) fn extract_canonical_papercut_slug(
+    title: &str,
+    summary: &str,
+    validation_signal: &str,
+    item_id: &str,
+    triaged_papercuts: &[String],
+) -> Option<String> {
+    let mut found: Vec<String> = Vec::new();
+    for field in [summary, title, validation_signal] {
+        for raw in field.split(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '`' | '\'' | '"' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '<' | '>'
+                )
+        }) {
+            let trimmed = raw.trim_end_matches(['.', ':', '!', '?']);
+            let bare = trimmed.split('#').next().unwrap_or(trimmed);
+            if bare.starts_with("papercut-")
+                && bare.len() > 12
+                && bare
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                && !found.iter().any(|existing| existing == bare)
+            {
+                found.push(bare.to_string());
+            }
+        }
+    }
+
+    if item_id.starts_with("pc-") {
+        let base_id = strip_pc_regression_suffix(item_id);
+        if let Some(exact) = found.iter().find(|slug| {
+            let sid = crate::autonomy::stable_papercut_item_id(slug);
+            sid == item_id || sid == base_id
+        }) {
+            return Some(exact.clone());
+        }
+    }
+
+    if let Some(first) = found.into_iter().next() {
+        return Some(first);
+    }
+
+    if item_id.starts_with("pc-") {
+        let base_id = strip_pc_regression_suffix(item_id);
+        return triaged_papercuts.iter().find_map(|entry| {
+            let bare = entry.split('#').next().unwrap_or(entry.as_str()).trim();
+            let sid = crate::autonomy::stable_papercut_item_id(bare);
+            (sid == item_id || sid == base_id).then(|| bare.to_string())
+        });
+    }
+    None
+}
+
+#[derive(Debug, Clone)]
+struct PapercutShowStatus {
+    state: String,
+    fixed_by: String,
+    verified_by: String,
+}
+
+async fn query_papercut_show_status(slug: &str) -> Option<PapercutShowStatus> {
+    let (ok, stdout, _) = run_shell_cmd("papercut", &["show", slug], None, false, 4_000)
+        .await
+        .ok()?;
+    if !ok || stdout.trim().is_empty() {
+        return None;
+    }
+    let mut state = String::new();
+    let mut fixed_by = String::new();
+    let mut verified_by = String::new();
+    for line in stdout.lines() {
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        let val = v.trim();
+        match k.trim() {
+            "state" => state = val.to_ascii_lowercase(),
+            "fixed_by" => fixed_by = val.to_string(),
+            "verified_by" => verified_by = val.to_string(),
+            _ => {}
+        }
+    }
+    if state.is_empty() {
+        return None;
+    }
+    Some(PapercutShowStatus {
+        state,
+        fixed_by,
+        verified_by,
+    })
+}
+
+fn is_resolved_papercut_state(state: &str) -> bool {
+    matches!(
+        state,
+        "fixed" | "verified" | "wontfix" | "retired" | "duplicate"
+    )
+}
+
+pub(crate) async fn prune_item_worktrees(
+    item_id: &str,
+    domain: &str,
+    recorded_worktree_path: &str,
+) {
+    let wt_root = PathBuf::from(format!(
+        "{}/.fkanban/worktrees",
+        crate::config_env::home_dir()
+    ));
+    let target = resolve_repo_target(domain).ok();
+    let mut candidates: Vec<PathBuf> = Vec::new();
+
+    if !recorded_worktree_path.is_empty() && recorded_worktree_path.contains("/.fkanban/worktrees/")
+    {
+        candidates.push(PathBuf::from(recorded_worktree_path));
+    }
+    if let Some(ref t) = target {
+        let std_wt = wt_root.join(format!("{}-lastcorp-{}", t.slug, item_id));
+        if !candidates.contains(&std_wt) {
+            candidates.push(std_wt);
+        }
+        if t.is_portal {
+            let portal_wt = wt_root.join(format!("lastcorp-{}", item_id));
+            if !candidates.contains(&portal_wt) {
+                candidates.push(portal_wt);
+            }
+        }
+    }
+    if item_id.len() >= 4 {
+        let suffix = format!("-lastcorp-{}", item_id);
+        let exact_portal = format!("lastcorp-{}", item_id);
+        if let Ok(mut rd) = tokio::fs::read_dir(&wt_root).await {
+            while let Ok(Some(entry)) = rd.next_entry().await {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.ends_with(&suffix) || name == exact_portal {
+                    let p = entry.path();
+                    if !candidates.contains(&p) {
+                        candidates.push(p);
+                    }
+                }
+            }
+        }
+    }
+
+    let branch = format!("lastcorp/{}", item_id);
+    for wt in candidates {
+        if !wt.starts_with(&wt_root) || !wt.exists() {
+            continue;
+        }
+        let wt_str = wt.to_string_lossy().to_string();
+        if let Some(ref t) = target {
+            if !t.is_portal {
+                let _ = run_shell_cmd(
+                    "/usr/bin/git",
+                    &["worktree", "remove", "--force", &wt_str],
+                    Some(&t.local_dir),
+                    false,
+                    10_000,
+                )
+                .await;
+            }
+        }
+        if wt.exists() {
+            let _ = tokio::fs::remove_dir_all(&wt).await;
+        }
+    }
+
+    if let Some(ref t) = target {
+        if t.is_portal {
+            for sub in [".portal/git", ".portal/repo.git", ".portal/bare"] {
+                let bare = t.local_dir.join(sub);
+                if bare.exists() {
+                    let _ = run_shell_cmd(
+                        "/usr/bin/git",
+                        &["worktree", "prune"],
+                        Some(&bare),
+                        false,
+                        5_000,
+                    )
+                    .await;
+                    let _ = run_shell_cmd(
+                        "/usr/bin/git",
+                        &["branch", "-D", &branch],
+                        Some(&bare),
+                        false,
+                        5_000,
+                    )
+                    .await;
+                }
+            }
+        } else {
+            let _ = run_shell_cmd(
+                "/usr/bin/git",
+                &["worktree", "prune"],
+                Some(&t.local_dir),
+                false,
+                5_000,
+            )
+            .await;
+            let _ = run_shell_cmd(
+                "/usr/bin/git",
+                &["branch", "-D", &branch],
+                Some(&t.local_dir),
+                false,
+                5_000,
+            )
+            .await;
+        }
+    }
+}
+
+async fn complete_work_item_resolved_upstream(
+    sup: &CompanySupervisor,
+    item_id: &str,
+    owner_agent: &str,
+    domain: &str,
+    recorded_wt: &str,
+    slug: &str,
+    info: &PapercutShowStatus,
+    open_items_for_wake: Option<&[crate::lastdb::StoredRecord]>,
+) -> bool {
+    let now = now_rfc3339();
+    let actor = if owner_agent.is_empty() {
+        "AppEcosystemGuardian"
+    } else {
+        owner_agent
+    };
+    let worker_summary = format!(
+        "Auto-completed: linked papercut {} already resolved upstream (state={})",
+        slug, info.state
+    );
+    let credit = if !info.fixed_by.is_empty() {
+        format!(" · fixed_by `{}`", info.fixed_by)
+    } else if !info.verified_by.is_empty() {
+        format!(" · verified_by `{}`", info.verified_by)
+    } else {
+        String::new()
+    };
+    let signal_note = format!("{}{}", worker_summary, credit);
+
+    if sup
+        .db
+        .upsert_with(SCHEMA_WORK_ITEM, item_id, None, |cur| {
+            let mut r = cur.map(|c| c.record.clone()).unwrap_or_else(|| json!({}));
+            r["work_status"] = json!("completed");
+            r["finished"] = json!(true);
+            r["updated_at"] = json!(now);
+            r
+        })
+        .await
+        .is_err()
+    {
+        return false;
+    }
+
+    let _ = upsert_worker_run(
+        sup,
+        item_id,
+        json!({
+            "exec_stage": "completed",
+            "worker_summary": worker_summary,
+            "signal_output": signal_note,
+            "last_error": "",
+            "worktree_path": "",
+        }),
+    )
+    .await;
+
+    prune_item_worktrees(item_id, domain, recorded_wt).await;
+
+    let _ = sup
+        .log_ledger(
+            actor,
+            "PAPERCUT_RECONCILED_COMPLETE",
+            item_id,
+            "approved",
+            &signal_note,
+            json!({
+                "item_id": item_id,
+                "papercut_slug": slug,
+                "papercut_state": info.state,
+                "fixed_by": info.fixed_by,
+                "verified_by": info.verified_by,
+            }),
+        )
+        .await;
+
+    if let Some(items) = open_items_for_wake {
+        wake_downstream_dependents(sup, item_id, items).await;
+    }
+    true
+}
+
+/// Checks whether a `WorkItem` references a `papercut-...` slug whose live state is already
+/// `fixed`, `verified`, `wontfix`, `retired`, or `duplicate`. If so (and the item does not own
+/// an open PR), marks it completed, prunes local worktrees, and logs an `ActionLedger` entry.
+pub async fn auto_complete_if_papercut_resolved(
+    sup: &CompanySupervisor,
+    work_item_record: &Value,
+) -> bool {
+    let work_status = work_item_record
+        .get("work_status")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if work_status == "pr_open" || crate::work_index::is_finished(work_status) {
+        return false;
+    }
+    let item_id = work_item_record
+        .get("item_id")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if item_id.is_empty() {
+        return false;
+    }
+    let title = work_item_record
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let summary = work_item_record
+        .get("summary")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let signal = work_item_record
+        .get("validation_signal")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+
+    let mut slug = extract_canonical_papercut_slug(title, summary, signal, item_id, &[]);
+    if slug.is_none() && item_id.starts_with("pc-") {
+        let aut_st = crate::autonomy::read_autonomy_state(&sup.db).await;
+        slug = extract_canonical_papercut_slug(
+            title,
+            summary,
+            signal,
+            item_id,
+            &aut_st.triaged_papercuts,
+        );
+    }
+    let Some(slug) = slug else {
+        return false;
+    };
+    let Some(info) = query_papercut_show_status(&slug).await else {
+        return false;
+    };
+    if !is_resolved_papercut_state(&info.state) {
+        return false;
+    }
+
+    let recorded_wt = crate::work_index::worker_runs_for(&sup.db, &[item_id])
+        .await
+        .ok()
+        .and_then(|map| {
+            map.get(item_id).and_then(|r| {
+                r.record
+                    .get("worktree_path")
+                    .and_then(Value::as_str)
+                    .map(String::from)
+            })
+        })
+        .unwrap_or_default();
+    let owner_agent = work_item_record
+        .get("owner_agent")
+        .and_then(Value::as_str)
+        .unwrap_or("AppEcosystemGuardian");
+    let domain = work_item_record
+        .get("domain")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+
+    complete_work_item_resolved_upstream(
+        sup,
+        item_id,
+        owner_agent,
+        domain,
+        &recorded_wt,
+        &slug,
+        &info,
+        None,
+    )
+    .await
+}
+
+pub(crate) fn is_transient_provider_pause_error(last_error: &str) -> bool {
+    let lower = last_error.to_ascii_lowercase();
+    if lower.contains("exhausted ci repair")
+        || lower.contains("remained red after bounded autonomous repair")
+    {
+        return false;
+    }
+    lower.contains("all_providers_exhausted")
+        || lower.contains("timed out")
+        || lower.contains("503")
+}
+
+fn any_router_provider_healthy(providers: &[Value], now_iso: &str) -> bool {
+    providers.iter().any(|p| {
+        let enabled = p.get("enabled").and_then(Value::as_str).unwrap_or("true") == "true";
+        let credit_ok = matches!(
+            p.get("credit_status")
+                .and_then(Value::as_str)
+                .unwrap_or("auth_ready"),
+            "has_credits" | "auth_ready"
+        );
+        let in_cooldown = p
+            .get("cooldown_until")
+            .and_then(Value::as_str)
+            .is_some_and(|cd| !cd.is_empty() && cd > now_iso);
+        enabled && credit_ok && !in_cooldown
+    })
+}
+
+fn reconcile_mutex() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+/// Reconciles daemon-restart orphaned `executing`/`worktree_coding`/`verifying` runs, transient
+/// provider-exhaustion `agent_paused` items (>10m old once a router provider is healthy), and
+/// open items whose linked `papercut-...` slug is already resolved upstream.
+///
+/// Returns `(total_reconciled_count, upstream_resolved_papercut_item_ids)`.
+pub(crate) async fn reconcile_orphaned_and_upstream_resolved_work_with_report(
+    sup: &CompanySupervisor,
+) -> (usize, Vec<String>) {
+    let _guard = reconcile_mutex().lock().await;
+    let Ok(open_items) = crate::work_index::open_items(&sup.db).await else {
+        return (0, Vec::new());
+    };
+    if open_items.is_empty() {
+        return (0, Vec::new());
+    }
+
+    let item_ids: Vec<&str> = open_items
+        .iter()
+        .map(crate::work_index::item_id)
+        .filter(|id| !id.is_empty())
+        .collect();
+    let runs_by_id = crate::work_index::worker_runs_for(&sup.db, &item_ids)
+        .await
+        .unwrap_or_default();
+
+    let mut orphaned_ids: HashSet<String> = HashSet::new();
+    let mut repos_to_probe: Vec<String> = Vec::new();
+    let mut item_gh_repo: HashMap<String, String> = HashMap::new();
+
+    for wi in &open_items {
+        let item_id = crate::work_index::item_id(wi);
+        if item_id.is_empty() || is_worker_active_in_process(item_id) {
+            continue;
+        }
+        let work_status = wi
+            .record
+            .get("work_status")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if crate::work_index::is_finished(work_status) {
+            continue;
+        }
+        let exec_stage = runs_by_id
+            .get(item_id)
+            .and_then(|r| r.record.get("exec_stage"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let is_orphaned_exec = work_status == "executing"
+            || (work_status != "pr_open" && matches!(exec_stage, "worktree_coding" | "verifying"));
+        if !is_orphaned_exec {
+            continue;
+        }
+
+        orphaned_ids.insert(item_id.to_string());
+        let domain = wi
+            .record
+            .get("domain")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if let Some(gh_repo) = infer_github_repo_for_domain(domain) {
+            if !repos_to_probe.contains(&gh_repo) {
+                repos_to_probe.push(gh_repo.clone());
+            }
+            item_gh_repo.insert(item_id.to_string(), gh_repo);
+        }
+    }
+
+    let batched_prs = if repos_to_probe.is_empty() {
+        HashMap::new()
+    } else {
+        crate::probes::probe_github_prs_batched(&repos_to_probe).await
+    };
+
+    let mut reconciled_count = 0usize;
+    let mut resolved_papercut_ids: Vec<String> = Vec::new();
+    let mut handled_ids: HashSet<String> = HashSet::new();
+
+    // Step 1: Recover orphaned executing runs whose PR already exists on GitHub branch `lastcorp/<item_id>`.
+    for wi in &open_items {
+        let item_id = crate::work_index::item_id(wi);
+        if !orphaned_ids.contains(item_id) {
+            continue;
+        }
+        let Some(gh_repo) = item_gh_repo.get(item_id) else {
+            continue;
+        };
+        let expected_branch = format!("lastcorp/{}", item_id);
+        let Some(open_pr) = batched_prs
+            .get(gh_repo)
+            .and_then(|prs| prs.iter().find(|pr| pr.branch == expected_branch))
+        else {
+            continue;
+        };
+
+        let now = now_rfc3339();
+        let pr_num_str = open_pr.number.to_string();
+        let pr_url = format!("https://github.com/{}/pull/{}", gh_repo, open_pr.number);
+        let owner_agent = wi
+            .record
+            .get("owner_agent")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("COO");
+
+        if sup
+            .db
+            .upsert_with(SCHEMA_WORK_ITEM, item_id, None, |cur| {
+                let mut r = cur.map(|c| c.record.clone()).unwrap_or_else(|| json!({}));
+                r["work_status"] = json!("pr_open");
+                r["updated_at"] = json!(now);
+                r
+            })
+            .await
+            .is_ok()
+        {
+            let _ = upsert_worker_run(
+                sup,
+                item_id,
+                json!({
+                    "exec_stage": "pr_watching",
+                    "pr_url": pr_url,
+                    "pr_number": pr_num_str,
+                    "branch_name": expected_branch,
+                    "last_error": "",
+                }),
+            )
+            .await;
+            let _ = sup
+                .log_ledger(
+                    owner_agent,
+                    "ORPHAN_PR_RECOVERED",
+                    item_id,
+                    "approved",
+                    &format!(
+                        "Recovered daemon-restart orphaned executing run `{}` onto open PR {}#{}",
+                        item_id, gh_repo, open_pr.number
+                    ),
+                    json!({
+                        "item_id": item_id,
+                        "repo": gh_repo,
+                        "pr_number": pr_num_str,
+                        "pr_url": pr_url,
+                    }),
+                )
+                .await;
+            handled_ids.insert(item_id.to_string());
+            reconciled_count += 1;
+        }
+    }
+
+    let mut triaged_cache: Option<Vec<String>> = None;
+    let mut papercut_cache: HashMap<String, Option<PapercutShowStatus>> = HashMap::new();
+    let mut router_healthy_cache: Option<bool> = None;
+    let now_secs = now_epoch_secs();
+    let now_iso = now_rfc3339();
+
+    for wi in &open_items {
+        let item_id = crate::work_index::item_id(wi);
+        if item_id.is_empty()
+            || handled_ids.contains(item_id)
+            || is_worker_active_in_process(item_id)
+        {
+            continue;
+        }
+        let work_status = wi
+            .record
+            .get("work_status")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if crate::work_index::is_finished(work_status) {
+            continue;
+        }
+
+        let owner_agent = wi
+            .record
+            .get("owner_agent")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("AppEcosystemGuardian");
+        let domain = wi
+            .record
+            .get("domain")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let title = wi.record.get("title").and_then(Value::as_str).unwrap_or("");
+        let summary = wi
+            .record
+            .get("summary")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let signal = wi
+            .record
+            .get("validation_signal")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let run_rec = runs_by_id.get(item_id).map(|r| &r.record);
+        let recorded_wt = run_rec
+            .and_then(|r| r.get("worktree_path"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+
+        // Step 2 (Gap #2): Auto-complete non-pr_open items whose linked papercut is already resolved upstream.
+        if work_status != "pr_open" {
+            let mut slug_opt =
+                extract_canonical_papercut_slug(title, summary, signal, item_id, &[]);
+            if slug_opt.is_none() && item_id.starts_with("pc-") {
+                let triaged = match triaged_cache.as_ref() {
+                    Some(list) => list,
+                    None => {
+                        let st = crate::autonomy::read_autonomy_state(&sup.db).await;
+                        triaged_cache.insert(st.triaged_papercuts)
+                    }
+                };
+                slug_opt =
+                    extract_canonical_papercut_slug(title, summary, signal, item_id, triaged);
+            }
+            if let Some(slug) = slug_opt {
+                let show_res = if let Some(cached) = papercut_cache.get(&slug) {
+                    cached.clone()
+                } else {
+                    let fetched = query_papercut_show_status(&slug).await;
+                    papercut_cache.insert(slug.clone(), fetched.clone());
+                    fetched
+                };
+                if let Some(info) = show_res {
+                    if is_resolved_papercut_state(&info.state)
+                        && complete_work_item_resolved_upstream(
+                            sup,
+                            item_id,
+                            owner_agent,
+                            domain,
+                            recorded_wt,
+                            &slug,
+                            &info,
+                            Some(&open_items),
+                        )
+                        .await
+                    {
+                        resolved_papercut_ids.push(item_id.to_string());
+                        reconciled_count += 1;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // Step 3 (Gap #1): Reset daemon-restart orphaned executing runs back to active / queued.
+        if orphaned_ids.contains(item_id) {
+            let latest_ts = latest_activity_secs(&wi.record, run_rec).unwrap_or(0);
+            if latest_ts > 0 && now_secs.saturating_sub(latest_ts) > ORPHAN_EXECUTING_MIN_AGE_SECS {
+                let exec_stage = run_rec
+                    .and_then(|r| r.get("exec_stage"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if sup
+                    .db
+                    .upsert_with(SCHEMA_WORK_ITEM, item_id, None, |cur| {
+                        let mut r = cur.map(|c| c.record.clone()).unwrap_or_else(|| json!({}));
+                        r["work_status"] = json!("active");
+                        r["updated_at"] = json!(now_iso);
+                        r
+                    })
+                    .await
+                    .is_ok()
+                {
+                    let _ = upsert_worker_run(
+                        sup,
+                        item_id,
+                        json!({
+                            "exec_stage": "queued",
+                            "last_error": "",
+                            "worktree_path": "",
+                        }),
+                    )
+                    .await;
+                    let _ = sup
+                        .log_ledger(
+                            owner_agent,
+                            "ORPHAN_EXECUTION_RECOVERED",
+                            item_id,
+                            "info",
+                            "Recovered daemon-restart orphaned executing run back to queued",
+                            json!({
+                                "item_id": item_id,
+                                "prev_status": work_status,
+                                "prev_stage": exec_stage,
+                            }),
+                        )
+                        .await;
+                    sup.wake_agent(owner_agent).await;
+                    reconciled_count += 1;
+                }
+            }
+            continue;
+        }
+
+        // Step 4 (Gap #1): Auto-recover transient provider-exhaustion `agent_paused` items (>10m old)
+        // when at least one router provider is healthy (max 2 retries via `[transient-retry-N]`).
+        if work_status == "agent_paused" {
+            let Some(run) = run_rec else {
+                continue;
+            };
+            let last_err = run.get("last_error").and_then(Value::as_str).unwrap_or("");
+            let sig_out = run
+                .get("signal_output")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if sig_out.contains("[ci-repair-attempted-2]")
+                || sig_out.contains("[transient-retry-2]")
+                || !is_transient_provider_pause_error(last_err)
+            {
+                continue;
+            }
+            let latest_ts = latest_activity_secs(&wi.record, Some(run)).unwrap_or(0);
+            if latest_ts == 0
+                || now_secs.saturating_sub(latest_ts) <= TRANSIENT_PAUSE_REQUEUE_MIN_AGE_SECS
+            {
+                continue;
+            }
+
+            let router_healthy = match router_healthy_cache {
+                Some(h) => h,
+                None => {
+                    let healthy = sup
+                        .router
+                        .list_providers()
+                        .await
+                        .map(|providers| any_router_provider_healthy(&providers, &now_iso))
+                        .unwrap_or(false);
+                    router_healthy_cache = Some(healthy);
+                    healthy
+                }
+            };
+            if !router_healthy {
+                continue;
+            }
+
+            let next_tag = if sig_out.contains("[transient-retry-1]") {
+                "[transient-retry-2]"
+            } else {
+                "[transient-retry-1]"
+            };
+            let cleaned_sig = sig_out
+                .replace("[transient-retry-1]", "")
+                .trim()
+                .to_string();
+            let next_sig = if cleaned_sig.is_empty() {
+                next_tag.to_string()
+            } else {
+                format!("{} {}", next_tag, cleaned_sig)
+            };
+
+            if sup
+                .db
+                .upsert_with(SCHEMA_WORK_ITEM, item_id, None, |cur| {
+                    let mut r = cur.map(|c| c.record.clone()).unwrap_or_else(|| json!({}));
+                    r["work_status"] = json!("active");
+                    r["updated_at"] = json!(now_iso);
+                    r
+                })
+                .await
+                .is_ok()
+            {
+                let _ = upsert_worker_run(
+                    sup,
+                    item_id,
+                    json!({
+                        "exec_stage": "queued",
+                        "last_error": "",
+                        "signal_output": next_sig,
+                        "worktree_path": "",
+                    }),
+                )
+                .await;
+                let _ = sup
+                    .log_ledger(
+                        owner_agent,
+                        "TRANSIENT_PAUSE_RECOVERED",
+                        item_id,
+                        "info",
+                        &format!(
+                            "Auto-requeued transient provider-exhaustion pause on `{}` ({})",
+                            item_id, next_tag
+                        ),
+                        json!({
+                            "item_id": item_id,
+                            "retry_tag": next_tag,
+                            "prev_error": last_err,
+                        }),
+                    )
+                    .await;
+                sup.wake_agent(owner_agent).await;
+                reconciled_count += 1;
+            }
+        }
+    }
+
+    (reconciled_count, resolved_papercut_ids)
+}
+
+/// Reconciles daemon-restart orphaned `executing` / `worktree_coding` / `verifying` runs,
+/// transient provider-exhaustion `agent_paused` items (>10m old when a healthy provider is
+/// available), and open `WorkItem`s whose linked papercut is already resolved upstream.
+pub async fn reconcile_orphaned_and_upstream_resolved_work(sup: &CompanySupervisor) -> usize {
+    reconcile_orphaned_and_upstream_resolved_work_with_report(sup)
+        .await
+        .0
+}
+
 /// Requeue coding work interrupted by a LastCorp daemon restart.
 ///
 /// The coding provider is a child of the task that owns its `worktree_coding`
 /// stage and is configured with `kill_on_drop`. Once that daemon has exited,
-/// that task and its provider process are gone. Other `executing` stages have
-/// no equivalent ownership proof and remain untouched.
+/// that task and its provider process are gone. Other `executing` stages are
+/// reconciled on the next autonomy tick via `reconcile_orphaned_and_upstream_resolved_work`.
 pub async fn recover_interrupted_worktree_coding_runs(db: &crate::lastdb::LastDbClient) {
     let items = match crate::work_index::open_items(db).await {
         Ok(items) => items,

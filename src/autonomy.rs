@@ -813,18 +813,7 @@ pub fn extract_papercut_slug(
     item_id: &str,
     triaged_papercuts: &[String],
 ) -> Option<String> {
-    for token in summary
-        .split(|c: char| c.is_whitespace() || matches!(c, '`' | '(' | ')' | '[' | ']' | ',' | ';'))
-    {
-        if token.starts_with("papercut-") && token.len() > 12 {
-            let bare = token.split('#').next().unwrap_or(token);
-            return Some(bare.to_string());
-        }
-    }
-    triaged_papercuts
-        .iter()
-        .find(|s| stable_papercut_item_id(s) == item_id)
-        .map(|s| s.split('#').next().unwrap_or(s.as_str()).to_string())
+    crate::worker::extract_canonical_papercut_slug("", summary, "", item_id, triaged_papercuts)
 }
 
 /// Status written when a papercut WorkItem is retired because its repo or component is paused.
@@ -843,6 +832,13 @@ fn papercut_retirement_evidence(actor: &str, reason: &str) -> String {
 pub async fn reconcile_papercut_work_items(sup: &CompanySupervisor) -> Vec<String> {
     let mut resolved_ids =
         crate::human_gates::reconcile_human_gates_and_recovered_workflows(sup, false).await;
+    let (_, upstream_resolved_ids) =
+        crate::worker::reconcile_orphaned_and_upstream_resolved_work_with_report(sup).await;
+    for id in upstream_resolved_ids {
+        if !resolved_ids.contains(&id) {
+            resolved_ids.push(id);
+        }
+    }
     let Ok(open_items) = crate::work_index::open_items(&sup.db).await else {
         return resolved_ids;
     };
@@ -866,12 +862,24 @@ pub async fn reconcile_papercut_work_items(sup: &CompanySupervisor) -> Vec<Strin
         if status == "executing" || sup.workers.is_running(&item_id).await {
             continue;
         }
+        let title = wi.record.get("title").and_then(Value::as_str).unwrap_or("");
         let summary = wi
             .record
             .get("summary")
             .and_then(Value::as_str)
             .unwrap_or("");
-        let Some(slug) = extract_papercut_slug(summary, &item_id, &st.triaged_papercuts) else {
+        let signal = wi
+            .record
+            .get("validation_signal")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let Some(slug) = crate::worker::extract_canonical_papercut_slug(
+            title,
+            summary,
+            signal,
+            &item_id,
+            &st.triaged_papercuts,
+        ) else {
             continue;
         };
         let Some(detail) = probe_papercut_detail(&slug).await else {
@@ -939,10 +947,12 @@ pub async fn reconcile_papercut_work_items(sup: &CompanySupervisor) -> Vec<Strin
             continue;
         }
         let pc_state = detail.state.trim().to_ascii_lowercase();
-        if !matches!(
-            pc_state.as_str(),
-            "fixed" | "verified" | "duplicate" | "wontfix" | "retired"
-        ) {
+        if status == "pr_open"
+            || !matches!(
+                pc_state.as_str(),
+                "fixed" | "verified" | "duplicate" | "wontfix" | "retired"
+            )
+        {
             continue;
         }
 
@@ -1267,7 +1277,10 @@ pub fn summarize_subsystem_effectiveness(
 }
 
 fn is_recoverable_worker_error(last_error: &str, signal_output: &str) -> bool {
-    if signal_output.contains("[auto-retry-2]") {
+    if signal_output.contains("[auto-retry-2]") || signal_output.contains("[transient-retry-2]") {
+        return false;
+    }
+    if crate::worker::is_transient_provider_pause_error(last_error) {
         return false;
     }
     let lower = last_error.to_ascii_lowercase();
@@ -1280,12 +1293,10 @@ fn is_recoverable_worker_error(last_error: &str, signal_output: &str) -> bool {
     {
         return false;
     }
-    if lower.contains("all_providers_exhausted")
-        || lower.contains("providers failed")
+    if lower.contains("providers failed")
         || lower.contains("out of credits")
         || lower.contains("rate_limit")
         || lower.contains("rate limit")
-        || lower.contains("timed out")
         || lower.contains("local repository checkout not found")
         || lower.contains("portal wt start failed")
         || lower.contains("git worktree add failed")
@@ -1720,6 +1731,7 @@ pub async fn run_autonomous_approved_work_dispatcher(
     sup: &CompanySupervisor,
     guardian_id: &str,
 ) -> Option<String> {
+    let _ = crate::worker::reconcile_orphaned_and_upstream_resolved_work(sup).await;
     let credit_mode = read_credit_mode(&sup.db).await;
     if credit_mode == "lean" {
         return None;
@@ -1791,7 +1803,12 @@ pub async fn run_autonomous_approved_work_dispatcher(
             .get("work_status")
             .and_then(|v| v.as_str())
             .unwrap_or("");
-        if w.record.get("cto_verdict").and_then(|v| v.as_str()) != Some("approved") {
+        let cto_verdict = w
+            .record
+            .get("cto_verdict")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if cto_verdict != "approved" && !(work_status == "active" && cto_verdict != "rejected") {
             continue;
         }
         let item_id = w
@@ -1876,6 +1893,10 @@ pub async fn run_autonomous_approved_work_dispatcher(
         }
 
         if !crate::incident_cluster::can_dispatch_domain_now(sup, domain, &all_work, title).await {
+            continue;
+        }
+
+        if crate::worker::auto_complete_if_papercut_resolved(sup, &w.record).await {
             continue;
         }
 
@@ -2067,6 +2088,7 @@ pub async fn run_ceo_recursive_self_improvement(
     // Single-flight check: never run two self-modifications on `last-corp-rust` concurrently!
     // Open items decide the single-flight check; the newest finished items add prior titles
     // for the ideation prompt.
+    let _ = crate::worker::reconcile_orphaned_and_upstream_resolved_work(sup).await;
     let open_work = crate::work_index::open_items(&sup.db).await?;
     let mut prior_self_titles: Vec<String> = Vec::new();
     for w in &open_work {

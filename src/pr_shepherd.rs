@@ -9,10 +9,11 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::env;
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::process::Command;
 
 const GH_TIMEOUT_SECS: u64 = 12;
+const GH_MERGE_TIMEOUT_SECS: u64 = 20;
 const GH_WORKFLOW_TIMEOUT_SECS: u64 = 8;
 const MAX_FAILED_JOBS: usize = 2;
 const MAX_LINES_PER_JOB: usize = 45;
@@ -20,6 +21,11 @@ const MAX_EXCERPT_CHARS: usize = 4_500;
 const SHEPHERD_MEMO_CAPACITY: usize = 256;
 const FAILED_JOB_LOG_CACHE_CAPACITY: usize = 128;
 const WORKFLOW_ID_CACHE_CAPACITY: usize = 128;
+const GREEN_AUTOMERGE_MEMO_TTL: Duration = Duration::from_secs(120);
+const BLOCKED_MEMO_TTL: Duration = Duration::from_secs(600);
+const UPDATE_BRANCH_THROTTLE_TTL: Duration = Duration::from_secs(600);
+const DRAFT_READY_THROTTLE_TTL: Duration = Duration::from_secs(120);
+const PENDING_ARM_OUTCOME_TTL: Duration = Duration::from_secs(60);
 
 /// Mandatory GitHub API quota guardrail embedded into spawned coding worker and CI-repair prompts.
 pub const GITHUB_API_QUOTA_GUARDRAIL: &str =
@@ -36,12 +42,56 @@ pub enum ShepherdMemoKind {
     TerminalClosed,
 }
 
-type ShepherdMemoCache = Mutex<BoundedLru<(String, String, String), ShepherdMemoKind>>;
+#[derive(Debug, Clone, Copy)]
+struct ShepherdMemoEntry {
+    kind: ShepherdMemoKind,
+    recorded_at: Instant,
+}
+
+#[derive(Debug, Clone)]
+enum PendingArmOutcome {
+    DirectMerged {
+        detail: String,
+        recorded_at: Instant,
+    },
+    BehindBranchUpdated {
+        recorded_at: Instant,
+    },
+    Blocked {
+        reason: String,
+        already_armed: bool,
+        recorded_at: Instant,
+    },
+}
+
+type ShepherdMemoCache = Mutex<BoundedLru<(String, String, String), ShepherdMemoEntry>>;
+type PrHeadThrottleCache = Mutex<BoundedLru<(String, String, String), Instant>>;
+type PendingArmOutcomeCache = Mutex<BoundedLru<(String, String), PendingArmOutcome>>;
 type FailedJobLogCache = Mutex<BoundedLru<(String, String), String>>;
 type WorkflowIdCache = Mutex<BoundedLru<(String, String), u64>>;
 
 fn shepherd_memo_cache() -> &'static ShepherdMemoCache {
     static CACHE: OnceLock<ShepherdMemoCache> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(BoundedLru::new(SHEPHERD_MEMO_CAPACITY)))
+}
+
+fn blocked_memo_cache() -> &'static PrHeadThrottleCache {
+    static CACHE: OnceLock<PrHeadThrottleCache> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(BoundedLru::new(SHEPHERD_MEMO_CAPACITY)))
+}
+
+fn update_branch_throttle_cache() -> &'static PrHeadThrottleCache {
+    static CACHE: OnceLock<PrHeadThrottleCache> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(BoundedLru::new(SHEPHERD_MEMO_CAPACITY)))
+}
+
+fn draft_ready_throttle_cache() -> &'static PrHeadThrottleCache {
+    static CACHE: OnceLock<PrHeadThrottleCache> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(BoundedLru::new(SHEPHERD_MEMO_CAPACITY)))
+}
+
+fn pending_arm_outcome_cache() -> &'static PendingArmOutcomeCache {
+    static CACHE: OnceLock<PendingArmOutcomeCache> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(BoundedLru::new(SHEPHERD_MEMO_CAPACITY)))
 }
 
@@ -55,7 +105,68 @@ fn workflow_id_cache() -> &'static WorkflowIdCache {
     CACHE.get_or_init(|| Mutex::new(BoundedLru::new(WORKFLOW_ID_CACHE_CAPACITY)))
 }
 
-/// Returns true when `(gh_repo, pr_num, head_oid)` is already in a terminal green or closed state.
+fn is_throttled(
+    cache: &PrHeadThrottleCache,
+    gh_repo: &str,
+    pr_num: &str,
+    head_oid: &str,
+    ttl: Duration,
+) -> bool {
+    cache
+        .lock()
+        .ok()
+        .and_then(|mut g| {
+            g.get(&(
+                gh_repo.to_string(),
+                pr_num.to_string(),
+                head_oid.trim().to_string(),
+            ))
+        })
+        .is_some_and(|at| at.elapsed() < ttl)
+}
+
+fn record_throttle(cache: &PrHeadThrottleCache, gh_repo: &str, pr_num: &str, head_oid: &str) {
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(
+            (
+                gh_repo.to_string(),
+                pr_num.to_string(),
+                head_oid.trim().to_string(),
+            ),
+            Instant::now(),
+        );
+    }
+}
+
+fn clear_throttle_for_pr(cache: &PrHeadThrottleCache, gh_repo: &str, pr_num: &str) {
+    if let Ok(mut guard) = cache.lock() {
+        guard.remove_where(|(r, p, _)| r == gh_repo && p == pr_num);
+    }
+}
+
+fn set_pending_arm_outcome(gh_repo: &str, pr_num: &str, outcome: PendingArmOutcome) {
+    if let Ok(mut guard) = pending_arm_outcome_cache().lock() {
+        guard.insert((gh_repo.to_string(), pr_num.to_string()), outcome);
+    }
+}
+
+fn take_pending_arm_outcome(gh_repo: &str, pr_num: &str) -> Option<PendingArmOutcome> {
+    let outcome = pending_arm_outcome_cache().lock().ok().and_then(|mut g| {
+        let key = (gh_repo.to_string(), pr_num.to_string());
+        let val = g.get(&key);
+        g.remove_where(|(r, p)| r == gh_repo && p == pr_num);
+        val
+    })?;
+    let recorded_at = match &outcome {
+        PendingArmOutcome::DirectMerged { recorded_at, .. }
+        | PendingArmOutcome::BehindBranchUpdated { recorded_at }
+        | PendingArmOutcome::Blocked { recorded_at, .. } => *recorded_at,
+    };
+    (recorded_at.elapsed() < PENDING_ARM_OUTCOME_TTL).then_some(outcome)
+}
+
+/// Returns true when `(gh_repo, pr_num, head_oid)` is closed or within the short
+/// `GreenAutoMergeArmed` cooldown window (120s) before re-evaluating for direct merge.
 pub fn is_pr_head_terminal_or_healed(gh_repo: &str, pr_num: &str, head_oid: &str) -> bool {
     let oid = head_oid.trim();
     if oid.is_empty() {
@@ -65,11 +176,12 @@ pub fn is_pr_head_terminal_or_healed(gh_repo: &str, pr_num: &str, head_oid: &str
         .lock()
         .ok()
         .and_then(|mut g| g.get(&(gh_repo.to_string(), pr_num.to_string(), oid.to_string())))
-        .is_some_and(|kind| {
-            matches!(
-                kind,
-                ShepherdMemoKind::GreenAutoMergeArmed | ShepherdMemoKind::TerminalClosed
-            )
+        .is_some_and(|entry| match entry.kind {
+            ShepherdMemoKind::TerminalClosed => true,
+            ShepherdMemoKind::GreenAutoMergeArmed => {
+                entry.recorded_at.elapsed() < GREEN_AUTOMERGE_MEMO_TTL
+            }
+            ShepherdMemoKind::ConflictHealed | ShepherdMemoKind::RepairAttempted(_) => false,
         })
 }
 
@@ -83,9 +195,9 @@ pub fn is_pr_head_conflict_healed(gh_repo: &str, pr_num: &str, head_oid: &str) -
         .lock()
         .ok()
         .and_then(|mut g| g.get(&(gh_repo.to_string(), pr_num.to_string(), oid.to_string())))
-        .is_some_and(|kind| {
+        .is_some_and(|entry| {
             matches!(
-                kind,
+                entry.kind,
                 ShepherdMemoKind::ConflictHealed | ShepherdMemoKind::TerminalClosed
             )
         })
@@ -100,7 +212,10 @@ pub fn mark_pr_head_memo(gh_repo: &str, pr_num: &str, head_oid: &str, kind: Shep
     if let Ok(mut guard) = shepherd_memo_cache().lock() {
         guard.insert(
             (gh_repo.to_string(), pr_num.to_string(), oid.to_string()),
-            kind,
+            ShepherdMemoEntry {
+                kind,
+                recorded_at: Instant::now(),
+            },
         );
     }
 }
@@ -109,6 +224,12 @@ pub fn mark_pr_head_memo(gh_repo: &str, pr_num: &str, head_oid: &str, kind: Shep
 pub fn clear_pr_memo(gh_repo: &str, pr_num: &str) {
     if let Ok(mut guard) = shepherd_memo_cache().lock() {
         guard.remove_where(|(r, p, _)| r == gh_repo && p == pr_num);
+    }
+    clear_throttle_for_pr(blocked_memo_cache(), gh_repo, pr_num);
+    clear_throttle_for_pr(update_branch_throttle_cache(), gh_repo, pr_num);
+    clear_throttle_for_pr(draft_ready_throttle_cache(), gh_repo, pr_num);
+    if let Ok(mut guard) = pending_arm_outcome_cache().lock() {
+        guard.remove_where(|(r, p)| r == gh_repo && p == pr_num);
     }
 }
 
@@ -177,7 +298,12 @@ fn check_name(c: &Value) -> &str {
         .unwrap_or("unknown")
 }
 
-async fn run_gh(args: &[&str], timeout_secs: u64) -> Option<String> {
+struct GhOutput {
+    success: bool,
+    stdout: String,
+}
+
+async fn run_gh_output(args: &[&str], timeout_secs: u64) -> Option<GhOutput> {
     let home = home_dir();
     let path_env = format!(
         "{home}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:{}",
@@ -193,9 +319,15 @@ async fn run_gh(args: &[&str], timeout_secs: u64) -> Option<String> {
         .await
         .ok()?
         .ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).to_string())
+    Some(GhOutput {
+        success: out.status.success(),
+        stdout: String::from_utf8_lossy(&out.stdout).to_string(),
+    })
+}
+
+async fn run_gh(args: &[&str], timeout_secs: u64) -> Option<String> {
+    let out = run_gh_output(args, timeout_secs).await?;
+    out.success.then_some(out.stdout)
 }
 
 fn parse_ts(raw: &str) -> Option<u64> {
@@ -508,8 +640,157 @@ async fn check_main_workflow_recovered(
     None
 }
 
-/// Evaluates an open worker PR against status checks, mergeability, and recovered `main`
-/// workflows to choose auto-merge, obsolete closure, bounded CI repair, or exhaustion GC.
+struct PrCheckSummary {
+    all_green: bool,
+    any_pending: bool,
+    any_non_green_terminal: bool,
+    failed_checks: Vec<String>,
+}
+
+fn summarize_pr_checks(pr_view_json: &Value) -> PrCheckSummary {
+    let checks = normalize_graphql_check_contexts(pr_view_json);
+    let mut any_pending = false;
+    let mut any_non_green_terminal = false;
+    let mut failed_checks = Vec::new();
+    for c in &checks {
+        if let Some(st) = c.get("status").and_then(Value::as_str) {
+            if !st.is_empty() && !st.eq_ignore_ascii_case("COMPLETED") {
+                any_pending = true;
+            } else {
+                let conc = jstr(c, "conclusion").to_ascii_uppercase();
+                match conc.as_str() {
+                    "FAILURE" | "TIMED_OUT" | "ACTION_REQUIRED" | "STARTUP_FAILURE" => {
+                        failed_checks.push(check_name(c).to_string());
+                    }
+                    "SUCCESS" | "SKIPPED" | "NEUTRAL" => {}
+                    _ if st.eq_ignore_ascii_case("COMPLETED") => {
+                        any_non_green_terminal = true;
+                    }
+                    _ => {}
+                }
+            }
+        } else {
+            match jstr(c, "state").to_ascii_uppercase().as_str() {
+                "PENDING" | "EXPECTED" => any_pending = true,
+                "FAILURE" | "ERROR" => failed_checks.push(check_name(c).to_string()),
+                "SUCCESS" => {}
+                _ => any_non_green_terminal = true,
+            }
+        }
+    }
+    let rollup_upper = jstr(pr_view_json, "statusCheckRollupState")
+        .trim()
+        .to_ascii_uppercase();
+    match rollup_upper.as_str() {
+        "PENDING" | "EXPECTED" => any_pending = true,
+        "FAILURE" | "ERROR" => any_non_green_terminal = true,
+        _ => {}
+    }
+    let has_check_signal = !checks.is_empty() || rollup_upper == "SUCCESS";
+    let all_green = has_check_signal
+        && !any_pending
+        && failed_checks.is_empty()
+        && !any_non_green_terminal
+        && (rollup_upper.is_empty() || rollup_upper == "SUCCESS");
+    PrCheckSummary {
+        all_green,
+        any_pending,
+        any_non_green_terminal,
+        failed_checks,
+    }
+}
+
+/// Executes a direct squash merge via `gh pr merge --squash --delete-branch`, falling back to
+/// `REST PUT /pulls/{num}/merge` on failure and verifying `MERGED` state when ambiguous.
+async fn try_direct_squash_merge(gh_repo: &str, pr_num: &str) -> Option<String> {
+    if run_gh_output(
+        &[
+            "pr",
+            "merge",
+            pr_num,
+            "-R",
+            gh_repo,
+            "--squash",
+            "--delete-branch",
+        ],
+        GH_MERGE_TIMEOUT_SECS,
+    )
+    .await
+    .is_some_and(|out| out.success)
+    {
+        return Some("gh pr merge --squash --delete-branch".to_string());
+    }
+
+    let endpoint = format!("repos/{gh_repo}/pulls/{pr_num}/merge");
+    if let Some(out) = run_gh_output(
+        &["api", "-X", "PUT", &endpoint, "-f", "merge_method=squash"],
+        GH_MERGE_TIMEOUT_SECS,
+    )
+    .await
+    {
+        if out.success
+            && serde_json::from_str::<Value>(&out.stdout)
+                .ok()
+                .and_then(|v| v.get("merged").and_then(Value::as_bool))
+                == Some(true)
+        {
+            return Some("REST PUT /merge squash".to_string());
+        }
+    }
+
+    // Verify via GraphQL in case the first merge succeeded before `--delete-branch` failed.
+    let view_stdout = run_gh(
+        &["pr", "view", pr_num, "-R", gh_repo, "--json", "state"],
+        GH_TIMEOUT_SECS,
+    )
+    .await?;
+    let merged = serde_json::from_str::<Value>(&view_stdout)
+        .ok()
+        .is_some_and(|v| jstr(&v, "state").eq_ignore_ascii_case("MERGED"));
+    merged.then(|| "verified MERGED state".to_string())
+}
+
+async fn trigger_pr_update_branch(gh_repo: &str, pr_num: &str) -> bool {
+    let endpoint = format!("repos/{gh_repo}/pulls/{pr_num}/update-branch");
+    run_gh_output(&["api", "-X", "PUT", &endpoint], GH_TIMEOUT_SECS)
+        .await
+        .is_some_and(|out| out.success)
+}
+
+async fn arm_automerge_and_log(
+    sup: &CompanySupervisor,
+    guardian_id: &str,
+    item_id: &str,
+    gh_repo: &str,
+    pr_num: &str,
+    summary: &str,
+    meta: Value,
+) -> bool {
+    if run_gh(
+        &["pr", "merge", pr_num, "-R", gh_repo, "--auto", "--squash"],
+        GH_TIMEOUT_SECS,
+    )
+    .await
+    .is_none()
+    {
+        return false;
+    }
+    let _ = sup
+        .log_ledger(
+            guardian_id,
+            "PR_AUTOMERGE_ARMED",
+            item_id,
+            "approved",
+            summary,
+            meta,
+        )
+        .await;
+    true
+}
+
+/// Evaluates an open worker PR against draft state, status checks, mergeability,
+/// `mergeStateStatus`, and recovered `main` workflows to direct-merge, update-branch,
+/// arm auto-merge, close obsolete PRs, or run bounded CI repair.
 pub async fn evaluate_open_pr_shepherd(
     gh_repo: &str,
     pr_num: &str,
@@ -535,8 +816,8 @@ pub async fn evaluate_open_pr_shepherd(
         None
     };
     if matches!(
-        memo_snapshot,
-        Some(ShepherdMemoKind::GreenAutoMergeArmed | ShepherdMemoKind::TerminalClosed)
+        memo_snapshot.map(|e| e.kind),
+        Some(ShepherdMemoKind::TerminalClosed)
     ) {
         return ShepherdDecision::NoAction;
     }
@@ -544,48 +825,139 @@ pub async fn evaluate_open_pr_shepherd(
         .get("isDraft")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let mergeable = jstr(pr_view_json, "mergeable");
+    let head_ref_name = jstr(pr_view_json, "headRefName");
+    let mergeable = jstr(pr_view_json, "mergeable").trim().to_ascii_uppercase();
+    let merge_state_status = jstr(pr_view_json, "mergeStateStatus")
+        .trim()
+        .to_ascii_uppercase();
+    let review_decision = jstr(pr_view_json, "reviewDecision")
+        .trim()
+        .to_ascii_uppercase();
     let auto_merge_set = pr_view_json
         .get("autoMergeRequest")
         .is_some_and(|v| !v.is_null());
-    let checks = normalize_graphql_check_contexts(pr_view_json);
+    let checks = summarize_pr_checks(pr_view_json);
 
-    let (mut any_pending, mut failed_checks) = (false, Vec::new());
-    for c in &checks {
-        if let Some(st) = c.get("status").and_then(Value::as_str) {
-            if !st.is_empty() && !st.eq_ignore_ascii_case("COMPLETED") {
-                any_pending = true;
-            }
-            if matches!(
-                jstr(c, "conclusion").to_ascii_uppercase().as_str(),
-                "FAILURE" | "TIMED_OUT" | "ACTION_REQUIRED"
-            ) {
-                failed_checks.push(check_name(c).to_string());
-            }
-        } else {
-            match jstr(c, "state").to_ascii_uppercase().as_str() {
-                "PENDING" | "EXPECTED" => any_pending = true,
-                "FAILURE" | "ERROR" => failed_checks.push(check_name(c).to_string()),
-                _ => {}
-            }
-        }
-    }
-
-    // Memoize terminal green PR heads so subsequent unchanged ticks cost 0 follow-up checks.
-    if !is_draft
-        && mergeable == "MERGEABLE"
-        && !checks.is_empty()
-        && !any_pending
-        && failed_checks.is_empty()
-        && (auto_merge_set || prev_signal.contains("[automerge-armed]"))
+    // Undraft autonomous `lastcorp/*` PRs once no checks are failing.
+    if autonomy_enabled
+        && is_draft
+        && head_ref_name.starts_with("lastcorp/")
+        && checks.failed_checks.is_empty()
+        && !checks.any_non_green_terminal
     {
-        mark_pr_head_memo(
+        if !is_throttled(
+            draft_ready_throttle_cache(),
             gh_repo,
             pr_num,
             &head_oid,
-            ShepherdMemoKind::GreenAutoMergeArmed,
-        );
+            DRAFT_READY_THROTTLE_TTL,
+        ) {
+            record_throttle(draft_ready_throttle_cache(), gh_repo, pr_num, &head_oid);
+            let _ = run_gh(&["pr", "ready", pr_num, "-R", gh_repo], GH_TIMEOUT_SECS).await;
+        }
         return ShepherdDecision::NoAction;
+    }
+
+    // Handle terminal-green MERGEABLE non-draft PRs by mergeStateStatus BEFORE obsolete closure,
+    // so ready green PRs are never superseded when they can be landed directly.
+    if autonomy_enabled && !is_draft && mergeable == "MERGEABLE" && checks.all_green {
+        match merge_state_status.as_str() {
+            "CLEAN" | "HAS_HOOKS" => {
+                if let Some(detail) = try_direct_squash_merge(gh_repo, pr_num).await {
+                    clear_pr_memo(gh_repo, pr_num);
+                    set_pending_arm_outcome(
+                        gh_repo,
+                        pr_num,
+                        PendingArmOutcome::DirectMerged {
+                            detail,
+                            recorded_at: Instant::now(),
+                        },
+                    );
+                    return ShepherdDecision::ArmAutoMerge;
+                }
+                if !auto_merge_set && !prev_signal.contains("[automerge-armed]") {
+                    return ShepherdDecision::ArmAutoMerge;
+                }
+                return ShepherdDecision::NoAction;
+            }
+            "BEHIND" => {
+                if !is_throttled(
+                    update_branch_throttle_cache(),
+                    gh_repo,
+                    pr_num,
+                    &head_oid,
+                    UPDATE_BRANCH_THROTTLE_TTL,
+                ) {
+                    record_throttle(update_branch_throttle_cache(), gh_repo, pr_num, &head_oid);
+                    let _ = trigger_pr_update_branch(gh_repo, pr_num).await;
+                    if !auto_merge_set && !prev_signal.contains("[automerge-armed]") {
+                        set_pending_arm_outcome(
+                            gh_repo,
+                            pr_num,
+                            PendingArmOutcome::BehindBranchUpdated {
+                                recorded_at: Instant::now(),
+                            },
+                        );
+                        return ShepherdDecision::ArmAutoMerge;
+                    }
+                }
+                return ShepherdDecision::NoAction;
+            }
+            "BLOCKED" => {
+                if is_throttled(
+                    blocked_memo_cache(),
+                    gh_repo,
+                    pr_num,
+                    &head_oid,
+                    BLOCKED_MEMO_TTL,
+                ) {
+                    return ShepherdDecision::NoAction;
+                }
+                record_throttle(blocked_memo_cache(), gh_repo, pr_num, &head_oid);
+                let reason = if !review_decision.is_empty() && review_decision != "APPROVED" {
+                    format!("mergeStateStatus=BLOCKED, reviewDecision={review_decision}")
+                } else {
+                    "mergeStateStatus=BLOCKED".to_string()
+                };
+                if !auto_merge_set {
+                    set_pending_arm_outcome(
+                        gh_repo,
+                        pr_num,
+                        PendingArmOutcome::Blocked {
+                            reason,
+                            already_armed: false,
+                            recorded_at: Instant::now(),
+                        },
+                    );
+                    return ShepherdDecision::ArmAutoMerge;
+                }
+                if !prev_signal.contains("[automerge-armed]") {
+                    set_pending_arm_outcome(
+                        gh_repo,
+                        pr_num,
+                        PendingArmOutcome::Blocked {
+                            reason,
+                            already_armed: true,
+                            recorded_at: Instant::now(),
+                        },
+                    );
+                    return ShepherdDecision::ArmAutoMerge;
+                }
+                return ShepherdDecision::NoAction;
+            }
+            _ => {
+                if auto_merge_set || prev_signal.contains("[automerge-armed]") {
+                    mark_pr_head_memo(
+                        gh_repo,
+                        pr_num,
+                        &head_oid,
+                        ShepherdMemoKind::GreenAutoMergeArmed,
+                    );
+                    return ShepherdDecision::NoAction;
+                }
+                return ShepherdDecision::ArmAutoMerge;
+            }
+        }
     }
 
     let item_updated_secs = parse_ts(item_updated_at);
@@ -595,7 +967,7 @@ pub async fn evaluate_open_pr_shepherd(
 
     // Rule A: Obsolete PR on recovered `main` workflow.
     if let Some((wf_repo, wf_name)) = extract_repo_and_workflow(domain, title, summary) {
-        if !failed_checks.is_empty() || mergeable == "CONFLICTING" || age_secs > 7_200 {
+        if !checks.failed_checks.is_empty() || mergeable == "CONFLICTING" || age_secs > 7_200 {
             if let Some(green_run_url) =
                 check_main_workflow_recovered(&wf_repo, &wf_name, item_updated_secs, age_secs).await
             {
@@ -607,27 +979,18 @@ pub async fn evaluate_open_pr_shepherd(
         }
     }
 
-    // Rule B: Ready green PR -> arm auto-merge.
-    if autonomy_enabled
-        && !is_draft
-        && mergeable == "MERGEABLE"
-        && !auto_merge_set
-        && !checks.is_empty()
-        && !any_pending
-        && failed_checks.is_empty()
-        && !prev_signal.contains("[automerge-armed]")
-    {
-        return ShepherdDecision::ArmAutoMerge;
-    }
-
     // Rule C: Bounded 2-pass log-grounded CI repair vs exhausted PR GC.
-    if !any_pending && !failed_checks.is_empty() && autonomy_enabled && auto_dispatch_workers {
+    if !checks.any_pending
+        && !checks.failed_checks.is_empty()
+        && autonomy_enabled
+        && auto_dispatch_workers
+    {
         let legacy_exhausted = prev_signal.contains("[ci-repair-attempted]")
             && !prev_signal.contains("[ci-repair-attempted-1]")
             && age_secs > 3_600;
         if prev_signal.contains("[ci-repair-attempted-2]") || legacy_exhausted {
             return ShepherdDecision::CloseExhausted {
-                failed_checks,
+                failed_checks: checks.failed_checks,
                 reason: format!(
                     "CI checks remained red after bounded autonomous repair on {gh_repo}#{pr_num}"
                 ),
@@ -640,7 +1003,7 @@ pub async fn evaluate_open_pr_shepherd(
         } else {
             1
         };
-        if memo_snapshot == Some(ShepherdMemoKind::RepairAttempted(attempt_num)) {
+        if memo_snapshot.map(|e| e.kind) == Some(ShepherdMemoKind::RepairAttempted(attempt_num)) {
             return ShepherdDecision::NoAction;
         }
         mark_pr_head_memo(
@@ -652,7 +1015,7 @@ pub async fn evaluate_open_pr_shepherd(
         let log_excerpt = fetch_failed_checks_log_excerpt(gh_repo, pr_view_json).await;
         return ShepherdDecision::RepairWithLogs {
             attempt_num,
-            failed_checks,
+            failed_checks: checks.failed_checks,
             log_excerpt,
         };
     }
@@ -660,7 +1023,8 @@ pub async fn evaluate_open_pr_shepherd(
     ShepherdDecision::NoAction
 }
 
-/// Arms GitHub `--auto --squash` merge on a green worker PR and logs `PR_AUTOMERGE_ARMED`.
+/// Arms GitHub `--auto --squash` merge (or logs a direct squash merge already executed for
+/// a `CLEAN`/`HAS_HOOKS` PR) and writes the result to `SCHEMA_ACTION_LEDGER`.
 pub async fn arm_pr_automerge(
     sup: &CompanySupervisor,
     guardian_id: &str,
@@ -668,26 +1032,108 @@ pub async fn arm_pr_automerge(
     gh_repo: &str,
     pr_num: &str,
 ) -> bool {
-    if run_gh(
-        &["pr", "merge", pr_num, "-R", gh_repo, "--auto", "--squash"],
-        GH_TIMEOUT_SECS,
-    )
-    .await
-    .is_none()
-    {
-        return false;
+    match take_pending_arm_outcome(gh_repo, pr_num) {
+        Some(PendingArmOutcome::DirectMerged { detail, .. }) => {
+            let _ = sup
+                .log_ledger(
+                    guardian_id,
+                    "PR_DIRECT_MERGED",
+                    item_id,
+                    "approved",
+                    &format!(
+                        "Merged green CLEAN PR directly via squash on `{gh_repo}#{pr_num}` ({detail})"
+                    ),
+                    json!({
+                        "item_id": item_id,
+                        "repo": gh_repo,
+                        "pr_number": pr_num,
+                        "mode": "direct_squash",
+                        "detail": detail,
+                    }),
+                )
+                .await;
+            false
+        }
+        Some(PendingArmOutcome::Blocked {
+            reason,
+            already_armed: true,
+            ..
+        }) => {
+            let _ = sup
+                .log_ledger(
+                    guardian_id,
+                    "PR_AUTOMERGE_ARMED",
+                    item_id,
+                    "approved",
+                    &format!(
+                        "GitHub auto-merge (--auto --squash) waiting on `{gh_repo}#{pr_num}` ({reason})"
+                    ),
+                    json!({
+                        "item_id": item_id,
+                        "repo": gh_repo,
+                        "pr_number": pr_num,
+                        "reason": reason,
+                        "already_armed": true,
+                    }),
+                )
+                .await;
+            true
+        }
+        Some(PendingArmOutcome::Blocked {
+            reason,
+            already_armed: false,
+            ..
+        }) => {
+            arm_automerge_and_log(
+                sup,
+                guardian_id,
+                item_id,
+                gh_repo,
+                pr_num,
+                &format!(
+                    "Armed GitHub auto-merge (--auto --squash) on `{gh_repo}#{pr_num}` ({reason})"
+                ),
+                json!({
+                    "item_id": item_id,
+                    "repo": gh_repo,
+                    "pr_number": pr_num,
+                    "reason": reason,
+                }),
+            )
+            .await
+        }
+        Some(PendingArmOutcome::BehindBranchUpdated { .. }) => {
+            arm_automerge_and_log(
+                sup,
+                guardian_id,
+                item_id,
+                gh_repo,
+                pr_num,
+                &format!(
+                    "Armed GitHub auto-merge (--auto --squash) on `{gh_repo}#{pr_num}` after update-branch (mergeStateStatus=BEHIND)"
+                ),
+                json!({
+                    "item_id": item_id,
+                    "repo": gh_repo,
+                    "pr_number": pr_num,
+                    "reason": "mergeStateStatus=BEHIND",
+                }),
+            )
+            .await
+        }
+        None => {
+            arm_automerge_and_log(
+                sup,
+                guardian_id,
+                item_id,
+                gh_repo,
+                pr_num,
+                &format!("Armed GitHub auto-merge (--auto --squash) on `{gh_repo}#{pr_num}`"),
+                json!({ "item_id": item_id, "repo": gh_repo, "pr_number": pr_num }),
+            )
+            .await
+        }
     }
-    let _ = sup
-        .log_ledger(
-            guardian_id,
-            "PR_AUTOMERGE_ARMED",
-            item_id,
-            "approved",
-            &format!("Armed GitHub auto-merge (--auto --squash) on `{gh_repo}#{pr_num}`"),
-            json!({ "item_id": item_id, "repo": gh_repo, "pr_number": pr_num }),
-        )
-        .await;
-    true
 }
 
 /// Closes an obsolete or repair-exhausted worker PR with an explanatory GitHub comment

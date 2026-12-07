@@ -124,6 +124,13 @@ fn normalize_upgrade_title(raw: &str) -> String {
     s.trim().to_ascii_lowercase()
 }
 
+fn is_delivery_badge(badge: &str) -> bool {
+    matches!(
+        badge,
+        "PR MERGED" | "SELF-UPGRADE MERGED" | "PAPERCUT VERIFIED" | "PR OPEN" | "APP UPGRADED"
+    )
+}
+
 /// Returns `true` when a completed WorkItem's `signal_output` indicates it resolved WITHOUT
 /// merging its PR or landing a new self-upgrade commit (e.g. closed/superseded PR, auto-cleared
 /// workflow, upstream-reconciled papercut, or retired item).
@@ -259,6 +266,7 @@ pub async fn collect_shipped_report(db: &LastDbClient) -> Result<Value, LastDbEr
                 "kind": kind,
                 "category": "external_pr",
                 "is_papercut": is_papercut_origin,
+                "is_delivery": is_delivery_badge(badge),
                 "badge": badge,
                 "verdict": if is_merged { "merged" } else { "open" },
                 "timestamp": updated_at,
@@ -317,6 +325,7 @@ pub async fn collect_shipped_report(db: &LastDbClient) -> Result<Value, LastDbEr
                     "kind": "self_upgrade",
                     "category": "self_upgrade",
                     "is_papercut": false,
+                    "is_delivery": is_delivery_badge("SELF-UPGRADE MERGED"),
                     "badge": "SELF-UPGRADE MERGED",
                     "verdict": "merged",
                     "timestamp": ts,
@@ -352,6 +361,7 @@ pub async fn collect_shipped_report(db: &LastDbClient) -> Result<Value, LastDbEr
                 "kind": "papercut_scoped",
                 "category": "papercut",
                 "is_papercut": true,
+                "is_delivery": is_delivery_badge(badge),
                 "badge": badge,
                 "verdict": if cto_verdict.is_empty() { work_status } else { cto_verdict },
                 "timestamp": updated_at,
@@ -394,6 +404,7 @@ pub async fn collect_shipped_report(db: &LastDbClient) -> Result<Value, LastDbEr
             "kind": "self_upgrade",
             "category": "self_upgrade",
             "is_papercut": false,
+            "is_delivery": is_delivery_badge("SELF-UPGRADE MERGED"),
             "badge": "SELF-UPGRADE MERGED",
             "verdict": "merged",
             "timestamp": c.committed_at,
@@ -413,8 +424,10 @@ pub async fn collect_shipped_report(db: &LastDbClient) -> Result<Value, LastDbEr
         }));
     }
 
-    // 3. Autonomous GitHub PR Reviews from ActionLedger (`PR_AUTONOMOUS_REVIEW`).
+    // 3. Autonomous GitHub PR Reviews from ActionLedger (`PR_AUTONOMOUS_REVIEW`),
+    // deduplicated by `pr_url` so repeated audits of the same PR collapse into the latest row.
     let mut seen_review_entries: HashSet<String> = HashSet::new();
+    let mut deduped_reviews: HashMap<String, (usize, Value, u64)> = HashMap::new();
     for rec in &ledger_records {
         let entry = &rec.record;
         if str_field(entry, "action_type") != "PR_AUTONOMOUS_REVIEW" {
@@ -467,13 +480,19 @@ pub async fn collect_shipped_report(db: &LastDbClient) -> Result<Value, LastDbEr
         } else {
             pr_title.to_string()
         };
+        let row_id = if entry_id.is_empty() {
+            format!("rev-{}-{}", repo, created_at)
+        } else {
+            entry_id.to_string()
+        };
 
-        deliveries.push(json!({
-            "id": if entry_id.is_empty() { format!("rev-{}-{}", repo, created_at) } else { entry_id.to_string() },
+        let item = json!({
+            "id": row_id,
             "work_item_id": "",
             "kind": "pr_review",
             "category": "pr_review",
             "is_papercut": false,
+            "is_delivery": false,
             "badge": badge,
             "verdict": verdict,
             "timestamp": created_at,
@@ -489,7 +508,44 @@ pub async fn collect_shipped_report(db: &LastDbClient) -> Result<Value, LastDbEr
             "signal": if ci.is_empty() { String::new() } else { format!("CI: {}", ci) },
             "diff_stat": "",
             "details": review_body,
-        }));
+        });
+
+        let dedup_key = if !pr_url.is_empty() {
+            pr_url
+        } else if !repo.is_empty() && !display_title.is_empty() {
+            format!("{}::{}", repo, display_title)
+        } else {
+            row_id
+        };
+        match deduped_reviews.get_mut(&dedup_key) {
+            Some((count, existing_item, existing_epoch)) => {
+                *count += 1;
+                let existing_id = str_field(existing_item, "id");
+                let new_id = str_field(&item, "id");
+                if ts_epoch > *existing_epoch || (ts_epoch == *existing_epoch && new_id > existing_id) {
+                    *existing_item = item;
+                    *existing_epoch = ts_epoch;
+                }
+            }
+            None => {
+                deduped_reviews.insert(dedup_key, (1, item, ts_epoch));
+            }
+        }
+    }
+
+    for (_, (audit_count, mut item, _)) in deduped_reviews {
+        item["audit_count"] = json!(audit_count);
+        item["is_delivery"] = json!(false);
+        if audit_count > 1 {
+            let base = str_field(&item, "badge").to_string();
+            let grouped_badge = if let Some(rest) = base.strip_prefix("PR AUDIT · ") {
+                format!("PR AUDIT ×{} · {}", audit_count, rest)
+            } else {
+                format!("{} ×{}", base, audit_count)
+            };
+            item["badge"] = json!(grouped_badge);
+        }
+        deliveries.push(item);
     }
 
     // Sort newest-first
@@ -532,6 +588,17 @@ pub async fn collect_shipped_report(db: &LastDbClient) -> Result<Value, LastDbEr
                 || d.get("is_papercut").and_then(Value::as_bool) == Some(true)
         })
         .count();
+    let deliveries_in_feed = deliveries
+        .iter()
+        .filter(|d| d.get("is_delivery").and_then(Value::as_bool) == Some(true))
+        .count();
+    let in_progress_in_feed = deliveries
+        .iter()
+        .filter(|d| {
+            d.get("is_delivery").and_then(Value::as_bool) != Some(true)
+                && str_field(d, "category") != "pr_review"
+        })
+        .count();
     let deliveries_last_24h = deliveries
         .iter()
         .filter(|d| {
@@ -553,6 +620,8 @@ pub async fn collect_shipped_report(db: &LastDbClient) -> Result<Value, LastDbEr
         "changes_head": changes_head,
         "summary": {
             "total_deliveries": deliveries.len(),
+            "deliveries_in_feed": deliveries_in_feed,
+            "in_progress_in_feed": in_progress_in_feed,
             "total_shipped_code": total_shipped_code,
             "self_upgrades_merged": self_upgrades_merged,
             "external_prs_merged": external_prs_merged,
