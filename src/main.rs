@@ -7,6 +7,7 @@ mod cross_repo_audit;
 mod dogfood;
 mod ecosystem_dogfood;
 mod failure_intake;
+mod github_budget;
 mod human_gates;
 mod incident_cluster;
 mod kpi_targets;
@@ -1001,6 +1002,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             Ok(())
         }
+        "github-quota" => {
+            let snap = github_budget::get_rate_limit_snapshot().await;
+            println!("{}", serde_json::to_string_pretty(&snap)?);
+            Ok(())
+        }
         other => {
             eprintln!("unknown subcommand '{}'. Run `lastcorp --help`.", other);
             std::process::exit(2);
@@ -1068,6 +1074,7 @@ fn print_help() {
            lastcorp qualifications [list|run]    List or run isolated lastdb-dev qualification passes\n\
            lastcorp alerts [list|run]            Inspect or probe live production surface matrix\n\
            lastcorp eco-dogfood [list|run]       Inspect or run clean-room multi-user ecosystem journeys\n\
+           lastcorp github-quota                 Show live GitHub REST vs GraphQL rate limits & ETag savings\n\
            lastcorp autonomy [status|enable|tick|reconcile|upgrade-apps] Inspect or tune autonomy guardrails"
     );
 }

@@ -511,7 +511,8 @@ async fn execute_reviewfix_in_worktree(
          2. NO TESTS: Never add, restore, or run tests (`#[test]`, `tests/`, `*_test.rs`, `*.test.*`, `*.spec.*`, `cargo test` are strictly prohibited).\n\
          3. NO RAW EVIDENCE: Never write `.log` files or generated receipts into Git.\n\
          4. {}\n\
-         5. Edit files directly inside `{}` and leave them uncommitted (do NOT run `git commit`, `git push`, or `gh`; the supervisor validates, commits, and pushes).",
+         5. Edit files directly inside `{}` and leave them uncommitted (do NOT run `git commit`, `git push`, or `gh`; the supervisor validates, commits, and pushes).\n\
+         6. {}",
         guardian_id,
         wt_str,
         repo,
@@ -521,7 +522,8 @@ async fn execute_reviewfix_in_worktree(
         defect_summary,
         full_review,
         build_rule,
-        wt_str
+        wt_str,
+        crate::pr_shepherd::GITHUB_API_QUOTA_GUARDRAIL
     );
 
     let route_res = sup

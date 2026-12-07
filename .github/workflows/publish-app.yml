@@ -40,7 +40,7 @@ jobs:
         with:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
           persist-credentials: false
-      - uses: EdgeVector/.github/app-publish@d887b1c02522a76a9ed8637bb304c7ffd1336807
+      - uses: EdgeVector/.github/app-publish@92f2df6dc59ae8abee0f046c31d20fed15a2a157
         with:
           channel: next
           publish-key: ${{ secrets.LASTDB_PUBLISH_KEY }}
@@ -61,10 +61,12 @@ jobs:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: EdgeVector/.github/app-promote-stable@d887b1c02522a76a9ed8637bb304c7ffd1336807
+      - uses: EdgeVector/.github/app-promote-stable@92f2df6dc59ae8abee0f046c31d20fed15a2a157
         with:
           publish-key: ${{ secrets.LASTDB_PUBLISH_KEY }}
-          github-token: ${{ secrets.APP_SOURCE_TOKEN || secrets.APP_SOURCE_READ_TOKEN || secrets.GH_PAT || github.token }}
+          source-app-id: ${{ secrets.EDGEVECTOR_APP_ID }}
+          source-app-private-key: ${{ secrets.EDGEVECTOR_APP_PRIVATE_KEY }}
+          source-token: ${{ secrets.APP_SOURCE_TOKEN || secrets.APP_SOURCE_READ_TOKEN || secrets.GH_PAT }}
           skip-if-unchanged: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.skip_if_unchanged) || 'true' }}
           require-main-tip: ${{ github.event_name == 'workflow_run' && 'true' || 'false' }}
           require-check-name: ${{ github.event_name == 'workflow_dispatch' && 'ci-required' || '' }}

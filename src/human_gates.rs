@@ -199,42 +199,53 @@ struct WorkflowCheck {
 async fn latest_completed_workflow_green(
     gh_repo: &str,
     workflow_name: &str,
+    pulse_opt: Option<&crate::github_budget::RepoMainPulse>,
 ) -> Option<WorkflowCheck> {
-    let home = crate::config_env::home_dir();
-    let mut cmd = Command::new("gh");
-    cmd.args([
-        "run",
-        "list",
-        "-R",
-        gh_repo,
-        "--workflow",
-        workflow_name,
-        "--branch",
-        "main",
-        "--limit",
-        "5",
-        "--json",
-        "conclusion,status,url,createdAt",
-    ]);
-    cmd.env(
-        "PATH",
-        format!(
-            "{}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
-            home
-        ),
-    );
-    cmd.env_remove("GH_TOKEN");
-    cmd.env_remove("GITHUB_TOKEN");
-    cmd.kill_on_drop(true);
+    if let Some(pulse) = pulse_opt {
+        for run in &pulse.workflow_runs {
+            if !run.workflow_name.eq_ignore_ascii_case(workflow_name) {
+                continue;
+            }
+            if !run.status.eq_ignore_ascii_case("completed") {
+                continue;
+            }
+            let conc = run.conclusion.as_str();
+            if conc.eq_ignore_ascii_case("skipped")
+                || conc.eq_ignore_ascii_case("neutral")
+                || conc.eq_ignore_ascii_case("cancelled")
+                || conc.is_empty()
+            {
+                continue;
+            }
+            return Some(WorkflowCheck {
+                green: conc.eq_ignore_ascii_case("success"),
+                run_url: run.url.clone(),
+                created_secs: parse_rfc3339_secs(&run.created_at).unwrap_or(0),
+            });
+        }
+    }
 
-    let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(10), cmd.output()).await else {
-        return None;
-    };
-    if !out.status.success() {
+    if crate::github_budget::rest_budget_low().await {
         return None;
     }
-    let runs: Vec<Value> = serde_json::from_slice(&out.stdout).ok()?;
-    for run in &runs {
+
+    let endpoint = format!("repos/{}/actions/runs?branch=main&per_page=10", gh_repo);
+    let resp = crate::github_budget::gh_rest_get_etag_cached(&endpoint, 10_000).await?;
+    let runs = resp
+        .get("workflow_runs")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .or_else(|| resp.as_array().map(Vec::as_slice))?;
+    for run in runs {
+        let name = run
+            .get("name")
+            .or_else(|| run.get("workflowName"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if !name.eq_ignore_ascii_case(workflow_name) {
+            continue;
+        }
         let st = run.get("status").and_then(Value::as_str).unwrap_or("");
         if !st.eq_ignore_ascii_case("completed") {
             continue;
@@ -247,12 +258,14 @@ async fn latest_completed_workflow_green(
             continue;
         }
         let url = run
-            .get("url")
+            .get("html_url")
+            .or_else(|| run.get("url"))
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
         let created_secs = run
-            .get("createdAt")
+            .get("created_at")
+            .or_else(|| run.get("createdAt"))
             .and_then(Value::as_str)
             .and_then(parse_rfc3339_secs)
             .unwrap_or(0);
@@ -384,6 +397,27 @@ pub async fn reconcile_human_gates_and_recovered_workflows(
     let aut_st = crate::autonomy::read_autonomy_state(&sup.db).await;
     let mut wf_cache: HashMap<(String, String), Option<WorkflowCheck>> = HashMap::new();
 
+    let mut repos_to_probe: Vec<String> = Vec::new();
+    for wi in &paused_items {
+        let domain = wi
+            .record
+            .get("domain")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let title = wi.record.get("title").and_then(Value::as_str).unwrap_or("");
+        let summary = wi
+            .record
+            .get("summary")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if let Some((gh_repo, _)) = extract_repo_and_workflow(domain, title, summary) {
+            if !repos_to_probe.iter().any(|r| r == &gh_repo) {
+                repos_to_probe.push(gh_repo);
+            }
+        }
+    }
+    let pulses = crate::github_budget::fetch_repos_main_pulse_batched(&repos_to_probe).await;
+
     for wi in paused_items {
         let iid = crate::work_index::item_id(wi).to_string();
         if sup.workers.is_running(&iid).await {
@@ -421,7 +455,8 @@ pub async fn reconcile_human_gates_and_recovered_workflows(
         let wf_res = if let Some(cached) = wf_cache.get(&key) {
             cached.clone()
         } else {
-            let checked = latest_completed_workflow_green(&gh_repo, &wf_name).await;
+            let checked =
+                latest_completed_workflow_green(&gh_repo, &wf_name, pulses.get(&gh_repo)).await;
             wf_cache.insert(key, checked.clone());
             checked
         };
