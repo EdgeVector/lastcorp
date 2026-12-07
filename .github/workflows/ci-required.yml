@@ -93,12 +93,6 @@ jobs:
           cp "$LASTDB_BIN/lastdb" "$HOME/.local/bin/lastdb"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           echo "$LASTDB_BIN" >> "$GITHUB_PATH"
-      - name: Configure EdgeVector private repo source auth
-        uses: EdgeVector/.github/edgevector-source-auth@92f2df6dc59ae8abee0f046c31d20fed15a2a157
-        with:
-          app-id: ${{ secrets.EDGEVECTOR_APP_ID }}
-          app-private-key: ${{ secrets.EDGEVECTOR_APP_PRIVATE_KEY }}
-          source-token: ${{ secrets.APP_SOURCE_TOKEN || secrets.APP_SOURCE_READ_TOKEN || secrets.GH_PAT }}
       - name: Start a node
         run: lastdb dev up --json
       - name: Install the declared Papercuts dependency
