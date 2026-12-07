@@ -20,6 +20,8 @@ Version 0.5.15 selects accessible `terra` and `sol` models from `codex debug mod
 
 Version 0.5.16 adds proactive CEO North-Star driving (`north-stars`), isolated `lastdb dev` post-fix qualification dossiers (`qualifications`), log-grounded 2-pass PR shepherding with obsolete/exhausted PR cleanup and ready-PR auto-merge arming, clean-room multi-user ecosystem journey dogfooding (`eco-dogfood`), and cross-repo `DependsOn:` rollout chains plus live production surface anomaly intake (`alerts`). The release changes no schema, key layout, stored data format, SDK or runtime dependency.
 
+Version 0.5.19 updates the public website probe URLs to `https://lastdb.com/` and `https://lastdb.com/apps`. The release changes no schema, key layout, stored data format, SDK or runtime dependency.
+
 An incompatible public change increments the experimental minor version after compatibility review. Compatible fixes, documentation and release tooling increment the patch. Experimental status does not permit data loss.
 
 ## Version sources and release evidence

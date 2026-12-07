@@ -449,7 +449,7 @@ async fn journey_registry_catalog() -> JourneyCheckResult {
 async fn journey_public_web_surfaces() -> JourneyCheckResult {
     let started = Instant::now();
     let (mut ok_parts, mut errs) = (Vec::new(), Vec::new());
-    for url in ["https://lastdb.io/", "https://thelastdb.com/apps"] {
+    for url in ["https://lastdb.com/", "https://lastdb.com/apps"] {
         match run_cmd(
             "curl",
             &["-fsSL", "--max-time", "6", "-w", "\n%{http_code}", url],
@@ -484,7 +484,7 @@ async fn journey_public_web_surfaces() -> JourneyCheckResult {
     };
     make_result(
         "public-web-surfaces",
-        "Public web surfaces (lastdb.io & thelastdb.com/apps)",
+        "Public web surfaces (lastdb.com & lastdb.com/apps)",
         started,
         res,
     )

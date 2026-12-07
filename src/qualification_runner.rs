@@ -1016,10 +1016,10 @@ async fn run_live_surface_probe(
             )
         }
         SurfaceKind::WebsitePublic => {
-            let cmd = "curl -fsSL https://lastdb.io/ && curl -fsSL https://thelastdb.com/apps".to_string();
+            let cmd = "curl -fsSL https://lastdb.com/ && curl -fsSL https://lastdb.com/apps".to_string();
             let (r1, r2) = tokio::join!(
-                check_http_html("https://lastdb.io/"),
-                check_http_html("https://thelastdb.com/apps"),
+                check_http_html("https://lastdb.com/"),
+                check_http_html("https://lastdb.com/apps"),
             );
             let (surf_ok, surf_note) = match (r1, r2) {
                 (Ok(a), Ok(b)) => (true, format!("{a}, {b}")),
