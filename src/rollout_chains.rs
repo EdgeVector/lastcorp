@@ -447,7 +447,7 @@ fn eval_registry(res: Result<(bool, String, String), String>) -> (bool, String) 
 
 async fn check_all_surfaces(checked_at: &str) -> Vec<ProductionSurfaceStatus> {
     let deploy_args: Vec<&str> = "run list -R EdgeVector/exemem-infra --workflow deploy.yml --branch main --limit 3 --json status,conclusion,url".split(' ').collect();
-    let web_args: Vec<&str> = "-fsSI --max-time 6 https://lastdb.io/".split(' ').collect();
+    let web_args: Vec<&str> = "-fsSIL --max-time 6 https://lastdb.io/".split(' ').collect();
     let reg_args: Vec<&str> = "app list --env prod --channel stable --json"
         .split(' ')
         .collect();
