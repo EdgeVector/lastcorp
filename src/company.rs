@@ -6,8 +6,8 @@ use crate::probes::{
 use crate::router::AgentRouter;
 use crate::schemas::*;
 use crate::time_util::{
-    format_rfc3339_millis, inv_ts_range_key, now_epoch_ms, now_rfc3339, parse_rfc3339_secs,
-    today_ymd,
+    format_rfc3339_millis, inv_ts_range_key, now_epoch_ms, now_epoch_secs, now_rfc3339,
+    parse_rfc3339_secs, today_ymd,
 };
 use crate::worker::WorkerCoordinator;
 use serde::{Deserialize, Serialize};
@@ -2699,149 +2699,162 @@ impl CompanySupervisor {
 
         let reply_text = if let Some(direct) = action_taken {
             direct
-        } else if llm_active {
-            let tier = if agent_id == "CEO" || agent_id == "CTO" {
-                if credit_mode == "full" {
-                    "hard"
+        } else {
+            let grounding = self
+                .collect_live_grounding_snapshot(agent_id, &latest_state.record)
+                .await;
+            if llm_active {
+                let tier = if agent_id == "CEO" || agent_id == "CTO" {
+                    if credit_mode == "full" {
+                        "hard"
+                    } else {
+                        "normal"
+                    }
                 } else {
-                    "normal"
-                }
-            } else {
-                "fast"
-            };
-            let prior_thread = self
-                .db
-                .read_range(SCHEMA_COMM_MESSAGE, thread_id, None, Some("thread_id"), 12)
-                .await
-                .unwrap_or_default();
+                    "fast"
+                };
+                let prior_thread = self
+                    .db
+                    .read_range(SCHEMA_COMM_MESSAGE, thread_id, None, Some("thread_id"), 12)
+                    .await
+                    .unwrap_or_default();
 
-            // Detect if Founder explicitly asked `agent_id` to consult/ask a colleague (e.g. "Can you ask the CTO?").
-            let mut consulted_peers: Vec<(String, String, String)> = Vec::new();
-            if let Some(explicit_peer) = detect_explicit_peer_consult_target(agent_id, msg_trimmed)
-            {
-                let consult_q =
-                    build_consult_question_from_thread(&prior_thread, msg_trimmed, &explicit_peer);
-                if let Ok(peer_ans) = self
-                    .consult_peer_agent(agent_id, &explicit_peer, &consult_q)
+                // Detect if Founder explicitly asked `agent_id` to consult/ask a colleague (e.g. "Can you ask the CTO?").
+                let mut consulted_peers: Vec<(String, String, String)> = Vec::new();
+                if let Some(explicit_peer) =
+                    detect_explicit_peer_consult_target(agent_id, msg_trimmed)
+                {
+                    let consult_q = build_consult_question_from_thread(
+                        &prior_thread,
+                        msg_trimmed,
+                        &explicit_peer,
+                    );
+                    if let Ok(peer_ans) = self
+                        .consult_peer_agent(agent_id, &explicit_peer, &consult_q)
+                        .await
+                    {
+                        consulted_peers.push((explicit_peer, consult_q, peer_ans));
+                    }
+                }
+
+                let context_prompt = self
+                    .build_live_agent_chat_prompt(
+                        agent_id,
+                        &latest_state.record,
+                        &docs,
+                        &recent_actions,
+                        &prior_thread,
+                        &consulted_peers,
+                        &grounding,
+                        msg_trimmed,
+                    )
+                    .await;
+                match self
+                    .router
+                    .dispatch(agent_id, tier, &context_prompt, 65_000)
                     .await
                 {
-                    consulted_peers.push((explicit_peer, consult_q, peer_ans));
-                }
-            }
+                    Ok(mut route_res) => {
+                        // Also support autonomous agent-initiated `[[CONSULT: <AGENT_ID> | <QUESTION>]]` directives!
+                        let auto_consults = parse_consult_directives(&route_res.reply, agent_id);
+                        if !auto_consults.is_empty() && consulted_peers.is_empty() {
+                            for (peer_id, peer_q) in auto_consults.into_iter().take(2) {
+                                if let Ok(peer_ans) =
+                                    self.consult_peer_agent(agent_id, &peer_id, &peer_q).await
+                                {
+                                    consulted_peers.push((peer_id, peer_q, peer_ans));
+                                }
+                            }
+                            if !consulted_peers.is_empty() {
+                                let followup_prompt = self
+                                    .build_live_agent_chat_prompt(
+                                        agent_id,
+                                        &latest_state.record,
+                                        &docs,
+                                        &recent_actions,
+                                        &prior_thread,
+                                        &consulted_peers,
+                                        &grounding,
+                                        msg_trimmed,
+                                    )
+                                    .await;
+                                if let Ok(second_res) = self
+                                    .router
+                                    .dispatch(agent_id, tier, &followup_prompt, 65_000)
+                                    .await
+                                {
+                                    route_res = second_res;
+                                }
+                            }
+                        }
 
-            let context_prompt = self
-                .build_live_agent_chat_prompt(
+                        let raw_no_consult = strip_consult_directives(route_res.reply.trim());
+                        let (clean_reply, directives) =
+                            crate::schedules::parse_agent_directives(&raw_no_consult);
+                        let directive_receipts = crate::schedules::execute_agent_directives(
+                            self,
+                            agent_id,
+                            &directives,
+                            false,
+                        )
+                        .await;
+                        let directive_note = if directive_receipts.is_empty() {
+                            String::new()
+                        } else {
+                            format!("{} · ", directive_receipts.join(" · "))
+                        };
+                        let consult_note = if consulted_peers.is_empty() {
+                            String::new()
+                        } else {
+                            let names: Vec<&str> =
+                                consulted_peers.iter().map(|(p, _, _)| p.as_str()).collect();
+                            format!("consulted `{}` via CommMessage · ", names.join("`, `"))
+                        };
+                        let badge = if route_res.failover_occurred {
+                            format!(
+                                "{}{}routed via `{} / {}` · failover · `{}ms`",
+                                directive_note,
+                                consult_note,
+                                route_res.selected_provider,
+                                route_res.selected_model,
+                                route_res.latency_ms
+                            )
+                        } else {
+                            format!(
+                                "{}{}routed via `{} / {}` · `{}ms`",
+                                directive_note,
+                                consult_note,
+                                route_res.selected_provider,
+                                route_res.selected_model,
+                                route_res.latency_ms
+                            )
+                        };
+                        format!("{}\n\n*({})*", clean_reply, badge)
+                    }
+                    Err(_) => {
+                        format!(
+                            "{}\n\n*(all LLM providers out of credits — answered via deterministic LastDB state)*",
+                            synthesize_grounded_reply(
+                                agent_id,
+                                &latest_state.record,
+                                &docs,
+                                &recent_actions,
+                                Some(&grounding),
+                                msg_trimmed,
+                            )
+                        )
+                    }
+                }
+            } else {
+                synthesize_grounded_reply(
                     agent_id,
                     &latest_state.record,
                     &docs,
                     &recent_actions,
-                    &prior_thread,
-                    &consulted_peers,
+                    Some(&grounding),
                     msg_trimmed,
                 )
-                .await;
-            match self
-                .router
-                .dispatch(agent_id, tier, &context_prompt, 65_000)
-                .await
-            {
-                Ok(mut route_res) => {
-                    // Also support autonomous agent-initiated `[[CONSULT: <AGENT_ID> | <QUESTION>]]` directives!
-                    let auto_consults = parse_consult_directives(&route_res.reply, agent_id);
-                    if !auto_consults.is_empty() && consulted_peers.is_empty() {
-                        for (peer_id, peer_q) in auto_consults.into_iter().take(2) {
-                            if let Ok(peer_ans) =
-                                self.consult_peer_agent(agent_id, &peer_id, &peer_q).await
-                            {
-                                consulted_peers.push((peer_id, peer_q, peer_ans));
-                            }
-                        }
-                        if !consulted_peers.is_empty() {
-                            let followup_prompt = self
-                                .build_live_agent_chat_prompt(
-                                    agent_id,
-                                    &latest_state.record,
-                                    &docs,
-                                    &recent_actions,
-                                    &prior_thread,
-                                    &consulted_peers,
-                                    msg_trimmed,
-                                )
-                                .await;
-                            if let Ok(second_res) = self
-                                .router
-                                .dispatch(agent_id, tier, &followup_prompt, 65_000)
-                                .await
-                            {
-                                route_res = second_res;
-                            }
-                        }
-                    }
-
-                    let raw_no_consult = strip_consult_directives(route_res.reply.trim());
-                    let (clean_reply, directives) =
-                        crate::schedules::parse_agent_directives(&raw_no_consult);
-                    let directive_receipts = crate::schedules::execute_agent_directives(
-                        self,
-                        agent_id,
-                        &directives,
-                        false,
-                    )
-                    .await;
-                    let directive_note = if directive_receipts.is_empty() {
-                        String::new()
-                    } else {
-                        format!("{} · ", directive_receipts.join(" · "))
-                    };
-                    let consult_note = if consulted_peers.is_empty() {
-                        String::new()
-                    } else {
-                        let names: Vec<&str> =
-                            consulted_peers.iter().map(|(p, _, _)| p.as_str()).collect();
-                        format!("consulted `{}` via CommMessage · ", names.join("`, `"))
-                    };
-                    let badge = if route_res.failover_occurred {
-                        format!(
-                            "{}{}routed via `{} / {}` · failover · `{}ms`",
-                            directive_note,
-                            consult_note,
-                            route_res.selected_provider,
-                            route_res.selected_model,
-                            route_res.latency_ms
-                        )
-                    } else {
-                        format!(
-                            "{}{}routed via `{} / {}` · `{}ms`",
-                            directive_note,
-                            consult_note,
-                            route_res.selected_provider,
-                            route_res.selected_model,
-                            route_res.latency_ms
-                        )
-                    };
-                    format!("{}\n\n*({})*", clean_reply, badge)
-                }
-                Err(_) => {
-                    format!(
-                        "{}\n\n*(all LLM providers out of credits — answered via deterministic LastDB state)*",
-                        synthesize_grounded_reply(
-                            agent_id,
-                            &latest_state.record,
-                            &docs,
-                            &recent_actions,
-                            msg_trimmed,
-                        )
-                    )
-                }
             }
-        } else {
-            synthesize_grounded_reply(
-                agent_id,
-                &latest_state.record,
-                &docs,
-                &recent_actions,
-                msg_trimmed,
-            )
         };
 
         // 3. Persist agent's reply in CommMessage + log interaction to ActionLedger.
@@ -2969,6 +2982,7 @@ impl CompanySupervisor {
                     &peer_state.record,
                     &combined_docs,
                     &peer_actions,
+                    None,
                     question,
                 ),
                 held_work_summary
@@ -3013,30 +3027,50 @@ impl CompanySupervisor {
         Ok(answer)
     }
 
-    async fn build_live_agent_chat_prompt(
+    async fn collect_live_grounding_snapshot(
         &self,
         agent_id: &str,
-        state: &Value,
-        docs: &[StoredRecord],
-        recent_actions: &[StoredRecord],
-        prior_thread: &[StoredRecord],
-        consulted_peers: &[(String, String, String)],
-        question: &str,
-    ) -> String {
-        let (all_states_res, all_work_res, global_docs_res, shipped_res) = tokio::join!(
+        agent_state: &Value,
+    ) -> LiveGroundingSnapshot {
+        let is_executive = matches!(agent_id, "CEO" | "COO" | "CTO");
+        let owned_repos: Vec<String> = agent_state
+            .get("owned_repos_json")
+            .and_then(Value::as_str)
+            .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+            .unwrap_or_default();
+
+        let (
+            all_states_res,
+            all_work_res,
+            global_docs_res,
+            shipped_res,
+            surfaces,
+            kpi_targets_res,
+            papercuts,
+            apps,
+            north_stars,
+            quota,
+            aut_st,
+        ) = tokio::join!(
             self.db.read_all_in_schema(SCHEMA_AGENT_STATE),
-            // The chat prompt lists every item's outcome.
             crate::work_index::all_items(&self.db),
             self.db
                 .read_range(SCHEMA_AGENT_DOC, "GLOBAL", None, None, 20),
             crate::shipped::collect_shipped_report(&self.db),
+            crate::rollout_chains::read_live_alert_matrix(&self.db),
+            crate::kpi_targets::read_kpi_targets(&self.db),
+            probe_papercuts(),
+            probe_lastdb_apps(),
+            crate::north_star::list_north_stars(&self.db),
+            crate::github_budget::get_rate_limit_snapshot(),
+            crate::autonomy::read_autonomy_state(&self.db),
         );
 
         let all_states = all_states_res.unwrap_or_default();
         let all_work = all_work_res.unwrap_or_default();
-        // WorkerRun by key for exactly these items, in one batched read.
+        let global_docs = global_docs_res.unwrap_or_default();
         let work_ids: Vec<&str> = all_work.iter().map(crate::work_index::item_id).collect();
-        let runs_map: std::collections::HashMap<String, Value> =
+        let runs_map: HashMap<String, Value> =
             crate::work_index::worker_runs_for(&self.db, &work_ids)
                 .await
                 .unwrap_or_default()
@@ -3044,17 +3078,141 @@ impl CompanySupervisor {
                 .map(|(id, r)| (id, r.record))
                 .collect();
 
-        let shipped_summary_txt = match &shipped_res {
+        // Collect concrete repos for live GitHub open PR lookup (batched, GraphQL-cached).
+        let mut target_repos: Vec<String> = Vec::new();
+        if is_executive {
+            for st in &all_states {
+                let repos: Vec<String> = st
+                    .record
+                    .get("owned_repos_json")
+                    .and_then(Value::as_str)
+                    .and_then(|s| serde_json::from_str(s).ok())
+                    .unwrap_or_default();
+                for r in repos {
+                    if r.contains('/') && !r.contains('*') && !target_repos.contains(&r) {
+                        target_repos.push(r);
+                    }
+                }
+            }
+        } else {
+            for r in &owned_repos {
+                if r.contains('/') && !r.contains('*') && !target_repos.contains(r) {
+                    target_repos.push(r.clone());
+                }
+            }
+        }
+        let live_repo_prs = probe_github_prs_batched(&target_repos).await;
+
+        let now_secs = now_epoch_secs();
+        let open_only: Vec<StoredRecord> = all_work
+            .iter()
+            .filter(|w| work_item_is_active(&w.record))
+            .cloned()
+            .collect();
+        let roi_summary = crate::autonomy::summarize_subsystem_effectiveness(&open_only, &aut_st);
+        let kpi_targets = kpi_targets_res.unwrap_or_default();
+        let scorecard =
+            crate::kpi_targets::evaluate_kpi_scorecard(&kpi_targets, &open_only, &papercuts, &apps);
+
+        let shipped_summary_json = match &shipped_res {
             Ok(rep) => serde_json::to_string_pretty(&rep["summary"]).unwrap_or_default(),
             Err(_) => "{}".to_string(),
         };
 
-        // Group all papercut (`pc-*`) and external repo initiatives so CEO/CTO/COO/Guardians see exact outcomes!
-        let mut resolved_external = Vec::new();
-        let mut open_prs_external = Vec::new();
-        let mut queued_or_executing = Vec::new();
-        let mut stalled_or_failed = Vec::new();
-        let mut recent_rsi = Vec::new();
+        // 1. 24h Actual Merged PRs & Self-Upgrades (strictly distinct from PR reviews)
+        let mut merged_24h = Vec::new();
+        let mut merged_older = Vec::new();
+        let mut recent_reviews = Vec::new();
+        let mut company_24h_merges_total = 0usize;
+
+        if let Ok(rep) = &shipped_res {
+            if let Some(arr) = rep.get("deliveries").and_then(Value::as_array) {
+                for d in arr {
+                    let kind = d.get("kind").and_then(Value::as_str).unwrap_or("");
+                    let category = d.get("category").and_then(Value::as_str).unwrap_or("");
+                    let actor = d.get("actor").and_then(Value::as_str).unwrap_or("");
+                    let domain = d.get("domain").and_then(Value::as_str).unwrap_or("");
+                    let title = d.get("title").and_then(Value::as_str).unwrap_or("");
+                    let pr_url = d.get("pr_url").and_then(Value::as_str).unwrap_or("");
+                    let sha = d.get("commit_sha").and_then(Value::as_str).unwrap_or("");
+                    let badge = d.get("badge").and_then(Value::as_str).unwrap_or("");
+                    let ts_str = d.get("timestamp").and_then(Value::as_str).unwrap_or("");
+                    let ts_epoch = d.get("timestamp_epoch").and_then(Value::as_u64).unwrap_or(0);
+                    let details = d.get("details").and_then(Value::as_str).unwrap_or("");
+                    let in_24h = ts_epoch > 0 && now_secs.saturating_sub(ts_epoch) <= 86_400;
+                    let belongs = is_executive
+                        || actor == agent_id
+                        || repo_matches_owned(domain, agent_id, &owned_repos);
+
+                    if matches!(kind, "external_pr_merged" | "self_upgrade") {
+                        if in_24h {
+                            company_24h_merges_total += 1;
+                        }
+                        if !belongs {
+                            continue;
+                        }
+                        let age_lbl = if ts_epoch > 0 {
+                            format_duration_human(now_secs.saturating_sub(ts_epoch))
+                        } else {
+                            ts_str.to_string()
+                        };
+                        let loc = if !pr_url.is_empty() {
+                            format!("PR: {}", pr_url)
+                        } else if !sha.is_empty() {
+                            format!("Commit: `{}`", sha)
+                        } else {
+                            "merged".to_string()
+                        };
+                        let line = format!(
+                            "- [{}] `{}` | Guardian: `{}` | {} | {} ago | {}{}",
+                            badge,
+                            domain,
+                            actor,
+                            loc,
+                            age_lbl,
+                            truncate_str(title, 110),
+                            if details.is_empty() {
+                                String::new()
+                            } else {
+                                format!(
+                                    " — {}",
+                                    truncate_str(&details.replace('\n', " "), 140)
+                                )
+                            }
+                        );
+                        if in_24h {
+                            merged_24h.push(line);
+                        } else if merged_older.len() < 6 {
+                            merged_older.push(line);
+                        }
+                    } else if category == "pr_review" && belongs && recent_reviews.len() < 10 {
+                        let verdict = d.get("verdict").and_then(Value::as_str).unwrap_or("");
+                        let age_lbl = if ts_epoch > 0 {
+                            format!("{} ago", format_duration_human(now_secs.saturating_sub(ts_epoch)))
+                        } else {
+                            ts_str.to_string()
+                        };
+                        recent_reviews.push(format!(
+                            "- [{}] `{}` | PR: {} | Auditor: `{}` | Verdict: `{}` | {} | {}",
+                            badge,
+                            domain,
+                            pr_url,
+                            actor,
+                            verdict,
+                            age_lbl,
+                            truncate_str(title, 100)
+                        ));
+                    }
+                }
+            }
+        }
+
+        // 2. Active / Queued / Paused / Open-PR WorkItems with exact stage duration & errors
+        let mut open_prs = Vec::new();
+        let mut seen_pr_urls: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut active_or_queued = Vec::new();
+        let mut paused_or_waiting = Vec::new();
+        let mut recent_rejected = Vec::new();
 
         let mut sorted_work: Vec<&Value> = all_work.iter().map(|w| &w.record).collect();
         sorted_work.sort_by(|a, b| {
@@ -3065,107 +3223,352 @@ impl CompanySupervisor {
 
         for w in sorted_work {
             let iid = w.get("item_id").and_then(Value::as_str).unwrap_or("");
+            let kind = w.get("work_kind").and_then(Value::as_str).unwrap_or("");
+            if iid.is_empty() || kind == "hiring_proposal" {
+                continue;
+            }
             let title = w.get("title").and_then(Value::as_str).unwrap_or("");
             let domain = w.get("domain").and_then(Value::as_str).unwrap_or("");
             let owner = w.get("owner_agent").and_then(Value::as_str).unwrap_or("");
-            let w_status = w.get("work_status").and_then(Value::as_str).unwrap_or("");
-            let kind = w.get("work_kind").and_then(Value::as_str).unwrap_or("");
-            if kind == "hiring_proposal" {
-                continue;
-            }
-            let is_self = domain.eq_ignore_ascii_case("last-corp")
-                || domain.ends_with("last-corp-rust")
-                || owner == "LastCorpGuardian";
-            let run = runs_map.get(iid);
-            let pr_url = run
-                .and_then(|r| r.get("pr_url"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let commit_sha = run
-                .and_then(|r| r.get("commit_sha"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let stage = run
-                .and_then(|r| r.get("exec_stage"))
-                .and_then(Value::as_str)
-                .unwrap_or("untracked");
-            let worker_summary = run
-                .and_then(|r| r.get("worker_summary"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
+            let req_by = w.get("requested_by").and_then(Value::as_str).unwrap_or("");
+            let raw_status = w.get("work_status").and_then(Value::as_str).unwrap_or("");
             let cto_notes = w.get("cto_notes").and_then(Value::as_str).unwrap_or("");
-            let last_err = run
-                .and_then(|r| r.get("last_error"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let sig_out = run
-                .and_then(|r| r.get("signal_output"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
 
-            if is_self {
-                if recent_rsi.len() < 6 {
-                    recent_rsi.push(format!(
-                        "- `{}` [{} · commit `{}`]: {}",
-                        iid, w_status, commit_sha, title
-                    ));
-                }
+            let belongs = is_executive
+                || owner == agent_id
+                || (req_by == agent_id && !owner.is_empty())
+                || repo_matches_owned(domain, agent_id, &owned_repos);
+            if !belongs {
                 continue;
             }
 
-            let tag = if iid.starts_with("pc-") {
-                "PAPERCUT"
+            let empty_run = json!({});
+            let run = runs_map.get(iid).unwrap_or(&empty_run);
+            let pr_url = run.get("pr_url").and_then(Value::as_str).unwrap_or("");
+            let last_err = run.get("last_error").and_then(Value::as_str).unwrap_or("").trim();
+            let sig_out = run
+                .get("signal_output")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let worker_summary = run
+                .get("worker_summary")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+
+            let effective_status = if raw_status == "needs_attention" {
+                crate::human_gates::classify_work_failure(last_err).0
             } else {
-                "EXTERNAL_FEATURE"
+                raw_status
+            };
+
+            let stage_dur = crate::worker::current_stage_duration(w, run, now_secs);
+            let stage_name = stage_dur
+                .get("stage")
+                .and_then(Value::as_str)
+                .unwrap_or(effective_status);
+            let age_str = stage_dur
+                .get("duration_secs")
+                .and_then(Value::as_u64)
+                .map(format_duration_human)
+                .unwrap_or_else(|| "unknown".to_string());
+            let aging_tag = if stage_dur
+                .get("is_aging")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                " [AGING]"
+            } else {
+                ""
             };
             let detail_excerpt = if !worker_summary.is_empty() {
-                truncate_str(&worker_summary.replace('\n', " "), 260)
+                truncate_str(&worker_summary.replace('\n', " "), 200)
             } else {
-                truncate_str(&cto_notes.replace('\n', " "), 220)
+                truncate_str(&cto_notes.replace('\n', " "), 180)
             };
 
-            match w_status {
-                "completed" => {
-                    resolved_external.push(format!(
-                        "- [{} · MERGED/RESOLVED] `{}` | Repo: `{}` | Guardian: `{}` | PR: {} | Commit: `{}`\n  Title: {}\n  What was done: {}",
-                        tag, iid, domain, owner, if pr_url.is_empty() { "local" } else { pr_url }, commit_sha, title, detail_excerpt
-                    ));
-                }
+            match effective_status {
+                "completed" => {}
                 "pr_open" => {
-                    open_prs_external.push(format!(
-                        "- [{} · PR OPEN] `{}` | Repo: `{}` | Guardian: `{}` | PR: {} | Stage: `{}` | Signal: {}\n  Title: {}\n  What was coded: {}",
-                        tag, iid, domain, owner, pr_url, stage, truncate_str(sig_out, 140), title, detail_excerpt
-                    ));
-                }
-                "needs_attention" | "rejected" => {
-                    stalled_or_failed.push(format!(
-                        "- [{} · {}] `{}` | Repo: `{}` | Guardian: `{}` | Stage: `{}`\n  Title: {}\n  Failure/Blocker: {}\n  CTO Scope: {}",
-                        tag,
-                        w_status.to_ascii_uppercase(),
+                    if !pr_url.is_empty() {
+                        seen_pr_urls.insert(pr_url.to_string());
+                    }
+                    open_prs.push(format!(
+                        "- [PR OPEN] `{}` | Repo: `{}` | Owner: `{}` | Stage: `{}` ({}){} | PR: {} | Signal: {} | Title: {}",
                         iid,
                         domain,
                         owner,
-                        stage,
-                        title,
-                        if last_err.is_empty() { "none recorded" } else { last_err },
-                        truncate_str(&cto_notes.replace('\n', " "), 180)
+                        stage_name,
+                        age_str,
+                        aging_tag,
+                        if pr_url.is_empty() { "pending URL" } else { pr_url },
+                        truncate_str(sig_out, 120),
+                        truncate_str(title, 100)
                     ));
+                }
+                "agent_paused" | "waiting_on_founder" | "needs_attention" => {
+                    let err_txt = if !last_err.is_empty() {
+                        truncate_str(&last_err.replace('\n', " "), 220)
+                    } else if !cto_notes.is_empty() {
+                        truncate_str(&cto_notes.replace('\n', " "), 180)
+                    } else {
+                        "none recorded".to_string()
+                    };
+                    paused_or_waiting.push(format!(
+                        "- [{}] `{}` | Repo: `{}` | Owner: `{}` | Stage: `{}` ({}){} | Title: {} | Error/Note: {}",
+                        effective_status.to_ascii_uppercase(),
+                        iid,
+                        domain,
+                        owner,
+                        stage_name,
+                        age_str,
+                        aging_tag,
+                        truncate_str(title, 100),
+                        err_txt
+                    ));
+                }
+                "rejected" => {
+                    if recent_rejected.len() < 5 {
+                        let reason = if !last_err.is_empty() {
+                            last_err
+                        } else {
+                            cto_notes
+                        };
+                        recent_rejected.push(format!(
+                            "- [REJECTED] `{}` | Repo: `{}` | Owner: `{}` | Title: {} | Reason: {}",
+                            iid,
+                            domain,
+                            owner,
+                            truncate_str(title, 90),
+                            truncate_str(&reason.replace('\n', " "), 140)
+                        ));
+                    }
                 }
                 _ => {
-                    queued_or_executing.push(format!(
-                        "- [{} · {} / stage={}] `{}` | Repo: `{}` | Guardian: `{}`\n  Title: {}\n  CTO Plan: {}",
-                        tag,
-                        w_status.to_ascii_uppercase(),
-                        stage,
+                    let err_note = if !last_err.is_empty() {
+                        format!(
+                            " | LastError: {}",
+                            truncate_str(&last_err.replace('\n', " "), 140)
+                        )
+                    } else {
+                        String::new()
+                    };
+                    active_or_queued.push(format!(
+                        "- [{}] `{}` | Repo: `{}` | Owner: `{}` | Stage: `{}` ({}){}{} | Title: {} | Note: {}",
+                        effective_status.to_ascii_uppercase(),
                         iid,
                         domain,
                         owner,
-                        title,
+                        stage_name,
+                        age_str,
+                        aging_tag,
+                        err_note,
+                        truncate_str(title, 100),
                         detail_excerpt
                     ));
                 }
             }
         }
+
+        // Supplement with live GitHub open PRs on owned repos not already captured via WorkItems.
+        for (repo, prs) in &live_repo_prs {
+            for pr in prs {
+                let url = format!("https://github.com/{}/pull/{}", repo, pr.number);
+                if seen_pr_urls.contains(&url) {
+                    continue;
+                }
+                let review_lbl = if pr.review_decision.is_empty() {
+                    "REVIEW_PENDING"
+                } else {
+                    pr.review_decision.as_str()
+                };
+                open_prs.push(format!(
+                    "- [LIVE GITHUB PR{} · {}] `{}#{}` | URL: {} | Branch: `{}` | Updated: {} | Title: {}",
+                    if pr.is_draft { " · DRAFT" } else { "" },
+                    review_lbl,
+                    repo,
+                    pr.number,
+                    url,
+                    pr.branch,
+                    pr.updated_at,
+                    truncate_str(&pr.title, 100)
+                ));
+            }
+        }
+
+        // 3. 5-Surface Production Alert Matrix
+        let relevant_surfaces: Vec<&crate::rollout_chains::ProductionSurfaceStatus> = if is_executive
+            || agent_id == "ObservabilityGuardian"
+        {
+            surfaces.iter().collect()
+        } else {
+            surfaces
+                .iter()
+                .filter(|s| {
+                    s.owner_agent == agent_id || repo_matches_owned(&s.repo, agent_id, &owned_repos)
+                })
+                .collect()
+        };
+        let total_healthy = surfaces.iter().filter(|s| s.healthy).count();
+        let surfaces_block = if surfaces.is_empty() {
+            "No production alert matrix snapshot recorded yet (`ObservabilityGuardian` has not run yet)."
+                .to_string()
+        } else if relevant_surfaces.is_empty() {
+            format!(
+                "Company-wide production surfaces: `{}/{}` healthy (no surfaces assigned directly to `{}`).",
+                total_healthy,
+                surfaces.len(),
+                agent_id
+            )
+        } else {
+            let lines: Vec<String> = relevant_surfaces
+                .iter()
+                .map(|s| {
+                    format!(
+                        "- [{}] `{}` ({}) | Owner: `{}` | Repo: `{}` | Checked: `{}` | {}",
+                        if s.healthy { "HEALTHY" } else { "UNHEALTHY" },
+                        s.surface_id,
+                        s.name,
+                        s.owner_agent,
+                        s.repo,
+                        s.checked_at,
+                        truncate_str(&s.detail.replace('\n', " "), 120)
+                    )
+                })
+                .collect();
+            format!(
+                "Production Surfaces (`{}/{}` healthy overall):\n{}",
+                total_healthy,
+                surfaces.len(),
+                lines.join("\n")
+            )
+        };
+
+        // 4. KPI Scorecard (`met` vs `GAP`)
+        let owned_stalled_count = open_only
+            .iter()
+            .filter(|w| {
+                w.record.get("owner_agent").and_then(Value::as_str) == Some(agent_id)
+                    && matches!(
+                        w.record.get("work_status").and_then(Value::as_str),
+                        Some("needs_attention" | "waiting_on_founder" | "agent_paused")
+                    )
+            })
+            .count();
+        let kpi_lines: Vec<String> = scorecard
+            .rows
+            .iter()
+            .filter(|row| {
+                if is_executive {
+                    return true;
+                }
+                match agent_id {
+                    "AppEcosystemGuardian" => {
+                        row.metric.contains("Papercut") || row.metric.contains("Apps")
+                    }
+                    "LastCorpGuardian" => {
+                        row.metric.contains("RSI") || row.metric.contains("Stalled")
+                    }
+                    "LastDBGuardian" => {
+                        row.metric.contains("Apps") || row.metric.contains("Stalled")
+                    }
+                    _ => row.metric.contains("Stalled"),
+                }
+            })
+            .map(|row| {
+                format!(
+                    "- [{}] {}: actual `{}` (target `{}`)",
+                    if row.met { "met" } else { "GAP" },
+                    row.metric,
+                    row.actual,
+                    row.target_desc
+                )
+            })
+            .collect();
+        let kpi_block = format!(
+            "Company KPI Scorecard (`{}/{}` met, evaluated `{}`):\n{}{}",
+            scorecard.met_count,
+            scorecard.total_count,
+            scorecard.evaluated_at,
+            if kpi_lines.is_empty() {
+                "- All company KPI rows summarized above.".to_string()
+            } else {
+                kpi_lines.join("\n")
+            },
+            if !is_executive {
+                format!(
+                    "\n- Domain Owned Paused/Stalled Work Items: `{}`",
+                    owned_stalled_count
+                )
+            } else {
+                String::new()
+            }
+        );
+
+        // 5. North-Star Progress
+        let relevant_ns: Vec<&crate::north_star::NorthStarGoal> = if is_executive {
+            north_stars.iter().collect()
+        } else {
+            north_stars
+                .iter()
+                .filter(|g| {
+                    g.owner_agent == agent_id
+                        || repo_matches_owned(&g.target_domain, agent_id, &owned_repos)
+                })
+                .collect()
+        };
+        let north_stars_block = if relevant_ns.is_empty() {
+            format!(
+                "No North Star goals assigned directly to `{}` ({} company-wide).",
+                agent_id,
+                north_stars.len()
+            )
+        } else {
+            relevant_ns
+                .iter()
+                .map(|g| {
+                    format!(
+                        "- `{}` [{} · owner=`{}` · domain=`{}`] `{}` | Shipped: `{}` | Last Driven: `{}` | Last Slice: `{}` | Target: {} | Metric Summary: {}",
+                        g.id,
+                        if g.enabled { "enabled" } else { "paused" },
+                        g.owner_agent,
+                        g.target_domain,
+                        g.title,
+                        g.shipped_count,
+                        if g.last_driven_at.is_empty() {
+                            "never"
+                        } else {
+                            g.last_driven_at.as_str()
+                        },
+                        if g.last_slice_item_id.is_empty() {
+                            "none"
+                        } else {
+                            g.last_slice_item_id.as_str()
+                        },
+                        g.target_metric,
+                        if g.last_metric_summary.is_empty() {
+                            "pending"
+                        } else {
+                            g.last_metric_summary.as_str()
+                        }
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        // 6. GitHub API Quota Savings
+        let github_quota_block = format!(
+            "GitHub API Budget & Savings: core_remaining=`{}/{}` (used={}), graphql_remaining=`{}/{}` (used={}), rest_calls_avoided=`{}`, cached_etag_hits=`{}`, graphql_batch_calls=`{}`",
+            quota.core_remaining,
+            quota.core_limit,
+            quota.core_used,
+            quota.graphql_remaining,
+            quota.graphql_limit,
+            quota.graphql_used,
+            quota.rest_calls_avoided,
+            quota.cached_etag_hits,
+            quota.graphql_batch_calls
+        );
 
         let roster_lines: Vec<String> = all_states
             .iter()
@@ -3190,27 +3593,38 @@ impl CompanySupervisor {
             })
             .collect();
 
-        // Include recent PR audits from shipped report so CEO can also speak about PR reviews
-        let mut pr_audit_lines = Vec::new();
-        if let Ok(rep) = &shipped_res {
-            if let Some(arr) = rep.get("deliveries").and_then(Value::as_array) {
-                for d in arr
-                    .iter()
-                    .filter(|d| d.get("category").and_then(Value::as_str) == Some("pr_review"))
-                    .take(8)
-                {
-                    pr_audit_lines.push(format!(
-                        "- {} `{}` ({}) by `{}`: {}",
-                        d.get("badge").and_then(Value::as_str).unwrap_or(""),
-                        d.get("domain").and_then(Value::as_str).unwrap_or(""),
-                        d.get("pr_url").and_then(Value::as_str).unwrap_or(""),
-                        d.get("actor").and_then(Value::as_str).unwrap_or(""),
-                        truncate_str(d.get("title").and_then(Value::as_str).unwrap_or(""), 100),
-                    ));
-                }
-            }
+        LiveGroundingSnapshot {
+            is_executive,
+            global_docs,
+            roi_summary,
+            shipped_summary_json,
+            company_24h_merges_total,
+            merged_24h,
+            merged_older,
+            open_prs,
+            active_or_queued,
+            paused_or_waiting,
+            recent_rejected,
+            recent_reviews,
+            surfaces_block,
+            kpi_block,
+            north_stars_block,
+            github_quota_block,
+            roster_lines,
         }
+    }
 
+    async fn build_live_agent_chat_prompt(
+        &self,
+        agent_id: &str,
+        state: &Value,
+        docs: &[StoredRecord],
+        recent_actions: &[StoredRecord],
+        prior_thread: &[StoredRecord],
+        consulted_peers: &[(String, String, String)],
+        snap: &LiveGroundingSnapshot,
+        question: &str,
+    ) -> String {
         let thread_txt: String = prior_thread
             .iter()
             .take(8)
@@ -3230,42 +3644,41 @@ impl CompanySupervisor {
 
         let mut effective_docs: Vec<StoredRecord> = docs.to_vec();
         if agent_id == "CTO" {
-            effective_docs.extend(global_docs_res.unwrap_or_default());
-        } else if let Ok(gdocs) = global_docs_res {
-            // Give non-CTO executives a compact index of active GLOBAL contract slugs/titles
-            if !gdocs.is_empty() {
-                let index_body = gdocs
-                    .iter()
-                    .map(|d| {
-                        format!(
-                            "- `{}` — {}",
-                            d.record
-                                .get("doc_slug")
-                                .and_then(Value::as_str)
-                                .unwrap_or(""),
-                            d.record.get("title").and_then(Value::as_str).unwrap_or(""),
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                effective_docs.push(StoredRecord {
-                    key: crate::lastdb::KeyObj {
-                        hash: "GLOBAL".to_string(),
-                        range: Some("contracts-index".to_string()),
-                    },
-                    revision: String::new(),
-                    record: json!({
-                        "doc_slug": "global-contracts-index",
-                        "body_markdown": format!("Active CTO Global Contracts (consult `CTO` for full rule bodies):\n{}", index_body),
-                    }),
-                    created_by: None,
-                });
-            }
+            effective_docs.extend(snap.global_docs.clone());
+        } else if !snap.global_docs.is_empty() {
+            // Give non-CTO agents a compact index of active GLOBAL contract slugs/titles
+            let index_body = snap
+                .global_docs
+                .iter()
+                .map(|d| {
+                    format!(
+                        "- `{}` — {}",
+                        d.record
+                            .get("doc_slug")
+                            .and_then(Value::as_str)
+                            .unwrap_or(""),
+                        d.record.get("title").and_then(Value::as_str).unwrap_or(""),
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            effective_docs.push(StoredRecord {
+                key: crate::lastdb::KeyObj {
+                    hash: "GLOBAL".to_string(),
+                    range: Some("contracts-index".to_string()),
+                },
+                revision: String::new(),
+                record: json!({
+                    "doc_slug": "global-contracts-index",
+                    "body_markdown": format!("Active CTO Global Contracts (consult `CTO` for full rule bodies):\n{}", index_body),
+                }),
+                created_by: None,
+            });
         }
 
         let consult_section = if consulted_peers.is_empty() {
             "INTER-AGENT CONSULTATION TOOL (AVAILABLE):\n\
-             You can ask any colleague agent (`CEO`, `CTO`, `COO`, `LastDBGuardian`, `AppEcosystemGuardian`, `ExememInfraGuardian`, `PeopleGuardian`, `WebsiteGuardian`, `LastCorpGuardian`, `LastCorpDogfooder`) a live question whenever the Founder asks you to check with them OR whenever their specialized contracts, runbooks, PR reviews, or audit logs are needed.\n\
+             You can ask any colleague agent (`CEO`, `CTO`, `COO`, `LastDBGuardian`, `AppEcosystemGuardian`, `ExememInfraGuardian`, `PeopleGuardian`, `WebsiteGuardian`, `ObservabilityGuardian`, `LastCorpGuardian`, `LastCorpDogfooder`) a live question whenever the Founder asks you to check with them OR whenever their specialized contracts, runbooks, PR reviews, or audit logs are needed.\n\
              To consult a colleague right now, emit ONLY `[[CONSULT: <AGENT_ID> | <specific question>]]` on its own line (up to 2 colleagues), and the system will immediately fetch their live response for you!"
                 .to_string()
         } else {
@@ -3284,13 +3697,6 @@ impl CompanySupervisor {
             )
         };
 
-        let aut_st = crate::autonomy::read_autonomy_state(&self.db).await;
-        let open_only: Vec<StoredRecord> = all_work
-            .iter()
-            .filter(|w| work_item_is_active(&w.record))
-            .cloned()
-            .collect();
-        let roi_summary = crate::autonomy::summarize_subsystem_effectiveness(&open_only, &aut_st);
         let existing_loops = crate::schedules::extract_loops_from_docs(docs);
         let loop_instructions =
             crate::schedules::directive_prompt_instructions(agent_id, &existing_loops);
@@ -3338,47 +3744,170 @@ impl CompanySupervisor {
             recent_actions,
             &effective_question,
         );
+        let scope_label = if snap.is_executive {
+            "COMPANY-WIDE (ALL GUARDIANS)".to_string()
+        } else {
+            format!("DOMAIN-SCOPED TO `{}`", agent_id)
+        };
         format!(
             "You are `{}` of The Last Corporation speaking directly with the user (the Founder).\n\
              CRITICAL IDENTITY RULE: Address the user neutrally as 'you' (or 'Founder' when needed) — NEVER address the user by any personal first name from host-level agent config files unless the user explicitly introduces themselves by name in RECENT CONVERSATION THREAD below.\n\
-             Give a sharp, candid, executive-caliber answer grounded strictly in the real company-wide telemetry below:\n\
-             - Name concrete PR URLs, repo names, papercut IDs, Guardians, what code actually shipped, what is open on CI, what is queued, and what failed (and why).\n\
-             - Never claim records are missing when they appear in the sections below.\n\n\
+             ZERO-HALLUCINATION GROUNDING RULES:\n\
+             - Ground every claim strictly in the live `{}` telemetry below. Never invent PR numbers, URLs, commits, or work items.\n\
+             - STRICT DISTINCTION: Actual **merged PRs / self-upgrades (last 24h)** are listed separately from **open PRs in flight** and **PR audits (code reviews)** — NEVER count PR reviews or open PRs as merged PRs!\n\
+             - Name concrete PR URLs, WorkItem IDs, exact stage ages, error reasons, KPI `met` vs `GAP` status, production surface status, North Stars, and GitHub quota numbers when relevant.\n\
+             - If a section lists `None`, state `0` / `None` honestly.\n\n\
              === AUTONOMY ENGINE & SUBSYSTEM ROI SCORECARD ===\n\
+             {}\n\n\
+             === {} ===\n\n\
+             === KPI SCORECARD (`met` vs `GAP`) ===\n\
+             {}\n\n\
+             === PRODUCTION SURFACES (LIVE ALERT MATRIX) ===\n\
+             {}\n\n\
+             === NORTH STAR GOALS PROGRESS ===\n\
              {}\n\n\
              {}\n\n\
              {}=== INTER-AGENT COLLABORATION ===\n{}\n\n\
-             === COMPANY-WIDE AUTONOMOUS DELIVERY SUMMARY ===\n{}\n\n\
-             === RESOLVED & MERGED EXTERNAL PRS / PAPERCUTS ({}) ===\n{}\n\n\
-             === OPEN EXTERNAL PRS IN FLIGHT ({}) ===\n{}\n\n\
-             === APPROVED & QUEUED / EXECUTING PAPERCUTS ({}) ===\n{}\n\n\
-             === STALLED / NEEDS-ATTENTION PAPERCUTS ({}) ===\n{}\n\n\
-             === RECENT AUTONOMOUS PR AUDITS ===\n{}\n\n\
-             === RECENT LAST-CORP SELF-UPGRADES (SAMPLE) ===\n{}\n\n\
+             === COMPANY-WIDE SHIPPED SUMMARY JSON ===\n{}\n\n\
+             === 24H ACTUAL MERGED PRS & SELF-UPGRADES ({} | company-wide 24h total: {}) ===\n{}\n\n\
+             === OPEN PRS IN FLIGHT ({}) ===\n{}\n\n\
+             === ACTIVE / QUEUED WORK ITEMS WITH STAGE AGE ({}) ===\n{}\n\n\
+             === PAUSED / WAITING / STUCK WORK ITEMS WITH STAGE AGE & ERRORS ({}) ===\n{}\n\n\
+             === RECENT AUTONOMOUS PR REVIEWS / AUDITS — NOT MERGED PRS ({}) ===\n{}\n\n\
+             === OLDER MERGED PRS (>24H SAMPLE) ===\n{}\n\n\
+             === RECENT REJECTED WORK ITEMS ===\n{}\n\n\
              === LIVE ROSTER SNAPSHOT ===\n{}\n\n\
              === RECENT CONVERSATION THREAD ===\n{}\n\n\
              === AGENT-SPECIFIC CONTEXT & FOUNDER QUESTION ===\n{}",
             agent_id,
-            roi_summary,
+            scope_label,
+            snap.roi_summary,
+            snap.github_quota_block,
+            snap.kpi_block,
+            snap.surfaces_block,
+            snap.north_stars_block,
             loop_instructions,
             delegation_rules_section,
             consult_section,
-            shipped_summary_txt,
-            resolved_external.len(),
-            if resolved_external.is_empty() { "- None yet.".to_string() } else { resolved_external.join("\n") },
-            open_prs_external.len(),
-            if open_prs_external.is_empty() { "- None currently open.".to_string() } else { open_prs_external.join("\n") },
-            queued_or_executing.len(),
-            if queued_or_executing.is_empty() { "- None queued.".to_string() } else { queued_or_executing.join("\n") },
-            stalled_or_failed.len(),
-            if stalled_or_failed.is_empty() { "- None stalled.".to_string() } else { stalled_or_failed.join("\n") },
-            if pr_audit_lines.is_empty() { "- None.".to_string() } else { pr_audit_lines.join("\n") },
-            recent_rsi.join("\n"),
-            roster_lines.join("\n"),
-            if thread_txt.is_empty() { "(new conversation)".to_string() } else { thread_txt },
+            snap.shipped_summary_json,
+            snap.merged_24h.len(),
+            snap.company_24h_merges_total,
+            if snap.merged_24h.is_empty() {
+                "- None in the last 24h.".to_string()
+            } else {
+                snap.merged_24h.join("\n")
+            },
+            snap.open_prs.len(),
+            if snap.open_prs.is_empty() {
+                "- None currently open.".to_string()
+            } else {
+                snap.open_prs.join("\n")
+            },
+            snap.active_or_queued.len(),
+            if snap.active_or_queued.is_empty() {
+                "- None queued or executing.".to_string()
+            } else {
+                snap.active_or_queued.join("\n")
+            },
+            snap.paused_or_waiting.len(),
+            if snap.paused_or_waiting.is_empty() {
+                "- None paused or stuck.".to_string()
+            } else {
+                snap.paused_or_waiting.join("\n")
+            },
+            snap.recent_reviews.len(),
+            if snap.recent_reviews.is_empty() {
+                "- None.".to_string()
+            } else {
+                snap.recent_reviews.join("\n")
+            },
+            if snap.merged_older.is_empty() {
+                "- None.".to_string()
+            } else {
+                snap.merged_older.join("\n")
+            },
+            if snap.recent_rejected.is_empty() {
+                "- None.".to_string()
+            } else {
+                snap.recent_rejected.join("\n")
+            },
+            snap.roster_lines.join("\n"),
+            if thread_txt.is_empty() {
+                "(new conversation)".to_string()
+            } else {
+                thread_txt
+            },
             base_prompt
         )
     }
+}
+
+struct LiveGroundingSnapshot {
+    is_executive: bool,
+    global_docs: Vec<StoredRecord>,
+    roi_summary: String,
+    shipped_summary_json: String,
+    company_24h_merges_total: usize,
+    merged_24h: Vec<String>,
+    merged_older: Vec<String>,
+    open_prs: Vec<String>,
+    active_or_queued: Vec<String>,
+    paused_or_waiting: Vec<String>,
+    recent_rejected: Vec<String>,
+    recent_reviews: Vec<String>,
+    surfaces_block: String,
+    kpi_block: String,
+    north_stars_block: String,
+    github_quota_block: String,
+    roster_lines: Vec<String>,
+}
+
+fn format_duration_human(secs: u64) -> String {
+    if secs < 60 {
+        format!("{}s", secs)
+    } else if secs < 3_600 {
+        format!("{}m", secs / 60)
+    } else if secs < 86_400 {
+        let h = secs / 3_600;
+        let m = (secs % 3_600) / 60;
+        if m == 0 {
+            format!("{}h", h)
+        } else {
+            format!("{}h {}m", h, m)
+        }
+    } else {
+        let d = secs / 86_400;
+        let h = (secs % 86_400) / 3_600;
+        if h == 0 {
+            format!("{}d", d)
+        } else {
+            format!("{}d {}h", d, h)
+        }
+    }
+}
+
+fn repo_matches_owned(repo_or_domain: &str, agent_id: &str, owned_repos: &[String]) -> bool {
+    let cand = repo_or_domain.trim().to_ascii_lowercase();
+    if cand.is_empty() {
+        return false;
+    }
+    if agent_id == "LastCorpGuardian"
+        && (cand == "last-corp" || cand.ends_with("last-corp-rust") || cand.ends_with("/lastcorp") || cand == "lastcorp")
+    {
+        return true;
+    }
+    let cand_slug = cand.rsplit('/').next().unwrap_or(&cand);
+    for raw in owned_repos {
+        let rl = raw.trim().to_ascii_lowercase();
+        if rl == "*" || rl == "edgevector/*" {
+            return true;
+        }
+        let r_slug = rl.rsplit('/').next().unwrap_or(&rl);
+        if cand == rl || (!cand_slug.is_empty() && cand_slug == r_slug) {
+            return true;
+        }
+    }
+    false
 }
 
 fn detect_explicit_peer_consult_target(current_agent: &str, msg: &str) -> Option<String> {
@@ -3402,6 +3931,7 @@ fn detect_explicit_peer_consult_target(current_agent: &str, msg: &str) -> Option
         ("exememinfraguardian", "ExememInfraGuardian"),
         ("peopleguardian", "PeopleGuardian"),
         ("websiteguardian", "WebsiteGuardian"),
+        ("observabilityguardian", "ObservabilityGuardian"),
         ("lastcorpguardian", "LastCorpGuardian"),
     ];
     for (needle, canonical) in candidates {
@@ -3690,6 +4220,7 @@ fn synthesize_grounded_reply(
     state: &Value,
     docs: &[StoredRecord],
     recent_actions: &[StoredRecord],
+    snap: Option<&LiveGroundingSnapshot>,
     question: &str,
 ) -> String {
     let title = state
@@ -3752,10 +4283,47 @@ fn synthesize_grounded_reply(
         _ => "Tip: tell me `check now` for an immediate domain probe, or `goal: <directive>` to append a standing objective to my LastDB `goals` doc.",
     };
 
+    let grounded_brief = if let Some(s) = snap {
+        let format_list = |items: &[String], empty: &str, max_n: usize| -> String {
+            if items.is_empty() {
+                empty.to_string()
+            } else {
+                items.iter().take(max_n).cloned().collect::<Vec<_>>().join("\n")
+            }
+        };
+        format!(
+            "\n\n### 24h Actual Merged PRs & Upgrades ({} | company-wide 24h: {})\n{}\n\n\
+             ### Open PRs in Flight ({})\n{}\n\n\
+             ### Active / Queued Work ({})\n{}\n\n\
+             ### Paused / Waiting / Stuck Work ({})\n{}\n\n\
+             ### Recent PR Reviews / Audits — Not Merged PRs ({})\n{}\n\n\
+             ### KPIs & Production Surfaces\n{}\n\n{}\n\n\
+             ### North Stars\n{}\n\n\
+             ### GitHub API Quota\n{}",
+            s.merged_24h.len(),
+            s.company_24h_merges_total,
+            format_list(&s.merged_24h, "- None in the last 24h.", 15),
+            s.open_prs.len(),
+            format_list(&s.open_prs, "- None open right now.", 12),
+            s.active_or_queued.len(),
+            format_list(&s.active_or_queued, "- None active or queued.", 12),
+            s.paused_or_waiting.len(),
+            format_list(&s.paused_or_waiting, "- None paused or waiting.", 12),
+            s.recent_reviews.len(),
+            format_list(&s.recent_reviews, "- None recorded recently.", 8),
+            s.kpi_block,
+            s.surfaces_block,
+            s.north_stars_block,
+            s.github_quota_block,
+        )
+    } else {
+        String::new()
+    };
+
     format!(
         "**{} (`{}`)** · Posture: `{}` · Cycle `#{}` (last heartbeat `{}`)\n\n\
          **Current Focus**: {}\n\
-         **Latest Live Signal**: {}\n\n\
+         **Latest Live Signal**: {}{}\n\n\
          {}\n\n\
          ### Recent Ledger Actions (`via: actor_id`)\n{}\n\n\
          *Query received: \"{}\". {}*",
@@ -3766,6 +4334,7 @@ fn synthesize_grounded_reply(
         last_hb,
         focus,
         last_sig,
+        grounded_brief,
         mem_snippet,
         if recent_lines.is_empty() {
             "- No prior ledger entries yet.".to_string()

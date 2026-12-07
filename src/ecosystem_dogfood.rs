@@ -36,6 +36,15 @@ pub struct EcosystemDogfoodReport {
     pub filed_papercuts: Vec<String>,
 }
 
+#[derive(Debug, Clone)]
+struct GuestCliFailure {
+    app_id: String,
+    repo: String,
+    exit_label: String,
+    canonical_err: String,
+    display: String,
+}
+
 fn claim_cooldown_slot(force_now: bool) -> bool {
     static LAST_RUN: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
     let Ok(mut guard) = LAST_RUN.get_or_init(|| Mutex::new(None)).lock() else {
@@ -226,41 +235,81 @@ fn detect_leak_or_crash(text: &str, home: &str, markers: &[String]) -> Option<&'
     None
 }
 
+fn guest_app_repo(bin_name: &str) -> (&str, String) {
+    let app_id = match bin_name {
+        "papercut" | "papercuts" => "papercuts",
+        "last-corp" | "last-corp-rust" => "lastcorp",
+        "ra" | "rad" => "remote",
+        "sm" => "state-machine",
+        other => other,
+    };
+    (app_id, format!("EdgeVector/{app_id}"))
+}
+
 async fn check_single_guest_cli(
+    name: &str,
     bin: &Path,
     home: &str,
     guest_env: &[(&str, &str)],
     markers: &[String],
-) -> Result<(), String> {
+) -> Result<(), GuestCliFailure> {
+    let (app_id, repo) = guest_app_repo(name);
+    let mk_fail = |exit_label: String, canonical_err: String| {
+        let display = if canonical_err.is_empty() {
+            format!("{name}({exit_label})")
+        } else {
+            format!("{name}({exit_label}: {canonical_err})")
+        };
+        GuestCliFailure {
+            app_id: app_id.to_string(),
+            repo: repo.clone(),
+            exit_label,
+            canonical_err,
+            display,
+        }
+    };
+
     let bin_str = bin.to_string_lossy();
-    let ver = exec_cmd(&bin_str, &["--version"], None, guest_env, None, 5).await?;
+    let ver = exec_cmd(&bin_str, &["--version"], None, guest_env, None, 5)
+        .await
+        .map_err(|e| mk_fail("spawn_err".into(), e))?;
     let ver_text = format!("{}\n{}", ver.1, ver.2);
     let ver_low = ver_text.to_ascii_lowercase();
-    let (used_help, code, text) = if ver.0 == Some(0)
+    let (used_help, code, std_out, std_err) = if ver.0 == Some(0)
         && !ver_text.trim().is_empty()
         && !ver_low.contains("unknown command")
         && !ver_low.contains("usage:")
         && !ver_low.contains("error:")
     {
-        (false, ver.0, ver_text)
+        (false, ver.0, ver.1, ver.2)
     } else if detect_leak_or_crash(&ver_text, home, markers) == Some("crash/traceback output") {
-        return Err("crashed on --version".into());
+        let err_line = crate::qualification_runner::canonical_bin_error_line(&ver.2, &ver.1, home);
+        return Err(mk_fail("crash".into(), err_line));
     } else {
-        let h = exec_cmd(&bin_str, &["--help"], None, guest_env, None, 5).await?;
-        (true, h.0, format!("{}\n{}", h.1, h.2))
+        let h = exec_cmd(&bin_str, &["--help"], None, guest_env, None, 5)
+            .await
+            .map_err(|e| mk_fail("spawn_err".into(), e))?;
+        (true, h.0, h.1, h.2)
     };
+    let text = format!("{std_out}\n{std_err}");
     let clean_exit = code == Some(0)
         || (used_help && code == Some(2) && text.to_ascii_lowercase().contains("usage:"));
     if !clean_exit || text.trim().is_empty() {
-        return Err(format!("exit={:?}", code));
+        let exit_label = code.map_or_else(|| "rc(sig)".into(), |c| format!("rc({c})"));
+        let canonical_err =
+            crate::qualification_runner::canonical_bin_error_line(&std_err, &std_out, home);
+        return Err(mk_fail(exit_label, canonical_err));
     }
     if let Some(problem) = detect_leak_or_crash(&text, home, markers) {
-        return Err(problem.into());
+        return Err(mk_fail("portability_leak".into(), problem.into()));
     }
     Ok(())
 }
 
-async fn journey_cli_guest_portability(home: &str, temp_dir: &Path) -> JourneyCheckResult {
+async fn journey_cli_guest_portability(
+    home: &str,
+    temp_dir: &Path,
+) -> (JourneyCheckResult, Vec<GuestCliFailure>) {
     let started = Instant::now();
     let bin_dir = Path::new(home).join(".local/bin");
     let tmp_str = temp_dir.to_string_lossy();
@@ -278,9 +327,9 @@ async fn journey_cli_guest_portability(home: &str, temp_dir: &Path) -> JourneyCh
             skipped += 1;
             continue;
         }
-        match check_single_guest_cli(&bin_path, home, &guest_env, &markers).await {
+        match check_single_guest_cli(name, &bin_path, home, &guest_env, &markers).await {
             Ok(()) => tested.push(name),
-            Err(e) => failures.push(format!("{}({})", name, e)),
+            Err(fail) => failures.push(fail),
         }
     }
     let res = if !tested.is_empty() && failures.is_empty() {
@@ -291,18 +340,22 @@ async fn journey_cli_guest_portability(home: &str, temp_dir: &Path) -> JourneyCh
             tested.join(", ")
         ))
     } else {
+        let fail_labels: Vec<&str> = failures.iter().map(|f| f.display.as_str()).collect();
         Err(format!(
             "Checked {} OK, {} failed: {}",
             tested.len(),
             failures.len(),
-            failures.join("; ")
+            fail_labels.join("; ")
         ))
     };
-    make_result(
-        "cli-guest-portability",
-        "Clean-room guest CLI portability (--version/--help)",
-        started,
-        res,
+    (
+        make_result(
+            "cli-guest-portability",
+            "Clean-room guest CLI portability (--version/--help)",
+            started,
+            res,
+        ),
+        failures,
     )
 }
 
@@ -545,7 +598,10 @@ async fn file_journey_papercut(check: &JourneyCheckResult, executed_at: &str) ->
         "ecosystem-dogfood journey {} failed: {}",
         check.journey_id, snippet
     );
-    let text = format!("Automated clean-room Ecosystem Dogfood failure.\n- Journey: `{}` ({})\n- Executed at: `{}`\n- Latency: `{}ms`\n- Detail: {}", check.journey_id, check.title, executed_at, check.duration_ms, check.detail);
+    let text = format!(
+        "Automated clean-room Ecosystem Dogfood failure.\n- Journey: `{}` ({})\n- Executed at: `{}`\n- Latency: `{}ms`\n- Detail: {}",
+        check.journey_id, check.title, executed_at, check.duration_ms, check.detail
+    );
     let args = [
         "file",
         "--title",
@@ -585,8 +641,17 @@ fn render_markdown(report: &EcosystemDogfoodReport) -> String {
         report.filed_papercuts.join(", ")
     };
     let mut lines = vec![
-        format!("## Ecosystem User-Journey Dogfood (`{}`)", if report.all_passed { "GREEN" } else { "ATTENTION" }),
-        format!("- **Executed at**: `{}`\n- **Pass rate**: `{}/{}` journeys\n- **Filed papercuts**: `{}`", report.executed_at, passed_count, report.checks.len(), pcs),
+        format!(
+            "## Ecosystem User-Journey Dogfood (`{}`)",
+            if report.all_passed { "GREEN" } else { "ATTENTION" }
+        ),
+        format!(
+            "- **Executed at**: `{}`\n- **Pass rate**: `{}/{}` journeys\n- **Filed papercuts**: `{}`",
+            report.executed_at,
+            passed_count,
+            report.checks.len(),
+            pcs
+        ),
         String::new(),
         "| Journey | Status | Latency | Detail |".into(),
         "| --- | --- | --- | --- |".into(),
@@ -603,8 +668,10 @@ fn render_markdown(report: &EcosystemDogfoodReport) -> String {
     lines.join("\n")
 }
 
-/// Runs the 4 clean-room ecosystem user-journey checks, files deduped papercuts for failures,
-/// persists Markdown + JSON docs to `SCHEMA_AGENT_DOC`, and logs `ECOSYSTEM_DOGFOOD_COMPLETED`.
+/// Runs the 4 clean-room ecosystem user-journey checks, files deduped canonical `p1` portability
+/// papercuts against `EdgeVector/<app_id>` when a guest CLI fails (and `p2` journey papercuts for
+/// other journey failures), persists Markdown + JSON docs to `SCHEMA_AGENT_DOC`, and logs
+/// `ECOSYSTEM_DOGFOOD_COMPLETED`.
 pub async fn run_ecosystem_journey_dogfood(
     sup: &CompanySupervisor,
     force_now: bool,
@@ -616,7 +683,7 @@ pub async fn run_ecosystem_journey_dogfood(
     let temp_dir = std::env::temp_dir().join(format!("lastcorp-ecodogfood-{}", Uuid::new_v4()));
     let _ = tokio::fs::create_dir_all(&temp_dir).await;
 
-    let (cli_res, reg_res, web_res) = tokio::join!(
+    let ((cli_res, cli_failures), reg_res, web_res) = tokio::join!(
         journey_cli_guest_portability(&home, &temp_dir),
         journey_registry_catalog(),
         journey_public_web_surfaces(),
@@ -628,9 +695,33 @@ pub async fn run_ecosystem_journey_dogfood(
     let executed_at = now_rfc3339();
     let all_passed = checks.iter().all(|c| c.passed);
     let mut filed_papercuts = Vec::new();
+    for fail in &cli_failures {
+        let context = format!(
+            "Ecosystem dogfood clean-room guest portability check at `{}`: {}",
+            executed_at, fail.display
+        );
+        if let Some(slug) = crate::qualification_runner::file_app_portability_p1(
+            &fail.app_id,
+            &fail.repo,
+            &fail.exit_label,
+            &fail.canonical_err,
+            &context,
+        )
+        .await
+        {
+            if !filed_papercuts.contains(&slug) {
+                filed_papercuts.push(slug);
+            }
+        }
+    }
     for check in checks.iter().filter(|c| !c.passed) {
+        if check.journey_id == "cli-guest-portability" && !cli_failures.is_empty() {
+            continue;
+        }
         if let Some(slug) = file_journey_papercut(check, &executed_at).await {
-            filed_papercuts.push(slug);
+            if !filed_papercuts.contains(&slug) {
+                filed_papercuts.push(slug);
+            }
         }
     }
 
@@ -656,10 +747,20 @@ pub async fn run_ecosystem_journey_dogfood(
             json_body.as_str(),
         ),
     ] {
-        let _ = sup.db.upsert_with(SCHEMA_AGENT_DOC, DOGFOOD_OWNER, Some(slug), |_| json!({
-            "owner_id": DOGFOOD_OWNER, "doc_slug": slug, "title": title, "doc_kind": kind,
-            "body_markdown": body, "updated_by_agent": DOGFOOD_OWNER, "updated_at": executed_at.as_str(),
-        })).await;
+        let _ = sup
+            .db
+            .upsert_with(SCHEMA_AGENT_DOC, DOGFOOD_OWNER, Some(slug), |_| {
+                json!({
+                    "owner_id": DOGFOOD_OWNER,
+                    "doc_slug": slug,
+                    "title": title,
+                    "doc_kind": kind,
+                    "body_markdown": body,
+                    "updated_by_agent": DOGFOOD_OWNER,
+                    "updated_at": executed_at.as_str(),
+                })
+            })
+            .await;
     }
 
     let passed_count = report.checks.iter().filter(|c| c.passed).count();

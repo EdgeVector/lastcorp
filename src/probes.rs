@@ -466,7 +466,7 @@ const PR_DIFF_CACHE_MAX_ENTRIES: usize = 128;
 const ETAG_REST_CACHE_MAX_ENTRIES: usize = 256;
 const GRAPHQL_PR_ROLLUP_SELECTION: &str = "commits(last: 1) { nodes { commit { oid statusCheckRollup { state contexts(first: 25) { nodes { ... on CheckRun { name status conclusion detailsUrl databaseId } ... on StatusContext { context state targetUrl } } } } } } }";
 const GRAPHQL_PR_LIST_FIELDS: &str = "number title headRefName headRefOid isDraft updatedAt reviewDecision mergeable mergeStateStatus autoMergeRequest { enabledAt }";
-const GRAPHQL_PR_STATUS_FIELDS: &str = "number state url isDraft headRefName headRefOid mergeable mergeStateStatus autoMergeRequest { enabledAt } mergeCommit { oid }";
+const GRAPHQL_PR_STATUS_FIELDS: &str = "number state url isDraft headRefName headRefOid reviewDecision mergeable mergeStateStatus autoMergeRequest { enabledAt } mergeCommit { oid }";
 
 type PrProbeCacheMap = HashMap<String, (Instant, Vec<RepoPrItem>)>;
 
@@ -582,6 +582,7 @@ pub(crate) fn normalize_graphql_pr_node(pr_node: &Value) -> Value {
         "isDraft": pr_node.get("isDraft").and_then(Value::as_bool).unwrap_or(false),
         "headRefName": pr_node.get("headRefName").and_then(Value::as_str).unwrap_or(""),
         "headRefOid": head_oid,
+        "reviewDecision": pr_node.get("reviewDecision").and_then(Value::as_str).unwrap_or(""),
         "mergeable": pr_node.get("mergeable").and_then(Value::as_str).unwrap_or(""),
         "mergeStateStatus": pr_node.get("mergeStateStatus").and_then(Value::as_str).unwrap_or(""),
         "autoMergeRequest": pr_node.get("autoMergeRequest").cloned().unwrap_or(Value::Null),
@@ -938,6 +939,63 @@ pub(crate) async fn probe_github_prs_status_batched(
     out
 }
 
+/// Normalizes REST `commits/<sha>/check-runs` JSON into the GraphQL `statusCheckRollup`
+/// check-context shape and computes the aggregate `statusCheckRollupState`.
+fn normalize_rest_check_runs(raw_json: &str) -> (String, Vec<Value>) {
+    let Ok(parsed) = serde_json::from_str::<Value>(raw_json) else {
+        return (String::new(), Vec::new());
+    };
+    let Some(runs) = parsed.get("check_runs").and_then(Value::as_array) else {
+        return (String::new(), Vec::new());
+    };
+    if runs.is_empty() {
+        return (String::new(), Vec::new());
+    }
+    let mut any_pending = false;
+    let mut any_failed = false;
+    let mut contexts = Vec::with_capacity(runs.len());
+    for run in runs {
+        let name = run.get("name").and_then(Value::as_str).unwrap_or("");
+        let status = run
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        let conclusion = run
+            .get("conclusion")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        if status != "COMPLETED" {
+            any_pending = true;
+        } else if !matches!(conclusion.as_str(), "SUCCESS" | "SKIPPED" | "NEUTRAL") {
+            any_failed = true;
+        }
+        let html_url = run.get("html_url").and_then(Value::as_str).unwrap_or("");
+        let details_url = run.get("details_url").and_then(Value::as_str).unwrap_or("");
+        let resolved_url = if html_url.contains("/actions/runs/") || details_url.is_empty() {
+            html_url
+        } else {
+            details_url
+        };
+        contexts.push(json!({
+            "name": name,
+            "status": status,
+            "conclusion": conclusion,
+            "detailsUrl": resolved_url,
+            "databaseId": run.get("id").cloned().unwrap_or(Value::Null),
+        }));
+    }
+    let rollup_state = if any_pending {
+        "PENDING"
+    } else if any_failed {
+        "FAILURE"
+    } else {
+        "SUCCESS"
+    };
+    (rollup_state.to_string(), contexts)
+}
+
 /// Conditional ETag REST fallback for reading a single PR when GraphQL does not return it.
 pub(crate) async fn probe_github_pr_rest_conditional(repo: &str, pr_number: u64) -> Option<Value> {
     let endpoint = format!("repos/{}/pulls/{}", repo, pr_number);
@@ -970,18 +1028,30 @@ pub(crate) async fn probe_github_pr_rest_conditional(repo: &str, pr_number: u64)
         .filter(|s| !s.is_empty())
         .map(|oid| json!({ "oid": oid }))
         .unwrap_or(Value::Null);
+    let head_sha = v.pointer("/head/sha").and_then(Value::as_str).unwrap_or("");
+    let (rollup_state, check_contexts) = if state == "OPEN" && !head_sha.is_empty() {
+        let check_runs_ep = format!("repos/{repo}/commits/{head_sha}/check-runs?per_page=100");
+        gh_api_rest_conditional(&check_runs_ep, 8_000)
+            .await
+            .map(|raw| normalize_rest_check_runs(&raw))
+            .unwrap_or_default()
+    } else {
+        (String::new(), Vec::new())
+    };
     Some(json!({
         "number": pr_number,
         "state": state,
         "url": v.get("html_url").and_then(Value::as_str).unwrap_or(""),
         "isDraft": v.get("draft").and_then(Value::as_bool).unwrap_or(false),
         "headRefName": v.pointer("/head/ref").and_then(Value::as_str).unwrap_or(""),
-        "headRefOid": v.pointer("/head/sha").and_then(Value::as_str).unwrap_or(""),
+        "headRefOid": head_sha,
+        "reviewDecision": v.get("reviewDecision").and_then(Value::as_str).unwrap_or(""),
         "mergeable": mergeable,
         "mergeStateStatus": merge_state,
         "autoMergeRequest": v.get("auto_merge").cloned().unwrap_or(Value::Null),
         "mergeCommit": merge_commit,
-        "statusCheckRollup": [],
+        "statusCheckRollupState": rollup_state,
+        "statusCheckRollup": check_contexts,
     }))
 }
 
@@ -1151,7 +1221,7 @@ pub async fn probe_papercut_detail(slug: &str) -> Option<PapercutDetail> {
 async fn fetch_single_pr_metadata_graphql(repo: &str, pr_number: u64) -> Option<Value> {
     let (_, owner, name) = parse_concrete_github_repo(repo)?;
     let query = format!(
-        "query {{ repository(owner: \"{}\", name: \"{}\") {{ pullRequest(number: {}) {{ number title body headRefName headRefOid files(first: 40) {{ nodes {{ path }} }} {} }} }} }}",
+        "query {{ repository(owner: \"{}\", name: \"{}\") {{ pullRequest(number: {}) {{ number title body isDraft headRefName headRefOid reviewDecision mergeable mergeStateStatus autoMergeRequest {{ enabledAt }} files(first: 40) {{ nodes {{ path }} }} {} }} }} }}",
         owner, name, pr_number, GRAPHQL_PR_ROLLUP_SELECTION
     );
     let root = run_gh_graphql(&query, 10_000).await?;
@@ -1173,7 +1243,7 @@ pub async fn probe_github_pr_diff(repo: &str, pr_number: u64) -> Option<PrDiffSn
                     "-R",
                     repo,
                     "--json",
-                    "number,title,body,headRefName,headRefOid,statusCheckRollup,files",
+                    "number,title,body,isDraft,headRefName,headRefOid,reviewDecision,mergeable,mergeStateStatus,autoMergeRequest,statusCheckRollup,files",
                 ],
                 true,
                 10_000,
