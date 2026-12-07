@@ -1533,8 +1533,9 @@ pub async fn drive_work_item_pipeline(
          8. LASTDB READS (`last-corp-rust`): last-corp keeps no copy of LastDB records and memoizes no LastDB reads; LastDB's warm set is the only cache. Read by key (`read_one`, or `read_keys` for several keys in one call) or by range (`read_range`/`read_range_page`, `read_range_pages` for several pages in one call). Do not re-read a whole schema (`read_all_in_schema`) per request, poll or loop iteration when a key or range read would do, never read one record per call in a loop, and never add per-tab LastDB polling (the UI learns about changes only from `/api/changes` page versions). WorkItems: read them only through `crate::work_index` (`open_items`, `owner_open_items` for one owner, `done_items` with a limit, newest first; `all_items` only for a page that lists every item) or by key, and WorkerRuns by key with `work_index::worker_runs_for` for the items you hold; never read the whole WorkItem or WorkerRun schema. Do not edit `src/lastdb.rs`, `src/change_watch.rs`, `src/read_gate.rs` or `src/work_index.rs`, do not raise `lastdb-read-allowlist.txt`, and do not call `read_batch`, the changes list or raw `/v1/read` outside `src/lastdb.rs`. Stage 4 rejects a change that breaks this.\n\
          9. ALREADY-RESOLVED UPSTREAM CHECK: Before making edits, inspect the relevant files and `git log -n 10 --oneline` on `HEAD` (`origin/main`). If the reported defect, workflow bug, or fold-bump adaptation is ALREADY fixed on `origin/main`, do NOT make artificial edits — leave the worktree clean and begin your response with `ALREADY_FIXED: <owner/repo #PR or commit SHA> | <1-2 sentence proof citing exact file/line or commit on main>`.\n\
          10. CROSS-REPO ROOT-CAUSE CHECK: If after inspecting the repository and failure symptom you determine with concrete technical evidence that NO files in this repository are defective because the actual root-cause defect lives in a different active `EdgeVector/<repo>` repository (for example, `EdgeVector/exemem-infra`, `EdgeVector/lastdb`, `EdgeVector/lastdb-app-registry`, `EdgeVector/people`, `EdgeVector/config`, etc.), do NOT make dummy edits and do NOT exit silently: output a standalone line `WRONG_REPO: EdgeVector/<repo> — <concise root-cause diagnosis & file/endpoint evidence>` and exit cleanly without modifying files.\n\
-         11. Otherwise finish with a concise summary of what files you changed and why.",
-        owner_agent, wt_str, title, summary, signal, ceo_brief, cto_reply, repo_map, build_constraint, wt_str, wt_str, wt_str
+         11. {}\n\
+         12. Otherwise finish with a concise summary of what files you changed and why.",
+        owner_agent, wt_str, title, summary, signal, ceo_brief, cto_reply, repo_map, build_constraint, wt_str, wt_str, wt_str, crate::pr_shepherd::GITHUB_API_QUOTA_GUARDRAIL
     );
 
     sup.log_ledger(
@@ -2163,6 +2164,19 @@ async fn wake_downstream_dependents(
     }
 }
 
+struct OpenPrPollEntry {
+    item_id: String,
+    title: String,
+    summary: String,
+    domain: String,
+    item_updated_at: String,
+    target: RepoTarget,
+    gh_repo: String,
+    pr_num: String,
+    pr_num_u64: u64,
+    prev_signal: String,
+}
+
 pub async fn poll_open_worker_prs(
     sup: &CompanySupervisor,
     guardian_id: &str,
@@ -2198,34 +2212,12 @@ pub async fn poll_open_worker_prs(
     };
     let autonomy_st = crate::autonomy::read_autonomy_state(&sup.db).await;
 
+    let mut entries: Vec<OpenPrPollEntry> = Vec::new();
+    let mut batch_targets: Vec<(String, u64)> = Vec::new();
     for (wi, run) in open.into_iter().zip(runs) {
-        let item_id = wi
-            .record
-            .get("item_id")
-            .and_then(|v| v.as_str())
-            .unwrap_or(&wi.key.hash)
-            .to_string();
-        let title = wi
-            .record
-            .get("title")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let summary = wi
-            .record
-            .get("summary")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
         let domain = wi
             .record
             .get("domain")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let item_updated_at = wi
-            .record
-            .get("updated_at")
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
@@ -2243,375 +2235,458 @@ pub async fn poll_open_worker_prs(
             .get("pr_number")
             .and_then(|v| v.as_str())
             .unwrap_or("")
+            .trim()
             .to_string();
-        let prev_signal = run
-            .record
-            .get("signal_output")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        if pr_num.is_empty() {
+        let Ok(pr_num_u64) = pr_num.parse::<u64>() else {
+            continue;
+        };
+        if pr_num_u64 == 0 {
             continue;
         }
+        batch_targets.push((gh_repo.clone(), pr_num_u64));
+        entries.push(OpenPrPollEntry {
+            item_id: wi
+                .record
+                .get("item_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&wi.key.hash)
+                .to_string(),
+            title: wi
+                .record
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            summary: wi
+                .record
+                .get("summary")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            domain,
+            item_updated_at: wi
+                .record
+                .get("updated_at")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            target,
+            gh_repo,
+            pr_num,
+            pr_num_u64,
+            prev_signal: run
+                .record
+                .get("signal_output")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+        });
+    }
+    if entries.is_empty() {
+        return;
+    }
 
-        if let Ok((true, stdout, _)) = run_shell_cmd(
-            "gh",
-            &[
-                "pr",
-                "view",
-                &pr_num,
-                "-R",
-                &gh_repo,
-                "--json",
-                "state,url,isDraft,mergeable,autoMergeRequest,statusCheckRollup,mergeCommit",
-            ],
-            None,
-            true,
-            12_000,
-        )
-        .await
-        {
-            if let Ok(v) = serde_json::from_str::<Value>(&stdout) {
-                let state = v.get("state").and_then(|x| x.as_str()).unwrap_or("");
-                let mergeable = v.get("mergeable").and_then(|x| x.as_str()).unwrap_or("");
-                if state == "CLOSED" {
-                    let now = now_rfc3339();
-                    let _ = sup
-                        .db
-                        .upsert_with(SCHEMA_WORK_ITEM, &item_id, None, |cur| {
-                            let mut r = cur.map(|c| c.record.clone()).unwrap_or_else(|| json!({}));
-                            r["work_status"] = json!("completed");
-                            r["updated_at"] = json!(now);
-                            r
-                        })
-                        .await;
-                    let _ = upsert_worker_run(
-                        sup,
-                        &item_id,
-                        json!({
-                            "exec_stage": "verified",
-                            "last_error": "",
-                            "signal_output": format!("GitHub PR #{} on {} closed (superseded or handled upstream)", pr_num, gh_repo),
-                        }),
-                    )
-                    .await;
-                    wake_downstream_dependents(sup, &item_id, work_items).await;
-                } else if state == "MERGED" {
-                    // lastcorp's own change landed on `main` by pull request. It reaches the
-                    // running app only when the owner publishes and installs a new version.
-                    if target.slug == "lastcorp" {
-                        let merge_sha: String = v
-                            .get("mergeCommit")
-                            .and_then(|m| m.get("oid"))
-                            .and_then(|o| o.as_str())
-                            .unwrap_or("")
-                            .chars()
-                            .take(7)
-                            .collect();
-                        crate::autonomy::record_self_improve_ship(&sup.db, &merge_sha, &title)
-                            .await;
-                    }
-                    let now = now_rfc3339();
-                    let _ = sup
-                        .db
-                        .upsert_with(SCHEMA_WORK_ITEM, &item_id, None, |cur| {
-                            let mut r = cur.map(|c| c.record.clone()).unwrap_or_else(|| json!({}));
-                            r["work_status"] = json!("completed");
-                            r["updated_at"] = json!(now);
-                            r
-                        })
-                        .await;
+    // Batch all open PR checks/mergeability reads into GraphQL (0 `core` REST calls),
+    // falling back only per-PR to conditional ETag `If-None-Match` REST on misses.
+    let pr_map = crate::probes::probe_github_prs_status_batched(&batch_targets).await;
 
-                    let mut closed_pc_note = String::new();
-                    if item_id.starts_with("pc-") {
-                        if let Some(pc_slug) = crate::autonomy::extract_papercut_slug(
-                            &summary,
-                            &item_id,
-                            &autonomy_st.triaged_papercuts,
-                        ) {
-                            let fixed_by = format!("{} #{}", gh_repo, pr_num);
-                            let evidence = format!(
-                                "Autonomous PR https://github.com/{}/pull/{} merged to main",
-                                gh_repo, pr_num
-                            );
-                            if let Ok((pc_ok, _, _)) = run_shell_cmd(
-                                "papercut",
-                                &[
-                                    "close",
-                                    &pc_slug,
-                                    "--state",
-                                    "fixed",
-                                    "--evidence",
-                                    &evidence,
-                                    "--fixed-by",
-                                    &fixed_by,
-                                ],
-                                None,
-                                false,
-                                8_000,
-                            )
-                            .await
-                            {
-                                crate::probes::invalidate_papercut_probe_cache();
-                                if pc_ok {
-                                    closed_pc_note = format!(" · closed `{}` as fixed", pc_slug);
-                                    let _ = sup
-                                        .log_ledger(
-                                            guardian_id,
-                                            "PAPERCUT_CLOSED_FIXED",
-                                            &pc_slug,
-                                            "approved",
-                                            &format!(
-                                                "Closed papercut `{}` (`--state fixed`) after `{}` merged",
-                                                pc_slug, fixed_by
-                                            ),
-                                            json!({
-                                                "papercut_slug": pc_slug,
-                                                "item_id": item_id,
-                                                "fixed_by": fixed_by,
-                                            }),
-                                        )
-                                        .await;
-                                    crate::verify_and_map::schedule_post_merge_verification(
-                                        sup,
-                                        guardian_id,
-                                        &item_id,
-                                        &pc_slug,
-                                        &gh_repo,
-                                        &pr_num,
-                                    )
-                                    .await;
-                                }
-                            }
-                        }
-                    }
-                    crate::verify_and_map::append_repo_map_lesson(
-                        &sup.db,
-                        guardian_id,
-                        &format!(
-                            "Merged PR {}#{} ({}){}",
-                            gh_repo, pr_num, title, closed_pc_note
-                        ),
-                    )
-                    .await;
+    for entry in entries {
+        let OpenPrPollEntry {
+            item_id,
+            title,
+            summary,
+            domain,
+            item_updated_at,
+            target,
+            gh_repo,
+            pr_num,
+            pr_num_u64,
+            prev_signal,
+        } = entry;
 
-                    let _ = upsert_worker_run(
-                        sup,
-                        &item_id,
-                        json!({
-                            "exec_stage": "verified",
-                            "signal_output": format!(
-                                "GitHub PR #{} MERGED on {}{}",
-                                pr_num, gh_repo, closed_pc_note
-                            ),
-                        }),
-                    )
-                    .await;
-                    let _ = sup
-                        .log_ledger(
-                            guardian_id,
-                            "PR_MERGED_VERIFIED",
-                            &item_id,
-                            "approved",
-                            &format!(
-                                "Verified PR #{} merged in `{}`{}",
-                                pr_num, gh_repo, closed_pc_note
-                            ),
-                            json!({ "item_id": item_id, "pr_number": pr_num, "repo": gh_repo }),
-                        )
-                        .await;
-                    wake_downstream_dependents(sup, &item_id, work_items).await;
-                } else if state == "OPEN"
-                    && mergeable == "CONFLICTING"
-                    && autonomy_st.autonomy_enabled
-                    && autonomy_st.auto_dispatch_workers
-                    && !prev_signal.contains("[conflict-healer-attempted]")
-                    && !sup.workers.is_running(&item_id).await
-                {
-                    let sup_cl = sup.clone();
-                    let gid = guardian_id.to_string();
-                    let pc_slug = crate::autonomy::extract_papercut_slug(
-                        &summary,
-                        &item_id,
-                        &autonomy_st.triaged_papercuts,
+        let v = match pr_map.get(&(gh_repo.clone(), pr_num_u64)).cloned() {
+            Some(val) => val,
+            None => {
+                match crate::probes::probe_github_pr_rest_conditional(&gh_repo, pr_num_u64).await {
+                    Some(val) => val,
+                    None => continue,
+                }
+            }
+        };
+
+        let state = v.get("state").and_then(|x| x.as_str()).unwrap_or("");
+        let mergeable = v.get("mergeable").and_then(|x| x.as_str()).unwrap_or("");
+        let head_oid = crate::probes::extract_pr_head_oid(&v);
+
+        if state == "CLOSED" {
+            crate::pr_shepherd::clear_pr_memo(&gh_repo, &pr_num);
+            let now = now_rfc3339();
+            let _ = sup
+                .db
+                .upsert_with(SCHEMA_WORK_ITEM, &item_id, None, |cur| {
+                    let mut r = cur.map(|c| c.record.clone()).unwrap_or_else(|| json!({}));
+                    r["work_status"] = json!("completed");
+                    r["updated_at"] = json!(now);
+                    r
+                })
+                .await;
+            let _ = upsert_worker_run(
+                sup,
+                &item_id,
+                json!({
+                    "exec_stage": "verified",
+                    "last_error": "",
+                    "signal_output": format!("GitHub PR #{} on {} closed (superseded or handled upstream)", pr_num, gh_repo),
+                }),
+            )
+            .await;
+            wake_downstream_dependents(sup, &item_id, work_items).await;
+        } else if state == "MERGED" {
+            crate::pr_shepherd::clear_pr_memo(&gh_repo, &pr_num);
+            // lastcorp's own change landed on `main` by pull request. It reaches the
+            // running app only when the owner publishes and installs a new version.
+            if target.slug == "lastcorp" {
+                let merge_sha: String = v
+                    .get("mergeCommit")
+                    .and_then(|m| m.get("oid"))
+                    .and_then(|o| o.as_str())
+                    .unwrap_or("")
+                    .chars()
+                    .take(7)
+                    .collect();
+                crate::autonomy::record_self_improve_ship(&sup.db, &merge_sha, &title).await;
+            }
+            let now = now_rfc3339();
+            let _ = sup
+                .db
+                .upsert_with(SCHEMA_WORK_ITEM, &item_id, None, |cur| {
+                    let mut r = cur.map(|c| c.record.clone()).unwrap_or_else(|| json!({}));
+                    r["work_status"] = json!("completed");
+                    r["updated_at"] = json!(now);
+                    r
+                })
+                .await;
+
+            let mut closed_pc_note = String::new();
+            if item_id.starts_with("pc-") {
+                if let Some(pc_slug) = crate::autonomy::extract_papercut_slug(
+                    &summary,
+                    &item_id,
+                    &autonomy_st.triaged_papercuts,
+                ) {
+                    let fixed_by = format!("{} #{}", gh_repo, pr_num);
+                    let evidence = format!(
+                        "Autonomous PR https://github.com/{}/pull/{} merged to main",
+                        gh_repo, pr_num
                     );
-                    tokio::spawn(async move {
-                        let _ = heal_conflicting_worker_pr(
-                            &sup_cl,
-                            &gid,
-                            &item_id,
-                            &title,
-                            &summary,
-                            pc_slug.as_deref(),
-                            &target,
-                            &gh_repo,
-                            &pr_num,
-                        )
-                        .await;
-                    });
-                } else if state == "OPEN" && !sup.workers.is_running(&item_id).await {
-                    match crate::pr_shepherd::evaluate_open_pr_shepherd(
-                        &gh_repo,
-                        &pr_num,
-                        &domain,
-                        &title,
-                        &summary,
-                        &item_updated_at,
-                        &prev_signal,
-                        &v,
-                        autonomy_st.autonomy_enabled,
-                        autonomy_st.auto_dispatch_workers,
+                    if let Ok((pc_ok, _, _)) = run_shell_cmd(
+                        "papercut",
+                        &[
+                            "close",
+                            &pc_slug,
+                            "--state",
+                            "fixed",
+                            "--evidence",
+                            &evidence,
+                            "--fixed-by",
+                            &fixed_by,
+                        ],
+                        None,
+                        false,
+                        8_000,
                     )
                     .await
                     {
-                        crate::pr_shepherd::ShepherdDecision::ArmAutoMerge => {
-                            if crate::pr_shepherd::arm_pr_automerge(
-                                sup,
-                                guardian_id,
-                                &item_id,
-                                &gh_repo,
-                                &pr_num,
-                            )
-                            .await
-                            {
-                                let next_sig = if prev_signal.is_empty() {
-                                    format!(
-                                        "[automerge-armed] Armed squash auto-merge on {}#{}",
-                                        gh_repo, pr_num
-                                    )
-                                } else {
-                                    format!("[automerge-armed] {}", prev_signal)
-                                };
-                                let _ = upsert_worker_run(
-                                    sup,
-                                    &item_id,
-                                    json!({ "signal_output": next_sig }),
-                                )
-                                .await;
-                            }
-                        }
-                        crate::pr_shepherd::ShepherdDecision::CloseObsolete {
-                            workflow_name,
-                            green_run_url,
-                        } => {
-                            let comment = format!(
-                                "Closing automatically: target workflow `{}` recovered on `main` ({}), superseding this pull request.",
-                                workflow_name, green_run_url
-                            );
-                            if crate::pr_shepherd::close_worker_pr_with_comment(
-                                sup,
-                                guardian_id,
-                                &item_id,
-                                &gh_repo,
-                                &pr_num,
-                                &comment,
-                                "PR_CLOSED_OBSOLETE",
-                            )
-                            .await
-                            {
-                                let now = now_rfc3339();
-                                let _ = sup
-                                    .db
-                                    .upsert_with(SCHEMA_WORK_ITEM, &item_id, None, |cur| {
-                                        let mut r = cur
-                                            .map(|c| c.record.clone())
-                                            .unwrap_or_else(|| json!({}));
-                                        r["work_status"] = json!("completed");
-                                        r["updated_at"] = json!(now);
-                                        r
-                                    })
-                                    .await;
-                                let _ = upsert_worker_run(
-                                    sup,
-                                    &item_id,
+                        crate::probes::invalidate_papercut_probe_cache();
+                        if pc_ok {
+                            closed_pc_note = format!(" · closed `{}` as fixed", pc_slug);
+                            let _ = sup
+                                .log_ledger(
+                                    guardian_id,
+                                    "PAPERCUT_CLOSED_FIXED",
+                                    &pc_slug,
+                                    "approved",
+                                    &format!(
+                                        "Closed papercut `{}` (`--state fixed`) after `{}` merged",
+                                        pc_slug, fixed_by
+                                    ),
                                     json!({
-                                        "exec_stage": "verified",
-                                        "last_error": "",
-                                        "signal_output": format!(
-                                            "GitHub PR #{} on {} closed (superseded: `{}` green on main: {})",
-                                            pr_num, gh_repo, workflow_name, green_run_url
-                                        ),
+                                        "papercut_slug": pc_slug,
+                                        "item_id": item_id,
+                                        "fixed_by": fixed_by,
                                     }),
                                 )
                                 .await;
-                                wake_downstream_dependents(sup, &item_id, work_items).await;
-                            }
-                        }
-                        crate::pr_shepherd::ShepherdDecision::CloseExhausted {
-                            failed_checks,
-                            reason,
-                        } => {
-                            let comment = format!(
-                                "Closing automatically to free the repository single-flight queue: required checks remained failing after bounded autonomous CI repair ({}).",
-                                failed_checks.join(", ")
-                            );
-                            if crate::pr_shepherd::close_worker_pr_with_comment(
+                            crate::verify_and_map::schedule_post_merge_verification(
                                 sup,
                                 guardian_id,
                                 &item_id,
+                                &pc_slug,
                                 &gh_repo,
                                 &pr_num,
-                                &comment,
-                                "PR_CLOSED_REPAIR_EXHAUSTED",
                             )
-                            .await
-                            {
-                                let now = now_rfc3339();
-                                let _ = sup
-                                    .db
-                                    .upsert_with(SCHEMA_WORK_ITEM, &item_id, None, |cur| {
-                                        let mut r = cur
-                                            .map(|c| c.record.clone())
-                                            .unwrap_or_else(|| json!({}));
-                                        r["work_status"] = json!("agent_paused");
-                                        r["updated_at"] = json!(now);
-                                        r
-                                    })
-                                    .await;
-                                let _ = upsert_worker_run(
-                                    sup,
-                                    &item_id,
-                                    json!({
-                                        "exec_stage": "failed",
-                                        "pr_url": "",
-                                        "pr_number": "",
-                                        "last_error": reason,
-                                        "signal_output": format!(
-                                            "[ci-repair-attempted-2] Closed {}#{} after exhausted CI repair ({})",
-                                            gh_repo,
-                                            pr_num,
-                                            failed_checks.join(", ")
-                                        ),
-                                    }),
-                                )
-                                .await;
-                            }
+                            .await;
                         }
-                        crate::pr_shepherd::ShepherdDecision::RepairWithLogs {
-                            attempt_num,
-                            failed_checks,
-                            log_excerpt,
-                        } => {
-                            let sup_cl = sup.clone();
-                            let gid = guardian_id.to_string();
-                            tokio::spawn(async move {
-                                let _ = repair_red_worker_pr(
-                                    &sup_cl,
-                                    &gid,
-                                    &item_id,
-                                    &title,
-                                    &target,
-                                    &gh_repo,
-                                    &pr_num,
-                                    &failed_checks,
-                                    attempt_num,
-                                    &log_excerpt,
-                                )
-                                .await;
-                            });
-                        }
-                        crate::pr_shepherd::ShepherdDecision::NoAction => {}
                     }
+                }
+            }
+            crate::verify_and_map::append_repo_map_lesson(
+                &sup.db,
+                guardian_id,
+                &format!(
+                    "Merged PR {}#{} ({}){}",
+                    gh_repo, pr_num, title, closed_pc_note
+                ),
+            )
+            .await;
+
+            let _ = upsert_worker_run(
+                sup,
+                &item_id,
+                json!({
+                    "exec_stage": "verified",
+                    "signal_output": format!(
+                        "GitHub PR #{} MERGED on {}{}",
+                        pr_num, gh_repo, closed_pc_note
+                    ),
+                }),
+            )
+            .await;
+            let _ = sup
+                .log_ledger(
+                    guardian_id,
+                    "PR_MERGED_VERIFIED",
+                    &item_id,
+                    "approved",
+                    &format!(
+                        "Verified PR #{} merged in `{}`{}",
+                        pr_num, gh_repo, closed_pc_note
+                    ),
+                    json!({ "item_id": item_id, "pr_number": pr_num, "repo": gh_repo }),
+                )
+                .await;
+            wake_downstream_dependents(sup, &item_id, work_items).await;
+        } else if state == "OPEN" {
+            if crate::pr_shepherd::is_pr_head_terminal_or_healed(&gh_repo, &pr_num, &head_oid)
+                && mergeable != "CONFLICTING"
+            {
+                continue;
+            }
+            if mergeable == "CONFLICTING"
+                && autonomy_st.autonomy_enabled
+                && autonomy_st.auto_dispatch_workers
+                && !prev_signal.contains("[conflict-healer-attempted]")
+                && !crate::pr_shepherd::is_pr_head_conflict_healed(&gh_repo, &pr_num, &head_oid)
+                && !sup.workers.is_running(&item_id).await
+            {
+                crate::pr_shepherd::mark_pr_head_memo(
+                    &gh_repo,
+                    &pr_num,
+                    &head_oid,
+                    crate::pr_shepherd::ShepherdMemoKind::ConflictHealed,
+                );
+                let sup_cl = sup.clone();
+                let gid = guardian_id.to_string();
+                let pc_slug = crate::autonomy::extract_papercut_slug(
+                    &summary,
+                    &item_id,
+                    &autonomy_st.triaged_papercuts,
+                );
+                tokio::spawn(async move {
+                    let _ = heal_conflicting_worker_pr(
+                        &sup_cl,
+                        &gid,
+                        &item_id,
+                        &title,
+                        &summary,
+                        pc_slug.as_deref(),
+                        &target,
+                        &gh_repo,
+                        &pr_num,
+                        &head_oid,
+                    )
+                    .await;
+                });
+            } else if !sup.workers.is_running(&item_id).await {
+                match crate::pr_shepherd::evaluate_open_pr_shepherd(
+                    &gh_repo,
+                    &pr_num,
+                    &domain,
+                    &title,
+                    &summary,
+                    &item_updated_at,
+                    &prev_signal,
+                    &v,
+                    autonomy_st.autonomy_enabled,
+                    autonomy_st.auto_dispatch_workers,
+                )
+                .await
+                {
+                    crate::pr_shepherd::ShepherdDecision::ArmAutoMerge => {
+                        if crate::pr_shepherd::arm_pr_automerge(
+                            sup,
+                            guardian_id,
+                            &item_id,
+                            &gh_repo,
+                            &pr_num,
+                        )
+                        .await
+                        {
+                            crate::pr_shepherd::mark_pr_head_memo(
+                                &gh_repo,
+                                &pr_num,
+                                &head_oid,
+                                crate::pr_shepherd::ShepherdMemoKind::GreenAutoMergeArmed,
+                            );
+                            let next_sig = if prev_signal.is_empty() {
+                                format!(
+                                    "[automerge-armed] Armed squash auto-merge on {}#{}",
+                                    gh_repo, pr_num
+                                )
+                            } else {
+                                format!("[automerge-armed] {}", prev_signal)
+                            };
+                            let _ = upsert_worker_run(
+                                sup,
+                                &item_id,
+                                json!({ "signal_output": next_sig }),
+                            )
+                            .await;
+                        }
+                    }
+                    crate::pr_shepherd::ShepherdDecision::CloseObsolete {
+                        workflow_name,
+                        green_run_url,
+                    } => {
+                        let comment = format!(
+                            "Closing automatically: target workflow `{}` recovered on `main` ({}), superseding this pull request.",
+                            workflow_name, green_run_url
+                        );
+                        if crate::pr_shepherd::close_worker_pr_with_comment(
+                            sup,
+                            guardian_id,
+                            &item_id,
+                            &gh_repo,
+                            &pr_num,
+                            &comment,
+                            "PR_CLOSED_OBSOLETE",
+                        )
+                        .await
+                        {
+                            crate::pr_shepherd::mark_pr_head_memo(
+                                &gh_repo,
+                                &pr_num,
+                                &head_oid,
+                                crate::pr_shepherd::ShepherdMemoKind::TerminalClosed,
+                            );
+                            let now = now_rfc3339();
+                            let _ = sup
+                                .db
+                                .upsert_with(SCHEMA_WORK_ITEM, &item_id, None, |cur| {
+                                    let mut r =
+                                        cur.map(|c| c.record.clone()).unwrap_or_else(|| json!({}));
+                                    r["work_status"] = json!("completed");
+                                    r["updated_at"] = json!(now);
+                                    r
+                                })
+                                .await;
+                            let _ = upsert_worker_run(
+                                sup,
+                                &item_id,
+                                json!({
+                                    "exec_stage": "verified",
+                                    "last_error": "",
+                                    "signal_output": format!(
+                                        "GitHub PR #{} on {} closed (superseded: `{}` green on main: {})",
+                                        pr_num, gh_repo, workflow_name, green_run_url
+                                    ),
+                                }),
+                            )
+                            .await;
+                            wake_downstream_dependents(sup, &item_id, work_items).await;
+                        }
+                    }
+                    crate::pr_shepherd::ShepherdDecision::CloseExhausted {
+                        failed_checks,
+                        reason,
+                    } => {
+                        let comment = format!(
+                            "Closing automatically to free the repository single-flight queue: required checks remained failing after bounded autonomous CI repair ({}).",
+                            failed_checks.join(", ")
+                        );
+                        if crate::pr_shepherd::close_worker_pr_with_comment(
+                            sup,
+                            guardian_id,
+                            &item_id,
+                            &gh_repo,
+                            &pr_num,
+                            &comment,
+                            "PR_CLOSED_REPAIR_EXHAUSTED",
+                        )
+                        .await
+                        {
+                            crate::pr_shepherd::mark_pr_head_memo(
+                                &gh_repo,
+                                &pr_num,
+                                &head_oid,
+                                crate::pr_shepherd::ShepherdMemoKind::TerminalClosed,
+                            );
+                            let now = now_rfc3339();
+                            let _ = sup
+                                .db
+                                .upsert_with(SCHEMA_WORK_ITEM, &item_id, None, |cur| {
+                                    let mut r =
+                                        cur.map(|c| c.record.clone()).unwrap_or_else(|| json!({}));
+                                    r["work_status"] = json!("agent_paused");
+                                    r["updated_at"] = json!(now);
+                                    r
+                                })
+                                .await;
+                            let _ = upsert_worker_run(
+                                sup,
+                                &item_id,
+                                json!({
+                                    "exec_stage": "failed",
+                                    "pr_url": "",
+                                    "pr_number": "",
+                                    "last_error": reason,
+                                    "signal_output": format!(
+                                        "[ci-repair-attempted-2] Closed {}#{} after exhausted CI repair ({})",
+                                        gh_repo,
+                                        pr_num,
+                                        failed_checks.join(", ")
+                                    ),
+                                }),
+                            )
+                            .await;
+                        }
+                    }
+                    crate::pr_shepherd::ShepherdDecision::RepairWithLogs {
+                        attempt_num,
+                        failed_checks,
+                        log_excerpt,
+                    } => {
+                        let checks_summary = crate::pr_shepherd::format_checks_summary(&v);
+                        let sup_cl = sup.clone();
+                        let gid = guardian_id.to_string();
+                        tokio::spawn(async move {
+                            let _ = repair_red_worker_pr(
+                                &sup_cl,
+                                &gid,
+                                &item_id,
+                                &title,
+                                &target,
+                                &gh_repo,
+                                &pr_num,
+                                &failed_checks,
+                                attempt_num,
+                                &checks_summary,
+                                &log_excerpt,
+                            )
+                            .await;
+                        });
+                    }
+                    crate::pr_shepherd::ShepherdDecision::NoAction => {}
                 }
             }
         }
@@ -2629,6 +2704,7 @@ async fn repair_red_worker_pr(
     pr_num: &str,
     failed_names: &[String],
     attempt_num: u8,
+    checks_summary: &str,
     log_excerpt: &str,
 ) -> Result<(), String> {
     let repair_tag = format!("[ci-repair-attempted-{}]", attempt_num);
@@ -2684,16 +2760,6 @@ async fn repair_red_worker_pr(
     )
     .await;
 
-    let (_, checks_out, _) = run_shell_cmd(
-        "gh",
-        &["pr", "checks", pr_num, "-R", gh_repo],
-        None,
-        true,
-        12_000,
-    )
-    .await
-    .unwrap_or((false, String::new(), String::new()));
-
     let is_lastdb_core = target.slug == "lastdb";
     let build_rule = if is_lastdb_core {
         "CRITICAL: Never run `cargo build` or `cargo check` locally in the core LastDB repository; you MAY run `rustfmt --edition 2021` on touched `.rs` files and inspect source lints."
@@ -2710,8 +2776,9 @@ async fn repair_red_worker_pr(
     let prompt = format!(
         "You are an autonomous CI-repair coding worker (pass #{}/2) for Guardian `{}` in worktree `{}` on branch `{}`.\n\
          Open PR `https://github.com/{}/pull/{}` ({}) failed CI checks: {}.\n\n\
-         GH PR CHECKS SUMMARY:\n{}\n{}\n\
+         GH PR CHECKS SUMMARY (GraphQL rollup):\n{}\n{}\n\
          Inspect `git diff origin/main...HEAD` and the touched files, fix the exact failure shown in the failed job logs cleanly without adding any tests, and leave your fixes in `{}` (do NOT push; the supervisor commits and pushes).\n\
+         {}\n\
          {}",
         attempt_num,
         guardian_id,
@@ -2721,10 +2788,11 @@ async fn repair_red_worker_pr(
         pr_num,
         title,
         failed_names.join(", "),
-        checks_out,
+        checks_summary,
         log_section,
         wt_str,
-        build_rule
+        build_rule,
+        crate::pr_shepherd::GITHUB_API_QUOTA_GUARDRAIL
     );
 
     let route_res = sup
@@ -2827,6 +2895,7 @@ async fn heal_conflicting_worker_pr(
     target: &RepoTarget,
     gh_repo: &str,
     pr_num: &str,
+    head_oid: &str,
 ) -> Result<(), String> {
     let _ = upsert_worker_run(
         sup,
@@ -2859,15 +2928,11 @@ async fn heal_conflicting_worker_pr(
     )
     .await;
 
-    let (_, pr_diff, _) = run_shell_cmd(
-        "gh",
-        &["pr", "diff", pr_num, "-R", gh_repo],
-        None,
-        true,
-        15_000,
-    )
-    .await
-    .unwrap_or((false, String::new(), String::new()));
+    let pr_diff = if let Ok(pr_num_u64) = pr_num.parse::<u64>() {
+        crate::probes::fetch_pr_diff_cached(gh_repo, pr_num_u64, head_oid).await
+    } else {
+        String::new()
+    };
 
     let (_, base_sha, _) = run_shell_cmd(
         "/usr/bin/git",
@@ -2894,6 +2959,7 @@ async fn heal_conflicting_worker_pr(
          1. Inspect the current files on `origin/main` and `git log -n 8 --oneline` on the touched path(s).\n\
          2. If another merged PR/commit on `origin/main` ALREADY fixed this exact defect, do NOT modify any files — start your reply with `SUPERSEDED_ON_MAIN: <fixed_by PR/commit, e.g. EdgeVector/repo #1234> | <1-sentence explanation>`.\n\
          3. Otherwise, re-apply the minimal clean fix directly onto current `origin/main` in `{}` (do NOT push; the supervisor commits and force-pushes with lease).\n\
+         4. {}\n\
          {}",
         guardian_id,
         wt_str,
@@ -2904,7 +2970,8 @@ async fn heal_conflicting_worker_pr(
         summary,
         pr_diff.chars().take(6000).collect::<String>(),
         wt_str,
-        build_rule
+        build_rule,
+        crate::pr_shepherd::GITHUB_API_QUOTA_GUARDRAIL
     );
 
     let route_res = sup

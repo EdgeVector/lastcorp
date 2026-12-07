@@ -8,7 +8,6 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use tokio::process::Command;
 
 pub const REPO_MAP_DOC_SLUG: &str = "repo-map";
 pub const PENDING_VERIFICATIONS_DOC_SLUG: &str = "pending-verifications";
@@ -661,7 +660,11 @@ fn classify_main_workflow_runs(runs: &[Value], gh_repo: &str) -> Option<Option<S
         }
 
         any_success = true;
-        let url = run.get("url").and_then(Value::as_str).unwrap_or("");
+        let url = run
+            .get("html_url")
+            .or_else(|| run.get("url"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
         if first_success_url.is_empty() && !url.is_empty() {
             first_success_url = url.to_string();
         }
@@ -684,40 +687,47 @@ fn classify_main_workflow_runs(runs: &[Value], gh_repo: &str) -> Option<Option<S
     Some(Some(chosen_url))
 }
 
-async fn check_post_merge_main_workflow(gh_repo: &str) -> Option<Option<String>> {
-    let home = crate::config_env::home_dir();
-    let mut cmd = Command::new("gh");
-    cmd.args([
-        "run",
-        "list",
-        "-R",
-        gh_repo,
-        "--branch",
-        "main",
-        "--limit",
-        "10",
-        "--json",
-        "conclusion,status,name,url",
-    ]);
-    cmd.env(
-        "PATH",
-        format!(
-            "{}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
-            home
-        ),
-    );
-    cmd.env_remove("GH_TOKEN");
-    cmd.env_remove("GITHUB_TOKEN");
-    cmd.kill_on_drop(true);
+async fn check_post_merge_main_workflow(
+    gh_repo: &str,
+    pulse_opt: Option<&crate::github_budget::RepoMainPulse>,
+) -> Option<Option<String>> {
+    if let Some(pulse) = pulse_opt {
+        if !pulse.workflow_runs.is_empty() {
+            let runs: Vec<Value> = pulse
+                .workflow_runs
+                .iter()
+                .map(|r| {
+                    json!({
+                        "name": r.workflow_name,
+                        "status": r.status,
+                        "conclusion": r.conclusion,
+                        "url": r.url,
+                    })
+                })
+                .collect();
+            let classified = classify_main_workflow_runs(&runs, gh_repo);
+            let gating_in_progress = pulse.workflow_runs.iter().any(|r| {
+                main_workflow_gates(&r.workflow_name.to_ascii_lowercase())
+                    && !r.status.eq_ignore_ascii_case("completed")
+            });
+            if classified.is_some() || pulse.all_terminal_and_green || gating_in_progress {
+                return classified;
+            }
+        }
+    }
 
-    let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(12), cmd.output()).await else {
-        return None;
-    };
-    if !out.status.success() {
+    if crate::github_budget::rest_budget_low().await {
         return None;
     }
-    let runs: Vec<Value> = serde_json::from_slice(&out.stdout).ok()?;
-    classify_main_workflow_runs(&runs, gh_repo)
+
+    let endpoint = format!("repos/{}/actions/runs?branch=main&per_page=10", gh_repo);
+    let resp = crate::github_budget::gh_rest_get_etag_cached(&endpoint, 12_000).await?;
+    let runs = resp
+        .get("workflow_runs")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .or_else(|| resp.as_array().map(Vec::as_slice))?;
+    classify_main_workflow_runs(runs, gh_repo)
 }
 
 /// Observe CI for pending follow-ups without changing any Papercuts state, pending
@@ -742,14 +752,28 @@ pub async fn observe_post_merge_workflows(
         map.insert(guardian_id.to_string(), Instant::now());
     }
     let now_s = now_epoch_secs();
-    for entry in read_pending_verifications(&sup.db, guardian_id).await {
-        let age = now_s.saturating_sub(entry.merged_epoch_secs);
-        if !(MIN_POST_MERGE_AGE_SECS..=MAX_POST_MERGE_AGE_SECS).contains(&age)
-            || !repo_matches_filter(&entry.gh_repo, repos)
+    let eligible: Vec<PendingVerification> = read_pending_verifications(&sup.db, guardian_id)
+        .await
+        .into_iter()
+        .filter(|entry| {
+            let age = now_s.saturating_sub(entry.merged_epoch_secs);
+            (MIN_POST_MERGE_AGE_SECS..=MAX_POST_MERGE_AGE_SECS).contains(&age)
+                && repo_matches_filter(&entry.gh_repo, repos)
+        })
+        .collect();
+    if eligible.is_empty() {
+        return;
+    }
+    let repo_batch: Vec<String> = eligible.iter().map(|e| e.gh_repo.clone()).collect();
+    let pulses = crate::github_budget::fetch_repos_main_pulse_batched(&repo_batch).await;
+
+    for entry in eligible {
+        let (outcome, workflow_url) = match check_post_merge_main_workflow(
+            &entry.gh_repo,
+            pulses.get(&entry.gh_repo),
+        )
+        .await
         {
-            continue;
-        }
-        let (outcome, workflow_url) = match check_post_merge_main_workflow(&entry.gh_repo).await {
             Some(Some(url)) => ("green", Some(url)),
             Some(None) => ("failed", None),
             None => ("pending_or_unknown", None),

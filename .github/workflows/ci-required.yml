@@ -93,21 +93,18 @@ jobs:
           cp "$LASTDB_BIN/lastdb" "$HOME/.local/bin/lastdb"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           echo "$LASTDB_BIN" >> "$GITHUB_PATH"
+      - name: Configure EdgeVector private repo source auth
+        uses: EdgeVector/.github/edgevector-source-auth@92f2df6dc59ae8abee0f046c31d20fed15a2a157
+        with:
+          app-id: ${{ secrets.EDGEVECTOR_APP_ID }}
+          app-private-key: ${{ secrets.EDGEVECTOR_APP_PRIVATE_KEY }}
+          source-token: ${{ secrets.APP_SOURCE_TOKEN || secrets.APP_SOURCE_READ_TOKEN || secrets.GH_PAT }}
       - name: Start a node
         run: lastdb dev up --json
       - name: Install the declared Papercuts dependency
         env:
-          GH_TOKEN: ${{ secrets.APP_SOURCE_TOKEN || secrets.APP_SOURCE_READ_TOKEN || secrets.GH_PAT }}
-          GIT_CONFIG_GLOBAL: ${{ runner.temp }}/lastcorp-app-source.gitconfig
-        run: |
-          set -euo pipefail
-          if [ -z "$GH_TOKEN" ]; then
-            echo "Papercuts source access requires APP_SOURCE_TOKEN, APP_SOURCE_READ_TOKEN or GH_PAT" >&2
-            exit 1
-          fi
-          # The helper reads GH_TOKEN only at use; its config contains no token.
-          gh auth setup-git --hostname github.com
-          lastdb dev exec owner -- lastdb app install papercuts --env prod --channel next --accept-install --json
+          GH_TOKEN: ${{ github.token }}
+        run: lastdb dev exec owner -- lastdb app install papercuts --env prod --channel next --accept-install --json
       - name: Install the candidate checkout
         run: lastdb dev install owner "$PWD"
       - name: Prepare and probe the checkout using the registry manifest

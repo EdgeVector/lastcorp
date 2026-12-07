@@ -311,7 +311,6 @@ fn host_path_env() -> String {
 async fn run_cmd(
     program: &str,
     args: &[&str],
-    clear_gh: bool,
     clear_sock: bool,
     timeout_s: u64,
 ) -> Result<(bool, String, String), String> {
@@ -320,9 +319,6 @@ async fn run_cmd(
         .env("PATH", host_path_env())
         .stdin(Stdio::null())
         .kill_on_drop(true);
-    if clear_gh {
-        cmd.env_remove("GH_TOKEN").env_remove("GITHUB_TOKEN");
-    }
     if clear_sock {
         cmd.env_remove("LASTDB_SOCKET_PATH")
             .env_remove("FOLDDB_SOCKET_PATH");
@@ -338,24 +334,47 @@ async fn run_cmd(
     ))
 }
 
-fn eval_deploy(res: Result<(bool, String, String), String>) -> (bool, String) {
-    let (ok, stdout, err) = match res {
-        Ok(v) => v,
-        Err(e) => return (false, e),
-    };
-    if !ok {
-        let msg = if err.is_empty() {
-            "non-zero exit"
-        } else {
-            &err
-        };
-        return (false, format!("gh run list failed: {}", msg));
+async fn probe_exemem_deploy_surface() -> (bool, String) {
+    const REPO: &str = "EdgeVector/exemem-infra";
+    let pulses = crate::github_budget::fetch_repos_main_pulse_batched(&[REPO.to_string()]).await;
+    if let Some(pulse) = pulses.get(REPO) {
+        if let Some(run) = pulse.workflow_runs.iter().find(|r| {
+            let name = r.workflow_name.trim().to_ascii_lowercase();
+            let conc = r.conclusion.trim().to_ascii_lowercase();
+            (name == "deploy" || name == "deploy.yml")
+                && r.status.eq_ignore_ascii_case("completed")
+                && !conc.is_empty()
+                && conc != "skipped"
+        }) {
+            let conc = run.conclusion.to_ascii_lowercase();
+            let detail = if run.url.is_empty() {
+                format!("conclusion={}", conc)
+            } else {
+                format!("conclusion={} ({})", conc, run.url)
+            };
+            return (conc == "success", detail);
+        }
     }
-    let Ok(Value::Array(runs)) = serde_json::from_str::<Value>(&stdout) else {
+
+    if crate::github_budget::rest_budget_low().await {
         return (
             false,
-            "invalid JSON from gh run list deploy.yml".to_string(),
+            "deploy.yml check skipped: GitHub core REST budget low".to_string(),
         );
+    }
+
+    let endpoint = format!(
+        "repos/{}/actions/workflows/deploy.yml/runs?branch=main&per_page=3",
+        REPO
+    );
+    let Some(resp) = crate::github_budget::gh_rest_get_etag_cached(&endpoint, 10_000).await else {
+        return (
+            false,
+            "gh api deploy.yml runs failed or timed out".to_string(),
+        );
+    };
+    let Some(runs) = resp.get("workflow_runs").and_then(Value::as_array) else {
+        return (false, "invalid JSON from deploy.yml REST runs".to_string());
     };
     let Some(run) = runs.iter().find(|r| {
         let st = r.get("status").and_then(Value::as_str).unwrap_or("");
@@ -371,7 +390,11 @@ fn eval_deploy(res: Result<(bool, String, String), String>) -> (bool, String) {
         .get("conclusion")
         .and_then(Value::as_str)
         .unwrap_or("unknown");
-    let url = run.get("url").and_then(Value::as_str).unwrap_or("");
+    let url = run
+        .get("html_url")
+        .or_else(|| run.get("url"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let detail = if url.is_empty() {
         format!("conclusion={}", c)
     } else {
@@ -446,16 +469,17 @@ fn eval_registry(res: Result<(bool, String, String), String>) -> (bool, String) 
 }
 
 async fn check_all_surfaces(checked_at: &str) -> Vec<ProductionSurfaceStatus> {
-    let deploy_args: Vec<&str> = "run list -R EdgeVector/exemem-infra --workflow deploy.yml --branch main --limit 3 --json status,conclusion,url".split(' ').collect();
-    let web_args: Vec<&str> = "-fsSIL --max-time 6 https://lastdb.io/".split(' ').collect();
+    let web_args: Vec<&str> = "-fsSIL --max-time 6 https://lastdb.io/"
+        .split(' ')
+        .collect();
     let reg_args: Vec<&str> = "app list --env prod --channel stable --json"
         .split(' ')
         .collect();
-    let (node, deploy_res, web_res, reg_res, apps) = tokio::join!(
+    let (node, deploy_status, web_res, reg_res, apps) = tokio::join!(
         probe_lastdb_node(),
-        run_cmd("gh", &deploy_args, true, false, 10),
-        run_cmd("curl", &web_args, false, false, 8),
-        run_cmd("lastdb", &reg_args, true, true, 10),
+        probe_exemem_deploy_surface(),
+        run_cmd("curl", &web_args, false, 8),
+        run_cmd("lastdb", &reg_args, true, 10),
         probe_lastdb_apps(),
     );
     let node_ok =
@@ -507,7 +531,7 @@ async fn check_all_surfaces(checked_at: &str) -> Vec<ProductionSurfaceStatus> {
             "ExeMem Cloud Deploy",
             "ExememInfraGuardian",
             "EdgeVector/exemem-infra",
-            eval_deploy(deploy_res),
+            deploy_status,
         ),
         (
             "lastdb-io-web",

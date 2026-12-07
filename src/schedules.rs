@@ -2154,42 +2154,58 @@ fn extract_consult_pairs(reply: &str, self_id: &str) -> Vec<(String, String)> {
     out
 }
 
-async fn fetch_recent_main_runs_summary(repo: &str) -> String {
-    let home = crate::config_env::home_dir();
-    let mut cmd = tokio::process::Command::new("gh");
-    cmd.args([
-        "run",
-        "list",
-        "-R",
-        repo,
-        "--branch",
-        "main",
-        "--limit",
-        "4",
-        "--json",
-        "workflowName,status,conclusion,createdAt",
-    ]);
-    cmd.env(
-        "PATH",
-        format!(
-            "{}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
-            home
-        ),
-    );
-    cmd.env_remove("GH_TOKEN");
-    cmd.env_remove("GITHUB_TOKEN");
-    cmd.kill_on_drop(true);
-
-    let Ok(Ok(out)) = tokio::time::timeout(std::time::Duration::from_secs(6), cmd.output()).await
-    else {
-        return "main workflows: timeout".to_string();
-    };
-    if !out.status.success() {
-        return "main workflows: unavailable".to_string();
+fn format_pulse_main_runs_summary(pulse: &crate::github_budget::RepoMainPulse) -> Option<String> {
+    if pulse.workflow_runs.is_empty() {
+        if pulse.status_check_rollup.is_empty() {
+            return None;
+        }
+        return Some(format!(
+            "main rollup={} (branch={}, sha={})",
+            pulse.status_check_rollup.to_ascii_lowercase(),
+            pulse.default_branch,
+            pulse.head_oid.chars().take(7).collect::<String>()
+        ));
     }
-    let Ok(runs) = serde_json::from_slice::<Vec<Value>>(&out.stdout) else {
-        return "main workflows: parse error".to_string();
+    let items: Vec<String> = pulse
+        .workflow_runs
+        .iter()
+        .take(3)
+        .map(|r| {
+            let verdict = if r.status.eq_ignore_ascii_case("completed") && !r.conclusion.is_empty()
+            {
+                r.conclusion.to_ascii_lowercase()
+            } else {
+                r.status.to_ascii_lowercase()
+            };
+            format!("{}={}", r.workflow_name, verdict)
+        })
+        .collect();
+    let suffix = if pulse.unchanged_green {
+        " [unchanged green]"
+    } else {
+        ""
     };
+    Some(format!("main runs [{}]{}", items.join(", "), suffix))
+}
+
+async fn fetch_recent_main_runs_summary(repo: &str) -> String {
+    let pulses = crate::github_budget::fetch_repos_main_pulse_batched(&[repo.to_string()]).await;
+    if let Some(summary) = pulses.get(repo).and_then(format_pulse_main_runs_summary) {
+        return summary;
+    }
+    if crate::github_budget::rest_budget_low().await {
+        return "main workflows: skipped (rest budget low)".to_string();
+    }
+    let endpoint = format!("repos/{}/actions/runs?branch=main&per_page=5", repo);
+    let Some(resp) = crate::github_budget::gh_rest_get_etag_cached(&endpoint, 6_000).await else {
+        return "main workflows: unavailable".to_string();
+    };
+    let runs = resp
+        .get("workflow_runs")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .or_else(|| resp.as_array().map(Vec::as_slice))
+        .unwrap_or(&[]);
     if runs.is_empty() {
         return "main workflows: none".to_string();
     }
@@ -2198,7 +2214,8 @@ async fn fetch_recent_main_runs_summary(repo: &str) -> String {
         .take(3)
         .map(|r| {
             let wf = r
-                .get("workflowName")
+                .get("name")
+                .or_else(|| r.get("workflowName"))
                 .and_then(Value::as_str)
                 .unwrap_or("workflow");
             let st = r.get("status").and_then(Value::as_str).unwrap_or("");
@@ -2249,31 +2266,39 @@ async fn collect_agent_repo_workflow_pulse(state_json: &Value) -> String {
     }
     repos.truncate(8);
 
-    let pr_map = crate::probes::probe_github_prs_batched(&repos).await;
-    let mut handles = Vec::new();
-    for repo in &repos {
-        let r_clone = repo.clone();
-        handles.push(tokio::spawn(async move {
-            let wf = fetch_recent_main_runs_summary(&r_clone).await;
-            (r_clone, wf)
-        }));
-    }
+    let (pr_map, pulse_map, budget) = tokio::join!(
+        crate::probes::probe_github_prs_batched(&repos),
+        crate::github_budget::fetch_repos_main_pulse_batched(&repos),
+        crate::github_budget::get_rate_limit_snapshot(),
+    );
 
     let mut lines = Vec::new();
-    for h in handles {
-        if let Ok((repo, wf_summary)) = h.await {
-            let open_prs = pr_map.get(&repo).map(|v| v.len()).unwrap_or(0);
-            lines.push(format!(
-                "  - `{}`: open_prs=`{}` · {}",
-                repo, open_prs, wf_summary
-            ));
-        }
+    for repo in &repos {
+        let wf_summary = match pulse_map.get(repo).and_then(format_pulse_main_runs_summary) {
+            Some(summary) => summary,
+            None => fetch_recent_main_runs_summary(repo).await,
+        };
+        let open_prs = pr_map.get(repo).map(|v| v.len()).unwrap_or(0);
+        lines.push(format!(
+            "  - `{}`: open_prs=`{}` · {}",
+            repo, open_prs, wf_summary
+        ));
     }
-    if lines.is_empty() {
-        "  (none)".to_string()
-    } else {
-        lines.join("\n")
-    }
+    lines.push(format!(
+        "  - GitHub API Budget: core=`{}/{}` (used={}, reset={}), graphql=`{}/{}` (used={}, reset={}), etag_304_hits=`{}`, gql_batches=`{}`, rest_avoided=`{}`",
+        budget.core_remaining,
+        budget.core_limit,
+        budget.core_used,
+        budget.core_reset_epoch,
+        budget.graphql_remaining,
+        budget.graphql_limit,
+        budget.graphql_used,
+        budget.graphql_reset_epoch,
+        budget.cached_etag_hits,
+        budget.graphql_batch_calls,
+        budget.rest_calls_avoided,
+    ));
+    lines.join("\n")
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {

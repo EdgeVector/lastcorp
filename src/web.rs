@@ -103,6 +103,7 @@ pub fn build_router(sup: CompanySupervisor) -> Router {
             "/api/ecosystem-dogfood/run",
             post(api_run_ecosystem_dogfood),
         )
+        .route("/api/github-quota", get(api_get_github_quota))
         .route("/api/work/chain", post(api_create_work_chain))
         .route("/api/autonomy", post(api_update_autonomy))
         .route("/api/autonomy/tick", post(api_autonomy_tick))
@@ -3512,6 +3513,11 @@ async fn api_get_ecosystem_dogfood(State(sup): State<CompanySupervisor>) -> impl
 async fn api_run_ecosystem_dogfood(State(sup): State<CompanySupervisor>) -> impl IntoResponse {
     let report = crate::ecosystem_dogfood::run_ecosystem_journey_dogfood(&sup, true).await;
     Json(json!({ "report": report })).into_response()
+}
+
+async fn api_get_github_quota() -> impl IntoResponse {
+    let quota = crate::github_budget::get_rate_limit_snapshot().await;
+    Json(quota).into_response()
 }
 
 #[derive(Deserialize)]

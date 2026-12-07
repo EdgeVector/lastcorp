@@ -442,57 +442,59 @@ fn is_operational_workflow(scope: &MonitoredRepoScope, workflow_name: &str, even
     true
 }
 
-async fn run_gh_json(args: &[&str], timeout_ms: u64) -> Option<Value> {
-    let home = crate::config_env::home_dir();
-    let base_path = env::var("PATH").unwrap_or_default();
-    let mut cmd = Command::new("gh");
-    cmd.args(args);
-    cmd.env(
-        "PATH",
-        format!(
-            "{}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:{}",
-            home, base_path
-        ),
-    );
-    cmd.env_remove("GH_TOKEN");
-    cmd.env_remove("GITHUB_TOKEN");
-    cmd.kill_on_drop(true);
-
-    let out = tokio::time::timeout(Duration::from_millis(timeout_ms), cmd.output())
-        .await
-        .ok()?
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    serde_json::from_str::<Value>(stdout.trim()).ok()
+async fn fetch_repo_runs_etag_cached(repo: &str) -> Vec<Value> {
+    let endpoint = format!("repos/{}/actions/runs?per_page=6", repo);
+    let Some(resp) = crate::github_budget::gh_rest_get_etag_cached(&endpoint, 10_000).await else {
+        return Vec::new();
+    };
+    resp.get("workflow_runs")
+        .and_then(Value::as_array)
+        .cloned()
+        .or_else(|| resp.as_array().cloned())
+        .unwrap_or_default()
 }
 
-async fn poll_unrecovered_repo_failures(scope: &MonitoredRepoScope) -> Vec<WorkflowRunItem> {
-    let Some(Value::Array(items)) = run_gh_json(
-        &[
-            "run",
-            "list",
-            "-R",
-            &scope.repo,
-            "--limit",
-            "6",
-            "--json",
-            "databaseId,workflowName,event,headBranch,status,conclusion,createdAt,url",
-        ],
-        10_000,
-    )
-    .await
-    else {
-        return Vec::new();
+async fn poll_unrecovered_repo_failures(
+    scope: &MonitoredRepoScope,
+    pulse_opt: Option<&crate::github_budget::RepoMainPulse>,
+) -> Vec<WorkflowRunItem> {
+    let low_budget = crate::github_budget::rest_budget_low().await;
+    let items: Vec<Value> = match pulse_opt {
+        Some(pulse)
+            if pulse.all_terminal_and_green && (pulse.check_suites_count < 10 || low_budget) =>
+        {
+            return Vec::new();
+        }
+        Some(pulse) if low_budget => pulse
+            .workflow_runs
+            .iter()
+            .map(|r| {
+                json!({
+                    "databaseId": r.database_id,
+                    "workflowName": r.workflow_name,
+                    "event": r.event,
+                    "headBranch": pulse.default_branch,
+                    "status": r.status,
+                    "conclusion": r.conclusion,
+                    "createdAt": r.created_at,
+                    "url": r.url,
+                })
+            })
+            .collect(),
+        None if low_budget => return Vec::new(),
+        _ => fetch_repo_runs_etag_cached(&scope.repo).await,
     };
 
     let mut completed_ops: Vec<WorkflowRunItem> = items
         .into_iter()
         .filter_map(|v| {
-            let database_id = v.get("databaseId")?.as_u64()?;
-            let workflow_name = v.get("workflowName")?.as_str()?.trim().to_string();
+            let database_id = v.get("id").or_else(|| v.get("databaseId"))?.as_u64()?;
+            let workflow_name = v
+                .get("name")
+                .or_else(|| v.get("workflowName"))?
+                .as_str()?
+                .trim()
+                .to_string();
             let event = v
                 .get("event")
                 .and_then(Value::as_str)
@@ -500,7 +502,8 @@ async fn poll_unrecovered_repo_failures(scope: &MonitoredRepoScope) -> Vec<Workf
                 .trim()
                 .to_string();
             let head_branch = v
-                .get("headBranch")
+                .get("head_branch")
+                .or_else(|| v.get("headBranch"))
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .trim()
@@ -518,13 +521,15 @@ async fn poll_unrecovered_repo_failures(scope: &MonitoredRepoScope) -> Vec<Workf
                 .trim()
                 .to_string();
             let created_at = v
-                .get("createdAt")
+                .get("created_at")
+                .or_else(|| v.get("createdAt"))
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .trim()
                 .to_string();
             let url = v
-                .get("url")
+                .get("html_url")
+                .or_else(|| v.get("url"))
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .trim()
@@ -594,12 +599,15 @@ async fn fetch_failed_job_and_step(
     run_id: u64,
     workflow_name: &str,
 ) -> (String, String, String) {
-    let run_id_str = run_id.to_string();
-    let Some(view_json) = run_gh_json(
-        &["run", "view", &run_id_str, "-R", repo, "--json", "jobs"],
-        10_000,
-    )
-    .await
+    if crate::github_budget::rest_budget_low().await {
+        return (
+            "workflow-run".to_string(),
+            "failed-step".to_string(),
+            String::new(),
+        );
+    }
+    let endpoint = format!("repos/{}/actions/runs/{}/jobs?per_page=30", repo, run_id);
+    let Some(view_json) = crate::github_budget::gh_rest_get_etag_cached(&endpoint, 10_000).await
     else {
         return (
             "workflow-run".to_string(),
@@ -652,7 +660,8 @@ async fn fetch_failed_job_and_step(
         80,
     );
     let job_url = job
-        .get("url")
+        .get("html_url")
+        .or_else(|| job.get("url"))
         .and_then(Value::as_str)
         .unwrap_or("")
         .trim()
@@ -905,9 +914,12 @@ pub async fn run_proactive_ci_failure_intake(
         return None;
     }
 
+    let due_repo_names: Vec<String> = due_scopes.iter().map(|s| s.repo.clone()).collect();
+    let pulses = crate::github_budget::fetch_repos_main_pulse_batched(&due_repo_names).await;
+
     let mut detected: Vec<(String, WorkflowRunItem)> = Vec::new();
     for scope in &due_scopes {
-        let failures = poll_unrecovered_repo_failures(scope).await;
+        let failures = poll_unrecovered_repo_failures(scope, pulses.get(&scope.repo)).await;
         for run in failures {
             detected.push((scope.repo.clone(), run));
         }
