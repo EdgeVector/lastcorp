@@ -64,28 +64,17 @@ pub fn latest_currency_markdown() -> String {
         .unwrap_or_default()
 }
 
-/// Strict safety exclusions for autonomous installed-app upgrades:
-/// - Never touch `kanban` or `situations` (intentionally off per owner rule),
-///   `routines`, `loom`, `last-stack` (deprecated), or `lastdb` / `lastdbd` itself.
-/// - Skip `lastcorp` itself so it never replaces its own running binary without
-///   supervisor self-upgrade orchestration.
+/// Safety exclusions for autonomous installed-app upgrades:
+/// - Skip platform binaries (`lastdb` / `lastdbd` / `folddb`), self (`lastcorp`),
+///   inactive apps, or any app excluded by runtime registry/safety configuration.
 pub fn is_excluded_from_auto_upgrade(app_id: &str) -> bool {
     let norm = app_id.trim().to_ascii_lowercase();
-    matches!(
-        norm.as_str(),
-        "kanban"
-            | "fkanban"
-            | "situations"
-            | "fsituations"
-            | "routines"
-            | "loom"
-            | "last-stack"
-            | "lastdb"
-            | "lastdbd"
-            | "folddb"
-            | "lastcorp"
-            | "last-corp"
-    )
+    if matches!(norm.as_str(), "lastdb" | "lastdbd" | "folddb")
+        || crate::registry_catalog::is_self_domain(&norm)
+    {
+        return true;
+    }
+    crate::registry_catalog::is_app_excluded(&norm, None)
 }
 
 fn host_command_path() -> String {
@@ -163,7 +152,7 @@ async fn fetch_app_status_array(single_app: Option<&str>) -> Option<Vec<Value>> 
     cmd.arg("--json");
     configure_lastdb_cli(&mut cmd, false);
 
-    // Note: `lastdb app status` exits non-zero when kanban/situations are inactive,
+    // Note: `lastdb app status` can exit non-zero when an installed app is inactive,
     // while still emitting the complete JSON array on stdout.
     let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(10), cmd.output()).await else {
         return None;
@@ -363,28 +352,20 @@ async fn upgrade_single_app(
     local_ver: &str,
     local_sha: &str,
     remote_label: &str,
+    excluded_apps: &[String],
 ) -> UpgradeOutcome {
     if is_excluded_from_auto_upgrade(app_id) {
         return UpgradeOutcome::NeedsAttention("excluded from auto-upgrade".to_string());
     }
 
     let mut cmd = Command::new("lastdb");
-    cmd.args([
-        "app",
-        "upgrade",
-        app_id,
-        "--exclude-app",
-        "kanban",
-        "--exclude-app",
-        "situations",
-        "--exclude-app",
-        "routines",
-        "--exclude-app",
-        "loom",
-        "--exclude-app",
-        "last-stack",
-        "--json",
-    ]);
+    cmd.args(["app", "upgrade", app_id]);
+    for ex in excluded_apps {
+        if !ex.eq_ignore_ascii_case(app_id) {
+            cmd.args(["--exclude-app", ex.as_str()]);
+        }
+    }
+    cmd.arg("--json");
     configure_lastdb_cli(&mut cmd, true);
 
     let out = match tokio::time::timeout(Duration::from_secs(180), cmd.output()).await {
@@ -576,6 +557,23 @@ pub async fn run_installed_app_currency_pass(
     } else {
         false
     };
+
+    let mut inactive_seen: Vec<String> = Vec::new();
+    for item in &raw_apps {
+        let Some(aid) = item.get("app").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let st = item.get("state").and_then(Value::as_str).unwrap_or("");
+        let inact = item
+            .pointer("/receipt/inactive")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if inact || st == "inactive" || crate::registry_catalog::is_app_excluded(aid, None) {
+            inactive_seen.push(aid.to_string());
+        }
+    }
+    let upgrade_exclusions =
+        crate::registry_catalog::excluded_app_ids_for_upgrade(&inactive_seen);
 
     let mut eligible: Vec<InstalledAppEntry> = Vec::new();
     for item in raw_apps {
@@ -790,7 +788,15 @@ pub async fn run_installed_app_currency_pass(
             }
 
             upgrades_attempted += 1;
-            match upgrade_single_app(&app.app_id, &app.version, &app.sha, &remote_label).await {
+            match upgrade_single_app(
+                &app.app_id,
+                &app.version,
+                &app.sha,
+                &remote_label,
+                &upgrade_exclusions,
+            )
+            .await
+            {
                 UpgradeOutcome::Upgraded { old_desc, new_desc } => {
                     if app.app_id == "papercuts" {
                         crate::probes::invalidate_papercut_probe_cache();
@@ -815,7 +821,15 @@ pub async fn run_installed_app_currency_pass(
                 ));
             } else if upgrades_attempted < MAX_UPGRADES_PER_PASS {
                 upgrades_attempted += 1;
-                match upgrade_single_app(&app.app_id, &app.version, &app.sha, "latest").await {
+                match upgrade_single_app(
+                    &app.app_id,
+                    &app.version,
+                    &app.sha,
+                    "latest",
+                    &upgrade_exclusions,
+                )
+                .await
+                {
                     UpgradeOutcome::Upgraded { old_desc, new_desc } => {
                         report.upgraded.push((app.app_id, old_desc, new_desc));
                     }

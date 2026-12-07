@@ -3248,14 +3248,14 @@ async fn read_work_and_run(
 
 async fn cleanup_worktree_dir_if_safe(wt_raw: &str) -> bool {
     let wt = wt_raw.trim();
+    let wt_path = std::path::Path::new(wt);
     if wt.is_empty()
         || wt == "cross-repo-audit"
-        || !wt.contains("/.fkanban/worktrees/")
         || wt.contains("..")
+        || !crate::config_env::is_managed_worktree_path(wt_path)
     {
         return false;
     }
-    let wt_path = std::path::Path::new(wt);
     if crate::config_env::refuse_install_tree(wt_path, "dismiss worktree cleanup").is_err() {
         return false;
     }

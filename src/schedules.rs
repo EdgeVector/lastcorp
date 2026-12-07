@@ -465,9 +465,9 @@ pub fn directive_prompt_instructions(agent_id: &str, existing_loops: &[SelfWakeu
 
     let exec_controls = if agent_id == "CEO" || agent_id == "COO" || agent_id == "CTO" {
         "\n4. TEAMMATE HIRING, DELEGATED LOOPS, AUTONOMY & WORK ADVANCEMENT DIRECTIVES (use whenever the Founder asks to create/spin up a responsible Guardian, delegate recurring ownership to a teammate, tune subsystems, retire synthetic backlog, close verified papercuts, or dispatch work):\n\
-           - Hire a new permanent Guardian/teammate when the Founder asks to create/spin up someone responsible for an ongoing area (e.g. observability/error reporting, release hygiene, security): `[[HIRE_AGENT: id=<NameGuardian> | title=<Role Title> | domain=<domain> | repos=<comma-separated EdgeVector/repo list or empty> | mission=<active-systems-only charter> | loop_id=<slug> | every=<duration e.g. 6h> | prompt=<recurring wakeup instructions for the new Guardian>]]`\n\
+           - Hire a new permanent Guardian/teammate when the Founder asks to create/spin up someone responsible for an ongoing area (e.g. observability/error reporting, release hygiene, security): `[[HIRE_AGENT: id=<NameGuardian> | title=<Role Title> | domain=<domain> | repos=<comma-separated owner/repo list or empty> | mission=<active-systems-only charter> | loop_id=<slug> | every=<duration e.g. 6h> | prompt=<recurring wakeup instructions for the new Guardian>]]`\n\
            - Assign or update a recurring schedule on ANOTHER existing teammate (e.g. `AppEcosystemGuardian`, `LastDBGuardian`) so that teammate wakes up and owns it continuously: `[[ASSIGN_LOOP: agent=<TargetAgentId> | id=<slug> | every=<duration> | prompt=<recurring instructions for that teammate>]]`\n\
-           - Create & route a governed WorkItem (CRITICAL: `signal=` MUST name an exact runnable CLI command, HTTP endpoint, or `gh run list` check — NEVER prose rationale! For cross-repo audits/inventories across active systems, pass `kind=audit` and `domain=EdgeVector/*`; for single-repo PR changes, pass `kind=feature` or `kind=bugfix` and a concrete `domain=EdgeVector/<repo>`; NEVER include retired `kanban`, `situations`, or `routines`): `[[DISPATCH_WORK: kind=<feature|bugfix|audit> | domain=<EdgeVector/repo or EdgeVector/*> | owner=<Guardian> | title=<title> | signal=<exact CLI/HTTP/CI proof command> | summary=<engineering scope>]]`\n\
+           - Create & route a governed WorkItem (CRITICAL: `signal=` MUST name an exact runnable CLI command, HTTP endpoint, or `gh run list` check — NEVER prose rationale! For cross-repo audits/inventories across active systems, pass `kind=audit` and `domain=<org>/*`; for single-repo PR changes, pass `kind=feature` or `kind=bugfix` and a concrete `domain=<owner>/<repo>`; NEVER include retired or inactive apps/repos): `[[DISPATCH_WORK: kind=<feature|bugfix|audit> | domain=<owner/repo or org/*> | owner=<Guardian> | title=<title> | signal=<exact CLI/HTTP/CI proof command> | summary=<engineering scope>]]`\n\
            - Surgically tune subsystems (e.g. turn off noisy `recursive_self_improve` while keeping external work & PR reviews live): `[[TUNE_AUTONOMY: recursive_self_improve=false | auto_dispatch_workers=true | auto_triage_papercuts=true | auto_review_prs=true | reason=<why>]]`\n\
            - Enable or pause global autonomous execution: `[[SET_AUTONOMY: enabled=true]]` (or `enabled=false`)\n\
            - Retire low-ROI or obsolete WorkItems (exact id or `<prefix>*` like `rsi-*`): `[[RETIRE_WORK: id=rsi-* | reason=<why>]]`\n\
@@ -481,7 +481,7 @@ pub fn directive_prompt_instructions(agent_id: &str, existing_loops: &[SelfWakeu
            - Record a fresh source fix as fixed (not original-symptom verified): `[[CLOSE_PAPERCUT: slug=<papercut-slug> | fixed_by=<owner/repo #PR or commit> | evidence=<concrete proof>]]`\n\
            - Request original-symptom qualification (advisory only, never closes a record): `[[VERIFY_PAPERCUT: slug=<papercut-slug> | verified_by=<original command/environment/exact source> | evidence=<actual result or pending reason>]]`. CI green is only a prerequisite. Qualification requires the original app command/environment/exact source and actual result; an authorized operator performs native papercut closure explicitly.\n\
            - Re-queue a stalled `needs_attention` item you own: `[[RETRY_WORK: id=<item_id>]]`\n\
-           - Propose governed domain work (CRITICAL: `signal=` MUST name an exact runnable CLI command, HTTP endpoint, or `gh run list` check — NEVER prose rationale! Use `kind=audit` for cross-repo/read-only audits or `kind=feature`/`kind=bugfix` for concrete repo PR changes; NEVER include retired `kanban`, `situations`, or `routines`): `[[DISPATCH_WORK: kind=<feature|bugfix|audit> | domain=<EdgeVector/repo or EdgeVector/*> | owner=<Guardian> | title=<title> | signal=<exact CLI/HTTP/CI command> | summary=<engineering scope>]]`"
+           - Propose governed domain work (CRITICAL: `signal=` MUST name an exact runnable CLI command, HTTP endpoint, or `gh run list` check — NEVER prose rationale! Use `kind=audit` for cross-repo/read-only audits or `kind=feature`/`kind=bugfix` for concrete repo PR changes; NEVER include retired or inactive apps/repos): `[[DISPATCH_WORK: kind=<feature|bugfix|audit> | domain=<owner/repo or org/*> | owner=<Guardian> | title=<title> | signal=<exact CLI/HTTP/CI command> | summary=<engineering scope>]]`"
     };
 
     format!(
@@ -823,7 +823,7 @@ pub fn parse_agent_directives(reply: &str) -> (String, Vec<AgentDirective>) {
                             let lid = sanitize_loop_slug(&raw_lid);
                             let lprompt = raw_prompt.unwrap_or_else(|| {
                                 format!(
-                                    "Execute recurring `{}` charter ({}): audit active production systems only (excluding retired kanban, situations, and routines), verify live operational signals, triage open papercuts/PRs, maintain living evidence in Docs, and dispatch concrete signal-backed fixes.",
+                                    "Execute recurring `{}` charter ({}): audit active production systems only (excluding inactive and retired systems), verify live operational signals, triage open papercuts/PRs, maintain living evidence in Docs, and dispatch concrete signal-backed fixes.",
                                     domain, mission
                                 )
                             });
@@ -1005,7 +1005,7 @@ pub fn parse_agent_directives(reply: &str) -> (String, Vec<AgentDirective>) {
                     .filter(|s| !s.is_empty() && !s.starts_with('<'));
                 let raw_domain = kv.get("domain").map(|s| clean_token(s)).unwrap_or_default();
                 let domain = if raw_domain.is_empty() && kind_opt.as_deref() == Some("audit") {
-                    "EdgeVector/*".to_string()
+                    crate::registry_catalog::self_org_wildcard()
                 } else {
                     raw_domain
                 };
@@ -1075,7 +1075,7 @@ pub fn parse_agent_directives(reply: &str) -> (String, Vec<AgentDirective>) {
                         .get("domain")
                         .map(|s| clean_token(s))
                         .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| "EdgeVector/*".to_string());
+                        .unwrap_or_else(crate::registry_catalog::self_org_wildcard);
                     let owner_agent = kv
                         .get("owner")
                         .map(|s| clean_token(s))
@@ -1394,7 +1394,7 @@ pub async fn execute_agent_directives(
             } => {
                 if agent_id == "CEO" || agent_id == "COO" || !from_background_loop {
                     let runbook_md = format!(
-                        "## {} Operating Runbook\n1. Charter: {}\n2. Scope strictly active production systems (exclude retired kanban, situations, routines).\n3. Maintain living evidence-backed docs in `{}` Docs & Inbox and verify end-to-end signals before claiming coverage.",
+                        "## {} Operating Runbook\n1. Charter: {}\n2. Scope strictly active production systems (exclude inactive and retired apps/repos).\n3. Maintain living evidence-backed docs in `{}` Docs & Inbox and verify end-to-end signals before claiming coverage.",
                         agent_id_to_hire, mission, agent_id_to_hire
                     );
                     let mut peers = vec![
@@ -1403,7 +1403,6 @@ pub async fn execute_agent_directives(
                         "COO".to_string(),
                         "AppEcosystemGuardian".to_string(),
                         "LastDBGuardian".to_string(),
-                        "ExememInfraGuardian".to_string(),
                     ];
                     peers.retain(|p| p != agent_id_to_hire);
                     let spec = crate::company::HireSpec {
@@ -2232,16 +2231,6 @@ async fn fetch_recent_main_runs_summary(repo: &str) -> String {
 }
 
 async fn collect_agent_repo_workflow_pulse(state_json: &Value) -> String {
-    const DEFAULT_ACTIVE_REPOS: [&str; 7] = [
-        "EdgeVector/lastdb",
-        "EdgeVector/exemem-infra",
-        "EdgeVector/schema-infra",
-        "EdgeVector/lastcorp",
-        "EdgeVector/people",
-        "EdgeVector/fold_db_website",
-        "EdgeVector/edgevectorlabs-website",
-    ];
-
     let mut repos: Vec<String> = match state_json.get("owned_repos") {
         Some(Value::Array(arr)) => arr
             .iter()
@@ -2259,10 +2248,7 @@ async fn collect_agent_repo_workflow_pulse(state_json: &Value) -> String {
         _ => Vec::new(),
     };
     if repos.is_empty() {
-        repos = DEFAULT_ACTIVE_REPOS
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect();
+        repos = crate::registry_catalog::discover_active_repo_list();
     }
     repos.truncate(8);
 

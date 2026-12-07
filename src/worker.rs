@@ -356,6 +356,9 @@ pub(crate) async fn run_shell_cmd(
     let mut cmd = Command::new(&resolved_bin);
     cmd.args(args);
     cmd.env("PATH", standard_path_env());
+    if Path::new(bin).file_name().and_then(|n| n.to_str()) == Some("wt") {
+        cmd.env("WORKTREES_DIR", crate::config_env::worktree_root());
+    }
     if let Some(d) = cwd {
         cmd.current_dir(d);
         let ds = d.to_string_lossy();
@@ -413,13 +416,7 @@ pub(crate) async fn run_shell_cmd(
 }
 
 fn is_self_domain(lower: &str) -> bool {
-    lower == "lastcorp"
-        || lower == "last-corp"
-        || lower == "last-corp-rust"
-        || lower == "lastcorporation"
-        || lower.ends_with("/lastcorp")
-        || lower.ends_with("/last-corp")
-        || lower.ends_with("/last-corp-rust")
+    crate::registry_catalog::is_self_domain(lower)
 }
 
 fn resolve_repo_target(domain: &str) -> Result<RepoTarget, String> {
@@ -427,7 +424,7 @@ fn resolve_repo_target(domain: &str) -> Result<RepoTarget, String> {
     let lower = trimmed.to_ascii_lowercase();
 
     if is_self_domain(&lower) {
-        // Self-improvement edits a separate clone of EdgeVector/lastcorp and ships a PR. It
+        // Self-improvement edits a separate clone of our own repo and ships a PR. It
         // never resolves to the installed source (`app_source_root`).
         let dir = crate::config_env::self_repo_clone_dir();
         if !dir.join(".git").exists() {
@@ -437,9 +434,9 @@ fn resolve_repo_target(domain: &str) -> Result<RepoTarget, String> {
             ));
         }
         return Ok(RepoTarget {
-            slug: "lastcorp".to_string(),
+            slug: crate::registry_catalog::self_repo_slug(),
             local_dir: dir,
-            github_repo: Some(format!("{}/lastcorp", crate::config_env::self_repo_org())),
+            github_repo: Some(crate::registry_catalog::self_repo()),
             is_portal: false,
         });
     }
@@ -541,8 +538,7 @@ async fn provision_isolated_worktree(
     item_id: &str,
 ) -> Result<(PathBuf, String), String> {
     crate::config_env::refuse_install_tree(&target.local_dir, "git worktree add")?;
-    let home = crate::config_env::home_dir();
-    let wt_root = PathBuf::from(format!("{}/.fkanban/worktrees", home));
+    let wt_root = crate::config_env::worktree_root();
     let _ = tokio::fs::create_dir_all(&wt_root).await;
 
     let branch = format!("lastcorp/{}", item_id);
@@ -598,7 +594,7 @@ async fn provision_isolated_worktree(
         )
         .await?;
         if !ok {
-            // Retry once after brief pause (handles transient FETCH_HEAD lock contention across routines)
+            // Retry once after brief pause (handles transient FETCH_HEAD lock contention across concurrent workers)
             tokio::time::sleep(Duration::from_millis(1800)).await;
             let retry = run_shell_cmd(
                 wt_bin.to_str().unwrap_or("./bin/wt"),
@@ -645,9 +641,9 @@ async fn provision_isolated_worktree(
         if wt_path.exists() {
             return Ok((wt_path, branch));
         }
-        // Fallback: ask `bin/wt path` or find matching dir
+        // Fallback: parse reported worktree path line if any
         for line in out.lines().chain(err.lines()) {
-            if let Some(idx) = line.find("/.fkanban/worktrees/") {
+            if let Some(idx) = line.find("/worktrees/") {
                 let candidate: String = line[..idx]
                     .rsplit_once(' ')
                     .map(|(_, a)| a)
@@ -882,7 +878,7 @@ async fn record_worker_failure(
             .get("worktree_path")
             .and_then(|v| v.as_str())
             .unwrap_or("");
-        if wt.contains("/.fkanban/worktrees/") && Path::new(wt).exists() {
+        if crate::config_env::is_managed_worktree_path(Path::new(wt)) && Path::new(wt).exists() {
             let _ = tokio::fs::remove_dir_all(wt).await;
         }
     }
@@ -1330,7 +1326,7 @@ pub async fn drive_work_item_pipeline(
 
             let revision_prompt = format!(
                 "You are the CEO of LastCorp. The CTO rejected your initial brief for Guardian `{}`.\n\
-                 Revise this initiative so it strictly satisfies every point in the CTO's feedback and GLOBAL contracts (active systems only — explicitly exclude retired kanban, situations, and routines; zero tests; raw output outside Git; concrete executable live CLI/HTTP/CI validation signal).\n\
+                 Revise this initiative so it strictly satisfies every point in the CTO's feedback and GLOBAL contracts (active systems only — explicitly exclude inactive and retired systems; zero tests; raw output outside Git; concrete executable live CLI/HTTP/CI validation signal).\n\
                  Output line 1 as `REVISED_SIGNAL: <exact runnable CLI command, HTTP endpoint check, or gh run list command>`.\n\
                  Then output the revised concise 4-bullet implementation brief.\n\n\
                  INITIATIVE: {}\n\
@@ -1619,14 +1615,14 @@ pub async fn drive_work_item_pipeline(
          3. {}\n\
          4. NEVER start background servers or daemons (NEVER run `last-corp serve` or `cargo run`). Your change ships as a pull request to the GitHub repository; it reaches the running app only after the owner publishes and installs a new version, so never touch `~/.local/share/lastdb-apps` or any installed copy.\n\
          5. Edit only files inside `{}`.\n\
-         6. FILESYSTEM & MACOS TCC PRIVACY BOUNDS: NEVER walk or search `/`, `/Users`, or `$HOME` (commands such as `find / ...`, `bfs / ...`, `find ~ ...`, `fd ... /`, or `rg ... /` are strictly forbidden and trigger macOS TCC privacy prompts on `~/Documents`, `~/Desktop`, and `~/Downloads`). Scope all searches to this worktree (`{}`), specific repo checkouts under `~/code/edgevector/<repo>`, or Cargo package caches (`~/.cargo/registry/src` and `~/.cargo/git/checkouts` with `-maxdepth 4`).\n\
-         7. SUPERVISOR OWNS GIT PUSH & CLOSE-OUT: Leave your edits uncommitted/unpushed inside `{}` (do NOT run `git push`, `gh pr create`, `kanban`, `fkanban`, or `situations`). If a session Stop hook reminds you about uncommitted changes or `/close-out`, ignore it and stop immediately — the LastCorp supervisor commits, pushes, and opens the PR after you exit.\n\
-         8. LASTDB READS (`last-corp-rust`): last-corp keeps no copy of LastDB records and memoizes no LastDB reads; LastDB's warm set is the only cache. Read by key (`read_one`, or `read_keys` for several keys in one call) or by range (`read_range`/`read_range_page`, `read_range_pages` for several pages in one call). Do not re-read a whole schema (`read_all_in_schema`) per request, poll or loop iteration when a key or range read would do, never read one record per call in a loop, and never add per-tab LastDB polling (the UI learns about changes only from `/api/changes` page versions). WorkItems: read them only through `crate::work_index` (`open_items`, `owner_open_items` for one owner, `done_items` with a limit, newest first; `all_items` only for a page that lists every item) or by key, and WorkerRuns by key with `work_index::worker_runs_for` for the items you hold; never read the whole WorkItem or WorkerRun schema. Do not edit `src/lastdb.rs`, `src/change_watch.rs`, `src/read_gate.rs` or `src/work_index.rs`, do not raise `lastdb-read-allowlist.txt`, and do not call `read_batch`, the changes list or raw `/v1/read` outside `src/lastdb.rs`. Stage 4 rejects a change that breaks this.\n\
+         6. FILESYSTEM & MACOS TCC PRIVACY BOUNDS: NEVER walk or search `/`, `/Users`, or `$HOME` (commands such as `find / ...`, `bfs / ...`, `find ~ ...`, `fd ... /`, or `rg ... /` are strictly forbidden and trigger macOS TCC privacy prompts on `~/Documents`, `~/Desktop`, and `~/Downloads`). Scope all searches to this worktree (`{}`), the workspace (`{}`), or Cargo package caches (`~/.cargo/registry/src` and `~/.cargo/git/checkouts` with `-maxdepth 4`).\n\
+         7. SUPERVISOR OWNS GIT PUSH & CLOSE-OUT: Leave your edits uncommitted/unpushed inside `{}` (do NOT run `git push` or `gh pr create`, and do not touch inactive or retired system tooling). If a session Stop hook reminds you about uncommitted changes or `/close-out`, ignore it and stop immediately — the LastCorp supervisor commits, pushes, and opens the PR after you exit.\n\
+         8. LASTDB READS (`lastcorp`): lastcorp keeps no copy of LastDB records and memoizes no LastDB reads; LastDB's warm set is the only cache. Read by key (`read_one`, or `read_keys` for several keys in one call) or by range (`read_range`/`read_range_page`, `read_range_pages` for several pages in one call). Do not re-read a whole schema (`read_all_in_schema`) per request, poll or loop iteration when a key or range read would do, never read one record per call in a loop, and never add per-tab LastDB polling (the UI learns about changes only from `/api/changes` page versions). WorkItems: read them only through `crate::work_index` (`open_items`, `owner_open_items` for one owner, `done_items` with a limit, newest first; `all_items` only for a page that lists every item) or by key, and WorkerRuns by key with `work_index::worker_runs_for` for the items you hold; never read the whole WorkItem or WorkerRun schema. Do not edit `src/lastdb.rs`, `src/change_watch.rs`, `src/read_gate.rs` or `src/work_index.rs`, do not raise `lastdb-read-allowlist.txt`, and do not call `read_batch`, the changes list or raw `/v1/read` outside `src/lastdb.rs`. Stage 4 rejects a change that breaks this.\n\
          9. ALREADY-RESOLVED UPSTREAM CHECK: Before making edits, inspect the relevant files and `git log -n 10 --oneline` on `HEAD` (`origin/main`). If the reported defect, workflow bug, or fold-bump adaptation is ALREADY fixed on `origin/main`, do NOT make artificial edits — leave the worktree clean and begin your response with `ALREADY_FIXED: <owner/repo #PR or commit SHA> | <1-2 sentence proof citing exact file/line or commit on main>`.\n\
-         10. CROSS-REPO ROOT-CAUSE CHECK: If after inspecting the repository and failure symptom you determine with concrete technical evidence that NO files in this repository are defective because the actual root-cause defect lives in a different active `EdgeVector/<repo>` repository (for example, `EdgeVector/exemem-infra`, `EdgeVector/lastdb`, `EdgeVector/lastdb-app-registry`, `EdgeVector/people`, `EdgeVector/config`, etc.), do NOT make dummy edits and do NOT exit silently: output a standalone line `WRONG_REPO: EdgeVector/<repo> — <concise root-cause diagnosis & file/endpoint evidence>` and exit cleanly without modifying files.\n\
+         10. CROSS-REPO ROOT-CAUSE CHECK: If after inspecting the repository and failure symptom you determine with concrete technical evidence that NO files in this repository are defective because the actual root-cause defect lives in a different active `<org>/<repo>` repository, do NOT make dummy edits and do NOT exit silently: output a standalone line `WRONG_REPO: <org>/<repo> — <concise root-cause diagnosis & file/endpoint evidence>` and exit cleanly without modifying files.\n\
          11. {}\n\
          12. Otherwise finish with a concise summary of what files you changed and why.",
-        owner_agent, wt_str, title, summary, signal, ceo_brief, cto_reply, repo_map, build_constraint, wt_str, wt_str, wt_str, crate::pr_shepherd::GITHUB_API_QUOTA_GUARDRAIL
+        owner_agent, wt_str, title, summary, signal, ceo_brief, cto_reply, repo_map, build_constraint, wt_str, wt_str, crate::registry_catalog::resolve_workspace_dir().display(), wt_str, crate::pr_shepherd::GITHUB_API_QUOTA_GUARDRAIL
     );
 
     sup.log_ledger(
@@ -2380,14 +2376,12 @@ pub(crate) async fn prune_item_worktrees(
     domain: &str,
     recorded_worktree_path: &str,
 ) {
-    let wt_root = PathBuf::from(format!(
-        "{}/.fkanban/worktrees",
-        crate::config_env::home_dir()
-    ));
+    let wt_root = crate::config_env::worktree_root();
     let target = resolve_repo_target(domain).ok();
     let mut candidates: Vec<PathBuf> = Vec::new();
 
-    if !recorded_worktree_path.is_empty() && recorded_worktree_path.contains("/.fkanban/worktrees/")
+    if !recorded_worktree_path.is_empty()
+        && crate::config_env::is_managed_worktree_path(Path::new(recorded_worktree_path))
     {
         candidates.push(PathBuf::from(recorded_worktree_path));
     }
@@ -2421,7 +2415,9 @@ pub(crate) async fn prune_item_worktrees(
 
     let branch = format!("lastcorp/{}", item_id);
     for wt in candidates {
-        if !wt.starts_with(&wt_root) || !wt.exists() {
+        if !(wt.starts_with(&wt_root) || crate::config_env::is_managed_worktree_path(&wt))
+            || !wt.exists()
+        {
             continue;
         }
         let wt_str = wt.to_string_lossy().to_string();
@@ -4010,7 +4006,7 @@ async fn heal_conflicting_worker_pr(
          PRIOR PR DIFF (now conflicting):\n{}\n\n\
          INSTRUCTIONS:\n\
          1. Inspect the current files on `origin/main` and `git log -n 8 --oneline` on the touched path(s).\n\
-         2. If another merged PR/commit on `origin/main` ALREADY fixed this exact defect, do NOT modify any files — start your reply with `SUPERSEDED_ON_MAIN: <fixed_by PR/commit, e.g. EdgeVector/repo #1234> | <1-sentence explanation>`.\n\
+         2. If another merged PR/commit on `origin/main` ALREADY fixed this exact defect, do NOT modify any files — start your reply with `SUPERSEDED_ON_MAIN: <fixed_by PR/commit, e.g. owner/repo #1234> | <1-sentence explanation>`.\n\
          3. Otherwise, re-apply the minimal clean fix directly onto current `origin/main` in `{}` (do NOT push; the supervisor commits and force-pushes with lease).\n\
          4. {}\n\
          {}",

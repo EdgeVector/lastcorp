@@ -25,21 +25,25 @@ const MAX_BACKFILL_VERIFY_PER_PASS: usize = 12;
 const OWNER: &str = "AppEcosystemGuardian";
 const DOC_SLUG: &str = "qualification-dossiers";
 
-const APPS: [(&str, &str, &str); 13] = [
-    ("brain", "brain", "--version"),
-    ("configurations", "configurations", "--help"),
-    ("lastcorp", "lastcorp", "--version"),
-    ("lastdb-browser", "lastdb-browser", "--version"),
-    ("lastsecrets", "lastsecrets", "schema-json"),
-    ("lastseek", "lastseek", "--version"),
-    ("org", "org", "--help"),
-    ("papercuts", "papercut", "--version"),
-    ("people", "people", "--help"),
-    ("reconciler", "reconciler", "schemas"),
-    ("remote", "remote", "--help"),
-    ("state-machine", "state-machine", "--help"),
-    ("vectorplace", "vectorplace", "--version"),
-];
+struct QualificationDiscovery {
+    active_apps: Vec<crate::registry_catalog::InstalledRegistryApp>,
+    active_repos: Vec<String>,
+    web_url_repos: Vec<(String, String)>,
+    local_service_probes: HashMap<String, String>,
+    default_org: String,
+}
+
+impl QualificationDiscovery {
+    fn load() -> Self {
+        Self {
+            active_apps: crate::registry_catalog::discover_active_installed_apps(),
+            active_repos: crate::registry_catalog::discover_active_repo_list(),
+            web_url_repos: crate::registry_catalog::discover_web_urls(),
+            local_service_probes: crate::registry_catalog::discover_local_service_probes(),
+            default_org: crate::registry_catalog::self_repo_org(),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QualificationDossier {
@@ -88,24 +92,24 @@ struct PrMergeMeta {
     commit_date: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum SurfaceKind {
     RegistryCatalog,
-    WebsitePublic,
-    OpsTerminalLocal,
+    WebsitePublic(Vec<String>),
+    LocalServiceHttp(String),
 }
 
 #[derive(Debug, Clone)]
 enum QualTarget {
     InstalledApp {
-        app_id: &'static str,
-        bin: &'static str,
-        arg: &'static str,
+        app_id: String,
+        bin: String,
+        probe_args: Vec<String>,
         repo: String,
     },
     LiveSurfaceRepo {
-        target_id: &'static str,
-        repo: &'static str,
+        target_id: String,
+        repo: String,
         kind: SurfaceKind,
     },
 }
@@ -113,15 +117,15 @@ enum QualTarget {
 impl QualTarget {
     fn target_id(&self) -> &str {
         match self {
-            QualTarget::InstalledApp { app_id, .. } => app_id,
-            QualTarget::LiveSurfaceRepo { target_id, .. } => target_id,
+            QualTarget::InstalledApp { app_id, .. } => app_id.as_str(),
+            QualTarget::LiveSurfaceRepo { target_id, .. } => target_id.as_str(),
         }
     }
 
     fn canonical_repo(&self) -> &str {
         match self {
-            QualTarget::InstalledApp { repo, .. } => repo,
-            QualTarget::LiveSurfaceRepo { repo, .. } => repo,
+            QualTarget::InstalledApp { repo, .. } => repo.as_str(),
+            QualTarget::LiveSurfaceRepo { repo, .. } => repo.as_str(),
         }
     }
 }
@@ -199,7 +203,7 @@ pub(crate) fn canonical_bin_error_line(stderr: &str, stdout: &str, home: &str) -
     clean(&normalized, 240)
 }
 
-/// Files a canonical `p1` app-portability papercut against `EdgeVector/<app_id>` when a clean-room
+/// Files a canonical `p1` app-portability papercut against `<repo>` when a clean-room
 /// CLI or guest portability probe fails (shared between `qualification_runner` and `ecosystem_dogfood`).
 pub(crate) async fn file_app_portability_p1(
     app_id: &str,
@@ -409,7 +413,51 @@ async fn upsert_dossier(db: &LastDbClient, dossier: &QualificationDossier) -> us
     count
 }
 
-fn map_target(repo: &str, comp: &str) -> Option<QualTarget> {
+fn resolve_app_target(
+    raw_token: &str,
+    disc: &QualificationDiscovery,
+) -> Option<QualTarget> {
+    let tok = raw_token.trim().to_ascii_lowercase();
+    if tok.is_empty() || tok == "-" {
+        return None;
+    }
+    let tok_slug = tok.rsplit('/').next().unwrap_or(tok.as_str()).trim();
+    let app = disc.active_apps.iter().find(|a| {
+        a.app_id.eq_ignore_ascii_case(tok_slug)
+            || (!a.repo.is_empty() && a.repo.eq_ignore_ascii_case(&tok))
+            || a.cli_commands.iter().any(|c| c.eq_ignore_ascii_case(tok_slug))
+            || (crate::registry_catalog::is_self_domain(tok_slug)
+                && a.app_id.eq_ignore_ascii_case(crate::registry_catalog::self_app_id()))
+    }).or_else(|| {
+        let base = tok_slug.strip_suffix("-ci").unwrap_or(tok_slug);
+        disc.active_apps.iter().find(|a| {
+            a.app_id.eq_ignore_ascii_case(base)
+                || a.cli_commands.iter().any(|c| c.eq_ignore_ascii_case(base))
+                || base.starts_with(&format!("{}-", a.app_id.to_ascii_lowercase()))
+                || a.cli_commands.iter().any(|c| {
+                    !c.ends_with("-mcp") && base.starts_with(&format!("{}-", c.to_ascii_lowercase()))
+                })
+        })
+    })?;
+
+    let bin = crate::registry_catalog::primary_cli_command(app)?;
+    let probe_args = crate::registry_catalog::probe_args_for_installed_app(app);
+    let repo = if !app.repo.is_empty() {
+        app.repo.clone()
+    } else if !disc.default_org.is_empty() {
+        format!("{}/{}", disc.default_org, app.app_id)
+    } else {
+        app.app_id.clone()
+    };
+    Some(QualTarget::InstalledApp {
+        app_id: app.app_id.clone(),
+        bin,
+        probe_args,
+        repo,
+    })
+}
+
+fn map_target(repo: &str, comp: &str, disc: &QualificationDiscovery) -> Option<QualTarget> {
     if crate::failure_intake::is_retired_or_paused_repo_or_component(repo, comp) {
         return None;
     }
@@ -417,77 +465,66 @@ fn map_target(repo: &str, comp: &str) -> Option<QualTarget> {
         repo.trim().to_ascii_lowercase(),
         comp.trim().to_ascii_lowercase(),
     );
-    if ["kanban", "situation", "routine"]
-        .iter()
-        .any(|k| r.contains(k) || c.contains(k))
-    {
-        return None;
-    }
-    match r.as_str() {
-        "edgevector/lastdb-app-registry" => {
+    let slug = r.rsplit('/').next().unwrap_or(r.as_str()).trim();
+
+    if !slug.is_empty() && slug != "-" {
+        let canonical_repo = crate::registry_catalog::normalize_repo_ref(repo)
+            .unwrap_or_else(|| repo.trim().to_string());
+        if let Some(probe_url) = disc.local_service_probes.get(&r) {
             return Some(QualTarget::LiveSurfaceRepo {
-                target_id: "lastdb-app-registry",
-                repo: "EdgeVector/lastdb-app-registry",
+                target_id: slug.to_string(),
+                repo: canonical_repo,
+                kind: SurfaceKind::LocalServiceHttp(probe_url.clone()),
+            });
+        }
+        let matching_web_urls: Vec<String> = disc
+            .web_url_repos
+            .iter()
+            .filter(|(_, wr)| wr.eq_ignore_ascii_case(&canonical_repo))
+            .map(|(u, _)| u.clone())
+            .collect();
+        if !matching_web_urls.is_empty() || slug.contains("website") {
+            return Some(QualTarget::LiveSurfaceRepo {
+                target_id: slug.to_string(),
+                repo: canonical_repo,
+                kind: SurfaceKind::WebsitePublic(matching_web_urls),
+            });
+        }
+        if crate::registry_catalog::is_registry_repo(&canonical_repo) || slug == ".github" {
+            return Some(QualTarget::LiveSurfaceRepo {
+                target_id: slug.to_string(),
+                repo: canonical_repo,
                 kind: SurfaceKind::RegistryCatalog,
             });
         }
-        "edgevector/.github" => {
-            return Some(QualTarget::LiveSurfaceRepo {
-                target_id: ".github",
-                repo: "EdgeVector/.github",
-                kind: SurfaceKind::RegistryCatalog,
-            });
+        if let Some(found) = resolve_app_target(repo, disc) {
+            return Some(found);
         }
-        "edgevector/fold_db_website" => {
-            return Some(QualTarget::LiveSurfaceRepo {
-                target_id: "fold_db_website",
-                repo: "EdgeVector/fold_db_website",
-                kind: SurfaceKind::WebsitePublic,
-            });
-        }
-        "edgevector/ops-terminal" => {
-            return Some(QualTarget::LiveSurfaceRepo {
-                target_id: "ops-terminal",
-                repo: "EdgeVector/ops-terminal",
-                kind: SurfaceKind::OpsTerminalLocal,
-            });
-        }
-        _ => {}
     }
 
-    let resolve_app = |t: &str| {
-        let id = match t {
-            "brain-mcp" => "brain",
-            "last-corp" | "last-corp-rust" => "lastcorp",
-            "papercut" => "papercuts",
-            "ra" | "rad" => "remote",
-            "sm" => "state-machine",
-            x => x,
-        };
-        APPS.iter().copied().find(|(app_id, _, _)| *app_id == id)
-    };
-    let slug = r.rsplit('/').next().unwrap_or(r.as_str()).trim();
-    if !slug.is_empty() && slug != "-" {
-        return resolve_app(slug).map(|(app_id, bin, arg)| QualTarget::InstalledApp {
-            app_id,
-            bin,
-            arg,
-            repo: format!("EdgeVector/{app_id}"),
+    if let Some(found) = resolve_app_target(&c, disc) {
+        return Some(found);
+    }
+    if let Some(probe_url) = disc
+        .local_service_probes
+        .iter()
+        .find(|(rk, _)| {
+            rk.rsplit('/')
+                .next()
+                .is_some_and(|s| s == c || c.starts_with(&format!("{s}-")))
+        })
+        .map(|(rk, url)| (rk.clone(), url.clone()))
+    {
+        let canonical = crate::registry_catalog::normalize_repo_ref(&probe_url.0)
+            .unwrap_or(probe_url.0);
+        let tid = canonical.rsplit('/').next().unwrap_or(&c).to_string();
+        return Some(QualTarget::LiveSurfaceRepo {
+            target_id: tid,
+            repo: canonical,
+            kind: SurfaceKind::LocalServiceHttp(probe_url.1),
         });
     }
-    let base = c.strip_suffix("-ci").unwrap_or(c.as_str()).trim();
-    resolve_app(base)
-        .or_else(|| {
-            APPS.iter().copied().find(|(id, bin, _)| {
-                base.starts_with(&format!("{id}-")) || base.starts_with(&format!("{bin}-"))
-            })
-        })
-        .map(|(app_id, bin, arg)| QualTarget::InstalledApp {
-            app_id,
-            bin,
-            arg,
-            repo: format!("EdgeVector/{app_id}"),
-        })
+    None
 }
 
 async fn fetch_installed_app_statuses() -> HashMap<String, InstalledAppInfo> {
@@ -616,7 +653,7 @@ async fn fetch_prod_catalog(channel: &str) -> Result<(usize, HashMap<String, Cat
     Ok((map.len(), map))
 }
 
-async fn fetch_fixed_items() -> Vec<FixedListItem> {
+async fn fetch_fixed_items(disc: &QualificationDiscovery) -> Vec<FixedListItem> {
     let (ok, so, _, _, _) = exec_cmd(
         "papercut",
         &["list", "--state", "fixed", "--limit", "100", "--json"],
@@ -665,7 +702,7 @@ async fn fetch_fixed_items() -> Vec<FixedListItem> {
                         .unwrap_or("")
                         .trim()
                         .to_string();
-                    let hint = priority_hint_for_item(slug, comp, &title);
+                    let hint = priority_hint_for_item(slug, comp, &title, disc);
                     let sev_rank = severity_rank(&sev);
                     rows.push((
                         hint,
@@ -706,7 +743,7 @@ async fn fetch_fixed_items() -> Vec<FixedListItem> {
             {
                 continue;
             }
-            let hint = priority_hint_for_item(slug, comp, title);
+            let hint = priority_hint_for_item(slug, comp, title, disc);
             rows.push((
                 hint,
                 severity_rank(&sev),
@@ -731,34 +768,29 @@ fn severity_rank(sev: &str) -> u8 {
     }
 }
 
-fn priority_hint_for_item(slug: &str, comp: &str, title: &str) -> u8 {
-    if map_target("", comp).is_some() {
+fn priority_hint_for_item(
+    slug: &str,
+    comp: &str,
+    title: &str,
+    disc: &QualificationDiscovery,
+) -> u8 {
+    if map_target("", comp, disc).is_some() {
         return 0;
     }
     let hay = format!("{slug} {comp} {title}").to_ascii_lowercase();
-    let prioritized = [
-        "brain",
-        "papercut",
-        "people",
-        "lastcorp",
-        "last-corp",
-        "lastseek",
-        "lastsecrets",
-        "vectorplace",
-        "configurations",
-        "lastdb-browser",
-        "lastdb-app-registry",
-        "app-registry",
-        "fold_db_website",
-        "fold-db-website",
-        "lastdb-io-web",
-        "thelastdb",
-        "ops-terminal",
-        ".github",
-        "dev-sharing",
-        "lastdb-app-review",
-    ];
-    if prioritized.iter().any(|k| hay.contains(k)) {
+    let app_hit = disc.active_apps.iter().any(|app| {
+        hay.contains(&app.app_id.to_ascii_lowercase())
+            || app
+                .cli_commands
+                .iter()
+                .any(|c| !c.ends_with("-mcp") && hay.contains(&c.to_ascii_lowercase()))
+    });
+    let repo_hit = disc.active_repos.iter().any(|repo| {
+        let short = repo.rsplit('/').next().unwrap_or("").to_ascii_lowercase();
+        let dash = short.replace('_', "-");
+        !short.is_empty() && (hay.contains(&short) || hay.contains(&dash))
+    });
+    if app_hit || repo_hit || hay.contains("app-registry") || hay.contains("dev-sharing") {
         0
     } else {
         1
@@ -859,7 +891,11 @@ async fn fetch_pr_and_commit_meta(
     parsed
 }
 
-async fn run_installed_app_probe(td: &Path, bin: &str, arg: &str) -> (bool, String, String, String, String) {
+async fn run_installed_app_probe(
+    td: &Path,
+    bin: &str,
+    probe_args: &[String],
+) -> (bool, String, String, String, String) {
     let home = crate::config_env::home_dir();
     let bin_path = format!("{home}/.local/bin/{bin}");
     let (up_ok, _, _, up_sum, up_unsup) =
@@ -884,8 +920,20 @@ async fn run_installed_app_probe(td: &Path, bin: &str, arg: &str) -> (bool, Stri
         notes.push(up_sum);
         (true, false)
     };
-    let (app_ok, app_so, app_se, app_sum, _) =
-        exec_cmd(&bin_path, &[arg], Some(td), false, 10, "app_probe").await;
+    let arg_refs: Vec<&str> = probe_args.iter().map(String::as_str).collect();
+    let (mut app_ok, mut app_so, mut app_se, mut app_sum, app_unsup) =
+        exec_cmd(&bin_path, &arg_refs, Some(td), false, 10, "app_probe").await;
+    let mut used_args = probe_args.to_vec();
+    if !app_ok && (app_unsup || probe_args == ["--version"]) {
+        let fallback = exec_cmd(&bin_path, &["--help"], Some(td), false, 10, "app_probe").await;
+        if fallback.0 {
+            app_ok = fallback.0;
+            app_so = fallback.1;
+            app_se = fallback.2;
+            app_sum = fallback.3;
+            used_args = vec!["--help".to_string()];
+        }
+    }
     notes.push(app_sum);
     let canonical_err = if app_ok {
         String::new()
@@ -898,10 +946,11 @@ async fn run_installed_app_probe(td: &Path, bin: &str, arg: &str) -> (bool, Stri
         "isolated-tmpdir (lastdb dev unsupported)"
     }
     .into();
+    let used_str = used_args.join(" ");
     let cmd_str = if dev_sup {
-        format!("lastdb dev up && lastdb dev exec owner -- lastdb status && ~/.local/bin/{bin} {arg} && lastdb dev down")
+        format!("lastdb dev up && lastdb dev exec owner -- lastdb status && ~/.local/bin/{bin} {used_str} && lastdb dev down")
     } else {
-        format!("~/.local/bin/{bin} {arg}")
+        format!("~/.local/bin/{bin} {used_str}")
     };
     (
         dev_ok && app_ok,
@@ -940,15 +989,14 @@ async fn check_http_html(url: &str) -> Result<String, String> {
     Ok(format!("{url} (200, {}B)", body.len()))
 }
 
-async fn check_ops_terminal_health() -> Result<String, String> {
-    let url = "http://127.0.0.1:7733/api/health";
+async fn check_local_service_health(url: &str) -> Result<String, String> {
     let (ok, so, se, _, _) = exec_cmd(
         "curl",
         &["-fsS", "--max-time", "5", "-w", "\n%{http_code}", url],
         None,
         false,
         8,
-        "ops_health",
+        "service_health",
     )
     .await;
     if !ok {
@@ -971,7 +1019,7 @@ async fn check_ops_terminal_health() -> Result<String, String> {
 }
 
 async fn run_live_surface_probe(
-    kind: SurfaceKind,
+    kind: &SurfaceKind,
     repo: &str,
     pulse_opt: Option<&RepoMainPulse>,
     next_cat: &Result<(usize, HashMap<String, CatalogEntry>), String>,
@@ -1015,16 +1063,32 @@ async fn run_live_surface_probe(
                 clean(&format!("{main_note} | {surf_note}"), 700),
             )
         }
-        SurfaceKind::WebsitePublic => {
-            let cmd = "curl -fsSL https://lastdb.com/ && curl -fsSL https://lastdb.com/apps".to_string();
-            let (r1, r2) = tokio::join!(
-                check_http_html("https://lastdb.com/"),
-                check_http_html("https://lastdb.com/apps"),
-            );
-            let (surf_ok, surf_note) = match (r1, r2) {
-                (Ok(a), Ok(b)) => (true, format!("{a}, {b}")),
-                (Err(e), Ok(_)) | (Ok(_), Err(e)) => (false, e),
-                (Err(e1), Err(e2)) => (false, format!("{e1}; {e2}")),
+        SurfaceKind::WebsitePublic(urls) => {
+            if urls.is_empty() {
+                return (
+                    main_ok,
+                    "github-graphql".into(),
+                    format!("gh api graphql main pulse ({repo})"),
+                    clean(&format!("{main_note} | no public web_urls configured"), 700),
+                );
+            }
+            let cmd = urls
+                .iter()
+                .map(|u| format!("curl -fsSL {u}"))
+                .collect::<Vec<_>>()
+                .join(" && ");
+            let mut ok_parts = Vec::new();
+            let mut errs = Vec::new();
+            for url in urls.iter().take(4) {
+                match check_http_html(url).await {
+                    Ok(ok_s) => ok_parts.push(ok_s),
+                    Err(e) => errs.push(e),
+                }
+            }
+            let (surf_ok, surf_note) = if errs.is_empty() {
+                (true, ok_parts.join(", "))
+            } else {
+                (false, errs.join("; "))
             };
             (
                 main_ok && surf_ok,
@@ -1033,9 +1097,9 @@ async fn run_live_surface_probe(
                 clean(&format!("{main_note} | {surf_note}"), 700),
             )
         }
-        SurfaceKind::OpsTerminalLocal => {
-            let cmd = "curl -fsS http://127.0.0.1:7733/api/health".to_string();
-            let (surf_ok, surf_note) = match check_ops_terminal_health().await {
+        SurfaceKind::LocalServiceHttp(url) => {
+            let cmd = format!("curl -fsS {url}");
+            let (surf_ok, surf_note) = match check_local_service_health(url).await {
                 Ok(n) => (true, n),
                 Err(e) => (false, e),
             };
@@ -1183,7 +1247,7 @@ async fn is_fix_covered(
             (true, format!("installed `{app_id}` current on `{}`", short_sha(&inst.sha)))
         }
         QualTarget::LiveSurfaceRepo { repo, .. } => {
-            let Some(pulse) = pulses.get(*repo) else {
+            let Some(pulse) = pulses.get(repo.as_str()) else {
                 return (false, format!("missing main pulse for `{repo}`"));
             };
             if !pulse.all_terminal_and_green {
@@ -1358,26 +1422,19 @@ pub async fn run_isolated_qualification_pass(
         }
     }
 
+    let disc = QualificationDiscovery::load();
     let fixed_items: Vec<FixedListItem> = match force_slug {
         Some(s) => vec![FixedListItem {
             slug: s.trim().to_string(),
             after_fix_at: String::new(),
         }],
-        None => fetch_fixed_items().await,
+        None => fetch_fixed_items(&disc).await,
     };
 
-    let pulse_repos = [
-        "EdgeVector/.github".to_string(),
-        "EdgeVector/lastdb-app-registry".to_string(),
-        "EdgeVector/fold_db_website".to_string(),
-        "EdgeVector/ops-terminal".to_string(),
-        "EdgeVector/lastdb".to_string(),
-        "EdgeVector/lastcorp".to_string(),
-        "EdgeVector/papercuts".to_string(),
-        "EdgeVector/people".to_string(),
-        "EdgeVector/lastseek".to_string(),
-        "EdgeVector/vectorplace".to_string(),
-    ];
+    let mut pulse_repos = disc.active_repos.clone();
+    if pulse_repos.is_empty() {
+        pulse_repos.push(crate::registry_catalog::self_repo());
+    }
     let (installed_map, next_cat_res, stable_cat_res, pulses) = tokio::join!(
         fetch_installed_app_statuses(),
         fetch_prod_catalog("next"),
@@ -1417,15 +1474,15 @@ pub async fn run_isolated_qualification_pass(
         if force_slug.is_none() && !det.state.eq_ignore_ascii_case("fixed") {
             continue;
         }
-        let Some(target) = map_target(&det.repo, &det.component) else {
+        let Some(target) = map_target(&det.repo, &det.component, &disc) else {
             continue;
         };
 
         let target_id = target.target_id().to_string();
         let (channel, ver, sha, installed_info, next_entry, target_ch_entry) = match &target {
             QualTarget::InstalledApp { app_id, .. } => {
-                let inst = installed_map.get(*app_id);
-                let next_e = next_catalog.and_then(|m| m.get(*app_id));
+                let inst = installed_map.get(app_id.as_str());
+                let next_e = next_catalog.and_then(|m| m.get(app_id.as_str()));
                 let ch = inst
                     .map(|i| i.channel.clone())
                     .filter(|c| !c.is_empty())
@@ -1435,7 +1492,7 @@ pub async fn run_isolated_qualification_pass(
                 } else {
                     next_catalog
                 };
-                let ch_e = ch_cat.and_then(|m| m.get(*app_id));
+                let ch_e = ch_cat.and_then(|m| m.get(app_id.as_str()));
                 let ver = inst
                     .map(|i| i.version.clone())
                     .filter(|v| !v.is_empty() && v != "unknown")
@@ -1450,7 +1507,7 @@ pub async fn run_isolated_qualification_pass(
             }
             QualTarget::LiveSurfaceRepo { repo, .. } => {
                 let sha = pulses
-                    .get(*repo)
+                    .get(repo.as_str())
                     .map(|p| p.head_oid.clone())
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| "unknown".to_string());
@@ -1542,7 +1599,7 @@ pub async fn run_isolated_qualification_pass(
 
         if force_slug.is_none() {
             if let QualTarget::LiveSurfaceRepo { repo, .. } = &target {
-                if pulses.get(*repo).is_some_and(pulse_is_pending_without_failure) {
+                if pulses.get(repo.as_str()).is_some_and(pulse_is_pending_without_failure) {
                     continue;
                 }
             }
@@ -1555,7 +1612,7 @@ pub async fn run_isolated_qualification_pass(
 
         let (probe_passed, isolated_env, probe_command, output_excerpt, canonical_err) =
             match &target {
-                QualTarget::InstalledApp { bin, arg, .. } => {
+                QualTarget::InstalledApp { bin, probe_args, .. } => {
                     if installed_info.is_none_or(|i| i.state != "current") {
                         (
                             false,
@@ -1573,12 +1630,12 @@ pub async fn run_isolated_qualification_pass(
                             Err(e) => (
                                 false,
                                 "isolated-tmpdir-error".into(),
-                                format!("~/.local/bin/{bin} {arg}"),
+                                format!("~/.local/bin/{bin} {}", probe_args.join(" ")),
                                 format!("mkdir failed: {e}"),
                                 format!("mkdir failed: {e}"),
                             ),
                             Ok(()) => {
-                                let res = run_installed_app_probe(&td, bin, arg).await;
+                                let res = run_installed_app_probe(&td, bin, probe_args).await;
                                 let (ok, _, _, _, unsup) = exec_cmd(
                                     "lastdb",
                                     &["dev", "down", "--delete"],
@@ -1607,9 +1664,9 @@ pub async fn run_isolated_qualification_pass(
                 }
                 QualTarget::LiveSurfaceRepo { kind, repo, .. } => {
                     let (ok, env_lbl, cmd_str, excerpt) = run_live_surface_probe(
-                        *kind,
+                        kind,
                         repo,
-                        pulses.get(*repo),
+                        pulses.get(repo.as_str()),
                         &next_cat_res,
                         &stable_cat_res,
                     )

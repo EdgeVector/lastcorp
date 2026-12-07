@@ -86,20 +86,16 @@ fn parse_open_rows(tsv: &str) -> Vec<OpenPapercutRow> {
 }
 
 fn is_external_or_retired_target(row: &OpenPapercutRow) -> bool {
-    if crate::failure_intake::is_retired_or_paused_repo_or_component("", &row.comp) {
+    if crate::failure_intake::is_retired_or_paused_repo_or_component("", &row.comp)
+        || crate::registry_catalog::is_component_excluded(&row.comp)
+    {
         return true;
     }
     let c = row.comp.trim().to_ascii_lowercase();
     let t = row.title.to_ascii_lowercase();
     if matches!(
         c.as_str(),
-        "last-stack"
-            | "last-stack-instructions"
-            | "last-corp-rust"
-            | "codex-sandbox"
-            | "codex-cua"
-            | "claude-in-chrome-autofill"
-            | "routines-agent-exec"
+        "codex-sandbox" | "codex-cua" | "claude-in-chrome-autofill"
     ) {
         return true;
     }

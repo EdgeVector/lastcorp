@@ -334,10 +334,9 @@ async fn run_cmd(
     ))
 }
 
-async fn probe_exemem_deploy_surface() -> (bool, String) {
-    const REPO: &str = "EdgeVector/exemem-infra";
-    let pulses = crate::github_budget::fetch_repos_main_pulse_batched(&[REPO.to_string()]).await;
-    if let Some(pulse) = pulses.get(REPO) {
+async fn probe_repo_deploy_surface(repo: &str) -> (bool, String) {
+    let pulses = crate::github_budget::fetch_repos_main_pulse_batched(&[repo.to_string()]).await;
+    if let Some(pulse) = pulses.get(repo) {
         if let Some(run) = pulse.workflow_runs.iter().find(|r| {
             let name = r.workflow_name.trim().to_ascii_lowercase();
             let conc = r.conclusion.trim().to_ascii_lowercase();
@@ -365,7 +364,7 @@ async fn probe_exemem_deploy_surface() -> (bool, String) {
 
     let endpoint = format!(
         "repos/{}/actions/workflows/deploy.yml/runs?branch=main&per_page=3",
-        REPO
+        repo
     );
     let Some(resp) = crate::github_budget::gh_rest_get_etag_cached(&endpoint, 10_000).await else {
         return (
@@ -468,20 +467,34 @@ fn eval_registry(res: Result<(bool, String, String), String>) -> (bool, String) 
     }
 }
 
-async fn check_all_surfaces(checked_at: &str) -> Vec<ProductionSurfaceStatus> {
-    let web_args: Vec<&str> = "-fsSIL --max-time 6 https://lastdb.com/"
-        .split(' ')
-        .collect();
+async fn check_all_surfaces(
+    checked_at: &str,
+    states: Option<&[StoredRecord]>,
+) -> Vec<ProductionSurfaceStatus> {
+    let default_org = crate::registry_catalog::self_repo_org();
+    let lastdb_repo = crate::registry_catalog::find_repo_by_slug("lastdb").unwrap_or_else(|| {
+        if default_org.is_empty() {
+            "lastdb".to_string()
+        } else {
+            format!("{}/lastdb", default_org)
+        }
+    });
+    let deploy_repos = crate::registry_catalog::discover_deploy_repos();
+    let web_targets = crate::registry_catalog::discover_web_urls();
+    let registry_repo = crate::registry_catalog::discover_registry_repos()
+        .into_iter()
+        .next()
+        .unwrap_or_else(crate::registry_catalog::self_repo);
+
     let reg_args: Vec<&str> = "app list --env prod --channel stable --json"
         .split(' ')
         .collect();
-    let (node, deploy_status, web_res, reg_res, apps) = tokio::join!(
+    let (node, reg_res, apps) = tokio::join!(
         probe_lastdb_node(),
-        probe_exemem_deploy_surface(),
-        run_cmd("curl", &web_args, false, 8),
         run_cmd("lastdb", &reg_args, true, 10),
         probe_lastdb_apps(),
     );
+
     let node_ok =
         node.serving && node.cloud_sync.contains("connected") && node.retired_route_hits.is_empty();
     let build = Some(node.build.as_str())
@@ -518,56 +531,69 @@ async fn check_all_surfaces(checked_at: &str) -> Vec<ProductionSurfaceStatus> {
             apps.active_healthy.len()
         )
     };
-    [
-        (
-            "primary-lastdb-cloud-sync",
-            "Primary LastDB & Cloud Sync",
-            "LastDBGuardian",
-            "EdgeVector/lastdb",
-            (node_ok, node_detail),
-        ),
-        (
-            "exemem-cloud-deploy",
-            "ExeMem Cloud Deploy",
-            "ExememInfraGuardian",
-            "EdgeVector/exemem-infra",
-            deploy_status,
-        ),
-        (
-            "lastdb-io-web",
-            "lastdb.com Website",
-            "WebsiteGuardian",
-            "EdgeVector/fold_db_website",
-            eval_web(web_res),
-        ),
-        (
-            "prod-app-registry",
-            "Prod App Registry",
-            "AppEcosystemGuardian",
-            "EdgeVector/lastdb-app-registry",
-            eval_registry(reg_res),
-        ),
-        (
-            "installed-active-apps",
-            "Installed Active Apps",
-            "AppEcosystemGuardian",
-            "EdgeVector/lastcorp",
-            (apps_ok, apps_detail),
-        ),
-    ]
-    .into_iter()
-    .map(
-        |(surface_id, name, owner_agent, repo, (healthy, detail))| ProductionSurfaceStatus {
-            surface_id: surface_id.to_string(),
-            name: name.to_string(),
-            owner_agent: owner_agent.to_string(),
-            repo: repo.to_string(),
+
+    let mut out = vec![ProductionSurfaceStatus {
+        surface_id: "primary-lastdb-cloud-sync".to_string(),
+        name: "Primary LastDB & Cloud Sync".to_string(),
+        owner_agent: crate::registry_catalog::resolve_guardian_from_states(&lastdb_repo, "", states),
+        repo: lastdb_repo,
+        healthy: node_ok,
+        detail: node_detail,
+        checked_at: checked_at.to_string(),
+    }];
+
+    for repo in deploy_repos.into_iter().take(2) {
+        let slug = repo.rsplit('/').next().unwrap_or(repo.as_str());
+        let (healthy, detail) = probe_repo_deploy_surface(&repo).await;
+        out.push(ProductionSurfaceStatus {
+            surface_id: format!("{}-deploy", slug),
+            name: format!("{} Deploy", slug),
+            owner_agent: crate::registry_catalog::resolve_guardian_from_states(&repo, "", states),
+            repo,
             healthy,
             detail,
             checked_at: checked_at.to_string(),
-        },
-    )
-    .collect()
+        });
+    }
+
+    if let Some((web_url, web_repo)) = web_targets.first() {
+        let web_res = run_cmd("curl", &["-fsSIL", "--max-time", "6", web_url.as_str()], false, 8).await;
+        let (healthy, detail) = eval_web(web_res);
+        out.push(ProductionSurfaceStatus {
+            surface_id: "public-web".to_string(),
+            name: web_url.trim_start_matches("https://").trim_end_matches('/').to_string(),
+            owner_agent: crate::registry_catalog::resolve_guardian_from_states(
+                web_repo,
+                "website",
+                states,
+            ),
+            repo: web_repo.clone(),
+            healthy,
+            detail,
+            checked_at: checked_at.to_string(),
+        });
+    }
+
+    let (reg_healthy, reg_detail) = eval_registry(reg_res);
+    out.push(ProductionSurfaceStatus {
+        surface_id: "prod-app-registry".to_string(),
+        name: "Prod App Registry".to_string(),
+        owner_agent: "AppEcosystemGuardian".to_string(),
+        repo: registry_repo,
+        healthy: reg_healthy,
+        detail: reg_detail,
+        checked_at: checked_at.to_string(),
+    });
+    out.push(ProductionSurfaceStatus {
+        surface_id: "installed-active-apps".to_string(),
+        name: "Installed Active Apps".to_string(),
+        owner_agent: "AppEcosystemGuardian".to_string(),
+        repo: crate::registry_catalog::self_repo(),
+        healthy: apps_ok,
+        detail: apps_detail,
+        checked_at: checked_at.to_string(),
+    });
+    out
 }
 
 fn sanitize_cell(raw: &str, max_chars: usize) -> String {
@@ -582,7 +608,12 @@ fn sanitize_cell(raw: &str, max_chars: usize) -> String {
 
 fn format_matrix_md(statuses: &[ProductionSurfaceStatus], checked_at: &str) -> String {
     let ok_n = statuses.iter().filter(|s| s.healthy).count();
-    let header = format!("- **Last Checked**: `{}` (`{}/{}` healthy · retired `kanban`/`situations`/`routines`/`schema-infra` excluded)", checked_at, ok_n, statuses.len());
+    let header = format!(
+        "- **Last Checked**: `{}` (`{}/{}` healthy · inactive/retired systems excluded)",
+        checked_at,
+        ok_n,
+        statuses.len()
+    );
     let mut lines = vec![
         "## Live Production & Cloud Surface Matrix".to_string(),
         header,
@@ -693,7 +724,12 @@ pub async fn run_live_production_signal_intake(
     }
 
     let checked_at = now_rfc3339();
-    let statuses = check_all_surfaces(&checked_at).await;
+    let states = sup
+        .db
+        .read_all_in_schema(crate::schemas::SCHEMA_AGENT_STATE)
+        .await
+        .ok();
+    let statuses = check_all_surfaces(&checked_at, states.as_deref()).await;
     let md = format_matrix_md(&statuses, &checked_at);
     let json_body = serde_json::to_string_pretty(&statuses).unwrap_or_else(|_| "[]".to_string());
     let doc = |slug: &str, title: &str, kind: &str, body: &str| {

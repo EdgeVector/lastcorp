@@ -87,7 +87,74 @@ pub fn find_local_repo_checkout(org: Option<&str>, slug: &str) -> Option<PathBuf
 /// Where the LastDB app registry keeps installed app versions. Installed source is published,
 /// verified code: nothing may run `git` writes or a build there.
 pub fn lastdb_apps_root() -> PathBuf {
+    if let Ok(explicit) = env::var("LASTDB_APPS_ROOT") {
+        let p = PathBuf::from(explicit.trim());
+        if !explicit.trim().is_empty() {
+            return p;
+        }
+    }
+    if let Ok(xdg_data) = env::var("XDG_DATA_HOME") {
+        let t = xdg_data.trim();
+        if !t.is_empty() {
+            return PathBuf::from(format!("{}/lastdb-apps", t.trim_end_matches('/')));
+        }
+    }
     PathBuf::from(format!("{}/.local/share/lastdb-apps", home_dir()))
+}
+
+/// Directory holding temporary isolated worktrees created during autonomous coding or PR repair.
+pub fn worktree_root() -> PathBuf {
+    if let Ok(explicit) = env::var("LASTCORP_WORKTREE_ROOT") {
+        let t = explicit.trim();
+        if !t.is_empty() {
+            return PathBuf::from(t);
+        }
+    }
+    if let Ok(xdg_state) = env::var("XDG_STATE_HOME") {
+        let t = xdg_state.trim();
+        if !t.is_empty() {
+            return PathBuf::from(format!("{}/lastcorp/worktrees", t.trim_end_matches('/')));
+        }
+    }
+    PathBuf::from(format!("{}/.local/state/lastcorp/worktrees", home_dir()))
+}
+
+/// Directory for out-of-Git generated logs, receipts, and runtime artifacts.
+pub fn artifacts_root() -> PathBuf {
+    if let Ok(explicit) = env::var("LASTCORP_ARTIFACTS_ROOT")
+        .or_else(|_| env::var("LAST_STACK_EVIDENCE_ROOT"))
+    {
+        let t = explicit.trim();
+        if !t.is_empty() {
+            return PathBuf::from(t);
+        }
+    }
+    if let Ok(xdg_state) = env::var("XDG_STATE_HOME") {
+        let t = xdg_state.trim();
+        if !t.is_empty() {
+            return PathBuf::from(format!("{}/lastcorp/artifacts", t.trim_end_matches('/')));
+        }
+    }
+    PathBuf::from(format!("{}/.local/state/lastcorp/artifacts", home_dir()))
+}
+
+/// Returns `true` if `path` lies inside our configured worktree root or is a valid isolated git
+/// worktree directory (linked `.git` file under a `worktrees/` parent) outside any install tree.
+pub fn is_managed_worktree_path(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    if raw.is_empty() || raw.contains("..") || install_tree_containing(path).is_some() {
+        return false;
+    }
+    let wt_dir = resolved_path(&worktree_root());
+    let candidate = resolved_path(path);
+    if candidate.starts_with(&wt_dir) && candidate != wt_dir {
+        return true;
+    }
+    path.parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        == Some("worktrees")
+        && path.join(".git").is_file()
 }
 
 /// Resolve `path` even when it does not exist yet: canonicalize the nearest existing ancestor
@@ -152,10 +219,11 @@ pub fn refuse_install_tree(path: &Path, action: &str) -> Result<(), String> {
         Some(root) => Err(format!(
             "refused: `{}` in `{}` is inside the installed app tree `{}`. The installed copy is published, verified code; \
              lastcorp never runs git writes or builds there. Self-improvement works only in a separate checkout under \
-             ~/.fkanban/worktrees and ships as a pull request; a new version reaches this machine only by publish and install.",
+             `{}` and ships as a pull request; a new version reaches this machine only by publish and install.",
             action,
             path.display(),
-            root.display()
+            root.display(),
+            worktree_root().display()
         )),
     }
 }
@@ -163,15 +231,11 @@ pub fn refuse_install_tree(path: &Path, action: &str) -> Result<(), String> {
 /// `app_source_root()` is the installed source. Self-improvement must never use it as an edit
 /// target; the checkout it edits is `self_repo_clone_dir()`.
 pub fn self_repo_org() -> String {
-    env::var("LASTCORP_GITHUB_ORG")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "EdgeVector".to_string())
+    crate::registry_catalog::self_repo_org()
 }
 
-/// Base clone of EdgeVector/lastcorp that self-improvement worktrees hang off. Never the
+/// Base clone of this repository that self-improvement worktrees hang off. Never the
 /// installed tree and never the owner's portal checkout.
 pub fn self_repo_clone_dir() -> PathBuf {
-    auto_clone_dest(&self_repo_org(), "lastcorp")
+    auto_clone_dest(&self_repo_org(), &crate::registry_catalog::self_repo_slug())
 }

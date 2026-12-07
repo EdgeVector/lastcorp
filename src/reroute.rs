@@ -77,12 +77,13 @@ fn is_valid_repo_slug(slug: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
-/// Parses a standalone `WRONG_REPO: EdgeVector/<slug> — <explanation>` directive from a Stage 3
+/// Parses a standalone `WRONG_REPO: <owner>/<slug> — <explanation>` directive from a Stage 3
 /// coding worker reply, returning `(canonical_repo, explanation)`.
 ///
-/// Validates `EdgeVector/<slug>` format, normalizes casing to `EdgeVector/<slug>`, rejects
-/// retired or paused targets, and requires an explanation of at least 12 characters.
+/// Validates `<owner>/<slug>` format (matching our default org or valid slug), normalizes casing,
+/// rejects retired or paused targets, and requires an explanation of at least 12 characters.
 pub fn parse_wrong_repo_directive(worker_reply: &str) -> Option<(String, String)> {
+    let default_org = crate::registry_catalog::self_repo_org();
     for line in worker_reply.lines() {
         let Some(after_colon) = strip_wrong_repo_prefix(line) else {
             continue;
@@ -100,14 +101,18 @@ pub fn parse_wrong_repo_directive(worker_reply: &str) -> Option<(String, String)
         let Some((owner, slug)) = raw_repo.split_once('/') else {
             continue;
         };
-        if !owner.eq_ignore_ascii_case("EdgeVector")
+        if (!default_org.is_empty() && !owner.eq_ignore_ascii_case(&default_org))
             || slug.contains('/')
             || !is_valid_repo_slug(slug)
         {
             continue;
         }
 
-        let canonical_repo = format!("EdgeVector/{}", slug.to_ascii_lowercase());
+        let canonical_repo = crate::registry_catalog::normalize_repo_ref(&format!(
+            "{}/{}",
+            if default_org.is_empty() { owner } else { default_org.as_str() },
+            slug.to_ascii_lowercase()
+        ))?;
         if crate::failure_intake::is_retired_or_paused_repo_or_component(&canonical_repo, "") {
             continue;
         }
@@ -148,26 +153,13 @@ fn validate_reroute_for_item(
     Some((new_repo, explanation))
 }
 
-fn guardian_for_repo(new_repo: &str) -> &'static str {
-    let slug = new_repo
-        .rsplit('/')
-        .next()
-        .unwrap_or(new_repo)
-        .trim()
-        .to_ascii_lowercase();
-    if slug.starts_with("exemem") {
-        "ExememInfraGuardian"
-    } else if slug == "lastdb" || slug == "homebrew-lastdb" {
-        "LastDBGuardian"
-    } else if slug == "people" {
-        "PeopleGuardian"
-    } else if slug.contains("website") {
-        "WebsiteGuardian"
-    } else if slug == "lastcorp" || slug == "last-corp" {
-        "LastCorpGuardian"
-    } else {
-        "AppEcosystemGuardian"
-    }
+async fn guardian_for_repo(sup: &CompanySupervisor, new_repo: &str) -> String {
+    let states = sup
+        .db
+        .read_all_in_schema(crate::schemas::SCHEMA_AGENT_STATE)
+        .await
+        .ok();
+    crate::registry_catalog::resolve_guardian_from_states(new_repo, "", states.as_deref())
 }
 
 fn replace_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> String {
@@ -194,7 +186,11 @@ fn replace_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> 
 
 fn rewrite_validation_signal(old_signal: &str, old_domain: &str, new_repo: &str) -> String {
     let mut updated = replace_case_insensitive(old_signal, old_domain, new_repo);
-    if new_repo.eq_ignore_ascii_case("EdgeVector/lastdb") {
+    if new_repo
+        .rsplit('/')
+        .next()
+        .is_some_and(|s| s.eq_ignore_ascii_case("lastdb"))
+    {
         updated =
             replace_case_insensitive(&updated, "local cargo build", "GitHub Actions CI build");
         updated =
@@ -205,7 +201,7 @@ fn rewrite_validation_signal(old_signal: &str, old_domain: &str, new_repo: &str)
 
 async fn cleanup_unused_worktree(local_dir: &Path, wt_path: &Path, branch_name: &str) {
     let wt_str = wt_path.to_string_lossy().to_string();
-    if !wt_str.contains("/.fkanban/worktrees/") {
+    if !crate::config_env::is_managed_worktree_path(wt_path) {
         return;
     }
     if crate::config_env::refuse_install_tree(wt_path, "cleanup unused worktree").is_err() {
@@ -339,7 +335,7 @@ pub fn try_reroute_wrong_repo<'a>(
             return Ok(false);
         };
 
-        let new_guardian = guardian_for_repo(&new_repo);
+        let new_guardian = guardian_for_repo(sup, &new_repo).await;
         cleanup_unused_worktree(ctx.local_dir, ctx.wt_path, ctx.branch_name).await;
 
         let (pc_slug, pc_updated) = sync_papercut_repo_handoff(
@@ -440,7 +436,7 @@ pub fn try_reroute_wrong_repo<'a>(
         )
         .await?;
 
-        sup.wake_agent(new_guardian).await;
+        sup.wake_agent(&new_guardian).await;
 
         // Wait for the current `drive_work_item_pipeline` call to finish releasing its `in_flight`
         // slot before kicking off background execution under the newly assigned Guardian.

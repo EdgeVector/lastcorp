@@ -787,25 +787,12 @@ pub fn stable_papercut_item_id(slug: &str) -> String {
     )
 }
 
-fn guardian_for_papercut(repo: &str, component: &str) -> String {
-    let combined = format!("{} {}", repo, component).to_ascii_lowercase();
-    if combined.contains("lastcorp") || combined.contains("last-corp") {
-        "LastCorpGuardian".to_string()
-    } else if combined.contains("exemem") || combined.contains("relay") {
-        "ExememInfraGuardian".to_string()
-    } else if combined.contains("people") {
-        "PeopleGuardian".to_string()
-    } else if combined.contains("website") {
-        "WebsiteGuardian".to_string()
-    } else if combined.contains("homebrew-lastdb")
-        || (combined.contains("/lastdb")
-            && !combined.contains("browser")
-            && !combined.contains("app"))
-    {
-        "LastDBGuardian".to_string()
-    } else {
-        "AppEcosystemGuardian".to_string()
-    }
+fn guardian_for_papercut(
+    repo: &str,
+    component: &str,
+    states: Option<&[crate::lastdb::StoredRecord]>,
+) -> String {
+    crate::registry_catalog::resolve_guardian_from_states(repo, component, states)
 }
 
 pub fn extract_papercut_slug(
@@ -1320,10 +1307,7 @@ async fn untriaged_open_p2_slugs(triaged: &[String]) -> Vec<String> {
 }
 
 fn retain_intake_slugs(slugs: &mut Vec<String>) {
-    slugs.retain(|slug| {
-        let lower = slug.to_ascii_lowercase();
-        !lower.contains("kanban") && !lower.contains("situation")
-    });
+    slugs.retain(|slug| !crate::failure_intake::is_retired_or_paused_repo_or_component("", slug));
 }
 
 /// `None` is no WorkItem. `Some(None)` is a WorkItem with no status.
@@ -1407,8 +1391,7 @@ pub async fn run_autonomous_papercut_intake(
     };
     // Prefer an open P0/P1 that still needs a WorkItem, including a reopened regression
     // whose item already completed or was verified. Sort upstream root-cause repos
-    // (`exemem-infra`, `lastdb`) ahead of downstream consumer repos (`homebrew-lastdb`,
-    // `fold_db_website`, `people`, etc.) so shared-cloud root causes always enter first.
+    // ahead of downstream consumer repos so shared-cloud root causes always enter first.
     let mut sorted_high_sev: Vec<&str> = pc_sig
         .high_sev_items
         .iter()
@@ -1486,15 +1469,8 @@ pub async fn run_autonomous_papercut_intake(
         ) {
             continue;
         }
-        let target_repo = if detail
-            .repo
-            .trim()
-            .eq_ignore_ascii_case("EdgeVector/last-corp-rust")
-        {
-            "EdgeVector/lastcorp".to_string()
-        } else {
-            detail.repo.trim().to_string()
-        };
+        let target_repo = crate::registry_catalog::normalize_repo_ref(&detail.repo)
+            .unwrap_or_else(|| detail.repo.trim().to_string());
         if target_repo.is_empty() || !target_repo.contains('/') {
             continue;
         }
@@ -1518,7 +1494,12 @@ pub async fn run_autonomous_papercut_intake(
             (base_item_id.clone(), slug.to_string(), true)
         };
 
-        let owner = guardian_for_papercut(&target_repo, &detail.component);
+        let states = sup
+            .db
+            .read_all_in_schema(crate::schemas::SCHEMA_AGENT_STATE)
+            .await
+            .ok();
+        let owner = guardian_for_papercut(&target_repo, &detail.component, states.as_deref());
         let validation_signal = format!(
             "CI prerequisite: gh run list -R {} --branch main --limit 10; original-symptom qualification for `{}` remains pending until its exact command, environment, installed/source version and actual result are recorded",
             target_repo, slug
@@ -1756,7 +1737,7 @@ pub async fn run_autonomous_approved_work_dispatcher(
         .iter()
         .filter(|w| w.record.get("owner_agent").and_then(Value::as_str) == Some(guardian_id))
         .collect();
-    // Sort upstream root-cause repos (`exemem-infra`, `lastdb`) ahead of downstream consumer repos,
+    // Sort upstream root-cause repos ahead of downstream consumer repos,
     // fresh `active` items ahead of `needs_attention` retries, and FIFO (`created_at`) within each tier.
     my_candidates.sort_by(|a, b| {
         let dom_a = a.record.get("domain").and_then(Value::as_str).unwrap_or("");

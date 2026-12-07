@@ -271,7 +271,7 @@ pub async fn probe_lastdb_node() -> NodeSignal {
 
 pub async fn probe_lastdb_apps() -> AppsSignal {
     let mut sig = AppsSignal::default();
-    // Note: `lastdb app status` exits non-zero when kanban/situations are inactive,
+    // Note: `lastdb app status` exits non-zero when an installed app is inactive,
     // while still printing the complete JSON array on stdout.
     let Some(stdout) = run_cmd_timeout("lastdb", &["app", "status", "--json"], false, 4000).await
     else {
@@ -295,10 +295,19 @@ pub async fn probe_lastdb_apps() -> AppsSignal {
             .get("state")
             .and_then(|v| v.as_str())
             .unwrap_or("unknown");
-        // Per owner rule (2026-11-07): kanban and situations intentionally stay off.
-        // Per decision-2026-11-15-deprecate-last-stack-for-app-registry: last-stack is deprecated.
-        if ((name == "kanban" || name == "situations") && state == "inactive")
-            || name == "last-stack"
+        let receipt = item.get("receipt");
+        let receipt_inactive = receipt
+            .and_then(|r| r.get("inactive"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let receipt_repo = receipt
+            .and_then(|r| r.pointer("/listing/source"))
+            .and_then(|v| v.as_str())
+            .and_then(crate::registry_catalog::parse_github_repo_from_source);
+
+        if state == "inactive"
+            || receipt_inactive
+            || crate::registry_catalog::is_app_retired(&name, receipt_repo.as_deref())
         {
             sig.intentionally_inactive
                 .push(format!("{} ({})", name, state));

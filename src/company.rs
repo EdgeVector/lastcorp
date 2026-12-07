@@ -234,7 +234,7 @@ impl CompanySupervisor {
             (
                 "contract-ci-and-evidence",
                 "CI Builds & Externalized Evidence Policy",
-                "## Scope\nTracked repositories and workspace checkouts.\n\n## Rules\n1. For the core LastDB database engine repository (`lastdb`), builds and benchmarks run in GitHub Actions CI only — never run local `cargo build`, `cargo check`, or benchmarks on the owner machine. Other standalone crates run fast local `cargo check`.\n2. Do not commit raw logs, request/reply dumps, or generated receipts to Git; keep raw output in CI artifacts or `$HOME/.local/state/last-stack/artifacts/`.",
+                "## Scope\nTracked repositories and workspace checkouts.\n\n## Rules\n1. For the core LastDB database engine repository (`lastdb`), builds and benchmarks run in GitHub Actions CI only — never run local `cargo build`, `cargo check`, or benchmarks on the owner machine. Other standalone crates run fast local `cargo check`.\n2. Do not commit raw logs, request/reply dumps, or generated receipts to Git; keep raw output in CI artifacts or `$XDG_STATE_HOME/lastcorp/artifacts/`.",
             ),
             (
                 "contract-ownership-and-sharing",
@@ -1464,8 +1464,8 @@ impl CompanySupervisor {
                     apps.active_healthy.len(),
                     pc.open_total
                 );
-                let s = format!(
-                    "{} apps current ({} intentionally off: {}), {} degraded; {} open papercuts ({} P0/P1); {} browser PR(s)",
+                let mut s = format!(
+                    "{} apps current ({} intentionally off: {}), {} degraded; {} open papercuts ({} P0/P1); {} owned-repo PR(s)",
                     apps.active_healthy.len(),
                     apps.intentionally_inactive.len(),
                     apps.intentionally_inactive.join(", "),
@@ -1474,10 +1474,9 @@ impl CompanySupervisor {
                     pc.high_sev_items.len(),
                     total_prs
                 );
-                let s = match &pc.probe_error {
-                    Some(err) => format!("{}; papercuts probe FAILED: {}", s, err),
-                    None => s,
-                };
+                if let Some(err) = &pc.probe_error {
+                    s = format!("{}; papercuts probe FAILED: {}", s, err);
+                }
                 let extra = format!(
                     "### Installed App Registry Posture\n- **Active & Current ({})**: {}\n- **Intentionally Inactive (Owner Rule)**: {}\n- **Degraded**: {}\n\n### Papercut Queue\n- Open: `{}` · Fixed/Verified: `{}`\n{}",
                     apps.active_healthy.len(),
@@ -2210,7 +2209,7 @@ impl CompanySupervisor {
             waiting_on_founder.push(json!({
                 "item_id": "ops-degraded-apps",
                 "title": format!("Inspect degraded LastDB app(s): {}", apps.degraded.join(", ")),
-                "summary": "Detected non-current state outside intentionally paused kanban/situations.",
+                "summary": "Detected non-current state on active installed app(s).",
                 "owner_agent": "AppEcosystemGuardian",
             }));
         }
@@ -2474,10 +2473,22 @@ impl CompanySupervisor {
                 let hired_id = spec.agent_id.clone();
                 let hired_repos = spec.owned_repos.clone();
                 self.hire_agent(spec, "CEO").await?;
-                if hired_id == "PeopleGuardian" {
+                let slug_part = domain
+                    .trim()
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&domain)
+                    .to_ascii_lowercase()
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                    .collect::<String>()
+                    .trim_matches('-')
+                    .to_string();
+                if !slug_part.is_empty() {
+                    let hire_work_id = format!("hire-{}-guardian", slug_part);
                     let _ = self
                         .act_on_work_item(
-                            "hire-people-guardian",
+                            &hire_work_id,
                             "complete",
                             Some("Hired via CEO chat".to_string()),
                         )
@@ -2721,9 +2732,11 @@ impl CompanySupervisor {
 
                 // Detect if Founder explicitly asked `agent_id` to consult/ask a colleague (e.g. "Can you ask the CTO?").
                 let mut consulted_peers: Vec<(String, String, String)> = Vec::new();
-                if let Some(explicit_peer) =
-                    detect_explicit_peer_consult_target(agent_id, msg_trimmed)
-                {
+                if let Some(explicit_peer) = detect_explicit_peer_consult_target(
+                    agent_id,
+                    msg_trimmed,
+                    &grounding.active_agent_ids,
+                ) {
                     let consult_q = build_consult_question_from_thread(
                         &prior_thread,
                         msg_trimmed,
@@ -3570,6 +3583,18 @@ impl CompanySupervisor {
             quota.graphql_batch_calls
         );
 
+        let active_agent_ids: Vec<String> = all_states
+            .iter()
+            .filter_map(|s| {
+                s.record
+                    .get("agent_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .map(String::from)
+            })
+            .collect();
+
         let roster_lines: Vec<String> = all_states
             .iter()
             .map(|s| {
@@ -3595,6 +3620,7 @@ impl CompanySupervisor {
 
         LiveGroundingSnapshot {
             is_executive,
+            active_agent_ids,
             global_docs,
             roi_summary,
             shipped_summary_json,
@@ -3677,10 +3703,21 @@ impl CompanySupervisor {
         }
 
         let consult_section = if consulted_peers.is_empty() {
-            "INTER-AGENT CONSULTATION TOOL (AVAILABLE):\n\
-             You can ask any colleague agent (`CEO`, `CTO`, `COO`, `LastDBGuardian`, `AppEcosystemGuardian`, `ExememInfraGuardian`, `PeopleGuardian`, `WebsiteGuardian`, `ObservabilityGuardian`, `LastCorpGuardian`, `LastCorpDogfooder`) a live question whenever the Founder asks you to check with them OR whenever their specialized contracts, runbooks, PR reviews, or audit logs are needed.\n\
-             To consult a colleague right now, emit ONLY `[[CONSULT: <AGENT_ID> | <specific question>]]` on its own line (up to 2 colleagues), and the system will immediately fetch their live response for you!"
-                .to_string()
+            let peer_list = if snap.active_agent_ids.is_empty() {
+                "`CEO`, `CTO`, `COO`, `LastDBGuardian`, `AppEcosystemGuardian`, `LastCorpGuardian`, `LastCorpDogfooder`".to_string()
+            } else {
+                snap.active_agent_ids
+                    .iter()
+                    .map(|id| format!("`{}`", id))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            format!(
+                "INTER-AGENT CONSULTATION TOOL (AVAILABLE):\n\
+                 You can ask any colleague agent ({}) a live question whenever the Founder asks you to check with them OR whenever their specialized contracts, runbooks, PR reviews, or audit logs are needed.\n\
+                 To consult a colleague right now, emit ONLY `[[CONSULT: <AGENT_ID> | <specific question>]]` on its own line (up to 2 colleagues), and the system will immediately fetch their live response for you!",
+                peer_list
+            )
         } else {
             let blocks: Vec<String> = consulted_peers
                 .iter()
@@ -3717,25 +3754,30 @@ impl CompanySupervisor {
         } else {
             question.to_string()
         };
+        let org_wildcard = crate::registry_catalog::self_org_wildcard();
         let delegation_rules_section = if agent_id == "CEO" || agent_id == "COO" {
-            "=== DELEGATION, HIRING & CROSS-REPO OWNERSHIP RULES ===\n\
-             1. CREATING A NEW TEAMMATE / PERMANENT OWNER: Whenever the Founder says \"create someone\", \"hire a guardian/agent\", or \"spin up someone responsible for X in the indefinite future\", DO NOT dump it on an unrelated busy Guardian — emit:\n\
-                `[[HIRE_AGENT: id=<NameGuardian> | title=<Title> | domain=<domain> | repos=<concrete EdgeVector/repo list or empty> | mission=<active-systems-only charter> | loop_id=<slug> | every=12h | prompt=<concrete recurring verification & ownership instructions>]]`\n\
-                AND dispatch initial work (`[[DISPATCH_WORK: ... | owner=<NameGuardian> | ...]]`) to that new Guardian!\n\
-             2. ASSIGNING ONGOING RESPONSIBILITY TO AN EXISTING GUARDIAN: Use:\n\
-                `[[ASSIGN_LOOP: agent=<TargetGuardian> | id=<slug> | every=<duration> | prompt=<recurring instructions>]]`\n\
-                (Do NOT only put `[[SELF_LOOP]]` on `CEO`, or the delegated Guardian won't wake up on schedule!)\n\
-             3. DISPATCHING EXECUTABLE WORK (`[[DISPATCH_WORK]]`):\n\
-                - ALWAYS exclude retired/inactive apps (`kanban`, `situations`, `routines` — never include them in scope!).\n\
-                - `signal=` MUST be a concrete, runnable live command, endpoint, or CI check (e.g. `lastcorp kpis && lastdb status`, `curl -fsS http://127.0.0.1:3000/api/overview`, or `gh run list -R EdgeVector/<repo> --limit 1`), NEVER a prose explanation of why previous items were rejected!\n\
-                - For company-wide / multi-repo audits & inventories (`EdgeVector/*`), pass `kind=audit | domain=EdgeVector/*` — the runtime executes a real cross-repo Guardian audit, writes a living coverage doc in the Guardian's `Docs & Inbox`, and fans out concrete per-repo tasks. For code changes, target a concrete single repo `domain=EdgeVector/<repo>`.\n\n"
-                .to_string()
+            format!(
+                "=== DELEGATION, HIRING & CROSS-REPO OWNERSHIP RULES ===\n\
+                 1. CREATING A NEW TEAMMATE / PERMANENT OWNER: Whenever the Founder says \"create someone\", \"hire a guardian/agent\", or \"spin up someone responsible for X in the indefinite future\", DO NOT dump it on an unrelated busy Guardian — emit:\n\
+                    `[[HIRE_AGENT: id=<NameGuardian> | title=<Title> | domain=<domain> | repos=<concrete owner/repo list or empty> | mission=<active-systems-only charter> | loop_id=<slug> | every=12h | prompt=<concrete recurring verification & ownership instructions>]]`\n\
+                    AND dispatch initial work (`[[DISPATCH_WORK: ... | owner=<NameGuardian> | ...]]`) to that new Guardian!\n\
+                 2. ASSIGNING ONGOING RESPONSIBILITY TO AN EXISTING GUARDIAN: Use:\n\
+                    `[[ASSIGN_LOOP: agent=<TargetGuardian> | id=<slug> | every=<duration> | prompt=<recurring instructions>]]`\n\
+                    (Do NOT only put `[[SELF_LOOP]]` on `CEO`, or the delegated Guardian won't wake up on schedule!)\n\
+                 3. DISPATCHING EXECUTABLE WORK (`[[DISPATCH_WORK]]`):\n\
+                    - ALWAYS exclude inactive or retired apps (never include them in scope!).\n\
+                    - `signal=` MUST be a concrete, runnable live command, endpoint, or CI check (e.g. `lastcorp kpis && lastdb status`, `curl -fsS http://127.0.0.1:3000/api/overview`, or `gh run list -R <owner>/<repo> --limit 1`), NEVER a prose explanation of why previous items were rejected!\n\
+                    - For company-wide / multi-repo audits & inventories (`{}`), pass `kind=audit | domain={}` — the runtime executes a real cross-repo Guardian audit, writes a living coverage doc in the Guardian's `Docs & Inbox`, and fans out concrete per-repo tasks. For code changes, target a concrete single repo `domain=<owner>/<repo>`.\n\n",
+                org_wildcard, org_wildcard
+            )
         } else {
-            "=== DELEGATION, HIRING & CROSS-REPO OWNERSHIP RULES ===\n\
-             - ALWAYS exclude retired/inactive apps (`kanban`, `situations`, `routines` — never include them in scope!).\n\
-             - Whenever emitting `[[DISPATCH_WORK]]`, `signal=` MUST be a concrete, runnable live command, endpoint, or CI check (e.g. `lastcorp kpis && lastdb status`, `curl -fsS http://127.0.0.1:3000/api/overview`, or `gh run list -R EdgeVector/<repo> --limit 1`), NEVER a prose explanation of why previous items were rejected!\n\
-             - For company-wide / multi-repo audits & inventories (`EdgeVector/*`), pass `kind=audit | domain=EdgeVector/*`; for code changes, target a concrete single repo `domain=EdgeVector/<repo>`.\n\n"
-                .to_string()
+            format!(
+                "=== DELEGATION, HIRING & CROSS-REPO OWNERSHIP RULES ===\n\
+                 - ALWAYS exclude inactive or retired apps (never include them in scope!).\n\
+                 - Whenever emitting `[[DISPATCH_WORK]]`, `signal=` MUST be a concrete, runnable live command, endpoint, or CI check (e.g. `lastcorp kpis && lastdb status`, `curl -fsS http://127.0.0.1:3000/api/overview`, or `gh run list -R <owner>/<repo> --limit 1`), NEVER a prose explanation of why previous items were rejected!\n\
+                 - For company-wide / multi-repo audits & inventories (`{}`), pass `kind=audit | domain={}`; for code changes, target a concrete single repo `domain=<owner>/<repo>`.\n\n",
+                org_wildcard, org_wildcard
+            )
         };
         let base_prompt = build_agent_context_prompt(
             agent_id,
@@ -3844,6 +3886,7 @@ impl CompanySupervisor {
 
 struct LiveGroundingSnapshot {
     is_executive: bool,
+    active_agent_ids: Vec<String>,
     global_docs: Vec<StoredRecord>,
     roi_summary: String,
     shipped_summary_json: String,
@@ -3891,15 +3934,13 @@ fn repo_matches_owned(repo_or_domain: &str, agent_id: &str, owned_repos: &[Strin
     if cand.is_empty() {
         return false;
     }
-    if agent_id == "LastCorpGuardian"
-        && (cand == "last-corp" || cand.ends_with("last-corp-rust") || cand.ends_with("/lastcorp") || cand == "lastcorp")
-    {
+    if agent_id == "LastCorpGuardian" && crate::registry_catalog::is_self_domain(&cand) {
         return true;
     }
     let cand_slug = cand.rsplit('/').next().unwrap_or(&cand);
     for raw in owned_repos {
         let rl = raw.trim().to_ascii_lowercase();
-        if rl == "*" || rl == "edgevector/*" {
+        if rl == "*" || rl.ends_with("/*") {
             return true;
         }
         let r_slug = rl.rsplit('/').next().unwrap_or(&rl);
@@ -3910,7 +3951,11 @@ fn repo_matches_owned(repo_or_domain: &str, agent_id: &str, owned_repos: &[Strin
     false
 }
 
-fn detect_explicit_peer_consult_target(current_agent: &str, msg: &str) -> Option<String> {
+fn detect_explicit_peer_consult_target(
+    current_agent: &str,
+    msg: &str,
+    active_agent_ids: &[String],
+) -> Option<String> {
     let lower = msg.to_ascii_lowercase();
     let has_ask_verb = lower.contains("ask ")
         || lower.contains("check with ")
@@ -3920,21 +3965,19 @@ fn detect_explicit_peer_consult_target(current_agent: &str, msg: &str) -> Option
     if !has_ask_verb {
         return None;
     }
-    let candidates = [
-        ("cto", "CTO"),
-        ("coo", "COO"),
-        ("ceo", "CEO"),
-        ("dogfooder", "LastCorpDogfooder"),
-        ("lastcorpdogfooder", "LastCorpDogfooder"),
-        ("lastdbguardian", "LastDBGuardian"),
-        ("appecosystemguardian", "AppEcosystemGuardian"),
-        ("exememinfraguardian", "ExememInfraGuardian"),
-        ("peopleguardian", "PeopleGuardian"),
-        ("websiteguardian", "WebsiteGuardian"),
-        ("observabilityguardian", "ObservabilityGuardian"),
-        ("lastcorpguardian", "LastCorpGuardian"),
-    ];
-    for (needle, canonical) in candidates {
+    if current_agent != "LastCorpDogfooder" && lower.contains("dogfooder") {
+        return Some("LastCorpDogfooder".to_string());
+    }
+    for candidate in active_agent_ids {
+        let canonical = candidate.trim();
+        if !canonical.is_empty()
+            && canonical != current_agent
+            && lower.contains(&canonical.to_ascii_lowercase())
+        {
+            return Some(canonical.to_string());
+        }
+    }
+    for (needle, canonical) in [("cto", "CTO"), ("coo", "COO"), ("ceo", "CEO")] {
         if canonical != current_agent && lower.contains(needle) {
             return Some(canonical.to_string());
         }
@@ -4110,8 +4153,7 @@ pub fn default_guardian_spec_for_domain(raw_domain: &str) -> HireSpec {
             }
         })
         .collect();
-    let base = if trimmed == "*" || repo_part == "*" || trimmed.eq_ignore_ascii_case("EdgeVector/*")
-    {
+    let base = if trimmed == "*" || repo_part == "*" || trimmed.ends_with("/*") {
         "Workspace".to_string()
     } else if clean_words.is_empty() {
         "Domain".to_string()
@@ -4277,7 +4319,7 @@ fn synthesize_grounded_reply(
         .collect();
 
     let tip = match agent_id {
-        "CEO" => "Tip: tell me `hire guardian for exemem-infra`, `approve people`, or `feature: <goal>` to trigger immediate staffing or governed work creation.",
+        "CEO" => "Tip: tell me `hire guardian for <owner>/<repo>` or `feature: <goal>` to trigger immediate staffing or governed work creation.",
         "CTO" => "Tip: tell me `audit` to run an immediate contract & socket-ops check, or submit a WorkItem to test contract enforcement.",
         "COO" => "Tip: tell me `compile digest` to generate a fresh Daily Executive Digest from live LastDB, app, PR, and papercut telemetry.",
         _ => "Tip: tell me `check now` for an immediate domain probe, or `goal: <directive>` to append a standing objective to my LastDB `goals` doc.",

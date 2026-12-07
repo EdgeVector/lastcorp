@@ -1,7 +1,5 @@
 use crate::autonomy::{read_autonomy_state, stable_papercut_item_id, AutonomyState};
-use crate::company::{
-    default_guardian_spec_for_domain, evaluate_cto_contracts, CompanySupervisor, NewWorkRequest,
-};
+use crate::company::{evaluate_cto_contracts, CompanySupervisor, NewWorkRequest};
 use crate::failure_intake::is_retired_or_paused_repo_or_component;
 use crate::incident_cluster::can_dispatch_domain_now;
 use crate::lastdb::{LastDbClient, LastDbError, StoredRecord};
@@ -79,25 +77,27 @@ fn default_north_stars() -> Vec<NorthStarGoal> {
         last_slice_item_id: String::new(),
         last_metric_summary: String::new(),
     };
+    let docs_domain = crate::registry_catalog::discover_website_repo()
+        .unwrap_or_else(crate::registry_catalog::self_org_wildcard);
     vec![
         mk(
             "ns-p2-reliability-burn-down",
             "Burn down high-signal open P2 correctness and security papercuts across active apps",
-            "EdgeVector/*",
+            &crate::registry_catalog::self_org_wildcard(),
             "AppEcosystemGuardian",
             "0 open high-seen P2 defects across active apps",
         ),
         mk(
             "ns-active-observability-coverage",
             "Maintain live operational health & alert verification across active cloud and app surfaces",
-            "EdgeVector/lastcorp",
+            &crate::registry_catalog::self_repo(),
             "ObservabilityGuardian",
             "100% active production surfaces verified green",
         ),
         mk(
             "ns-public-docs-install-alignment",
             "Keep public LastDB Cloud docs, app catalog, and install flows aligned with v2 manifests",
-            "EdgeVector/fold_db_website",
+            &docs_domain,
             "WebsiteGuardian",
             "0 stale v1 manifest or retired naming gaps on public web",
         ),
@@ -289,44 +289,21 @@ async fn record_slice_dispatch(
     out
 }
 
-fn normalize_edgevector_repo(raw: &str) -> Option<String> {
-    let t = raw.trim();
-    if t.is_empty() || t.contains('*') || t.chars().any(char::is_whitespace) {
-        return None;
-    }
-    let (org, repo) = t.split_once('/')?;
-    if !org.eq_ignore_ascii_case("EdgeVector") || repo.is_empty() || repo.contains('/') {
-        return None;
-    }
-    Some(if repo.eq_ignore_ascii_case("last-corp-rust") || repo.eq_ignore_ascii_case("last-corp") {
-        "EdgeVector/lastcorp".to_string()
-    } else {
-        format!("EdgeVector/{}", repo)
-    })
+fn normalize_active_repo(raw: &str) -> Option<String> {
+    crate::registry_catalog::normalize_repo_ref(raw)
 }
 
-fn guardian_for_domain(domain: &str) -> String {
-    let lower = domain.trim().to_ascii_lowercase();
-    match lower.rsplit('/').next().unwrap_or(lower.as_str()) {
-        "lastcorp" | "last-corp" => "LastCorpGuardian".to_string(),
-        "people" => "PeopleGuardian".to_string(),
-        "lastdb" | "homebrew-lastdb" => "LastDBGuardian".to_string(),
-        s if s.contains("exemem") || s.contains("relay") => "ExememInfraGuardian".to_string(),
-        s if s.contains("website") => "WebsiteGuardian".to_string(),
-        s if s.contains("browser") || s.contains("app-registry") || s.contains("papercut") => {
-            "AppEcosystemGuardian".to_string()
-        }
-        _ => default_guardian_spec_for_domain(domain).agent_id,
-    }
+fn guardian_for_domain(domain: &str, states: Option<&[StoredRecord]>) -> String {
+    crate::registry_catalog::resolve_guardian_from_states(domain, "", states)
 }
 
-fn effective_goal_owner(goal: &NorthStarGoal) -> String {
+fn effective_goal_owner(goal: &NorthStarGoal, states: Option<&[StoredRecord]>) -> String {
     let explicit = goal.owner_agent.trim();
     if !explicit.is_empty() {
         return explicit.to_string();
     }
-    if let Some(repo) = normalize_edgevector_repo(&goal.target_domain) {
-        return guardian_for_domain(&repo);
+    if let Some(repo) = normalize_active_repo(&goal.target_domain) {
+        return guardian_for_domain(&repo, states);
     }
     "AppEcosystemGuardian".to_string()
 }
@@ -401,8 +378,8 @@ fn work_item_matches_goal(
             return true;
         }
         if let (Some(goal_repo), Some(item_repo)) = (
-            normalize_edgevector_repo(&goal.target_domain),
-            normalize_edgevector_repo(str_field(&w.record, "domain")),
+            normalize_active_repo(&goal.target_domain),
+            normalize_active_repo(str_field(&w.record, "domain")),
         ) {
             if goal_repo.eq_ignore_ascii_case(&item_repo) {
                 return true;
@@ -533,7 +510,7 @@ async fn has_open_p0_p1_for_repo(
             continue;
         }
         if let Some(detail) = cached_papercut_detail(slug, detail_cache).await {
-            if let Some(det_repo) = normalize_edgevector_repo(&detail.repo) {
+            if let Some(det_repo) = normalize_active_repo(&detail.repo) {
                 if det_repo.eq_ignore_ascii_case(target_repo) {
                     return true;
                 }
@@ -671,30 +648,16 @@ fn papercut_tracked_by_work(
         })
 }
 
-fn candidate_likely_belongs_to_other_repo(cand: &P2Candidate, target_repo: &str) -> bool {
+fn candidate_likely_belongs_to_other_repo(
+    cand: &P2Candidate,
+    target_repo: &str,
+    known_repos: &[String],
+) -> bool {
     let combined = format!("{} {} {}", cand.slug, cand.component, cand.title).to_ascii_lowercase();
     if text_mentions_repo(&combined, target_repo) {
         return false;
     }
-    const KNOWN_REPOS: &[&str] = &[
-        "EdgeVector/brain",
-        "EdgeVector/configurations",
-        "EdgeVector/exemem-infra",
-        "EdgeVector/fold_db_website",
-        "EdgeVector/homebrew-lastdb",
-        "EdgeVector/lastcorp",
-        "EdgeVector/lastdb",
-        "EdgeVector/lastdb-app-registry",
-        "EdgeVector/lastdb-browser",
-        "EdgeVector/lastsecrets",
-        "EdgeVector/lastseek",
-        "EdgeVector/ops-terminal",
-        "EdgeVector/papercuts",
-        "EdgeVector/people",
-        "EdgeVector/reconciler",
-        "EdgeVector/vectorplace",
-    ];
-    KNOWN_REPOS.iter().any(|other| {
+    known_repos.iter().any(|other| {
         !other.eq_ignore_ascii_case(target_repo) && text_mentions_repo(&combined, other)
     })
 }
@@ -779,6 +742,8 @@ async fn try_dispatch_first_p2_for_goal(
     fixed_owner: Option<&str>,
     max_inspected: usize,
     p2_candidates: &[P2Candidate],
+    known_repos: &[String],
+    agent_states: Option<&[StoredRecord]>,
     pc: &PapercutSignal,
     open_work: &[StoredRecord],
     done_work: &[StoredRecord],
@@ -797,7 +762,7 @@ async fn try_dispatch_first_p2_for_goal(
             continue;
         }
         if let Some(target_repo) = scope_repo {
-            if candidate_likely_belongs_to_other_repo(cand, target_repo) {
+            if candidate_likely_belongs_to_other_repo(cand, target_repo, known_repos) {
                 continue;
             }
         }
@@ -811,7 +776,7 @@ async fn try_dispatch_first_p2_for_goal(
         {
             continue;
         }
-        let Some(repo) = normalize_edgevector_repo(&detail.repo) else {
+        let Some(repo) = normalize_active_repo(&detail.repo) else {
             continue;
         };
         if let Some(target_repo) = scope_repo {
@@ -824,7 +789,7 @@ async fn try_dispatch_first_p2_for_goal(
         let owner = match fixed_owner {
             Some(o) => o.to_string(),
             None => {
-                let target_owner = guardian_for_domain(&repo);
+                let target_owner = guardian_for_domain(&repo, agent_states);
                 if owner_has_unfinished_work(sup, &target_owner, open_work).await {
                     continue;
                 }
@@ -1040,6 +1005,12 @@ pub async fn run_proactive_north_star_driver(
 
     let pc = probe_papercuts().await;
     let p2_candidates = fetch_open_p2_candidates().await;
+    let known_repos = crate::registry_catalog::discover_active_repo_list();
+    let agent_states = sup
+        .db
+        .read_all_in_schema(crate::schemas::SCHEMA_AGENT_STATE)
+        .await
+        .ok();
     let mut detail_cache: HashMap<String, Option<PapercutDetail>> = HashMap::new();
     let all_goal_ids: Vec<String> = goals.iter().map(|g| g.id.clone()).collect();
     let goal_id_refs: Vec<&str> = all_goal_ids.iter().map(String::as_str).collect();
@@ -1070,7 +1041,7 @@ pub async fn run_proactive_north_star_driver(
             skip_reasons.push(json!({"goal_id": goal.id, "reason": "goal_slice_in_flight"}));
             continue;
         }
-        let owner = effective_goal_owner(&goal);
+        let owner = effective_goal_owner(&goal, agent_states.as_deref());
         if owner_has_unfinished_work(sup, &owner, &open_work).await {
             skip_reasons.push(
                 json!({"goal_id": goal.id, "owner_agent": owner, "reason": "owner_has_unfinished_work"}),
@@ -1078,7 +1049,7 @@ pub async fn run_proactive_north_star_driver(
             continue;
         }
 
-        if let Some(repo) = normalize_edgevector_repo(&goal.target_domain) {
+        if let Some(repo) = normalize_active_repo(&goal.target_domain) {
             if has_open_p0_p1_for_repo(&pc, &repo, &mut detail_cache).await {
                 skip_reasons.push(
                     json!({"goal_id": goal.id, "domain": repo, "reason": "domain_p0_p1_open"}),
@@ -1100,6 +1071,8 @@ pub async fn run_proactive_north_star_driver(
                 Some(&owner),
                 15,
                 &p2_candidates,
+                &known_repos,
+                agent_states.as_deref(),
                 &pc,
                 &open_work,
                 &done_work,
@@ -1130,6 +1103,8 @@ pub async fn run_proactive_north_star_driver(
                 None,
                 16,
                 &p2_candidates,
+                &known_repos,
+                agent_states.as_deref(),
                 &pc,
                 &open_work,
                 &done_work,

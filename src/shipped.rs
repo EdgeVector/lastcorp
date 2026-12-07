@@ -236,9 +236,8 @@ pub async fn collect_shipped_report(db: &LastDbClient) -> Result<Value, LastDbEr
         }
         let pipeline_routes = route_legs.join(" · ");
 
-        let is_last_corp = domain.eq_ignore_ascii_case("last-corp")
-            || domain.ends_with("last-corp-rust")
-            || owner == "LastCorpGuardian";
+        let is_last_corp =
+            crate::registry_catalog::is_self_domain(domain) || owner == "LastCorpGuardian";
 
         let has_github_pr = pr_url.starts_with("https://github.com/") || !pr_number.is_empty();
         let closed_without_merge =
