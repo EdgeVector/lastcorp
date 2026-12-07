@@ -5,18 +5,7 @@ use crate::schedules::{execute_agent_directives, parse_agent_directives, AgentDi
 use crate::schemas::SCHEMA_WORK_ITEM;
 use crate::time_util::now_rfc3339;
 use serde_json::json;
-use std::env;
 use std::path::{Path, PathBuf};
-
-const ACTIVE_EDGEVECTOR_REPOS: [&str; 7] = [
-    "lastdb",
-    "exemem-infra",
-    "schema-infra",
-    "lastcorp",
-    "people",
-    "fold_db_website",
-    "edgevectorlabs-website",
-];
 
 const TELEMETRY_GREP_PATTERN: &str = "sentry|OBS_SENTRY_DSN|cloudwatch|alarm|sns|alert";
 
@@ -29,35 +18,19 @@ pub fn is_cross_repo_or_audit_domain(domain: &str, work_kind: &str) -> bool {
         return true;
     }
     let normalized = trimmed.trim_end_matches('/').to_ascii_lowercase();
+    let org_lower = crate::registry_catalog::self_repo_org().to_ascii_lowercase();
     matches!(
         normalized.as_str(),
-        "company-wide" | "all" | "workspace" | "observability" | "edgevector"
-    )
-}
-
-fn resolve_edgevector_workspace_dir() -> PathBuf {
-    if let Ok(ws) = env::var("LASTCORP_WORKSPACE") {
-        let p = PathBuf::from(ws.trim());
-        if p.exists() {
-            return p;
-        }
-    }
-    PathBuf::from(format!("{}/code/edgevector", crate::config_env::home_dir()))
+        "company-wide" | "all" | "workspace" | "observability"
+    ) || (!org_lower.is_empty() && normalized == org_lower)
 }
 
 async fn read_ufr_checklist_snippet(workspace_dir: &Path) -> String {
     let mut candidates = Vec::new();
-    if let Ok(explicit) = env::var("LASTCORP_FAILURE_REVIEW_CONFIG") {
-        let trimmed = explicit.trim();
-        if !trimmed.is_empty() {
-            candidates.push(PathBuf::from(trimmed));
-        }
+    if let Some(p) = crate::registry_catalog::resolve_failure_review_config_path() {
+        candidates.push(p);
     }
     candidates.push(workspace_dir.join("config/unified-failure-review.toml"));
-    candidates.push(PathBuf::from(format!(
-        "{}/code/edgevector/config/unified-failure-review.toml",
-        crate::config_env::home_dir()
-    )));
 
     for path in candidates {
         if let Ok(raw) = tokio::fs::read_to_string(&path).await {
@@ -79,12 +52,16 @@ async fn read_ufr_checklist_snippet(workspace_dir: &Path) -> String {
         .to_string()
 }
 
-async fn inspect_single_active_repo(workspace_dir: &Path, slug: &str) -> Option<String> {
+async fn inspect_single_active_repo(workspace_dir: &Path, repo_name: &str) -> Option<String> {
+    let (org_opt, slug) = match repo_name.split_once('/') {
+        Some((o, s)) => (Some(o), s),
+        None => (None, repo_name),
+    };
     let direct = workspace_dir.join(slug);
     let repo_dir = if direct.exists() {
         direct
     } else {
-        crate::config_env::find_local_repo_checkout(Some("EdgeVector"), slug)?
+        crate::config_env::find_local_repo_checkout(org_opt, slug)?
     };
 
     let mut workflows: Vec<String> = Vec::new();
@@ -131,11 +108,7 @@ async fn inspect_single_active_repo(workspace_dir: &Path, slug: &str) -> Option<
         let bare_dir = if let Ok(txt) = tokio::fs::read_to_string(&cache_ptr).await {
             PathBuf::from(txt.trim())
         } else {
-            PathBuf::from(format!(
-                "{}/.cache/edgevector-git/{}.git",
-                crate::config_env::home_dir(),
-                slug
-            ))
+            return None;
         };
         if bare_dir.exists() {
             if let Ok((true, wf_out, _)) = crate::worker::run_shell_cmd(
@@ -204,8 +177,8 @@ async fn inspect_single_active_repo(workspace_dir: &Path, slug: &str) -> Option<
     };
 
     Some(format!(
-        "- `EdgeVector/{}` (`{}`):\n  - `.github/workflows/*.yml`: {}\n  - Observability/alerting file matches (`sentry|OBS_SENTRY_DSN|cloudwatch|alarm|sns|alert`): {}",
-        slug,
+        "- `{}` (`{}`):\n  - `.github/workflows/*.yml`: {}\n  - Observability/alerting file matches (`sentry|OBS_SENTRY_DSN|cloudwatch|alarm|sns|alert`): {}",
+        repo_name,
         repo_dir.display(),
         wf_summary,
         match_summary
@@ -213,21 +186,22 @@ async fn inspect_single_active_repo(workspace_dir: &Path, slug: &str) -> Option<
 }
 
 pub async fn gather_cross_repo_context_snippet() -> String {
-    let workspace_dir = resolve_edgevector_workspace_dir();
+    let workspace_dir = crate::registry_catalog::resolve_workspace_dir();
     let (node, apps, ufr_snippet) = tokio::join!(
         probe_lastdb_node(),
         probe_lastdb_apps(),
         read_ufr_checklist_snippet(&workspace_dir),
     );
 
+    let active_repos = crate::registry_catalog::discover_active_repo_list();
     let mut repo_lines = Vec::new();
-    for slug in ACTIVE_EDGEVECTOR_REPOS {
-        if let Some(line) = inspect_single_active_repo(&workspace_dir, slug).await {
+    for repo_name in &active_repos {
+        if let Some(line) = inspect_single_active_repo(&workspace_dir, repo_name).await {
             repo_lines.push(line);
         } else {
             repo_lines.push(format!(
-                "- `EdgeVector/{}`: checkout not present under `{}`",
-                slug,
+                "- `{}`: checkout not present under `{}`",
+                repo_name,
                 workspace_dir.display()
             ));
         }
@@ -244,7 +218,7 @@ pub async fn gather_cross_repo_context_snippet() -> String {
         apps.degraded.join(", ")
     };
     let inactive_apps = if apps.intentionally_inactive.is_empty() {
-        "kanban (inactive), situations (inactive)".to_string()
+        "none reported".to_string()
     } else {
         apps.intentionally_inactive.join(", ")
     };
@@ -256,18 +230,19 @@ pub async fn gather_cross_repo_context_snippet() -> String {
 
     format!(
         "=== LIVE ACTIVE-SYSTEMS TELEMETRY (READ-ONLY SNAPSHOT) ===\n\
-         NOTE ON RETIRED / INACTIVE SYSTEMS: `kanban`, `situations`, `routines`, and `last-stack` are intentionally retired/off per Founder policy. Exclude them from active operational requirements and never propose repairing or enabling them.\n\n\
+         NOTE ON RETIRED / INACTIVE SYSTEMS: `{}` and any retired/excluded systems in configuration are intentionally off. Exclude them from active operational requirements and never propose repairing or enabling them.\n\n\
          1. PRIMARY LASTDB NODE (`lastdb status` / `lastdb ops`):\n\
          - Serving: `{}` · Build: `{}` · Uptime: `{}s` · Cloud Sync: `{}` · {}\n\
          - Completed Socket Ops: `{}` · Refused: `{}` · Slowest: `{:.1}ms` · Retired Route Hits: `{}`\n\n\
          2. INSTALLED LASTDB APPS (`lastdb app status`):\n\
          - Active & Healthy (`current`): {}\n\
          - Degraded Active Apps: {}\n\
-         - Intentionally Inactive / Deprecated (skip): {}\n\n\
+         - Intentionally Inactive / Retired (skip): {}\n\n\
          3. UNIFIED FAILURE REVIEW CHECKLIST:\n\
          {}\n\n\
          4. ACTIVE REPOSITORY WORKFLOW & ALERTING SCAN:\n\
          {}",
+        inactive_apps,
         node.serving,
         if node.build.is_empty() { "unknown" } else { node.build.as_str() },
         node.uptime_secs,
@@ -351,7 +326,7 @@ pub async fn execute_cross_repo_audit_work(
          CTO CONTRACT GUIDANCE:\n{}\n\n\
          {}\n\n\
          DELIVERABLE INSTRUCTIONS:\n\
-         1. Produce a comprehensive, evidence-backed Markdown report covering ONLY active systems (explicitly exclude retired `kanban`, `situations`, `routines`, and `last-stack`).\n\
+         1. Produce a comprehensive, evidence-backed Markdown report covering ONLY active systems (explicitly exclude retired/inactive apps and archived repos).\n\
          2. Include concrete Markdown tables and sections for:\n\
             - **Current Error Capture** (Sentry DSNs, crash/error logging, and repo-by-repo files)\n\
             - **Metrics, Probes & Dashboards** (LastDB socket ops, app status probes, CI workflow monitors)\n\
@@ -359,13 +334,13 @@ pub async fn execute_cross_repo_audit_work(
             - **Severity Tiers & Guardian Ownership** (owner Guardian per active repo/system)\n\
             - **Confirmed Gaps** (exact active repos/services lacking error capture or alerting, grounded in the 0-match / file-match scan above)\n\
             - **Safe Read-Only Verification Commands** (concrete CLI/HTTP commands to re-verify live health without generating load on AWS or running retired tests)\n\
-         3. STRICT RULES: Never propose unit/integration tests (`cargo test`, `npm test`, `pytest` are retired), never touch inactive `kanban`/`situations`, and keep raw logs outside Git.\n\
+         3. STRICT RULES: Never propose unit/integration tests (`cargo test`, `npm test`, `pytest` are retired), never touch inactive or retired apps, and keep raw logs outside Git.\n\
          4. OPTIONAL FOLLOW-THROUGH DIRECTIVES (place ONLY at the very end of your response on standalone lines; raw tags will be stripped before saving your Markdown doc):\n\
             - To maintain continuous ownership on a recurring cadence:\n\
               `[[SELF_LOOP: id=<slug> | every=12h | prompt=<ongoing audit & verification instructions>]]`\n\
-            - Up to 2 concrete single-repository gap fixes ONLY where a real code gap is confirmed in the scan above (NEVER use `EdgeVector/*` or wildcard domains — name an exact single repo such as `EdgeVector/lastcorp`, `EdgeVector/exemem-infra`, `EdgeVector/people`, `EdgeVector/fold_db_website`, `EdgeVector/edgevectorlabs-website`):\n\
-              `[[DISPATCH_WORK: domain=EdgeVector/<concrete-repo> | owner=<Guardian> | title=<surgical gap fix> | signal=<exact CLI/CI proof> | summary=<scope>]]`",
-        owner_agent, title, summary, signal, ceo_brief, cto_notes, live_evidence
+            - Up to 2 concrete single-repository gap fixes ONLY where a real code gap is confirmed in the scan above (NEVER use wildcard domains like `org/*` — name an exact single active `<org>/<repo>` from the scan above, such as `{}`):\n\
+              `[[DISPATCH_WORK: domain=<org>/<concrete-repo> | owner=<Guardian> | title=<surgical gap fix> | signal=<exact CLI/CI proof> | summary=<scope>]]`",
+        owner_agent, title, summary, signal, ceo_brief, cto_notes, live_evidence, crate::registry_catalog::self_repo()
     );
 
     let res = sup

@@ -16,21 +16,7 @@ fn logged_deferred_pairs() -> &'static Mutex<DeferredLedgerPairSet> {
 }
 
 fn normalize_domain_key(domain: &str) -> String {
-    let d = domain.trim().to_ascii_lowercase();
-    if matches!(
-        d.as_str(),
-        "lastcorp"
-            | "last-corp"
-            | "last-corp-rust"
-            | "lastcorporation"
-            | "edgevector/lastcorp"
-            | "edgevector/last-corp"
-            | "edgevector/last-corp-rust"
-    ) {
-        "edgevector/lastcorp".to_string()
-    } else {
-        d
-    }
+    crate::registry_catalog::normalize_domain_key(domain)
 }
 
 /// Parses RFC-3339 UTC timestamps with or without fractional seconds
@@ -48,93 +34,36 @@ fn parse_any_rfc3339_secs(raw: &str) -> Option<u64> {
 }
 
 /// Returns the maximum number of concurrent `pr_open` WorkItems permitted for `domain`.
-/// Only the two multi-subsystem monorepos (`EdgeVector/lastdb` and `EdgeVector/exemem-infra`)
+/// Multi-subsystem monorepo/infra domains (discovered via topology config or platform/infra role)
 /// allow up to `2` concurrent open PRs; every other repository is strict single-flight (`1`).
 pub fn max_concurrent_prs_for_domain(domain: &str) -> usize {
-    let norm = normalize_domain_key(domain);
-    if norm == "edgevector/lastdb" || norm == "edgevector/exemem-infra" {
+    if crate::registry_catalog::is_monorepo_domain(domain) {
         2
     } else {
         1
     }
 }
 
-/// Returns `true` when `domain` is an upstream shared-cloud root-cause repository
-/// (`EdgeVector/exemem-infra` or `EdgeVector/lastdb`).
+/// Returns `true` when `domain` is an upstream shared-cloud or core platform root-cause repo.
 pub fn is_upstream_cloud_root_repo(domain: &str) -> bool {
-    let norm = normalize_domain_key(domain);
-    norm == "edgevector/exemem-infra" || norm == "edgevector/lastdb"
+    crate::registry_catalog::is_upstream_root_repo(domain)
 }
 
-/// Returns `true` when `domain` is a downstream consumer repository whose DEV qualification
-/// workflows depend on the shared DEV cloud (`Exemem DEV relay`, cloud registration, backup reclaim).
+/// Returns `true` when `domain` is a downstream consumer repository whose workflows depend on
+/// upstream shared cloud services or core platform builds.
 pub fn is_downstream_cloud_consumer_repo(domain: &str) -> bool {
-    let norm = normalize_domain_key(domain);
-    matches!(
-        norm.as_str(),
-        "edgevector/homebrew-lastdb"
-            | "edgevector/fold_db_website"
-            | "edgevector/people"
-            | "edgevector/lastdb-app-registry"
-            | "edgevector/lastdb-browser"
-    )
+    crate::registry_catalog::is_downstream_consumer_repo(domain)
 }
 
 /// Triage priority rank for repositories (`0` highest -> `3` lowest) so upstream root-cause
-/// repos (`exemem-infra`, `lastdb`) are always triaged and dispatched ahead of downstream
-/// consumer repos (`homebrew-lastdb`, `fold_db_website`, `people`, `lastdb-app-registry`, `lastdb-browser`).
+/// repos are always triaged and dispatched ahead of downstream consumer repos.
 pub fn repo_triage_priority(domain: &str) -> u8 {
-    let norm = normalize_domain_key(domain);
-    if norm == "edgevector/exemem-infra" {
-        0
-    } else if norm == "edgevector/lastdb" {
-        1
-    } else if is_downstream_cloud_consumer_repo(&norm) {
-        3
-    } else {
-        2
-    }
+    crate::registry_catalog::repo_triage_priority(domain)
 }
 
 /// Triage priority rank inferred from a `papercut list` TSV line or papercut slug.
 pub fn papercut_line_or_slug_triage_rank(raw: &str) -> u8 {
-    let lower = raw.trim().to_ascii_lowercase();
-    let slug = lower.split_whitespace().next().unwrap_or(lower.as_str());
-
-    if slug.starts_with("papercut-edgevector-exemem-infra-")
-        || lower.contains("\texemem-infra-ci\t")
-        || lower.contains("edgevector/exemem-infra")
-    {
-        return 0;
-    }
-
-    if slug.starts_with("papercut-edgevector-homebrew-lastdb-")
-        || slug.starts_with("papercut-edgevector-fold-db-website-")
-        || slug.starts_with("papercut-edgevector-people-")
-        || slug.starts_with("papercut-edgevector-lastdb-app-registry-")
-        || slug.starts_with("papercut-edgevector-lastdb-browser-")
-        || lower.contains("\thomebrew-lastdb-ci\t")
-        || lower.contains("\tfold_db_website-ci\t")
-        || lower.contains("\tpeople-ci\t")
-        || lower.contains("\tlastdb-app-registry-ci\t")
-        || lower.contains("\tlastdb-browser-ci\t")
-        || lower.contains("edgevector/homebrew-lastdb")
-        || lower.contains("edgevector/fold_db_website")
-        || lower.contains("edgevector/people")
-        || lower.contains("edgevector/lastdb-app-registry")
-        || lower.contains("edgevector/lastdb-browser")
-    {
-        return 3;
-    }
-
-    if slug.starts_with("papercut-edgevector-lastdb-")
-        || lower.contains("\tlastdb-ci\t")
-        || lower.contains("edgevector/lastdb")
-    {
-        return 1;
-    }
-
-    2
+    crate::registry_catalog::papercut_line_or_slug_triage_rank(raw)
 }
 
 /// Extracts the normalized CI workflow name from a title shaped like
@@ -170,7 +99,7 @@ pub fn extract_ci_workflow_from_title(title: &str) -> Option<String> {
 /// Enforces per-repo worker execution & open-PR queue limits:
 /// - Returns `false` when any open item on `domain` is currently `executing` or running in `sup.workers`.
 /// - Returns `false` when `pr_open` items on `domain` reach `max_concurrent_prs_for_domain(domain)`.
-/// - Even on monorepos with `cap = 2` (`lastdb`, `exemem-infra`), returns `false` when an existing
+/// - Even on monorepos with `cap = 2`, returns `false` when an existing
 ///   `pr_open` item on that domain already targets the exact same CI workflow extracted from `title`.
 pub async fn can_dispatch_domain_now(
     sup: &CompanySupervisor,
@@ -233,8 +162,8 @@ pub fn detect_shared_cloud_signature(title: &str, summary: &str) -> Option<&'sta
         || combined.contains("dev sharing")
         || combined.contains("sharing on dev")
         || combined.contains("dev-sharing")
-        || combined.contains("exemem dev relay")
-        || combined.contains("exemem-dev-relay")
+        || combined.contains("dev relay")
+        || combined.contains("dev-relay")
         || combined.contains("prove-dev-relay")
         || combined.contains("relay refused")
     {
@@ -282,16 +211,15 @@ fn is_active_upstream_deploy_or_relay_fix(
     }
     detect_shared_cloud_signature(up_title, up_summary).is_some()
         || combined.contains("deploy failed")
-        || combined.contains(" exemem-infra deploy ")
+        || combined.contains("deploy.yml")
         || combined.contains("relay")
         || combined.contains("cloud recovery")
         || combined.contains("prove-dev")
 }
 
-/// Checks whether a failure on a downstream consumer repo (`homebrew-lastdb`, `fold_db_website`,
-/// `people`, `lastdb-app-registry`, `lastdb-browser`) matches a shared DEV cloud signature while
+/// Checks whether a failure on a downstream consumer repo matches a shared DEV cloud signature while
 /// an active (`proposed` | `cto_review` | `active` | `executing` | `pr_open`) upstream root-cause
-/// item on `EdgeVector/exemem-infra` or `EdgeVector/lastdb` was updated within the last 45 minutes.
+/// item was updated within the last 45 minutes.
 ///
 /// Returns `Some((upstream_item_id, signature))` when execution should be held in `"active"`.
 pub fn should_defer_downstream_cloud_symptom(
@@ -360,7 +288,7 @@ pub fn should_defer_downstream_cloud_symptom(
         }
 
         let up_id = crate::work_index::item_id(w).to_string();
-        // Prefer exact signature matches and `exemem-infra` root-cause items when multiple exist.
+        // Prefer exact signature matches and tier-0 upstream root-cause items when multiple exist.
         let rank = match (same_sig, repo_triage_priority(up_domain)) {
             (true, 0) => 0,
             (true, _) => 1,
@@ -376,7 +304,7 @@ pub fn should_defer_downstream_cloud_symptom(
 }
 
 /// Secondary correlation check against raw `papercut list --state open --severity p0,p1` lines
-/// so an untriaged upstream `exemem-infra` or `lastdb` P0/P1 seen within the last 45 minutes also
+/// so an untriaged upstream root-cause P0/P1 seen within the last 45 minutes also
 /// defers downstream consumer worker execution before its WorkItem finishes materializing.
 pub fn should_defer_for_open_high_sev_papercuts(
     domain: &str,
@@ -417,14 +345,28 @@ pub fn should_defer_for_open_high_sev_papercuts(
             continue;
         }
         let up_title = cols.get(6).copied().unwrap_or(line.as_str());
-        let up_domain = if rank == 0 {
-            "EdgeVector/exemem-infra"
-        } else {
-            "EdgeVector/lastdb"
-        };
+        let up_domain = crate::registry_catalog::resolve_upstream_repo_from_line(line)
+            .unwrap_or_else(|| {
+                let org = crate::registry_catalog::self_repo_org();
+                if rank == 1 {
+                    if org.is_empty() {
+                        "lastdb".to_string()
+                    } else {
+                        format!("{org}/lastdb")
+                    }
+                } else {
+                    "upstream-infra".to_string()
+                }
+            });
         let same_sig = detect_shared_cloud_signature(up_title, slug) == Some(sig);
         if same_sig
-            || is_active_upstream_deploy_or_relay_fix(up_domain, up_title, slug, "papercut_fix")
+            || (is_upstream_cloud_root_repo(&up_domain)
+                && is_active_upstream_deploy_or_relay_fix(
+                    &up_domain,
+                    up_title,
+                    slug,
+                    "papercut_fix",
+                ))
         {
             return Some((slug.to_string(), sig.to_string()));
         }

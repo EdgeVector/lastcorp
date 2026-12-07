@@ -163,8 +163,7 @@ pub async fn run_dogfooder_guardian_cycle(
                     .get("work_status")
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                let is_lc =
-                    dom.eq_ignore_ascii_case("last-corp") || dom.ends_with("last-corp-rust");
+                let is_lc = crate::registry_catalog::is_self_domain(dom);
                 is_lc && matches!(st, "proposed" | "cto_review" | "executing" | "active")
             });
 

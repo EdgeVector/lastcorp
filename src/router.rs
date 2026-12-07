@@ -2235,7 +2235,7 @@ const DEFAULT_PROVIDERS: &[ProviderSeed] = &[
         fast_model: "haiku",
         normal_model: "sonnet",
         hard_model: "opus",
-        auth_source: "lastsecrets://claude-code-oauth-token",
+        auth_source: "claude-oauth-token",
     },
     ProviderSeed {
         id: "agy",
@@ -3525,21 +3525,39 @@ fn resolve_binary_path(provider_id: &str) -> Option<String> {
     candidates.into_iter().find(|p| Path::new(p).exists())
 }
 
-/// Resolve Claude subscription OAuth token from env or LastSecrets at point of use.
-/// Never logs or persists the token value.
+/// Resolve Claude subscription OAuth token from env, topology command, or a discovered secret
+/// provider CLI at point of use. Never logs or persists the token value.
 async fn resolve_claude_oauth_token() -> Option<String> {
     if let Ok(tok) = env::var("CLAUDE_CODE_OAUTH_TOKEN") {
         if !tok.trim().is_empty() {
             return Some(tok.trim().to_string());
         }
     }
-    let home = crate::config_env::home_dir();
-    let ls_bin = format!("{}/.local/bin/lastsecrets", home);
-    if !Path::new(&ls_bin).exists() {
+    let topo = crate::registry_catalog::local_topology();
+    let (prog, extra_args): (String, Vec<String>) = if let Ok(raw_cmd) =
+        env::var("LASTCORP_OAUTH_TOKEN_CMD")
+    {
+        let mut parts: Vec<String> = raw_cmd.split_whitespace().map(String::from).collect();
+        if parts.is_empty() {
+            return None;
+        }
+        let bin = parts.remove(0);
+        (bin, parts)
+    } else if !topo.oauth_token_cmd.is_empty() {
+        let mut parts = topo.oauth_token_cmd;
+        let bin = parts.remove(0);
+        (bin, parts)
+    } else if let Some(bin) = crate::registry_catalog::discover_secret_provider_cli() {
+        (
+            bin,
+            vec!["get".to_string(), "claude-code-oauth-token".to_string()],
+        )
+    } else {
         return None;
-    }
-    let mut cmd = Command::new(ls_bin);
-    cmd.args(["get", "claude-code-oauth-token"]);
+    };
+
+    let mut cmd = Command::new(prog);
+    cmd.args(&extra_args);
     cmd.env("PATH", standard_path_env());
     // Scrub OBS_SENTRY_DSN per claude-auth.ts lesson so stdout is never suppressed.
     cmd.env_remove("OBS_SENTRY_DSN");
@@ -3605,7 +3623,7 @@ async fn check_provider_auth_zero_token(provider_id: &str) -> (String, bool, Str
                 let stdout = String::from_utf8_lossy(&out.stdout);
                 if stdout.contains("\"loggedIn\":true") || stdout.contains("\"loggedIn\": true") {
                     let src = if tok.is_some() {
-                        "OAuth via lastsecrets://claude-code-oauth-token verified"
+                        "OAuth via configured secret provider verified"
                     } else {
                         "Keychain OAuth verified"
                     };
@@ -3618,7 +3636,7 @@ async fn check_provider_auth_zero_token(provider_id: &str) -> (String, bool, Str
                 return (
                     bin,
                     false,
-                    "Claude OAuth not logged in (check lastsecrets://claude-code-oauth-token)"
+                    "Claude OAuth not logged in (check CLAUDE_CODE_OAUTH_TOKEN or local secret provider)"
                         .to_string(),
                 );
             }
@@ -3823,7 +3841,9 @@ async fn invoke_provider_cli(
                 "--add-dir",
                 &format!("{}/.lastdb", home),
                 "--add-dir",
-                &format!("{}/.local/state/last-stack", home),
+                &crate::config_env::worktree_root().to_string_lossy(),
+                "--add-dir",
+                &crate::config_env::artifacts_root().to_string_lossy(),
                 "-o",
             ]);
             cmd.arg(&tmp);

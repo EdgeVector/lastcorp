@@ -1,10 +1,10 @@
 use crate::company::CompanySupervisor;
-use crate::schemas::SCHEMA_AGENT_DOC;
+use crate::lastdb::StoredRecord;
+use crate::schemas::{SCHEMA_AGENT_DOC, SCHEMA_AGENT_STATE};
 use crate::time_util::now_rfc3339;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::env;
-use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -42,271 +42,11 @@ struct WorkflowRunItem {
     url: String,
 }
 
-/// Returns `true` if `repo` or `component` refers to a retired or intentionally paused
-/// repository/subsystem (`EdgeVector/fold`, `EdgeVector/gbrain-brain`, `EdgeVector/schema-infra`,
-/// `EdgeVector/routines`, `EdgeVector/loom`, or anything `kanban` / `situations`).
+/// Returns `true` if `repo` or `component` refers to a retired, archived, inactive, or
+/// intentionally paused repository or subsystem (resolved dynamically from app receipts,
+/// `unified-failure-review.toml`, and runtime topology config).
 pub fn is_retired_or_paused_repo_or_component(repo: &str, component: &str) -> bool {
-    let r = repo.trim().to_ascii_lowercase();
-    let r_slug = r.rsplit('/').next().unwrap_or(r.as_str());
-    let c = component.trim().to_ascii_lowercase();
-    let c_base = c.strip_suffix("-ci").unwrap_or(c.as_str());
-
-    if r.contains("kanban")
-        || c.contains("kanban")
-        || r.contains("situation")
-        || c.contains("situation")
-    {
-        return true;
-    }
-
-    // Careful: `EdgeVector/fold_db_website` and `fold-bump` are active and must NOT match `fold`.
-    if r == "edgevector/fold"
-        || r_slug == "fold"
-        || c == "fold"
-        || c_base == "fold"
-        || r.contains("gbrain")
-        || c.contains("gbrain")
-        || r.contains("schema-infra")
-        || c.contains("schema-infra")
-        || c == "schema_infra"
-        || r == "edgevector/routines"
-        || r_slug == "routines"
-        || c == "routines"
-        || c_base == "routines"
-        || r == "edgevector/loom"
-        || r_slug == "loom"
-        || c == "loom"
-        || c_base == "loom"
-        || r_slug == "last-corp-rust"
-        || c == "codex-cua"
-    {
-        return true;
-    }
-
-    false
-}
-
-fn resolve_failure_review_config_path() -> Option<PathBuf> {
-    if let Ok(explicit) = env::var("LASTCORP_FAILURE_REVIEW_CONFIG") {
-        let trimmed = explicit.trim();
-        if !trimmed.is_empty() {
-            let p = PathBuf::from(trimmed);
-            if p.is_file() {
-                return Some(p);
-            }
-        }
-    }
-    if let Ok(ws) = env::var("LASTCORP_WORKSPACE") {
-        let trimmed = ws.trim();
-        if !trimmed.is_empty() {
-            let p = PathBuf::from(trimmed).join("config/unified-failure-review.toml");
-            if p.is_file() {
-                return Some(p);
-            }
-        }
-    }
-    let fallback = PathBuf::from(format!(
-        "{}/code/edgevector/config/unified-failure-review.toml",
-        crate::config_env::home_dir()
-    ));
-    if fallback.is_file() {
-        return Some(fallback);
-    }
-    None
-}
-
-#[derive(Default)]
-struct RawRepoBlock {
-    repository: String,
-    key_workflows: Vec<String>,
-    service_status: String,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum TomlSection {
-    Other,
-    GithubExclusions,
-    GithubRepositories,
-}
-
-fn parse_toml_quoted_string(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    let rest = trimmed.strip_prefix('"')?;
-    let mut out = String::new();
-    let mut escaped = false;
-    for ch in rest.chars() {
-        if escaped {
-            out.push(ch);
-            escaped = false;
-        } else if ch == '\\' {
-            escaped = true;
-        } else if ch == '"' {
-            return Some(out);
-        } else {
-            out.push(ch);
-        }
-    }
-    None
-}
-
-fn parse_toml_string_array(raw: &str) -> Vec<String> {
-    let trimmed = raw.trim();
-    let Some(start) = trimmed.find('[') else {
-        return Vec::new();
-    };
-    let Some(end) = trimmed.rfind(']') else {
-        return Vec::new();
-    };
-    if end <= start {
-        return Vec::new();
-    }
-    let inner = &trimmed[start + 1..end];
-    let mut items = Vec::new();
-    let mut in_quotes = false;
-    let mut escaped = false;
-    let mut cur = String::new();
-    for ch in inner.chars() {
-        if in_quotes {
-            if escaped {
-                cur.push(ch);
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_quotes = false;
-                let s = cur.trim().to_string();
-                if !s.is_empty() {
-                    items.push(s);
-                }
-                cur.clear();
-            } else {
-                cur.push(ch);
-            }
-        } else if ch == '"' {
-            in_quotes = true;
-            cur.clear();
-        }
-    }
-    items
-}
-
-fn parse_failure_review_inventory(content: &str) -> (HashSet<String>, Vec<MonitoredRepoScope>) {
-    let mut excluded: HashSet<String> = HashSet::new();
-    let mut repos: Vec<MonitoredRepoScope> = Vec::new();
-    let mut section = TomlSection::Other;
-    let mut cur_repo: Option<RawRepoBlock> = None;
-
-    let flush_repo = |blk: Option<RawRepoBlock>,
-                      excluded: &mut HashSet<String>,
-                      repos: &mut Vec<MonitoredRepoScope>| {
-        let Some(blk) = blk else {
-            return;
-        };
-        let repo = blk.repository.trim().to_string();
-        if repo.is_empty() || !repo.contains('/') || repo.chars().any(char::is_whitespace) {
-            return;
-        }
-        let lower = repo.to_ascii_lowercase();
-        let status_lower = blk.service_status.trim().to_ascii_lowercase();
-        if status_lower.starts_with("retired") || status_lower.contains("retired by") {
-            excluded.insert(lower);
-            return;
-        }
-        if excluded.contains(&lower) || is_retired_or_paused_repo_or_component(&repo, "") {
-            excluded.insert(lower);
-            return;
-        }
-        if let Some(existing) = repos
-            .iter_mut()
-            .find(|r| r.repo.eq_ignore_ascii_case(&repo))
-        {
-            for wf in blk.key_workflows {
-                if !existing.key_workflows.iter().any(|w| w == &wf) {
-                    existing.key_workflows.push(wf);
-                }
-            }
-        } else {
-            repos.push(MonitoredRepoScope {
-                repo,
-                key_workflows: blk.key_workflows,
-            });
-        }
-    };
-
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        if trimmed.starts_with('[') {
-            flush_repo(cur_repo.take(), &mut excluded, &mut repos);
-            if trimmed == "[[github_exclusions]]" {
-                section = TomlSection::GithubExclusions;
-            } else if trimmed == "[[github_repositories]]" {
-                section = TomlSection::GithubRepositories;
-                cur_repo = Some(RawRepoBlock::default());
-            } else {
-                section = TomlSection::Other;
-            }
-            continue;
-        }
-
-        let Some((k, v)) = trimmed.split_once('=') else {
-            continue;
-        };
-        let key = k.trim();
-        match section {
-            TomlSection::GithubExclusions => {
-                if key == "repository" {
-                    if let Some(r) = parse_toml_quoted_string(v) {
-                        excluded.insert(r.trim().to_ascii_lowercase());
-                    }
-                }
-            }
-            TomlSection::GithubRepositories => {
-                if let Some(blk) = cur_repo.as_mut() {
-                    match key {
-                        "repository" => {
-                            if let Some(r) = parse_toml_quoted_string(v) {
-                                blk.repository = r;
-                            }
-                        }
-                        "service_status" => {
-                            if let Some(s) = parse_toml_quoted_string(v) {
-                                blk.service_status = s;
-                            }
-                        }
-                        "key_workflows" => {
-                            blk.key_workflows = parse_toml_string_array(v);
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            TomlSection::Other => {}
-        }
-    }
-    flush_repo(cur_repo.take(), &mut excluded, &mut repos);
-    repos.retain(|r| !excluded.contains(&r.repo.to_ascii_lowercase()));
-
-    (excluded, repos)
-}
-
-fn default_guardian_for_checklist_repo(repo: &str) -> &'static str {
-    let lower = repo.trim().to_ascii_lowercase();
-    if lower.ends_with("/lastcorp") || lower.ends_with("/last-corp") {
-        "LastCorpGuardian"
-    } else if lower.contains("exemem") {
-        "ExememInfraGuardian"
-    } else if lower.contains("people") {
-        "PeopleGuardian"
-    } else if lower.contains("website") {
-        "WebsiteGuardian"
-    } else if lower.ends_with("/lastdb") || lower.contains("homebrew-lastdb") {
-        "LastDBGuardian"
-    } else {
-        "AppEcosystemGuardian"
-    }
+    crate::registry_catalog::is_retired_or_paused_repo_or_component(repo, component)
 }
 
 fn canonicalize_owned_repo(raw: &str, checklist_present: bool) -> Option<String> {
@@ -314,49 +54,40 @@ fn canonicalize_owned_repo(raw: &str, checklist_present: bool) -> Option<String>
     if trimmed.is_empty() || trimmed.contains('*') || trimmed.chars().any(char::is_whitespace) {
         return None;
     }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower == "edgevector/last-corp" {
-        return Some("EdgeVector/lastcorp".to_string());
-    }
-    if lower == "lastcorp" || lower == "last-corp" || lower == "last-corp-rust" {
-        let explicit_org = env::var("LASTCORP_GITHUB_ORG")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        if checklist_present {
-            return Some(format!("{}/lastcorp", crate::config_env::self_repo_org()));
+    if crate::registry_catalog::is_self_domain(trimmed) {
+        if checklist_present || std::env::var("LASTCORP_GITHUB_ORG").is_ok_and(|v| !v.trim().is_empty()) {
+            return Some(crate::registry_catalog::self_repo());
         }
-        if let Some(org) = explicit_org {
-            return Some(format!("{}/lastcorp", org));
-        }
-        return None;
+        return if trimmed.contains('/') {
+            crate::registry_catalog::normalize_repo_ref(trimmed)
+        } else {
+            None
+        };
     }
     if trimmed.contains('/') {
-        Some(trimmed.to_string())
+        crate::registry_catalog::normalize_repo_ref(trimmed).or_else(|| Some(trimmed.to_string()))
     } else {
         None
     }
 }
 
 /// Resolves the active, non-retired GitHub repository scopes owned by `guardian_id`, combining
-/// `unified-failure-review.toml` (when present) with the Guardian's `owned_repos` fallback.
-pub fn load_monitored_repo_scopes(
+/// `unified-failure-review.toml` (when present) and stored `AgentState` ownership metadata with
+/// the Guardian's `owned_repos` list.
+pub fn load_monitored_repo_scopes_with_states(
     guardian_id: &str,
     owned_repos: &[String],
+    states: Option<&[StoredRecord]>,
 ) -> Vec<MonitoredRepoScope> {
     if guardian_id == "LastCorpDogfooder" {
         return Vec::new();
     }
 
-    let parsed_cfg = resolve_failure_review_config_path()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .map(|content| parse_failure_review_inventory(&content));
-
-    let checklist_present = parsed_cfg.is_some();
-    let (excluded, checklist_repos) = parsed_cfg.unwrap_or_default();
+    let inv = crate::registry_catalog::load_failure_review_inventory();
+    let checklist_present = inv.present;
 
     let mut checklist_workflows: HashMap<String, Vec<String>> = HashMap::new();
-    for item in &checklist_repos {
+    for item in &inv.active_repos {
         checklist_workflows.insert(item.repo.to_ascii_lowercase(), item.key_workflows.clone());
     }
 
@@ -368,7 +99,7 @@ pub fn load_monitored_repo_scopes(
             continue;
         };
         let lower = repo.to_ascii_lowercase();
-        if excluded.contains(&lower)
+        if inv.excluded_repos.contains(&lower)
             || is_retired_or_paused_repo_or_component(&repo, "")
             || !seen.insert(lower.clone())
         {
@@ -381,17 +112,21 @@ pub fn load_monitored_repo_scopes(
         });
     }
 
-    for item in checklist_repos {
+    for item in inv.active_repos {
         let lower = item.repo.to_ascii_lowercase();
-        if excluded.contains(&lower)
+        if inv.excluded_repos.contains(&lower)
             || is_retired_or_paused_repo_or_component(&item.repo, "")
             || seen.contains(&lower)
         {
             continue;
         }
-        if default_guardian_for_checklist_repo(&item.repo) == guardian_id {
+        let owner = crate::registry_catalog::resolve_guardian_from_states(&item.repo, "", states);
+        if owner == guardian_id {
             seen.insert(lower);
-            scopes.push(item);
+            scopes.push(MonitoredRepoScope {
+                repo: item.repo,
+                key_workflows: item.key_workflows,
+            });
         }
     }
 
@@ -903,7 +638,13 @@ pub async fn run_proactive_ci_failure_intake(
         return None;
     }
 
-    let mut scopes = load_monitored_repo_scopes(guardian_id, owned_repos);
+    let states = if crate::registry_catalog::resolve_failure_review_config_path().is_some() {
+        sup.db.read_all_in_schema(SCHEMA_AGENT_STATE).await.ok()
+    } else {
+        None
+    };
+    let mut scopes =
+        load_monitored_repo_scopes_with_states(guardian_id, owned_repos, states.as_deref());
     if scopes.is_empty() {
         return None;
     }

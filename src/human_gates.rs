@@ -147,7 +147,7 @@ pub fn describe_card_for_founder(
 }
 
 /// Extracts `(owner/repo, workflow_name)` from a proactive CI failure title or summary such as:
-/// `[P1] EdgeVector/lastdb Daily cloud recovery check failed on main: Log sync proofs`
+/// `[P1] <owner>/<repo> Daily cloud recovery check failed on main: Log sync proofs`
 pub fn extract_repo_and_workflow(
     domain: &str,
     title: &str,

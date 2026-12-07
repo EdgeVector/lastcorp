@@ -22,6 +22,8 @@ Version 0.5.16 adds proactive CEO North-Star driving (`north-stars`), isolated `
 
 Version 0.5.19 updates the public website probe URLs to `https://lastdb.com/` and `https://lastdb.com/apps`. The release changes no schema, key layout, stored data format, SDK or runtime dependency.
 
+Version 0.5.20 removes hardcoded sibling app rosters, static repository allowlists, and legacy worktree directory assumptions in favor of dynamic discovery through installed LastDB App Registry receipts (`$LASTDB_APPS_ROOT`), the app's own `lastdb-app.json`, optional runtime topology (`$LASTCORP_TOPOLOGY_FILE` / `~/.config/lastcorp/topology.json`), optional failure-review configuration (`unified-failure-review.toml`), local workspace checkouts, and `AgentState` ownership metadata. The release changes no schema, key layout, stored data format, SDK or runtime dependency.
+
 An incompatible public change increments the experimental minor version after compatibility review. Compatible fixes, documentation and release tooling increment the patch. Experimental status does not permit data loss.
 
 ## Version sources and release evidence

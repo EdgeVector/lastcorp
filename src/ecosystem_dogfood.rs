@@ -17,7 +17,6 @@ const DOGFOOD_OWNER: &str = "LastCorpDogfooder";
 const ECOSYSTEM_DOC_SLUG: &str = "ecosystem-journeys";
 const ECOSYSTEM_JSON_SLUG: &str = "ecosystem-journeys-json";
 const ECOSYSTEM_COOLDOWN: Duration = Duration::from_secs(2 * 3600);
-const GUEST_CLI_LIST: &str = "lastdb lastcorp papercut papercuts brain lastsecrets lastseek org people reconciler remote vectorplace";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JourneyCheckResult {
@@ -235,25 +234,15 @@ fn detect_leak_or_crash(text: &str, home: &str, markers: &[String]) -> Option<&'
     None
 }
 
-fn guest_app_repo(bin_name: &str) -> (&str, String) {
-    let app_id = match bin_name {
-        "papercut" | "papercuts" => "papercuts",
-        "last-corp" | "last-corp-rust" => "lastcorp",
-        "ra" | "rad" => "remote",
-        "sm" => "state-machine",
-        other => other,
-    };
-    (app_id, format!("EdgeVector/{app_id}"))
-}
-
 async fn check_single_guest_cli(
     name: &str,
+    app_id: &str,
+    repo: &str,
     bin: &Path,
     home: &str,
     guest_env: &[(&str, &str)],
     markers: &[String],
 ) -> Result<(), GuestCliFailure> {
-    let (app_id, repo) = guest_app_repo(name);
     let mk_fail = |exit_label: String, canonical_err: String| {
         let display = if canonical_err.is_empty() {
             format!("{name}({exit_label})")
@@ -262,7 +251,7 @@ async fn check_single_guest_cli(
         };
         GuestCliFailure {
             app_id: app_id.to_string(),
-            repo: repo.clone(),
+            repo: repo.to_string(),
             exit_label,
             canonical_err,
             display,
@@ -321,20 +310,50 @@ async fn journey_cli_guest_portability(
     let markers = runtime_user_markers(home);
     let (mut tested, mut skipped, mut failures) = (Vec::new(), 0usize, Vec::new());
 
-    for name in GUEST_CLI_LIST.split_whitespace() {
+    let default_org = crate::registry_catalog::self_repo_org();
+    let lastdb_repo = crate::registry_catalog::find_repo_by_slug("lastdb")
+        .unwrap_or_else(|| {
+            if default_org.is_empty() {
+                "lastdb".to_string()
+            } else {
+                format!("{}/lastdb", default_org)
+            }
+        });
+    let mut cli_targets: Vec<(String, String, String)> =
+        vec![("lastdb".to_string(), "lastdb".to_string(), lastdb_repo)];
+    let mut seen_cmds: std::collections::HashSet<String> = ["lastdb".to_string()].into_iter().collect();
+
+    for app in crate::registry_catalog::discover_active_installed_apps() {
+        let Some(cmd_name) = crate::registry_catalog::primary_cli_command(&app) else {
+            continue;
+        };
+        if !seen_cmds.insert(cmd_name.clone()) {
+            continue;
+        }
+        let repo = if !app.repo.is_empty() {
+            app.repo.clone()
+        } else if !default_org.is_empty() {
+            format!("{}/{}", default_org, app.app_id)
+        } else {
+            app.app_id.clone()
+        };
+        cli_targets.push((cmd_name, app.app_id, repo));
+    }
+
+    for (name, app_id, repo) in &cli_targets {
         let bin_path = bin_dir.join(name);
         if !bin_path.exists() {
             skipped += 1;
             continue;
         }
-        match check_single_guest_cli(name, &bin_path, home, &guest_env, &markers).await {
-            Ok(()) => tested.push(name),
+        match check_single_guest_cli(name, app_id, repo, &bin_path, home, &guest_env, &markers).await {
+            Ok(()) => tested.push(name.clone()),
             Err(fail) => failures.push(fail),
         }
     }
     let res = if !tested.is_empty() && failures.is_empty() {
         Ok(format!(
-            "Checked {} guest CLIs cleanly ({} not installed): {}",
+            "Checked {} active registry CLIs cleanly ({} not linked): {}",
             tested.len(),
             skipped,
             tested.join(", ")
@@ -417,9 +436,35 @@ async fn check_channel_catalog(channel: &str, required: &[&str]) -> Result<usize
 
 async fn journey_registry_catalog() -> JourneyCheckResult {
     let started = Instant::now();
+    let active_apps = crate::registry_catalog::discover_active_installed_apps();
+    let base_required = {
+        let mut list = vec![crate::registry_catalog::self_app_id().to_string()];
+        for dep in crate::registry_catalog::self_declared_dependencies() {
+            if !list.contains(&dep) {
+                list.push(dep);
+            }
+        }
+        list
+    };
+    let required_for = |channel: &str| -> Vec<String> {
+        let mut req = base_required.clone();
+        for app in &active_apps {
+            if !app.index.starts_with("private:")
+                && app.channel.eq_ignore_ascii_case(channel)
+                && !req.contains(&app.app_id)
+            {
+                req.push(app.app_id.clone());
+            }
+        }
+        req
+    };
+    let next_req = required_for("next");
+    let stable_req = required_for("stable");
+    let next_refs: Vec<&str> = next_req.iter().map(String::as_str).collect();
+    let stable_refs: Vec<&str> = stable_req.iter().map(String::as_str).collect();
     let (next_res, stable_res) = tokio::join!(
-        check_channel_catalog("next", &["lastcorp", "papercuts", "people", "brain"]),
-        check_channel_catalog("stable", &["lastcorp", "papercuts", "brain"]),
+        check_channel_catalog("next", &next_refs),
+        check_channel_catalog("stable", &stable_refs),
     );
     let mut issues = Vec::new();
     let next_n = next_res.unwrap_or_else(|e| {
@@ -448,11 +493,24 @@ async fn journey_registry_catalog() -> JourneyCheckResult {
 
 async fn journey_public_web_surfaces() -> JourneyCheckResult {
     let started = Instant::now();
+    let urls: Vec<String> = crate::registry_catalog::discover_web_urls()
+        .into_iter()
+        .map(|(u, _)| u)
+        .take(4)
+        .collect();
+    if urls.is_empty() {
+        return make_result(
+            "public-web-surfaces",
+            "Public web surfaces",
+            started,
+            Ok("Skipped (no public web_urls configured)".to_string()),
+        );
+    }
     let (mut ok_parts, mut errs) = (Vec::new(), Vec::new());
-    for url in ["https://lastdb.com/", "https://lastdb.com/apps"] {
+    for url in &urls {
         match run_cmd(
             "curl",
-            &["-fsSL", "--max-time", "6", "-w", "\n%{http_code}", url],
+            &["-fsSL", "--max-time", "6", "-w", "\n%{http_code}", url.as_str()],
             8,
         )
         .await
@@ -484,7 +542,7 @@ async fn journey_public_web_surfaces() -> JourneyCheckResult {
     };
     make_result(
         "public-web-surfaces",
-        "Public web surfaces (lastdb.com & lastdb.com/apps)",
+        "Public web surfaces",
         started,
         res,
     )
@@ -602,6 +660,7 @@ async fn file_journey_papercut(check: &JourneyCheckResult, executed_at: &str) ->
         "Automated clean-room Ecosystem Dogfood failure.\n- Journey: `{}` ({})\n- Executed at: `{}`\n- Latency: `{}ms`\n- Detail: {}",
         check.journey_id, check.title, executed_at, check.duration_ms, check.detail
     );
+    let self_repo = crate::registry_catalog::self_repo();
     let args = [
         "file",
         "--title",
@@ -611,7 +670,7 @@ async fn file_journey_papercut(check: &JourneyCheckResult, executed_at: &str) ->
         "--component",
         "ecosystem-dogfood",
         "--repo",
-        "EdgeVector/lastcorp",
+        &self_repo,
         "--severity",
         "p2",
         "--text",
@@ -668,10 +727,10 @@ fn render_markdown(report: &EcosystemDogfoodReport) -> String {
     lines.join("\n")
 }
 
-/// Runs the 4 clean-room ecosystem user-journey checks, files deduped canonical `p1` portability
-/// papercuts against `EdgeVector/<app_id>` when a guest CLI fails (and `p2` journey papercuts for
-/// other journey failures), persists Markdown + JSON docs to `SCHEMA_AGENT_DOC`, and logs
-/// `ECOSYSTEM_DOGFOOD_COMPLETED`.
+/// Runs the clean-room ecosystem user-journey checks, files deduped canonical `p1` portability
+/// papercuts against the app's registered repository when a guest CLI fails (and `p2` journey
+/// papercuts for other journey failures), persists Markdown + JSON docs to `SCHEMA_AGENT_DOC`,
+/// and logs `ECOSYSTEM_DOGFOOD_COMPLETED`.
 pub async fn run_ecosystem_journey_dogfood(
     sup: &CompanySupervisor,
     force_now: bool,

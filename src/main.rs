@@ -18,6 +18,7 @@ mod pr_shepherd;
 mod probes;
 mod qualification_runner;
 mod read_gate;
+mod registry_catalog;
 mod reroute;
 mod review_actions;
 mod rollout_chains;

@@ -111,7 +111,7 @@ pub fn extract_actionable_defect(reply: &str) -> Option<String> {
 
 /// Executes bounded follow-through when a Guardian flags `VERDICT: ATTENTION` with a concrete
 /// `ACTIONABLE_DEFECT:` on an open GitHub PR:
-/// - Case A (`lastcorp/<item_id>`): checks out `~/.fkanban/worktrees/<slug>-reviewfix-<num>`,
+/// - Case A (`lastcorp/<item_id>`): checks out `<worktree_root>/<slug>-reviewfix-<num>`,
 ///   dispatches one bounded coding worker pass to fix the defect, verifies no-tests/gates,
 ///   commits, and pushes `origin HEAD:<branch>`.
 /// - Case B (external PR): posts at most 1 concise comment per `head_sha` (capped at 2 total per PR).
@@ -312,8 +312,7 @@ async fn provision_reviewfix_worktree(
     item_id: &str,
 ) -> Result<PathBuf, String> {
     crate::config_env::refuse_install_tree(&target.local_dir, "git worktree add")?;
-    let home = crate::config_env::home_dir();
-    let wt_root = PathBuf::from(format!("{}/.fkanban/worktrees", home));
+    let wt_root = crate::config_env::worktree_root();
     let _ = tokio::fs::create_dir_all(&wt_root).await;
 
     let wt_path = wt_root.join(format!("{}-reviewfix-{}", target.slug, pr_number));
@@ -456,7 +455,7 @@ async fn cleanup_reviewfix_worktree(target: &RepoTarget, wt_path: &Path) {
         )
         .await;
     }
-    if wt_path.exists() && wt_str.contains("/.fkanban/worktrees/") {
+    if wt_path.exists() && crate::config_env::is_managed_worktree_path(wt_path) {
         let _ = tokio::fs::remove_dir_all(wt_path).await;
     }
 }
