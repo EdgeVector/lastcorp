@@ -8,3 +8,13 @@ updates:
       - dependency-name: "lastdb_app_client"
     open-pull-requests-limit: 1
     versioning-strategy: increase
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    groups:
+      github-actions:
+        patterns:
+          - "*"
