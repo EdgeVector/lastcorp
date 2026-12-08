@@ -4,12 +4,10 @@ use crate::schemas::{SCHEMA_AGENT_DOC, SCHEMA_AGENT_STATE};
 use crate::time_util::now_rfc3339;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::env;
 use std::process::Stdio;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
-use tokio::process::Command;
 
 const REPO_CI_POLL_COOLDOWN: Duration = Duration::from_secs(600);
 const MAX_REPOS_POLLED_PER_CYCLE: usize = 4;
@@ -541,10 +539,7 @@ async fn file_proactive_ci_papercut(
     }
     let stdin_payload = detail_lines.join("\n");
 
-    let home = crate::config_env::home_dir();
-    let base_path = env::var("PATH").unwrap_or_default();
-    let mut cmd = Command::new("papercut");
-    cmd.args([
+    let Some(mut cmd) = crate::registry_catalog::declared_defect_cli_command(&[
         "file",
         "--title",
         &title,
@@ -558,21 +553,15 @@ async fn file_proactive_ci_papercut(
         "p1",
         "--text",
         "-",
-    ]);
+    ]) else {
+        return None;
+    };
     if !run.url.is_empty() {
         cmd.args(["--ref", &run.url]);
     }
-    cmd.env(
-        "PATH",
-        format!(
-            "{}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:{}",
-            home, base_path
-        ),
-    );
     cmd.stdin(Stdio::piped());
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
-    cmd.kill_on_drop(true);
 
     let mut child = cmd.spawn().ok()?;
     if let Some(mut stdin) = child.stdin.take() {

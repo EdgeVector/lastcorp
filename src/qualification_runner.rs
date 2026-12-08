@@ -226,13 +226,7 @@ pub(crate) async fn file_app_portability_p1(
         "Automated clean-room portability failure.\n- App: `{}`\n- Repo: `{}`\n- Exit: `{}`\n- Failing stderr/line: `{}`\n- Detail: {}\n- Suggested fix: ensure `bin/{}` resolves runtime dependencies without assuming user-local shell PATH entries.",
         app_id, repo, exit_label, err_part, detail_context, app_id
     );
-    let home = crate::config_env::home_dir();
-    let p_env = format!(
-        "{home}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:{}",
-        env::var("PATH").unwrap_or_default()
-    );
-    let mut cmd = Command::new("papercut");
-    cmd.args([
+    let Some(mut cmd) = crate::registry_catalog::declared_defect_cli_command(&[
         "file",
         "--title",
         &title,
@@ -246,14 +240,12 @@ pub(crate) async fn file_app_portability_p1(
         "p1",
         "--text",
         "-",
-    ])
-    .env("PATH", p_env)
-    .env_remove("LASTDB_SOCKET_PATH")
-    .env_remove("FOLDDB_SOCKET_PATH")
-    .stdin(Stdio::piped())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped())
-    .kill_on_drop(true);
+    ]) else {
+        return None;
+    };
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
 
     let mut child = cmd.spawn().ok()?;
     if let Some(mut stdin) = child.stdin.take() {
@@ -299,6 +291,12 @@ async fn exec_cmd(
         .kill_on_drop(true);
     if prog == "lastdb" || td.is_some() {
         crate::config_env::configure_lastdb_subprocess_env(&mut cmd, true);
+    } else {
+        cmd.env_remove("LASTDB_APP")
+            .env_remove("LASTDB_APP_ID")
+            .env_remove("LASTDB_SOCKET_PATH")
+            .env_remove("FOLDDB_SOCKET_PATH")
+            .env_remove("LASTDB_APP_DATA");
     }
     if clear_gh_tokens {
         cmd.env_remove("GH_TOKEN").env_remove("GITHUB_TOKEN");
@@ -653,8 +651,11 @@ async fn fetch_prod_catalog(channel: &str) -> Result<(usize, HashMap<String, Cat
 }
 
 async fn fetch_fixed_items(disc: &QualificationDiscovery) -> Vec<FixedListItem> {
+    let Some(cli_bin) = crate::registry_catalog::resolve_declared_defect_cli() else {
+        return Vec::new();
+    };
     let (ok, so, _, _, _) = exec_cmd(
-        "papercut",
+        &cli_bin,
         &["list", "--state", "fixed", "--limit", "100", "--json"],
         None,
         false,
@@ -718,7 +719,7 @@ async fn fetch_fixed_items(disc: &QualificationDiscovery) -> Vec<FixedListItem> 
 
     if rows.is_empty() {
         let (_, tsv, _, _, _) = exec_cmd(
-            "papercut",
+            &cli_bin,
             &["list", "--state", "fixed", "--limit", "100"],
             None,
             false,
@@ -1326,8 +1327,10 @@ async fn close_papercut_verified(
     evidence: &str,
     verified_by: &str,
 ) -> Result<String, String> {
+    let cli_bin = crate::registry_catalog::resolve_declared_defect_cli()
+        .ok_or_else(|| "declared defect tracker CLI is unavailable".to_string())?;
     let (ok, so, se, _, _) = exec_cmd(
-        "papercut",
+        &cli_bin,
         &[
             "close",
             slug,
@@ -1353,9 +1356,10 @@ async fn close_papercut_verified(
 }
 
 fn build_verify_cmd_string(slug: &str, evidence: &str, verified_by: &str) -> String {
+    let cli_name = crate::registry_catalog::resolve_declared_defect_cli_name();
     format!(
-        "papercut close {} --state verified --evidence {:?} --verified-by {:?}",
-        slug, evidence, verified_by
+        "{} close {} --state verified --evidence {:?} --verified-by {:?}",
+        cli_name, slug, evidence, verified_by
     )
 }
 
@@ -1779,18 +1783,20 @@ pub async fn run_isolated_qualification_pass(
                 dossier.output_excerpt,
                 dossier.probe_command
             );
-            if exec_cmd(
-                "papercut",
-                &["see", &dossier.papercut_slug, "--text", &d],
-                None,
-                false,
-                8,
-                "see",
-            )
-            .await
-            .0
-            {
-                invalidate_papercut_probe_cache();
+            if let Some(cli_bin) = crate::registry_catalog::resolve_declared_defect_cli() {
+                if exec_cmd(
+                    &cli_bin,
+                    &["see", &dossier.papercut_slug, "--text", &d],
+                    None,
+                    false,
+                    8,
+                    "see",
+                )
+                .await
+                .0
+                {
+                    invalidate_papercut_probe_cache();
+                }
             }
             if matches!(target, QualTarget::InstalledApp { .. }) && !canonical_err.is_empty() {
                 let exit_lbl = dossier

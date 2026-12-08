@@ -1291,9 +1291,7 @@ pub async fn execute_agent_directives(
                 fixed_by,
                 evidence,
             } => {
-                let home = crate::config_env::home_dir();
-                let mut cmd = tokio::process::Command::new("papercut");
-                cmd.args([
+                if let Some(mut cmd) = crate::registry_catalog::declared_defect_cli_command(&[
                     "close",
                     slug,
                     "--state",
@@ -1302,32 +1300,25 @@ pub async fn execute_agent_directives(
                     evidence,
                     "--fixed-by",
                     fixed_by,
-                ]);
-                cmd.env(
-                    "PATH",
-                    format!(
-                        "{}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
-                        home
-                    ),
-                );
-                cmd.kill_on_drop(true);
-                if let Ok(Ok(out)) =
-                    tokio::time::timeout(std::time::Duration::from_secs(8), cmd.output()).await
-                {
-                    if out.status.success() {
-                        crate::probes::invalidate_papercut_probe_cache();
-                        let _ = crate::autonomy::reconcile_papercut_work_items(sup).await;
-                        let _ = sup
-                            .log_ledger(
-                                agent_id,
-                                "PAPERCUT_CLOSED_FIXED",
-                                slug,
-                                "approved",
-                                &format!("Closed `{}` as fixed (`{}`)", slug, fixed_by),
-                                json!({ "slug": slug, "fixed_by": fixed_by, "evidence": evidence }),
-                            )
-                            .await;
-                        receipts.push(format!("closed papercut `{}` (`{}`)", slug, fixed_by));
+                ]) {
+                    if let Ok(Ok(out)) =
+                        tokio::time::timeout(std::time::Duration::from_secs(8), cmd.output()).await
+                    {
+                        if out.status.success() {
+                            crate::probes::invalidate_papercut_probe_cache();
+                            let _ = crate::autonomy::reconcile_papercut_work_items(sup).await;
+                            let _ = sup
+                                .log_ledger(
+                                    agent_id,
+                                    "PAPERCUT_CLOSED_FIXED",
+                                    slug,
+                                    "approved",
+                                    &format!("Closed `{}` as fixed (`{}`)", slug, fixed_by),
+                                    json!({ "slug": slug, "fixed_by": fixed_by, "evidence": evidence }),
+                                )
+                                .await;
+                            receipts.push(format!("closed papercut `{}` (`{}`)", slug, fixed_by));
+                        }
                     }
                 }
             }

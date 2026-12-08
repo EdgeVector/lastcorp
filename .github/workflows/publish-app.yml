@@ -32,7 +32,7 @@ jobs:
   publish-next:
     name: Publish to next
     # app-ci-rules-ok: registry publish runs only from protected main after compatibility CI passes
-    if: ${{ (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'main') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && (inputs.channel == 'auto' || inputs.channel == 'next')) }}
+    if: ${{ (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.head_repository.full_name == github.repository) || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && (inputs.channel == 'auto' || inputs.channel == 'next')) }}
     runs-on: macos-15
     timeout-minutes: 10
     steps:
@@ -40,7 +40,7 @@ jobs:
         with:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
           persist-credentials: false
-      - uses: EdgeVector/.github/app-publish@92f2df6dc59ae8abee0f046c31d20fed15a2a157
+      - uses: EdgeVector/.github/app-publish@655f7fb91bf2945824dee5d92dabdc0e51f8881e
         with:
           channel: next
           publish-key: ${{ secrets.LASTDB_PUBLISH_KEY }}
@@ -52,7 +52,7 @@ jobs:
     name: Qualify on Homebrew stable and promote
     needs: publish-next
     # app-ci-rules-ok: stable promotion runs only from protected main after publish-next succeeds or on explicit stable dispatch
-    if: ${{ always() && ((github.event_name == 'workflow_run' && github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'main' && needs.publish-next.result == 'success') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && (inputs.channel == 'stable' || (inputs.channel == 'auto' && needs.publish-next.result == 'success')))) }}
+    if: ${{ always() && ((github.event_name == 'workflow_run' && github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.head_repository.full_name == github.repository && needs.publish-next.result == 'success') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && (inputs.channel == 'stable' || (inputs.channel == 'auto' && needs.publish-next.result == 'success')))) }}
     runs-on: macos-15
     timeout-minutes: 25
     steps:
@@ -61,7 +61,7 @@ jobs:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: EdgeVector/.github/app-promote-stable@92f2df6dc59ae8abee0f046c31d20fed15a2a157
+      - uses: EdgeVector/.github/app-promote-stable@655f7fb91bf2945824dee5d92dabdc0e51f8881e
         with:
           publish-key: ${{ secrets.LASTDB_PUBLISH_KEY }}
           skip-if-unchanged: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.skip_if_unchanged) || 'true' }}

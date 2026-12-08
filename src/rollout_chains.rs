@@ -665,23 +665,26 @@ async fn file_surface_papercut(s: &ProductionSurfaceStatus) -> Option<String> {
         s.surface_id, s.repo
     );
     let body = format!("Live anomaly detected by `{}`.\n- Surface: `{}` (`{}`)\n- Repo: `{}`\n- Owner: `{}`\n- Checked: `{}`\n- Detail: {}", OBS_AGENT, s.surface_id, s.name, s.repo, s.owner_agent, s.checked_at, s.detail);
-    let mut cmd = Command::new("papercut");
-    cmd.args(["file", "--title", &title, "--symptom", &symptom])
-        .args([
-            "--component",
-            &s.surface_id,
-            "--repo",
-            &s.repo,
-            "--severity",
-            "p1",
-            "--text",
-            "-",
-        ]);
-    cmd.env("PATH", host_path_env())
-        .stdin(Stdio::piped())
+    let Some(mut cmd) = crate::registry_catalog::declared_defect_cli_command(&[
+        "file",
+        "--title",
+        &title,
+        "--symptom",
+        &symptom,
+        "--component",
+        &s.surface_id,
+        "--repo",
+        &s.repo,
+        "--severity",
+        "p1",
+        "--text",
+        "-",
+    ]) else {
+        return None;
+    };
+    cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        .stderr(Stdio::piped());
     let mut child = cmd.spawn().ok()?;
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(body.as_bytes()).await;

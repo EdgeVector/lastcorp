@@ -5,7 +5,6 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use tokio::process::Command;
 
 const RECOVERY_SWEEP_COOLDOWN: Duration = Duration::from_secs(10 * 60);
 
@@ -279,22 +278,16 @@ async fn latest_completed_workflow_green(
 }
 
 async fn retire_dismissed_papercut(slug: &str, evidence: &str) -> bool {
-    let home = crate::config_env::home_dir();
-    let mut cmd = Command::new("papercut");
-    cmd.arg("close")
-        .arg(slug)
-        .arg("--state")
-        .arg("retired")
-        .arg("--evidence")
-        .arg(evidence);
-    cmd.env(
-        "PATH",
-        format!(
-            "{}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
-            home
-        ),
-    );
-    cmd.kill_on_drop(true);
+    let Some(mut cmd) = crate::registry_catalog::declared_defect_cli_command(&[
+        "close",
+        slug,
+        "--state",
+        "retired",
+        "--evidence",
+        evidence,
+    ]) else {
+        return false;
+    };
 
     matches!(
         tokio::time::timeout(Duration::from_secs(8), cmd.output()).await,

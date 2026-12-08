@@ -5,7 +5,6 @@ use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use tokio::process::Command;
 
 const GROOMER_COOLDOWN: Duration = Duration::from_secs(30 * 60);
 const STALE_P3_MAX_AGE_SECS: u64 = 14 * 86_400;
@@ -35,17 +34,7 @@ fn groomer_cooldown() -> &'static Mutex<Option<Instant>> {
 }
 
 async fn run_papercut_cli(args: &[&str], timeout_secs: u64) -> Option<String> {
-    let home = crate::config_env::home_dir();
-    let mut cmd = Command::new("papercut");
-    cmd.args(args);
-    cmd.env(
-        "PATH",
-        format!(
-            "{}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
-            home
-        ),
-    );
-    cmd.kill_on_drop(true);
+    let mut cmd = crate::registry_catalog::declared_defect_cli_command(args)?;
 
     let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output()).await
     else {

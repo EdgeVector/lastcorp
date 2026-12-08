@@ -169,6 +169,19 @@ async fn run_cmd_timeout(
     Some(stdout)
 }
 
+async fn run_defect_cli_timeout(args: &[&str], timeout_ms: u64) -> Option<String> {
+    let mut cmd = crate::registry_catalog::declared_defect_cli_command(args)?;
+    let out = tokio::time::timeout(Duration::from_millis(timeout_ms), cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if stdout.is_empty() && !out.status.success() {
+        return None;
+    }
+    Some(stdout)
+}
+
 pub async fn probe_lastdb_node() -> NodeSignal {
     let mut sig = NodeSignal::default();
 
@@ -389,7 +402,7 @@ pub async fn probe_papercuts() -> PapercutSignal {
 async fn probe_papercuts_uncached() -> PapercutSignal {
     let mut sig = PapercutSignal::default();
     let mut errors: Vec<&str> = Vec::new();
-    if let Some(census) = run_cmd_timeout("papercut", &["census"], false, 3500).await {
+    if let Some(census) = run_defect_cli_timeout(&["census"], 3500).await {
         for line in census.lines() {
             let mut parts = line.split_whitespace();
             let k = parts.next().unwrap_or("");
@@ -411,13 +424,8 @@ async fn probe_papercuts_uncached() -> PapercutSignal {
         errors.push("`papercut census` failed or timed out");
     }
     let mut open_p0_p1_count = 0u64;
-    if let Some(list) = run_cmd_timeout(
-        "papercut",
-        &["list", "--state", "open", "--severity", "p0,p1"],
-        false,
-        3500,
-    )
-    .await
+    if let Some(list) =
+        run_defect_cli_timeout(&["list", "--state", "open", "--severity", "p0,p1"], 3500).await
     {
         for line in list.lines() {
             let trimmed = line.trim();
@@ -432,14 +440,10 @@ async fn probe_papercuts_uncached() -> PapercutSignal {
         errors.push("`papercut list --state open --severity p0,p1` failed or timed out");
     }
     sig.open_p0_p1_total = open_p0_p1_count;
-    if let Some(p2_txt) = run_cmd_timeout(
-        "papercut",
-        &["count", "--state", "open,partial", "--severity", "p2"],
-        false,
-        3500,
-    )
-    .await
-    .and_then(|s| s.trim().parse::<u64>().ok())
+    if let Some(p2_txt) =
+        run_defect_cli_timeout(&["count", "--state", "open,partial", "--severity", "p2"], 3500)
+            .await
+            .and_then(|s| s.trim().parse::<u64>().ok())
     {
         sig.open_p2_estimate = p2_txt;
         sig.open_p3_total = sig
@@ -457,13 +461,8 @@ async fn probe_papercuts_uncached() -> PapercutSignal {
 /// Fetches open P2 papercut slugs when all P0/P1 defects are already handled so Domain Guardians
 /// continue driving down real product defects instead of idling.
 pub async fn probe_open_p2_papercuts(limit: usize) -> Vec<String> {
-    let Some(list) = run_cmd_timeout(
-        "papercut",
-        &["list", "--state", "open", "--severity", "p2"],
-        false,
-        3500,
-    )
-    .await
+    let Some(list) =
+        run_defect_cli_timeout(&["list", "--state", "open", "--severity", "p2"], 3500).await
     else {
         return Vec::new();
     };
@@ -477,8 +476,7 @@ pub async fn probe_open_p2_papercuts(limit: usize) -> Vec<String> {
 
 /// Checks if `lastcorp` itself has any open papercut filed against it.
 pub async fn count_open_lastcorp_papercuts() -> usize {
-    let Some(list) = run_cmd_timeout("papercut", &["list", "--state", "open"], false, 3500).await
-    else {
+    let Some(list) = run_defect_cli_timeout(&["list", "--state", "open"], 3500).await else {
         return 0;
     };
     list.lines()
@@ -1213,7 +1211,7 @@ pub async fn probe_github_prs(repo: &str) -> Vec<RepoPrItem> {
 }
 
 pub async fn probe_papercut_detail(slug: &str) -> Option<PapercutDetail> {
-    let show_txt = run_cmd_timeout("papercut", &["show", slug], false, 4000).await?;
+    let show_txt = run_defect_cli_timeout(&["show", slug], 4000).await?;
     let mut detail = PapercutDetail {
         slug: slug.to_string(),
         severity: "p1".to_string(),
@@ -1240,7 +1238,7 @@ pub async fn probe_papercut_detail(slug: &str) -> Option<PapercutDetail> {
     if detail.title.is_empty() {
         return None;
     }
-    if let Some(sightings) = run_cmd_timeout("papercut", &["sightings", slug], false, 4000).await {
+    if let Some(sightings) = run_defect_cli_timeout(&["sightings", slug], 4000).await {
         detail.sightings = sightings.chars().take(2400).collect();
     }
     Some(detail)

@@ -3,12 +3,10 @@ use crate::schemas::SCHEMA_WORK_ITEM;
 use crate::time_util::now_rfc3339;
 use crate::worker::{run_shell_cmd, upsert_worker_run};
 use serde_json::json;
-use std::env;
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
 use std::time::Duration;
-use tokio::process::Command;
 
 const REROUTED_MARKER_PREFIX: &str = "[rerouted-from:";
 const MIN_EXPLANATION_CHARS: usize = 12;
@@ -283,19 +281,17 @@ async fn sync_papercut_repo_handoff(
         return (None, false);
     };
 
-    let home = crate::config_env::home_dir();
-    let cur_path = env::var("PATH").unwrap_or_default();
     let note = format!("Rerouted from {}: {}", old_domain, explanation);
-    let mut cmd = Command::new("papercut");
-    cmd.args(["set", &pc_slug, "--repo", new_repo, "--note", &note]);
-    cmd.env(
-        "PATH",
-        format!(
-            "{}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:{}",
-            home, cur_path
-        ),
-    );
-    cmd.kill_on_drop(true);
+    let Some(mut cmd) = crate::registry_catalog::declared_defect_cli_command(&[
+        "set",
+        &pc_slug,
+        "--repo",
+        new_repo,
+        "--note",
+        &note,
+    ]) else {
+        return (Some(pc_slug), false);
+    };
 
     let updated = matches!(
         tokio::time::timeout(Duration::from_secs(6), cmd.output()).await,
