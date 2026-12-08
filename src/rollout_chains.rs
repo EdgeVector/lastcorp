@@ -320,8 +320,9 @@ async fn run_cmd(
         .stdin(Stdio::null())
         .kill_on_drop(true);
     if clear_sock {
-        cmd.env_remove("LASTDB_SOCKET_PATH")
-            .env_remove("FOLDDB_SOCKET_PATH");
+        crate::config_env::configure_lastdb_subprocess_env(&mut cmd, true);
+    } else if program == "lastdb" {
+        crate::config_env::configure_lastdb_subprocess_env(&mut cmd, false);
     }
     let out = tokio::time::timeout(Duration::from_secs(timeout_s), cmd.output())
         .await
@@ -334,7 +335,10 @@ async fn run_cmd(
     ))
 }
 
-async fn probe_repo_deploy_surface(repo: &str) -> (bool, String) {
+async fn probe_repo_deploy_surface(
+    repo: &str,
+    previous: Option<&ProductionSurfaceStatus>,
+) -> (bool, String) {
     let pulses = crate::github_budget::fetch_repos_main_pulse_batched(&[repo.to_string()]).await;
     if let Some(pulse) = pulses.get(repo) {
         if let Some(run) = pulse.workflow_runs.iter().find(|r| {
@@ -356,9 +360,20 @@ async fn probe_repo_deploy_surface(repo: &str) -> (bool, String) {
     }
 
     if crate::github_budget::rest_budget_low().await {
+        if let Some(prev) =
+            previous.filter(|p| !p.detail.contains("deploy.yml check skipped: GitHub core REST budget low"))
+        {
+            let base = prev
+                .detail
+                .trim_end_matches(" (cached; GitHub REST budget low)");
+            return (
+                prev.healthy,
+                format!("{} (cached; GitHub REST budget low)", base),
+            );
+        }
         return (
-            false,
-            "deploy.yml check skipped: GitHub core REST budget low".to_string(),
+            true,
+            "deploy.yml REST poll deferred: GitHub core REST budget low".to_string(),
         );
     }
 
@@ -470,6 +485,7 @@ fn eval_registry(res: Result<(bool, String, String), String>) -> (bool, String) 
 async fn check_all_surfaces(
     checked_at: &str,
     states: Option<&[StoredRecord]>,
+    prev_map: &HashMap<String, ProductionSurfaceStatus>,
 ) -> Vec<ProductionSurfaceStatus> {
     let default_org = crate::registry_catalog::self_repo_org();
     let lastdb_repo = crate::registry_catalog::find_repo_by_slug("lastdb").unwrap_or_else(|| {
@@ -544,9 +560,11 @@ async fn check_all_surfaces(
 
     for repo in deploy_repos.into_iter().take(2) {
         let slug = repo.rsplit('/').next().unwrap_or(repo.as_str());
-        let (healthy, detail) = probe_repo_deploy_surface(&repo).await;
+        let surface_id = format!("{}-deploy", slug);
+        let (healthy, detail) =
+            probe_repo_deploy_surface(&repo, prev_map.get(&surface_id)).await;
         out.push(ProductionSurfaceStatus {
-            surface_id: format!("{}-deploy", slug),
+            surface_id,
             name: format!("{} Deploy", slug),
             owner_agent: crate::registry_catalog::resolve_guardian_from_states(&repo, "", states),
             repo,
@@ -724,12 +742,16 @@ pub async fn run_live_production_signal_intake(
     }
 
     let checked_at = now_rfc3339();
-    let states = sup
-        .db
-        .read_all_in_schema(crate::schemas::SCHEMA_AGENT_STATE)
-        .await
-        .ok();
-    let statuses = check_all_surfaces(&checked_at, states.as_deref()).await;
+    let (states, prev_matrix) = tokio::join!(
+        sup.db
+            .read_all_in_schema(crate::schemas::SCHEMA_AGENT_STATE),
+        read_live_alert_matrix(&sup.db),
+    );
+    let prev_map: HashMap<String, ProductionSurfaceStatus> = prev_matrix
+        .into_iter()
+        .map(|s| (s.surface_id.clone(), s))
+        .collect();
+    let statuses = check_all_surfaces(&checked_at, states.ok().as_deref(), &prev_map).await;
     let md = format_matrix_md(&statuses, &checked_at);
     let json_body = serde_json::to_string_pretty(&statuses).unwrap_or_else(|_| "[]".to_string());
     let doc = |slug: &str, title: &str, kind: &str, body: &str| {

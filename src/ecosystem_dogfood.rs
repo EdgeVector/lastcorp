@@ -120,8 +120,6 @@ async fn exec_cmd(
     );
     let mut cmd = Command::new(program);
     cmd.args(args)
-        .env_remove("LASTDB_SOCKET_PATH")
-        .env_remove("FOLDDB_SOCKET_PATH")
         .env_remove("OBS_SENTRY_DSN")
         .env("PATH", path_env)
         .stdin(if stdin_bytes.is_some() {
@@ -132,6 +130,18 @@ async fn exec_cmd(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    let is_lastdb = Path::new(program)
+        .file_name()
+        .and_then(|n| n.to_str())
+        == Some("lastdb");
+    if is_lastdb {
+        crate::config_env::configure_lastdb_subprocess_env(&mut cmd, true);
+    } else {
+        cmd.env_remove("LASTDB_SOCKET_PATH")
+            .env_remove("FOLDDB_SOCKET_PATH")
+            .env_remove("LASTDB_SOCKET")
+            .env_remove("LASTDB_APP_CAPABILITY_ID");
+    }
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
