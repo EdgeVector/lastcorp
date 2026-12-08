@@ -40,14 +40,16 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Gate (scripts/ci.sh)
         run: bash scripts/ci.sh
 
@@ -56,9 +58,11 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Release build for darwin-arm64
         run: |
           set -euo pipefail
@@ -68,7 +72,7 @@ jobs:
           cp target/release/lastcorp "$RUNNER_TEMP/release/lastcorp-darwin-arm64"
           (cd "$RUNNER_TEMP/release" && shasum -a 256 lastcorp-darwin-arm64 > SHA256SUMS && cat SHA256SUMS)
           "$RUNNER_TEMP/release/lastcorp-darwin-arm64" --version
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: lastcorp-darwin-arm64-${{ github.sha }}
           path: ${{ runner.temp }}/release
@@ -86,8 +90,10 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - name: Fetch the newest LastDB ${{ matrix.lastdb }} (programs only)
         id: lastdb
         uses: EdgeVector/.github/lastdb-node@4f077922ba4692c03e53a440dffd2ed294f39bf8
@@ -126,7 +132,7 @@ jobs:
           echo "The capture above ran on LastDB $LASTDB_CHANNEL \`$LASTDB_VERSION\` (\`$LASTDB_REVISION\`)." >> "$GITHUB_STEP_SUMMARY"
       - name: Retain the actual operation capture
         if: ${{ always() }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: lastcorp-operations-${{ matrix.lastdb }}-${{ github.sha }}
           path: ${{ runner.temp }}/lastcorp-operations
@@ -147,8 +153,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: lastcorp-darwin-arm64-${{ github.sha }}
           path: ${{ runner.temp }}/release
@@ -160,7 +168,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - uses: EdgeVector/.github/app-ci-rules@9b01d69243aa1dabd02bef12f141fc8230a5a693
         with:
           fail-on-findings: "true"
@@ -195,8 +205,10 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: lastcorp-darwin-arm64-${{ github.sha }}
           path: ${{ runner.temp }}/release
@@ -212,7 +224,9 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - name: Fetch the newest stable LastDB (programs only)
         id: lastdb
         uses: EdgeVector/.github/lastdb-node@4f077922ba4692c03e53a440dffd2ed294f39bf8

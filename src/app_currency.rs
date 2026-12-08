@@ -797,7 +797,7 @@ pub async fn run_installed_app_currency_pass(
             .await
             {
                 UpgradeOutcome::Upgraded { old_desc, new_desc } => {
-                    if app.app_id == "papercuts" {
+                    if crate::registry_catalog::is_declared_dependency(&app.app_id) {
                         crate::probes::invalidate_papercut_probe_cache();
                     }
                     report.upgraded.push((app.app_id, old_desc, new_desc));

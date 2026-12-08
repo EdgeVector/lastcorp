@@ -137,9 +137,12 @@ async fn exec_cmd(
     if is_lastdb {
         crate::config_env::configure_lastdb_subprocess_env(&mut cmd, true);
     } else {
-        cmd.env_remove("LASTDB_SOCKET_PATH")
+        cmd.env_remove("LASTDB_APP")
+            .env_remove("LASTDB_APP_ID")
+            .env_remove("LASTDB_SOCKET_PATH")
             .env_remove("FOLDDB_SOCKET_PATH")
             .env_remove("LASTDB_SOCKET")
+            .env_remove("LASTDB_APP_DATA")
             .env_remove("LASTDB_APP_CAPABILITY_ID");
     }
     if let Some(dir) = cwd {
@@ -686,7 +689,8 @@ async fn file_journey_papercut(check: &JourneyCheckResult, executed_at: &str) ->
         "--text",
         "-",
     ];
-    let (code, stdout, _) = exec_cmd("papercut", &args, None, &[], Some(text.as_bytes()), 8)
+    let cli_bin = crate::registry_catalog::resolve_declared_defect_cli()?;
+    let (code, stdout, _) = exec_cmd(&cli_bin, &args, None, &[], Some(text.as_bytes()), 8)
         .await
         .ok()?;
     if code != Some(0) {

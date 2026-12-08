@@ -135,6 +135,354 @@ pub fn self_declared_dependencies() -> Vec<String> {
     deps
 }
 
+pub fn is_declared_dependency(app_id: &str) -> bool {
+    let needle = app_id.trim();
+    if needle.is_empty() {
+        return false;
+    }
+    self_declared_dependencies()
+        .iter()
+        .any(|dep| dep.eq_ignore_ascii_case(needle))
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn default_lastdb_apps_root() -> PathBuf {
+    if let Ok(xdg_data) = env::var("XDG_DATA_HOME") {
+        let t = xdg_data.trim();
+        if !t.is_empty() {
+            return PathBuf::from(format!("{}/lastdb-apps", t.trim_end_matches('/')));
+        }
+    }
+    PathBuf::from(format!(
+        "{}/.local/share/lastdb-apps",
+        crate::config_env::home_dir()
+    ))
+}
+
+fn same_directory_path(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => a == b,
+    }
+}
+
+fn find_executable_on_path(cmd_name: &str, include_user_local_bin: bool) -> Option<String> {
+    let trimmed = cmd_name.trim();
+    if trimmed.is_empty() || trimmed.contains('/') || trimmed.contains('\\') {
+        return None;
+    }
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if include_user_local_bin {
+        dirs.push(PathBuf::from(format!(
+            "{}/.local/bin",
+            crate::config_env::home_dir()
+        )));
+    }
+    if let Ok(path_var) = env::var("PATH") {
+        dirs.extend(env::split_paths(&path_var));
+    }
+    for extra in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"] {
+        dirs.push(PathBuf::from(extra));
+    }
+    for dir in dirs {
+        let cand = dir.join(trimmed);
+        if is_executable_file(&cand) {
+            return Some(cand.to_string_lossy().to_string());
+        }
+    }
+    None
+}
+
+fn receipt_has_defect_schemas(receipt: &Value, manifest: Option<&Value>) -> bool {
+    for ptr in ["/listing/access/read", "/listing/access/write"] {
+        if let Some(obj) = receipt.pointer(ptr).and_then(Value::as_object) {
+            if obj.keys().any(|k| {
+                let lower = k.to_ascii_lowercase();
+                lower.ends_with("/defect") || lower.ends_with("/sighting")
+            }) {
+                return true;
+            }
+        }
+    }
+    if let Some(schemas) = manifest
+        .and_then(|m| m.get("schemas"))
+        .and_then(Value::as_array)
+    {
+        if schemas.iter().any(|s| {
+            s.get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|n| n.eq_ignore_ascii_case("Defect") || n.eq_ignore_ascii_case("Sighting"))
+        }) {
+            return true;
+        }
+    }
+    false
+}
+
+fn extract_manifest_command_and_sources(manifest: &Value) -> (Option<String>, Vec<String>) {
+    let mut command: Option<String> = None;
+    let mut rel_bins: Vec<String> = Vec::new();
+    if let Some(links) = manifest.pointer("/install/links").and_then(Value::as_array) {
+        for link in links {
+            let cmd = link
+                .get("command")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let src = link
+                .get("source")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if cmd.ends_with("-mcp") {
+                continue;
+            }
+            if command.is_none() && !cmd.is_empty() {
+                command = Some(cmd.to_string());
+            }
+            if !src.is_empty() && !rel_bins.iter().any(|r| r == src) {
+                rel_bins.push(src.to_string());
+            }
+        }
+    }
+    if manifest.pointer("/run/runtime").and_then(Value::as_str) == Some("command") {
+        if let Some(entry) = manifest
+            .pointer("/run/entrypoint")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !rel_bins.iter().any(|r| r == entry) {
+                rel_bins.push(entry.to_string());
+            }
+        }
+    }
+    (command, rel_bins)
+}
+
+fn resolve_declared_dependency_receipt_bin(
+    apps_root: &Path,
+    dep_id: &str,
+    use_launcher_links: bool,
+) -> (bool, bool, Option<String>, Option<String>) {
+    let cur_dir = apps_root.join(dep_id).join("current");
+    let receipt_path = cur_dir.join("lastdb-app-install.json");
+    let Ok(raw_receipt) = std::fs::read_to_string(&receipt_path) else {
+        return (false, false, None, None);
+    };
+    let Ok(receipt) = serde_json::from_str::<Value>(&raw_receipt) else {
+        return (true, false, None, None);
+    };
+    if receipt
+        .get("inactive")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return (true, false, None, None);
+    }
+    if receipt
+        .pointer("/listing/status")
+        .and_then(Value::as_str)
+        .is_some_and(|st| st != "listed")
+    {
+        return (true, false, None, None);
+    }
+
+    let source_dir = cur_dir.join("source");
+    let manifest = std::fs::read_to_string(source_dir.join("lastdb-app.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok());
+    let is_defect = receipt_has_defect_schemas(&receipt, manifest.as_ref());
+    let Some(m) = manifest.as_ref() else {
+        return (true, is_defect, None, None);
+    };
+    let (cmd_opt, rel_bins) = extract_manifest_command_and_sources(m);
+    if use_launcher_links {
+        if let Some(cmd_name) = cmd_opt.as_deref() {
+            if !cmd_name.contains('/') && !cmd_name.contains('\\') {
+                let launcher = PathBuf::from(format!(
+                    "{}/.local/bin/{}",
+                    crate::config_env::home_dir(),
+                    cmd_name
+                ));
+                if is_executable_file(&launcher) {
+                    return (
+                        true,
+                        is_defect,
+                        cmd_opt,
+                        Some(launcher.to_string_lossy().to_string()),
+                    );
+                }
+            }
+        }
+    }
+
+    if let Ok(canon_src) = std::fs::canonicalize(&source_dir) {
+        for rel in &rel_bins {
+            let rel_path = Path::new(rel);
+            if rel_path.is_absolute() {
+                continue;
+            }
+            let cand = source_dir.join(rel_path);
+            if let Ok(canon_cand) = std::fs::canonicalize(&cand) {
+                if canon_cand.starts_with(&canon_src) && is_executable_file(&canon_cand) {
+                    return (
+                        true,
+                        is_defect,
+                        cmd_opt,
+                        Some(canon_cand.to_string_lossy().to_string()),
+                    );
+                }
+            }
+        }
+    }
+
+    if let Some(cmd_name) = cmd_opt.as_deref() {
+        if let Some(found) = find_executable_on_path(cmd_name, use_launcher_links) {
+            return (true, is_defect, cmd_opt, Some(found));
+        }
+    }
+    (true, is_defect, cmd_opt, None)
+}
+
+/// Resolves the defect-tracker CLI executable dynamically from `lastcorp`'s own declared
+/// `dependencies` in `lastdb-app.json` and installed App Registry receipts under
+/// `$LASTDB_APPS_ROOT/<dep_app_id>/current/lastdb-app-install.json`.
+///
+/// Only when `$LASTDB_APPS_ROOT` lacks a receipt (for example in synthetic CI) does it fall back
+/// to explicit env overrides or `$PATH` lookup derived from the declared dependency command name.
+pub fn resolve_declared_defect_cli() -> Option<String> {
+    for var in ["LASTCORP_DEFECT_CLI_BIN", "LASTCORP_PAPERCUT_BIN", "PAPERCUT_BIN"] {
+        if let Ok(explicit) = env::var(var) {
+            let trimmed = explicit.trim();
+            if !trimmed.is_empty() && is_executable_file(Path::new(trimmed)) {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+
+    let deps = self_declared_dependencies();
+    if deps.is_empty() {
+        return None;
+    }
+
+    let apps_root = crate::config_env::lastdb_apps_root();
+    let default_root = default_lastdb_apps_root();
+    let use_launcher_links = same_directory_path(&apps_root, &default_root);
+
+    let mut saw_any_receipt = false;
+    let mut fallback_bin: Option<String> = None;
+    for dep_id in &deps {
+        let (saw_receipt, is_defect, _cmd, bin_opt) =
+            resolve_declared_dependency_receipt_bin(&apps_root, dep_id, use_launcher_links);
+        if saw_receipt {
+            saw_any_receipt = true;
+        }
+        if let Some(bin) = bin_opt {
+            if is_defect {
+                return Some(bin);
+            }
+            if fallback_bin.is_none() {
+                fallback_bin = Some(bin);
+            }
+        }
+    }
+    if let Some(bin) = fallback_bin {
+        return Some(bin);
+    }
+    if saw_any_receipt {
+        return None;
+    }
+
+    for dep_id in &deps {
+        if let Some(found) = find_executable_on_path(dep_id, true) {
+            return Some(found);
+        }
+        if let Some(stem) = dep_id.strip_suffix('s').filter(|s| !s.is_empty()) {
+            if let Some(found) = find_executable_on_path(stem, true) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+/// Resolves the short display command name for the declared defect-tracker dependency
+/// (for operator guidance strings).
+pub fn resolve_declared_defect_cli_name() -> String {
+    let deps = self_declared_dependencies();
+    let apps_root = crate::config_env::lastdb_apps_root();
+    let default_root = default_lastdb_apps_root();
+    let use_launcher_links = same_directory_path(&apps_root, &default_root);
+
+    let mut fallback_cmd: Option<String> = None;
+    for dep_id in &deps {
+        let (_saw, is_defect, cmd_opt, _bin) =
+            resolve_declared_dependency_receipt_bin(&apps_root, dep_id, use_launcher_links);
+        if let Some(cmd) = cmd_opt {
+            if is_defect {
+                return cmd;
+            }
+            if fallback_cmd.is_none() {
+                fallback_cmd = Some(cmd);
+            }
+        }
+    }
+    if let Some(cmd) = fallback_cmd {
+        return cmd;
+    }
+    if let Some(first) = deps.first() {
+        return first
+            .strip_suffix('s')
+            .filter(|s| !s.is_empty())
+            .unwrap_or(first.as_str())
+            .to_string();
+    }
+    "defect-cli".to_string()
+}
+
+/// Builds a `tokio::process::Command` for the resolved declared defect-tracker CLI,
+/// isolating `LASTDB_APP` / `LASTDB_SOCKET_PATH` / `LASTDB_APP_DATA` so the dependency
+/// uses its own bound capability socket rather than `lastcorp`'s.
+pub fn declared_defect_cli_command(args: &[&str]) -> Option<tokio::process::Command> {
+    let bin = resolve_declared_defect_cli()?;
+    let home = crate::config_env::home_dir();
+    let base_path = env::var("PATH").unwrap_or_default();
+    let mut cmd = tokio::process::Command::new(&bin);
+    cmd.args(args);
+    cmd.env(
+        "PATH",
+        format!(
+            "{}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:{}",
+            home, base_path
+        ),
+    );
+    cmd.env_remove("LASTDB_APP")
+        .env_remove("LASTDB_APP_ID")
+        .env_remove("LASTDB_SOCKET_PATH")
+        .env_remove("FOLDDB_SOCKET_PATH")
+        .env_remove("LASTDB_APP_DATA");
+    cmd.kill_on_drop(true);
+    Some(cmd)
+}
+
 /// Resolves `lastcorp`'s canonical GitHub `<owner>/<repo>` at runtime from env, installed receipt,
 /// or `lastdb-app.json`.
 pub fn self_repo() -> String {

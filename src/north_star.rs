@@ -14,7 +14,6 @@ use std::collections::HashMap;
 use std::process::Stdio;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use tokio::process::Command;
 use uuid::Uuid;
 
 pub const NORTH_STARS_OWNER: &str = "CEO";
@@ -525,10 +524,7 @@ async fn has_open_p0_p1_for_repo(
 }
 
 async fn fetch_open_p2_candidates() -> Vec<P2Candidate> {
-    let home = crate::config_env::home_dir();
-    let base_path = std::env::var("PATH").unwrap_or_default();
-    let mut cmd = Command::new("papercut");
-    cmd.args([
+    let Some(mut cmd) = crate::registry_catalog::declared_defect_cli_command(&[
         "list",
         "--state",
         "open",
@@ -537,16 +533,10 @@ async fn fetch_open_p2_candidates() -> Vec<P2Candidate> {
         "--limit",
         "100",
         "--json",
-    ])
-    .env(
-        "PATH",
-        format!(
-            "{}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:{}",
-            home, base_path
-        ),
-    )
-    .stdin(Stdio::null())
-    .kill_on_drop(true);
+    ]) else {
+        return Vec::new();
+    };
+    cmd.stdin(Stdio::null());
 
     if let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(6), cmd.output()).await {
         if out.status.success() {

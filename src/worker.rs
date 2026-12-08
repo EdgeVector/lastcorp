@@ -1723,8 +1723,7 @@ pub async fn drive_work_item_pipeline(
                         "Verified fixed on `{}` main (`{}`) by `{}` (`{}`): {}",
                         domain, short_head, owner_agent, worker_route_label, clean_ev
                     );
-                    if let Ok((pc_ok, _, _)) = run_shell_cmd(
-                        "papercut",
+                    if let Ok((pc_ok, _, _)) = run_declared_defect_cli(
                         &[
                             "close",
                             &pc_slug,
@@ -1735,8 +1734,6 @@ pub async fn drive_work_item_pipeline(
                             "--fixed-by",
                             &fixed_by,
                         ],
-                        None,
-                        false,
                         8_000,
                     )
                     .await
@@ -2333,6 +2330,20 @@ pub(crate) fn extract_canonical_papercut_slug(
     None
 }
 
+async fn run_declared_defect_cli(args: &[&str], timeout_ms: u64) -> Result<(bool, String, String), String> {
+    let mut cmd = crate::registry_catalog::declared_defect_cli_command(args)
+        .ok_or_else(|| "declared defect tracker CLI is unavailable".to_string())?;
+    let out = tokio::time::timeout(Duration::from_millis(timeout_ms), cmd.output())
+        .await
+        .map_err(|_| format!("defect CLI timed out after {}ms", timeout_ms))?
+        .map_err(|e| format!("failed to spawn defect CLI: {}", e))?;
+    Ok((
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).to_string(),
+        String::from_utf8_lossy(&out.stderr).to_string(),
+    ))
+}
+
 #[derive(Debug, Clone)]
 struct PapercutShowStatus {
     state: String,
@@ -2341,7 +2352,7 @@ struct PapercutShowStatus {
 }
 
 async fn query_papercut_show_status(slug: &str) -> Option<PapercutShowStatus> {
-    let (ok, stdout, _) = run_shell_cmd("papercut", &["show", slug], None, false, 4_000)
+    let (ok, stdout, _) = run_declared_defect_cli(&["show", slug], 4_000)
         .await
         .ok()?;
     if !ok || stdout.trim().is_empty() {
@@ -3436,8 +3447,7 @@ pub async fn poll_open_worker_prs(
                         "Autonomous PR https://github.com/{}/pull/{} merged to main",
                         gh_repo, pr_num
                     );
-                    if let Ok((pc_ok, _, _)) = run_shell_cmd(
-                        "papercut",
+                    if let Ok((pc_ok, _, _)) = run_declared_defect_cli(
                         &[
                             "close",
                             &pc_slug,
@@ -3448,8 +3458,6 @@ pub async fn poll_open_worker_prs(
                             "--fixed-by",
                             &fixed_by,
                         ],
-                        None,
-                        false,
                         8_000,
                     )
                     .await
@@ -4075,8 +4083,7 @@ async fn heal_conflicting_worker_pr(
         .await;
 
         if let Some(slug) = pc_slug {
-            let _ = run_shell_cmd(
-                "papercut",
+            let _ = run_declared_defect_cli(
                 &[
                     "close",
                     slug,
@@ -4087,8 +4094,6 @@ async fn heal_conflicting_worker_pr(
                     "--fixed-by",
                     &fixed_by,
                 ],
-                None,
-                false,
                 8_000,
             )
             .await;
