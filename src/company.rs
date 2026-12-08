@@ -2715,7 +2715,14 @@ impl CompanySupervisor {
                 .collect_live_grounding_snapshot(agent_id, &latest_state.record)
                 .await;
             if llm_active {
-                let tier = if agent_id == "CEO" || agent_id == "CTO" {
+                let is_quick_status_query = lower.contains("24h brief")
+                    || lower.contains("what's stuck")
+                    || lower.contains("whats stuck")
+                    || lower.contains("next priorities")
+                    || lower.contains("stuck on")
+                    || lower.contains("quick")
+                    || lower.contains("summary");
+                let tier = if !is_quick_status_query && (agent_id == "CEO" || agent_id == "CTO") {
                     if credit_mode == "full" {
                         "hard"
                     } else {
@@ -2724,6 +2731,7 @@ impl CompanySupervisor {
                 } else {
                     "fast"
                 };
+                let dispatch_timeout_ms = if is_quick_status_query { 35_000 } else { 65_000 };
                 let prior_thread = self
                     .db
                     .read_range(SCHEMA_COMM_MESSAGE, thread_id, None, Some("thread_id"), 12)
@@ -2764,7 +2772,7 @@ impl CompanySupervisor {
                     .await;
                 match self
                     .router
-                    .dispatch(agent_id, tier, &context_prompt, 65_000)
+                    .dispatch(agent_id, tier, &context_prompt, dispatch_timeout_ms)
                     .await
                 {
                     Ok(mut route_res) => {

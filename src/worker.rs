@@ -36,6 +36,14 @@ pub fn is_worker_active_in_process(item_id: &str) -> bool {
         .contains(item_id)
 }
 
+/// Returns true when any coding worker is currently executing inside this `lastcorp serve` process.
+pub fn any_worker_active_in_process() -> bool {
+    !active_in_process_workers()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_empty()
+}
+
 struct ActiveWorkerGuard {
     item_id: String,
     owns_entry: bool,

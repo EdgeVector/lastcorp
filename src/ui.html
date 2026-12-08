@@ -35,7 +35,6 @@
       --scroll-thumb: rgba(148, 163, 184, 0.22);
       --scroll-thumb-hover: rgba(148, 163, 184, 0.38);
     }
-
     :root[data-theme="light"] {
       color-scheme: light;
       --bg: #f8fafc;
@@ -65,17 +64,14 @@
       --scroll-thumb: rgba(100, 116, 139, 0.26);
       --scroll-thumb-hover: rgba(100, 116, 139, 0.45);
     }
-
     [hidden] {
       display: none !important;
     }
-
     * {
       box-sizing: border-box;
       margin: 0;
       padding: 0;
     }
-
     html, body {
       height: 100%;
       width: 100%;
@@ -87,7 +83,6 @@
       line-height: 1.5;
       -webkit-font-smoothing: antialiased;
     }
-
     /* Subtle native-matched scrollbars */
     .thin-scroll {
       scrollbar-width: thin;
@@ -107,18 +102,15 @@
     .thin-scroll::-webkit-scrollbar-thumb:hover {
       background: var(--scroll-thumb-hover);
     }
-
     button, input, select, textarea {
       font: inherit;
       color: inherit;
     }
-
     button {
       cursor: pointer;
       background: none;
       border: none;
     }
-
     a {
       color: var(--accent);
       text-decoration: none;
@@ -126,7 +118,6 @@
     a:hover {
       text-decoration: underline;
     }
-
     /* App Shell: 2-Zone Calm Layout */
     .app-shell {
       display: flex;
@@ -134,7 +125,6 @@
       width: 100vw;
       overflow: hidden;
     }
-
     /* Left Teammate Sidebar */
     .sidebar {
       width: 256px;
@@ -147,7 +137,6 @@
       overflow: hidden;
       user-select: none;
     }
-
     .sidebar-brand {
       display: flex;
       align-items: center;
@@ -155,14 +144,12 @@
       padding: 16px 16px 12px;
       gap: 8px;
     }
-
     .brand-left {
       display: flex;
       align-items: center;
       gap: 9px;
       min-width: 0;
     }
-
     .brand-mark {
       width: 26px;
       height: 26px;
@@ -177,14 +164,12 @@
       flex-shrink: 0;
       letter-spacing: -0.03em;
     }
-
     .brand-title {
       font-weight: 700;
       font-size: 14px;
       letter-spacing: -0.01em;
       white-space: nowrap;
     }
-
     .brand-live {
       font-size: 12px;
       color: var(--success);
@@ -194,7 +179,6 @@
       gap: 5px;
       white-space: nowrap;
     }
-
     .cmdk-pill {
       padding: 3px 7px;
       border-radius: 6px;
@@ -210,14 +194,12 @@
       border-color: var(--border-strong);
       color: var(--text);
     }
-
     .roster-scroll {
       flex: 1;
       overflow-y: auto;
       overflow-x: hidden;
       padding: 4px 10px 12px;
     }
-
     .roster-group-label {
       font-size: 12px;
       font-weight: 600;
@@ -225,7 +207,6 @@
       padding: 10px 8px 5px;
       letter-spacing: 0.01em;
     }
-
     .teammate-btn {
       width: 100%;
       display: flex;
@@ -245,7 +226,6 @@
       background: var(--surface);
       border-color: var(--border-strong);
     }
-
     /* Avatar + State Ring */
     .avatar {
       position: relative;
@@ -272,7 +252,6 @@
       border-color: var(--accent);
       box-shadow: 0 0 0 3px var(--accent-soft);
     }
-
     .state-dot-wrap {
       position: absolute;
       right: -1px;
@@ -290,7 +269,6 @@
       width: 12px;
       height: 12px;
     }
-
     .state-dot {
       width: 8px;
       height: 8px;
@@ -315,17 +293,14 @@
     .state-dot.paused {
       background: var(--text-muted);
     }
-
     @keyframes pulseRing {
       0% { transform: scale(0.85); opacity: 0.9; }
       100% { transform: scale(1.65); opacity: 0; }
     }
-
     .teammate-meta {
       min-width: 0;
       flex: 1;
     }
-
     .agent-name-label {
       display: block;
       font-size: 13px;
@@ -336,7 +311,6 @@
       text-overflow: ellipsis;
       line-height: 1.3;
     }
-
     .agent-status-line {
       display: block;
       font-size: 12px;
@@ -353,9 +327,12 @@
     }
     .agent-status-line.is-attention {
       color: var(--warning);
-      font-weight: 500;
+      font-weight: 600;
     }
-
+    .agent-status-line.is-unread {
+      color: var(--accent);
+      font-weight: 600;
+    }
     /* Sidebar Bottom Secondary Nav */
     .sidebar-footer {
       border-top: 1px solid var(--border);
@@ -364,7 +341,6 @@
       flex-direction: column;
       gap: 2px;
     }
-
     .side-nav-btn {
       width: 100%;
       display: flex;
@@ -386,13 +362,11 @@
       color: var(--text);
       font-weight: 600;
     }
-
     .side-nav-count {
       font-size: 12px;
       color: var(--text-muted);
       font-variant-numeric: tabular-nums;
     }
-
     .sidebar-utility-row {
       display: flex;
       align-items: center;
@@ -401,7 +375,6 @@
       margin-top: 4px;
       border-top: 1px solid var(--border);
     }
-
     .util-btn {
       flex: 1;
       padding: 6px 8px;
@@ -424,7 +397,6 @@
       flex: 0 0 34px;
       padding: 6px 0;
     }
-
     /* Main Workspace Stage */
     .main-stage {
       flex: 1;
@@ -436,7 +408,6 @@
       position: relative;
       overflow: hidden;
     }
-
     /* Conditional Founder Approval Banner (Hidden when 0) */
     .founder-banner {
       background: var(--warning-soft);
@@ -462,7 +433,6 @@
       gap: 8px;
       flex-shrink: 0;
     }
-
     /* Agent Workspace Header */
     .stage-header {
       display: flex;
@@ -474,7 +444,6 @@
       flex-shrink: 0;
       min-height: 68px;
     }
-
     .stage-header-left {
       display: flex;
       align-items: center;
@@ -482,26 +451,22 @@
       min-width: 0;
       flex: 1;
     }
-
     .stage-title-wrap {
       min-width: 0;
       flex: 1;
     }
-
     .stage-title-row {
       display: flex;
       align-items: baseline;
       gap: 8px;
       min-width: 0;
     }
-
     .stage-title {
       font-size: 16px;
       font-weight: 700;
       letter-spacing: -0.01em;
       white-space: nowrap;
     }
-
     .stage-role {
       font-size: 12px;
       color: var(--text-muted);
@@ -509,7 +474,6 @@
       overflow: hidden;
       text-overflow: ellipsis;
     }
-
     .stage-subtitle {
       font-size: 13px;
       color: var(--text-secondary);
@@ -518,14 +482,12 @@
       text-overflow: ellipsis;
       margin-top: 2px;
     }
-
     .stage-header-right {
       display: flex;
       align-items: center;
       gap: 10px;
       flex-shrink: 0;
     }
-
     /* Segmented Mode Switcher */
     .seg-tabs {
       display: inline-flex;
@@ -535,7 +497,6 @@
       padding: 3px;
       gap: 2px;
     }
-
     .seg-tab {
       padding: 5px 12px;
       border-radius: 6px;
@@ -553,7 +514,6 @@
       color: var(--text);
       box-shadow: 0 1px 2px rgba(0, 0, 0, 0.18);
     }
-
     .quiet-btn {
       padding: 6px 11px;
       border-radius: 8px;
@@ -591,7 +551,6 @@
       color: var(--danger);
       font-weight: 600;
     }
-
     /* Stage Body Views */
     .stage-view {
       flex: 1;
@@ -600,7 +559,6 @@
       flex-direction: column;
       overflow: hidden;
     }
-
     .centered-col {
       width: 100%;
       max-width: 820px;
@@ -609,31 +567,43 @@
     .centered-col.wide {
       max-width: 900px;
     }
-
     /* Pinned Latest Activity Strip above Chat */
     .latest-work-wrap {
       padding: 12px 24px 0;
       flex-shrink: 0;
     }
-
     .latest-work-card {
       background: var(--surface);
-      border: 1px solid var(--border);
+      border: 1px solid rgba(245, 158, 11, 0.45);
+      border-left: 3px solid var(--warning);
       border-radius: 12px;
-      padding: 10px 14px;
-      transition: border-color 0.15s;
+      padding: 11px 14px;
     }
-    .latest-work-card:hover {
-      border-color: var(--border-strong);
+    .blocker-head {
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--warning);
+      margin-bottom: 6px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
     }
-
+    .blocker-reason {
+      font-size: 12.5px;
+      color: var(--text-secondary);
+      margin-top: 4px;
+      line-height: 1.45;
+    }
+    .msg-bubble.is-new {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 1px rgba(59, 130, 246, 0.22);
+    }
     .latest-work-top {
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 12px;
     }
-
     .latest-work-left {
       display: flex;
       align-items: center;
@@ -642,7 +612,6 @@
       flex: 1;
       cursor: pointer;
     }
-
     .latest-work-title {
       font-size: 13px;
       font-weight: 500;
@@ -651,14 +620,12 @@
       overflow: hidden;
       text-overflow: ellipsis;
     }
-
     .latest-work-actions {
       display: flex;
       align-items: center;
       gap: 10px;
       flex-shrink: 0;
     }
-
     .link-btn {
       font-size: 12px;
       font-weight: 600;
@@ -668,7 +635,6 @@
     .link-btn:hover {
       text-decoration: underline;
     }
-
     .latest-work-detail {
       margin-top: 9px;
       padding-top: 9px;
@@ -678,7 +644,6 @@
       white-space: pre-wrap;
       word-break: break-word;
     }
-
     /* Badges (Used sparingly!) */
     .pill {
       display: inline-flex;
@@ -711,7 +676,6 @@
       color: var(--text-secondary);
       border: 1px solid var(--border);
     }
-
     /* Grok-Style Chat Stream */
     .chat-stream {
       flex: 1;
@@ -719,7 +683,6 @@
       overflow-x: hidden;
       padding: 20px 24px 14px;
     }
-
     .chat-messages-inner {
       display: flex;
       flex-direction: column;
@@ -728,7 +691,6 @@
       max-width: 820px;
       margin: 0 auto;
     }
-
     /* Empty Chat Welcome Card */
     .chat-welcome {
       margin: 28px auto 12px;
@@ -771,7 +733,6 @@
       color: var(--text);
       background: var(--surface-hover);
     }
-
     /* Chat Bubbles */
     .msg-row {
       display: flex;
@@ -786,7 +747,6 @@
       align-self: flex-start;
       align-items: flex-start;
     }
-
     .msg-meta {
       font-size: 12px;
       color: var(--text-muted);
@@ -796,7 +756,6 @@
       align-items: center;
       gap: 6px;
     }
-
     .msg-bubble {
       padding: 11px 15px;
       border-radius: 16px;
@@ -815,7 +774,6 @@
       color: var(--text);
       border-bottom-left-radius: 5px;
     }
-
     /* Thinking / Working Live Indicator */
     .thinking-bubble {
       display: inline-flex;
@@ -842,12 +800,10 @@
     }
     .thinking-dots span:nth-child(2) { animation-delay: 0.16s; }
     .thinking-dots span:nth-child(3) { animation-delay: 0.32s; }
-
     @keyframes dotBounce {
       0%, 80%, 100% { opacity: 0.3; transform: scale(0.85); }
       40% { opacity: 1; transform: scale(1.15); }
     }
-
     /* Markdown inside bubbles & docs */
     .md-body p + p { margin-top: 9px; }
     .md-body ul, .md-body ol { margin: 7px 0 7px 20px; }
@@ -887,13 +843,11 @@
       background: transparent;
       font-size: 12px;
     }
-
     /* Floating Grok Chat Composer */
     .composer-wrap {
       padding: 8px 24px 18px;
       flex-shrink: 0;
     }
-
     .quick-ask-row {
       max-width: 820px;
       margin: 0 auto 8px;
@@ -917,7 +871,6 @@
       color: var(--text);
       background: var(--surface-hover);
     }
-
     .mini-btn {
       padding: 3px 9px;
       border-radius: 7px;
@@ -954,7 +907,6 @@
       align-items: center;
       gap: 5px;
     }
-
     .composer-box {
       max-width: 820px;
       margin: 0 auto;
@@ -971,7 +923,6 @@
       border-color: var(--accent);
       box-shadow: 0 0 0 3px var(--accent-soft);
     }
-
     .composer-input {
       flex: 1;
       background: transparent;
@@ -987,14 +938,12 @@
     .composer-input::placeholder {
       color: var(--text-muted);
     }
-
     .composer-controls {
       display: flex;
       align-items: center;
       gap: 8px;
       flex-shrink: 0;
     }
-
     .deep-toggle {
       padding: 5px 10px;
       border-radius: 999px;
@@ -1009,7 +958,6 @@
       border-color: rgba(79, 140, 255, 0.4);
       color: var(--accent);
     }
-
     .send-btn {
       padding: 7px 15px;
       border-radius: 999px;
@@ -1026,7 +974,6 @@
       opacity: 0.45;
       cursor: not-allowed;
     }
-
     .stop-chat-btn {
       padding: 6px 12px;
       border-radius: 999px;
@@ -1041,7 +988,6 @@
       background: rgba(239, 68, 68, 0.22);
       border-color: rgba(239, 68, 68, 0.55);
     }
-
     .thinking-stop-btn {
       margin-left: 4px;
       padding: 3px 9px;
@@ -1056,7 +1002,6 @@
     .thinking-stop-btn:hover {
       background: rgba(239, 68, 68, 0.22);
     }
-
     /* Scrollable Content Views (Agent Work, Docs, Shipped, Digest) */
     .scroll-stage {
       flex: 1;
@@ -1064,7 +1009,6 @@
       overflow-x: hidden;
       padding: 20px 24px 36px;
     }
-
     .filter-bar {
       display: flex;
       flex-wrap: wrap;
@@ -1073,13 +1017,11 @@
       gap: 10px;
       margin-bottom: 16px;
     }
-
     .pill-tabs {
       display: flex;
       flex-wrap: wrap;
       gap: 6px;
     }
-
     .filter-pill {
       padding: 5px 12px;
       border-radius: 999px;
@@ -1100,7 +1042,6 @@
       color: var(--accent);
       font-weight: 600;
     }
-
     .search-input {
       min-width: 210px;
       padding: 6px 12px;
@@ -1114,14 +1055,12 @@
     .search-input:focus {
       border-color: var(--accent);
     }
-
     /* Clean Expandable Work / Shipped Cards */
     .card-list {
       display: flex;
       flex-direction: column;
       gap: 10px;
     }
-
     .item-card {
       background: var(--surface);
       border: 1px solid var(--border);
@@ -1132,7 +1071,6 @@
     .item-card:hover {
       border-color: var(--border-strong);
     }
-
     .item-card-head {
       display: flex;
       align-items: flex-start;
@@ -1140,25 +1078,21 @@
       gap: 12px;
       cursor: pointer;
     }
-
     .item-card-main {
       min-width: 0;
       flex: 1;
     }
-
     .item-card-title-row {
       display: flex;
       align-items: center;
       gap: 8px;
       flex-wrap: wrap;
     }
-
     .item-card-title {
       font-size: 14px;
       font-weight: 600;
       color: var(--text);
     }
-
     .item-card-sub {
       font-size: 12px;
       color: var(--text-secondary);
@@ -1168,14 +1102,12 @@
       align-items: center;
       gap: 8px;
     }
-
     .item-card-time {
       font-size: 12px;
       color: var(--text-muted);
       white-space: nowrap;
       flex-shrink: 0;
     }
-
     .stage-progress {
       display: grid;
       grid-template-columns: repeat(5, 1fr);
@@ -1196,7 +1128,6 @@
     .stage-step.failed {
       background: var(--danger);
     }
-
     .item-card-expanded {
       margin-top: 12px;
       padding-top: 12px;
@@ -1207,7 +1138,6 @@
       flex-direction: column;
       gap: 10px;
     }
-
     .mono-box {
       font-family: "SF Mono", ui-monospace, Menlo, Consolas, monospace;
       font-size: 12px;
@@ -1221,7 +1151,6 @@
       max-height: 260px;
       overflow-y: auto;
     }
-
     /* Summary Stat Row (Shipped / Diagnostics) */
     .stat-grid {
       display: grid;
@@ -1252,7 +1181,6 @@
       color: var(--text-secondary);
       margin-top: 2px;
     }
-
     /* Tucked-Away Diagnostics Drawer (⌘D) */
     .drawer-backdrop {
       position: fixed;
@@ -1263,7 +1191,6 @@
       display: flex;
       justify-content: flex-end;
     }
-
     .diag-drawer {
       width: min(880px, 92vw);
       height: 100%;
@@ -1274,7 +1201,6 @@
       flex-direction: column;
       overflow: hidden;
     }
-
     .diag-header {
       padding: 16px 22px;
       border-bottom: 1px solid var(--border);
@@ -1285,14 +1211,12 @@
       background: var(--sidebar-bg);
       flex-shrink: 0;
     }
-
     .diag-body {
       flex: 1;
       overflow-y: auto;
       overflow-x: hidden;
       padding: 20px 22px 36px;
     }
-
     .section-card {
       background: var(--surface);
       border: 1px solid var(--border);
@@ -1300,25 +1224,21 @@
       padding: 16px;
       margin-bottom: 14px;
     }
-
     .section-title {
       font-size: 14px;
       font-weight: 700;
       margin-bottom: 4px;
     }
-
     .section-desc {
       font-size: 12px;
       color: var(--text-secondary);
       margin-bottom: 12px;
     }
-
     .toggle-grid {
       display: grid;
       grid-template-columns: repeat(2, minmax(0, 1fr));
       gap: 10px;
     }
-
     .toggle-row {
       display: flex;
       align-items: center;
@@ -1330,7 +1250,6 @@
       border: 1px solid var(--border);
       font-size: 13px;
     }
-
     .provider-row {
       display: flex;
       align-items: center;
@@ -1342,7 +1261,6 @@
       border: 1px solid var(--border);
       margin-bottom: 8px;
     }
-
     /* Modals (+ Task, + Hire, Cmd+K) */
     .modal-backdrop {
       position: fixed;
@@ -1355,7 +1273,6 @@
       justify-content: center;
       padding: 20px;
     }
-
     .modal-card {
       width: 100%;
       max-width: 520px;
@@ -1368,7 +1285,6 @@
       flex-direction: column;
       gap: 14px;
     }
-
     .form-field {
       display: flex;
       flex-direction: column;
@@ -1396,7 +1312,6 @@
       min-height: 84px;
       resize: vertical;
     }
-
     .toast {
       position: fixed;
       bottom: 20px;
@@ -1411,7 +1326,6 @@
       font-weight: 500;
       color: var(--text);
     }
-
     .empty-box {
       padding: 28px 20px;
       text-align: center;
@@ -1770,6 +1684,8 @@
       lastRenderedThreadKey: '',
       pageVersions: { overview: '', shipped: '', agent: '' },
       dogfoodDocCache: null,
+      seenMsgs: JSON.parse(localStorage.getItem('lastcorp_seen_msgs_v1') || 'null'),
+      sessionHighlightMsg: {},
       toastTimer: null,
       thinkingTicker: null,
     };
@@ -1893,63 +1809,108 @@
       return `<div class="md-body">${html.join('')}</div>`;
     }
 
-    // Compute concise 3-5 word Grokbot-style status & visual state for an agent
+    function ensureSeenBaseline(agents) {
+      if (ui.seenMsgs) return;
+      ui.seenMsgs = {};
+      const now = Date.now();
+      for (const a of (agents || [])) {
+        const id = a.agent_id || a.AgentID || '';
+        const mid = a.latest_founder_msg_id || '';
+        const ageMs = now - (Date.parse(a.latest_founder_msg_at || '') || 0);
+        if (id && mid && (id === ui.selectedAgentId || ageMs > 900_000)) {
+          ui.seenMsgs[id] = mid;
+        }
+      }
+      localStorage.setItem('lastcorp_seen_msgs_v1', JSON.stringify(ui.seenMsgs));
+    }
+
+    function hasUnreadMsg(agent) {
+      const id = agent?.agent_id || agent?.AgentID || '';
+      const mid = agent?.latest_founder_msg_id || '';
+      if (!id || !mid) return false;
+      if (ui.stageMode === 'agent' && ui.selectedAgentId === id && ui.agentTab === 'chat') return false;
+      return (ui.seenMsgs || {})[id] !== mid;
+    }
+
+    function markAgentMsgSeen(agentId, msgId) {
+      if (!agentId || !msgId) return;
+      if (!ui.seenMsgs) ui.seenMsgs = {};
+      if (ui.seenMsgs[agentId] !== msgId) {
+        ui.sessionHighlightMsg[agentId] = msgId;
+        ui.seenMsgs[agentId] = msgId;
+        localStorage.setItem('lastcorp_seen_msgs_v1', JSON.stringify(ui.seenMsgs));
+      }
+    }
+
+    function getAgentBlockers(agentId) {
+      const out = [];
+      for (const w of (ui.overview?.work_items || [])) {
+        if (w.finished || ['completed', 'rejected'].includes(w.work_status)) continue;
+        const owned = w.owner_agent === agentId || (agentId === 'CEO' && w.work_status === 'waiting_on_founder');
+        if (!owned) continue;
+        const run = w.worker_run || {};
+        const sig = `${run.signal_output || ''} ${run.last_error || ''}`;
+        const prUrl = run.pr_url && run.pr_url.startsWith('http') ? run.pr_url : '';
+        const prNum = run.pr_number || '';
+        if (w.work_status === 'waiting_on_founder' || w.approval_needed) {
+          out.push({
+            item_id: w.item_id, kind: 'needs_you', badge: 'NEEDS YOU', pillCls: 'amber',
+            short: 'Needs your approval', headline: "Hey — here's what I need from you",
+            title: w.title || w.item_id, pr_url: prUrl, pr_num: prNum, canApprove: true,
+            reason: w.founder_action || w.blocker_reason || 'Waiting on your approval before I proceed.',
+          });
+        } else if (w.work_status === 'pr_open' && (sig.includes('REVIEW_REQUIRED') || sig.includes('mergeStateStatus=BLOCKED'))) {
+          out.push({
+            item_id: w.item_id, kind: 'needs_you', badge: prNum ? `PR #${prNum}` : 'PR BLOCKED', pillCls: 'amber',
+            short: prNum ? `PR #${prNum} needs review` : 'PR needs review', headline: "Hey — here's what I need from you",
+            title: w.title || w.item_id, pr_url: prUrl, pr_num: prNum, canApprove: false,
+            reason: 'All CI checks passed, and GitHub branch protection needs an approving review to merge.',
+          });
+        } else if (['agent_paused', 'needs_attention'].includes(w.work_status) || run.exec_stage === 'failed') {
+          const rawReason = (run.last_error || run.signal_output || w.founder_action || 'Paused after bounded automatic attempts.')
+            .replace(/^\[[^\]]+\]\s*/, '').trim();
+          out.push({
+            item_id: w.item_id, kind: 'stuck', badge: 'STUCK', pillCls: 'amber',
+            short: 'Stuck on 1 task', headline: "Here's what I'm stuck on",
+            title: w.title || w.item_id, pr_url: prUrl, pr_num: prNum, canApprove: false,
+            reason: rawReason.slice(0, 220),
+          });
+        }
+      }
+      return out;
+    }
+
     function computeAgentLiveStatus(agent) {
       const id = agent.agent_id || agent.AgentID || '';
       const regStatus = (agent.Status || agent.status || 'active').toLowerCase();
       const health = (agent.health_signal || 'healthy').toLowerCase();
-      if (ui.pendingChats[id]) {
-        return { state: 'working', shortText: 'Thinking…' };
+      if (ui.pendingChats[id]) return { state: 'working', shortText: 'Thinking…' };
+      if (regStatus === 'paused' || health === 'paused') return { state: 'paused', shortText: 'Paused' };
+
+      const blockers = getAgentBlockers(id);
+      if (blockers.length > 0) {
+        const needsYou = blockers.find(b => b.kind === 'needs_you');
+        const label = needsYou ? needsYou.short : (blockers.length > 1 ? `${blockers.length} tasks stuck` : blockers[0].short);
+        return { state: 'attention', shortText: label };
       }
-      if (regStatus === 'paused' || health === 'paused') {
-        return { state: 'paused', shortText: 'Paused' };
+      if (hasUnreadMsg(agent)) {
+        return { state: 'unread', shortText: '● New message' };
       }
 
       const workItems = ui.overview?.work_items || [];
-      const activeOwned = workItems.filter(w => w.owner_agent === id && ['executing', 'cto_review', 'proposed', 'active'].includes(w.work_status));
-      const openPrOwned = workItems.filter(w => w.owner_agent === id && w.work_status === 'pr_open');
-      const waitingFounder = workItems.filter(w => (w.owner_agent === id || id === 'CEO') && w.work_status === 'waiting_on_founder');
-
-      if (waitingFounder.length > 0) {
-        return { state: 'attention', shortText: `${waitingFounder.length} waiting on you` };
+      const coding = workItems.find(w => w.owner_agent === id && w.work_status === 'executing');
+      if (coding) return { state: 'working', shortText: 'Coding fix…' };
+      const openPr = workItems.find(w => w.owner_agent === id && w.work_status === 'pr_open');
+      if (openPr) {
+        const prNum = openPr.worker_run?.pr_number;
+        return { state: 'working', shortText: prNum ? `PR #${prNum} in CI` : 'Open PR in CI' };
       }
-      if (activeOwned.length > 0) {
-        const top = activeOwned[0];
-        const stage = top.worker_run?.exec_stage || top.work_status;
-        if (stage === 'worktree_coding' || top.work_status === 'executing') {
-          return { state: 'working', shortText: 'Coding fix…' };
-        }
-        return { state: 'working', shortText: `Working on ${activeOwned.length} task${activeOwned.length > 1 ? 's' : ''}` };
-      }
-      if (openPrOwned.length > 0) {
-        const prNum = openPrOwned[0]?.worker_run?.pr_number;
-        return { state: 'working', shortText: prNum ? `Watching PR #${prNum}` : `${openPrOwned.length} open PR` };
-      }
-      if (health === 'degraded' || health === 'attention') {
-        if (id === 'LastCorpDogfooder') return { state: 'attention', shortText: 'UI issue flagged' };
-        return { state: 'attention', shortText: 'Needs check' };
-      }
-      if (id === 'LastCorpDogfooder') return { state: 'calm', shortText: '0 UI issues' };
-      if (id === 'CTO') return { state: 'calm', shortText: 'Contracts green' };
-      if (id === 'COO') return { state: 'calm', shortText: 'Ops steady' };
-      if (id === 'CEO') {
-        const ships = ui.overview?.autonomy?.self_improve_ships;
-        return { state: 'calm', shortText: ships ? 'Ready · All clear' : 'Ready' };
-      }
-      const pendingRev = agent.pending_review_age?.pending_count || 0;
-      if (pendingRev > 0) {
-        return { state: 'working', shortText: `${pendingRev} PR${pendingRev > 1 ? 's' : ''} in review` };
-      }
-      const mergedCnt = agent.merged_pr_count || 0;
-      if (mergedCnt > 0) {
-        return { state: 'calm', shortText: `All green · ${mergedCnt} merged` };
-      }
-      return { state: 'calm', shortText: 'All green' };
+      return { state: 'calm', shortText: 'All clear' };
     }
 
     function avatarMarkup(agentOrId, state = 'calm', large = false) {
       const meta = friendlyMeta(agentOrId);
-      const dotCls = state === 'working' ? 'working' : (state === 'attention' ? 'attention' : (state === 'paused' ? 'paused' : ''));
+      const dotCls = state === 'working' || state === 'unread' ? 'working' : (state === 'attention' ? 'attention' : (state === 'paused' ? 'paused' : ''));
       const ringCls = state === 'working' ? 'working-ring' : '';
       return `
         <div class="avatar ${large ? 'lg' : ''} ${ringCls}">
@@ -2113,7 +2074,7 @@
           ${rows.map(({ a, meta }) => {
             const st = computeAgentLiveStatus(a);
             const isSelected = ui.stageMode === 'agent' && ui.selectedAgentId === meta.id;
-            const statusCls = st.state === 'working' ? 'is-working' : (st.state === 'attention' ? 'is-attention' : '');
+            const statusCls = st.state === 'working' ? 'is-working' : (st.state === 'attention' ? 'is-attention' : (st.state === 'unread' ? 'is-unread' : ''));
             return `
               <button
                 type="button"
@@ -2215,53 +2176,51 @@
       }
     }
 
-    function renderLatestWorkStrip(meta, items) {
+    function renderLatestWorkStrip(meta) {
       const wrap = document.getElementById('latest-work-strip-wrap');
       const slot = document.getElementById('latest-work-strip');
       if (!wrap || !slot) return;
 
-      if (!items.length || ui.latestStripDismissedFor === meta.id) {
+      const blockers = getAgentBlockers(meta.id);
+      if (!blockers.length) {
         wrap.hidden = true;
         return;
       }
-
-      const top = items[0];
       wrap.hidden = false;
-      const detailText = [top.summary, top.diff_stat, top.signal].filter(Boolean).join('\n\n');
-      const isTopCompletedAudit = top.work_status === 'completed' && (
-        top.work_kind === 'audit'
-        || top.domain === '*'
-        || (typeof top.domain === 'string' && top.domain.endsWith('/*'))
-        || (top.signal_output || top.signal || '').includes('Saved living inventory doc')
-      );
-
+      const headline = blockers.some(b => b.kind === 'needs_you')
+        ? "Hey — here's what I need from you"
+        : "Here's what I'm stuck on";
       slot.innerHTML = `
         <div class="latest-work-card">
-          <div class="latest-work-top">
-            <div class="latest-work-left" onclick="toggleLatestStripDetail()">
-              <span class="pill ${esc(top.pillCls)}">${esc(top.badge)}</span>
-              <span class="latest-work-title">${esc(top.title)}</span>
-            </div>
-            <div class="latest-work-actions">
-              ${top.pr_url ? `<a class="link-btn" href="${esc(top.pr_url)}" target="_blank" rel="noopener">GitHub ↗</a>` : ''}
-              ${isTopCompletedAudit ? `<button type="button" class="link-btn" onclick="selectAgent('${esc(top.owner_agent || meta.id)}'); switchAgentTab('docs');">Open Docs &amp; Inbox →</button>` : ''}
-              <button type="button" class="link-btn" onclick="switchAgentTab('work')">See all (${items.length}) →</button>
-              <button type="button" style="color:var(--text-muted);font-size:14px;padding:0 3px;" title="Hide banner" onclick="dismissLatestStrip('${esc(meta.id)}')">&times;</button>
-            </div>
+          <div class="blocker-head">
+            <span>${esc(headline)} (${blockers.length})</span>
+            ${blockers.length > 2 ? `<button type="button" class="link-btn" onclick="switchAgentTab('work')">See all ${blockers.length} →</button>` : ''}
           </div>
-          ${ui.latestStripExpanded && detailText ? `<div class="latest-work-detail">${esc(detailText)}</div>` : ''}
+          ${blockers.slice(0, 2).map((b, idx) => `
+            <div style="${idx > 0 ? 'margin-top:9px;padding-top:9px;border-top:1px solid var(--border);' : ''}">
+              <div class="latest-work-top">
+                <div class="latest-work-left" style="cursor:default;">
+                  <span class="pill ${esc(b.pillCls)}">${esc(b.badge)}</span>
+                  <span class="latest-work-title">${esc(b.title)}</span>
+                </div>
+                <div class="latest-work-actions">
+                  ${b.pr_url ? `<a class="link-btn" href="${esc(b.pr_url)}" target="_blank" rel="noopener">Open PR ↗</a>` : ''}
+                  ${b.canApprove ? `<button type="button" class="link-btn" onclick="actOnWorkItem('${esc(b.item_id)}', 'approve')">Approve</button>` : `<button type="button" class="link-btn" onclick="retryWorkItem('${esc(b.item_id)}')">Retry</button>`}
+                  <button type="button" class="link-btn" onclick="askAboutBlocker('${esc(b.item_id)}')">Ask in Chat</button>
+                  <button type="button" class="link-btn" style="color:var(--text-muted);" onclick="dismissWorkItem('${esc(b.item_id)}')">Dismiss</button>
+                </div>
+              </div>
+              <div class="blocker-reason">${esc(b.reason)}</div>
+            </div>
+          `).join('')}
         </div>
       `;
     }
 
-    function toggleLatestStripDetail() {
-      ui.latestStripExpanded = !ui.latestStripExpanded;
-      renderAgentWorkspace(false);
-    }
-
-    function dismissLatestStrip(agentId) {
-      ui.latestStripDismissedFor = agentId;
-      renderAgentWorkspace(false);
+    function askAboutBlocker(itemId) {
+      const w = (ui.overview?.work_items || []).find(x => x.item_id === itemId);
+      const label = w ? `${w.title} (${itemId})` : itemId;
+      sendQuickPrompt(`Explain clearly what broke or needs me on "${label}" and what options we have to resolve it.`);
     }
 
     function starterPromptsFor(agentId) {
@@ -2363,13 +2322,15 @@
           const fromUser = m.sender_id === 'FOUNDER';
           const who = fromUser ? 'You' : meta.name;
           const when = m._optimistic ? 'just now' : relTime(m.created_at);
+          const isNew = !fromUser && m.msg_id && ui.sessionHighlightMsg[meta.id] === m.msg_id;
           return `
             <div class="msg-row ${fromUser ? 'from-user' : 'from-agent'}">
               <div class="msg-meta">
                 <span>${esc(who)}</span>
                 ${when ? `<span>· ${esc(when)}</span>` : ''}
+                ${isNew ? `<span class="pill blue" style="padding:1px 6px;font-size:10px;">NEW</span>` : ''}
               </div>
-              <div class="msg-bubble">${renderMarkdown(m.body || '')}</div>
+              <div class="msg-bubble ${isNew ? 'is-new' : ''}">${renderMarkdown(m.body || '')}</div>
             </div>
           `;
         });
@@ -3301,7 +3262,8 @@
     function selectAgent(agentId) {
       ui.selectedAgentId = agentId;
       ui.stageMode = 'agent';
-      ui.latestStripExpanded = false;
+      const ag = (ui.overview?.agents || []).find(a => (a.agent_id || a.AgentID) === agentId);
+      if (ag?.latest_founder_msg_id) markAgentMsgSeen(agentId, ag.latest_founder_msg_id);
       syncStageVisibility();
       renderSidebar();
       renderAgentWorkspace(true);
@@ -3649,6 +3611,11 @@
       const resp = await fetch('/api/overview');
       if (!resp.ok) return;
       ui.overview = await resp.json();
+      ensureSeenBaseline(ui.overview?.agents || []);
+      if (ui.stageMode === 'agent' && ui.agentTab === 'chat') {
+        const cur = (ui.overview?.agents || []).find(a => (a.agent_id || a.AgentID) === ui.selectedAgentId);
+        if (cur?.latest_founder_msg_id) markAgentMsgSeen(ui.selectedAgentId, cur.latest_founder_msg_id);
+      }
       renderSidebar();
       renderFounderBanner();
       if (ui.stageMode === 'agent') renderAgentWorkspace(false);
