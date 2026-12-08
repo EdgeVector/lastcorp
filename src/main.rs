@@ -110,6 +110,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             sup.bootstrap().await?;
             worker::recover_interrupted_worktree_coding_runs(&db).await;
             sup.start_all_loops().await?;
+            spawn_serve_rollover_watchdog(db.socket_path().to_string(), pid_file.clone());
             println!("The Last Corporation is live at http://{}", addr);
 
             let router = web::build_router(sup);
@@ -1017,6 +1018,72 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 fn parse_flag(args: &[String], flag: &str) -> Option<String> {
     args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
+}
+
+/// Self-healing rollover watchdog for `lastcorp serve`:
+/// 1. If `lastdbd` restarts/upgrades and rotates `/tmp/lastdb-app-<session>/<n>`, the old
+///    bound socket path disappears (`ENOENT`). Exiting cleanly lets `launchd` (`KeepAlive=true`)
+///    respawn `lastcorp serve` through the `lastdb` app launcher onto the fresh socket.
+/// 2. Under `LAST_CORP_SUPERVISED=1`, if `lastdb app upgrade` promotes a newer `current/source`
+///    release on disk and no coding worker is active in-process, exit cleanly so `launchd`
+///    rolls over to the upgraded binary.
+fn spawn_serve_rollover_watchdog(socket_path: String, pid_file: String) {
+    let supervised = env::var("LAST_CORP_SUPERVISED").ok().as_deref() == Some("1");
+    let boot_exe_source = std::env::current_exe()
+        .ok()
+        .and_then(|p| std::fs::canonicalize(p).ok())
+        .and_then(|p| p.parent().and_then(|d| d.parent()).map(|s| s.to_path_buf()));
+    let current_link = {
+        let apps_root = env::var("LASTDB_APPS_ROOT").unwrap_or_else(|_| {
+            format!("{}/.local/share/lastdb-apps", config_env::home_dir())
+        });
+        std::path::PathBuf::from(apps_root)
+            .join("lastcorp")
+            .join("current")
+            .join("source")
+    };
+
+    tokio::spawn(async move {
+        let mut missing_socket_ticks = 0u8;
+        let mut upgraded_binary_ticks = 0u8;
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+
+            if !socket_path.is_empty() && !std::path::Path::new(&socket_path).exists() {
+                missing_socket_ticks = missing_socket_ticks.saturating_add(1);
+                if missing_socket_ticks >= 2 {
+                    eprintln!(
+                        "lastcorp serve: bound LastDB socket '{}' no longer exists (lastdbd restarted); exiting for clean supervisor respawn.",
+                        socket_path
+                    );
+                    let _ = std::fs::remove_file(&pid_file);
+                    std::process::exit(0);
+                }
+            } else {
+                missing_socket_ticks = 0;
+            }
+
+            if supervised && !worker::any_worker_active_in_process() {
+                if let (Some(boot_src), Ok(cur_src)) =
+                    (&boot_exe_source, std::fs::canonicalize(&current_link))
+                {
+                    if &cur_src != boot_src {
+                        upgraded_binary_ticks = upgraded_binary_ticks.saturating_add(1);
+                        if upgraded_binary_ticks >= 3 {
+                            eprintln!(
+                                "lastcorp serve: installed current release moved to '{}'; exiting while idle for clean supervisor upgrade.",
+                                cur_src.display()
+                            );
+                            let _ = std::fs::remove_file(&pid_file);
+                            std::process::exit(0);
+                        }
+                        continue;
+                    }
+                }
+            }
+            upgraded_binary_ticks = 0;
+        }
+    });
 }
 
 fn print_shipped_row(d: &serde_json::Value) {

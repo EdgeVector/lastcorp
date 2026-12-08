@@ -1237,6 +1237,7 @@ async fn api_overview(
         keyed_res,
         providers_res,
         routes_res,
+        founder_inbox_res,
     ) = tokio::join!(
         sup.db.read_all_in_schema(SCHEMA_AGENT_REGISTRY),
         sup.db.read_all_in_schema(SCHEMA_AGENT_STATE),
@@ -1261,6 +1262,8 @@ async fn api_overview(
         ]),
         sup.router.list_providers_detailed(),
         sup.router.list_route_logs(35),
+        sup.db
+            .read_range(SCHEMA_COMM_MESSAGE, "FOUNDER", None, None, 60),
     );
     let (cfg_res, digest_res) = split_two(keyed_res);
 
@@ -1922,12 +1925,56 @@ async fn api_overview(
             _ => {}
         }
     }
+    let mut latest_founder_replies: HashMap<String, (String, String, String)> = HashMap::new();
+    for msg in founder_inbox_res.unwrap_or_default() {
+        let sender = msg
+            .record
+            .get("sender_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if sender.is_empty() || sender == "FOUNDER" || latest_founder_replies.contains_key(sender) {
+            continue;
+        }
+        let mid = msg
+            .record
+            .get("msg_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let cat = msg
+            .record
+            .get("created_at")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let body_preview: String = msg
+            .record
+            .get("body")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty() && !l.starts_with('#'))
+            .unwrap_or("")
+            .chars()
+            .take(96)
+            .collect();
+        if !mid.is_empty() {
+            latest_founder_replies.insert(sender.to_string(), (mid, cat, body_preview));
+        }
+    }
+
     for agent in merged_agents.iter_mut() {
         let id = agent
             .get("agent_id")
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
+        if let Some((mid, cat, preview)) = latest_founder_replies.get(&id) {
+            agent["latest_founder_msg_id"] = json!(mid);
+            agent["latest_founder_msg_at"] = json!(cat);
+            agent["latest_founder_msg_preview"] = json!(preview);
+        }
         let health_signal = agent
             .get("health_signal")
             .and_then(|v| v.as_str())
