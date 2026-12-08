@@ -87,8 +87,7 @@ fn host_command_path() -> String {
 }
 
 fn configure_lastdb_cli(cmd: &mut Command, clear_gh_tokens: bool) {
-    cmd.env_remove("LASTDB_SOCKET_PATH");
-    cmd.env_remove("FOLDDB_SOCKET_PATH");
+    crate::config_env::configure_lastdb_subprocess_env(cmd, true);
     cmd.env_remove("OBS_SENTRY_DSN");
     if clear_gh_tokens {
         cmd.env_remove("GH_TOKEN");

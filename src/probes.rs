@@ -131,8 +131,7 @@ async fn run_cmd_raw(
     if program == "lastdb" {
         // Only `lastdb app status` runs here (the crate has no call for it). The app launcher
         // gives this process the app socket; the CLI must find the owner socket from the home.
-        cmd.env_remove("LASTDB_SOCKET_PATH");
-        cmd.env_remove("FOLDDB_SOCKET_PATH");
+        crate::config_env::configure_lastdb_subprocess_env(&mut cmd, true);
     }
     // Ensure ~/.local/bin and /opt/homebrew/bin are always reachable.
     let home = crate::config_env::home_dir();

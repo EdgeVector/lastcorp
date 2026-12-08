@@ -239,3 +239,30 @@ pub fn self_repo_org() -> String {
 pub fn self_repo_clone_dir() -> PathBuf {
     auto_clone_dest(&self_repo_org(), &crate::registry_catalog::self_repo_slug())
 }
+
+/// Returns a writable `XDG_STATE_HOME` directory for `lastdb` CLI subprocesses so registry
+/// cache writes stay inside the Seatbelt-allowed app data directory (or temp fallback).
+pub fn lastdb_cli_xdg_state_home() -> PathBuf {
+    let dir = env::var("LASTDB_APP_DATA_DIR")
+        .or_else(|_| env::var("LASTDB_APP_DATA"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(|s| PathBuf::from(s).join("xdg-state"))
+        .unwrap_or_else(|| env::temp_dir().join("lastcorp-xdg-state"));
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+/// Configures environment variables for spawning a `lastdb` CLI subprocess.
+/// Clears socket/capability overrides when `clear_sock` is true and points `XDG_STATE_HOME`
+/// to a Seatbelt-writable directory so `lastdb app list` can write its registry cache.
+pub fn configure_lastdb_subprocess_env(cmd: &mut tokio::process::Command, clear_sock: bool) {
+    if clear_sock {
+        cmd.env_remove("LASTDB_SOCKET_PATH")
+            .env_remove("FOLDDB_SOCKET_PATH")
+            .env_remove("LASTDB_SOCKET")
+            .env_remove("LASTDB_APP_CAPABILITY_ID");
+    }
+    cmd.env("XDG_STATE_HOME", lastdb_cli_xdg_state_home());
+}

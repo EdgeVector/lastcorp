@@ -298,8 +298,7 @@ async fn exec_cmd(
         .stdin(Stdio::null())
         .kill_on_drop(true);
     if prog == "lastdb" || td.is_some() {
-        cmd.env_remove("LASTDB_SOCKET_PATH")
-            .env_remove("FOLDDB_SOCKET_PATH");
+        crate::config_env::configure_lastdb_subprocess_env(&mut cmd, true);
     }
     if clear_gh_tokens {
         cmd.env_remove("GH_TOKEN").env_remove("GITHUB_TOKEN");

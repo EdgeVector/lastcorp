@@ -437,7 +437,7 @@ fn parse_repo_main_pulse(repo_name: &str, repo_lower: &str, node: &Value) -> Opt
     })
 }
 
-/// Fetches `defaultBranchRef` commit OID, `statusCheckRollup`, and up to 10 `checkSuites` with
+/// Fetches `defaultBranchRef` commit OID, `statusCheckRollup`, and the newest 15 `checkSuites` with
 /// nested `workflowRun` metadata across multiple repositories using batched `gh api graphql`
 /// queries (chunked at 12 repositories per query, cached 60 seconds in-memory per repo).
 pub async fn fetch_repos_main_pulse_batched(repos: &[String]) -> HashMap<String, RepoMainPulse> {
@@ -493,7 +493,7 @@ pub async fn fetch_repos_main_pulse_batched(repos: &[String]) -> HashMap<String,
         let mut fragments = Vec::with_capacity(chunk.len());
         for (idx, (_, _, owner, name)) in chunk.iter().enumerate() {
             fragments.push(format!(
-                "r{}: repository(owner: \"{}\", name: \"{}\") {{ defaultBranchRef {{ name target {{ ... on Commit {{ oid committedDate checkSuites(first: 10) {{ nodes {{ status conclusion createdAt updatedAt workflowRun {{ databaseId event runNumber url workflow {{ name }} }} }} }} statusCheckRollup {{ state }} }} }} }} }}",
+                "r{}: repository(owner: \"{}\", name: \"{}\") {{ defaultBranchRef {{ name target {{ ... on Commit {{ oid committedDate checkSuites(last: 15) {{ nodes {{ status conclusion createdAt updatedAt workflowRun {{ databaseId event runNumber url workflow {{ name }} }} }} }} statusCheckRollup {{ state }} }} }} }} }}",
                 idx, owner, name
             ));
         }
