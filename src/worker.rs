@@ -405,10 +405,7 @@ pub(crate) async fn run_shell_cmd(
             }
         }
     }
-    if scrub_gh_tokens {
-        cmd.env_remove("GH_TOKEN");
-        cmd.env_remove("GITHUB_TOKEN");
-    }
+    crate::config_env::configure_github_subprocess_env(&mut cmd, scrub_gh_tokens);
     cmd.kill_on_drop(true);
 
     let out = tokio::time::timeout(Duration::from_millis(timeout_ms), cmd.output())
@@ -1809,6 +1806,15 @@ pub async fn drive_work_item_pipeline(
         {
             return Ok(());
         }
+        let _ = upsert_worker_run(
+            sup,
+            item_id,
+            json!({
+                "worker_route": worker_route_label,
+                "worker_summary": worker_res.reply,
+            }),
+        )
+        .await;
         return Err(
             "Coding worker exited cleanly without modifying any files in the worktree".into(),
         );
@@ -3538,10 +3544,11 @@ pub async fn poll_open_worker_prs(
             {
                 continue;
             }
+            let conflict_done_tag = format!("[conflict-healer-done:{}]", head_oid);
             if mergeable == "CONFLICTING"
                 && autonomy_st.autonomy_enabled
                 && autonomy_st.auto_dispatch_workers
-                && !prev_signal.contains("[conflict-healer-attempted]")
+                && !prev_signal.contains(&conflict_done_tag)
                 && !crate::pr_shepherd::is_pr_head_conflict_healed(&gh_repo, &pr_num, &head_oid)
                 && !sup.workers.is_running(&item_id).await
             {
@@ -4184,8 +4191,20 @@ async fn heal_conflicting_worker_pr(
             json!({
                 "commit_sha": sha,
                 "signal_output": format!(
-                    "[conflict-healer-attempted] Rebased {}#{} onto origin/main (`{}`) via `{}`",
-                    gh_repo, pr_num, sha, route_lbl
+                    "[conflict-healer-done:{}] Rebased {}#{} onto origin/main (`{}`) via `{}`",
+                    head_oid, gh_repo, pr_num, sha, route_lbl
+                ),
+            }),
+        )
+        .await;
+    } else {
+        let _ = upsert_worker_run(
+            sup,
+            item_id,
+            json!({
+                "signal_output": format!(
+                    "[conflict-healer-done:{}] Conflict rebase push failed on {}#{}",
+                    head_oid, gh_repo, pr_num
                 ),
             }),
         )

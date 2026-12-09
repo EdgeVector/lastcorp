@@ -1839,7 +1839,11 @@ pub async fn run_autonomous_approved_work_dispatcher(
             .get("domain")
             .and_then(|v| v.as_str())
             .unwrap_or("");
-        if domain.is_empty() || (is_last_corp_domain(domain) && !item_id.starts_with("pc-")) {
+        if domain.is_empty()
+            || (is_last_corp_domain(domain)
+                && !item_id.starts_with("pc-")
+                && !item_id.starts_with("ns-"))
+        {
             continue;
         }
         let title = w.record.get("title").and_then(|v| v.as_str()).unwrap_or("");

@@ -167,10 +167,7 @@ async fn run_cmd_raw(
             home, base_path
         ),
     );
-    if clear_gh_tokens {
-        cmd.env_remove("GH_TOKEN");
-        cmd.env_remove("GITHUB_TOKEN");
-    }
+    crate::config_env::configure_github_subprocess_env(&mut cmd, clear_gh_tokens);
     cmd.kill_on_drop(true);
 
     tokio::time::timeout(Duration::from_millis(timeout_ms), cmd.output())

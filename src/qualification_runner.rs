@@ -297,9 +297,7 @@ async fn exec_cmd(
             .env_remove("FOLDDB_SOCKET_PATH")
             .env_remove("LASTDB_APP_DATA");
     }
-    if clear_gh_tokens {
-        cmd.env_remove("GH_TOKEN").env_remove("GITHUB_TOKEN");
-    }
+    crate::config_env::configure_github_subprocess_env(&mut cmd, clear_gh_tokens);
     if let Some(d) = td {
         cmd.current_dir(d)
             .env("TMPDIR", d)

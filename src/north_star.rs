@@ -396,7 +396,10 @@ async fn goal_has_unfinished_slice(
         }
         let wid = crate::work_index::item_id(w);
         let st = str_field(&w.record, "work_status");
-        if is_unfinished_status(st) || sup.workers.is_running(wid).await {
+        let paused_last_slice = !goal.last_slice_item_id.is_empty()
+            && wid == goal.last_slice_item_id
+            && matches!(st, "agent_paused" | "needs_attention" | "waiting_on_founder");
+        if is_unfinished_status(st) || paused_last_slice || sup.workers.is_running(wid).await {
             return true;
         }
     }

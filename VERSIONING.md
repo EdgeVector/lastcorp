@@ -26,6 +26,8 @@ Version 0.5.20 removes hardcoded sibling app rosters, static repository allowlis
 
 Version 0.5.25 adds project sessions and CEO conflict decisions, accessible in the Projects view and through `lastcorp project`. The new `ProjectRun` schema stores one current execution receipt per project. Project conversations use separate `CommMessage` inbox keys. Existing work-item, worker, and conversation records retain their keys.
 
+Version 0.5.26 avoids nested macOS `sandbox-exec` (`sandbox_apply: Operation not permitted`) on Codex coding turns when LastCorp is already wrapped by LastDB's outer app Seatbelt sandbox (`LASTDB_IN_APP_SANDBOX=1`), preserves supervisor-supplied `GH_TOKEN`/`GITHUB_TOKEN` and configures Keychain-free Git smart HTTP inside Seatbelt, allows `ns-*` slices targeting `lastcorp` through the approved-work dispatcher, and prevents duplicate North-Star slice generation while a goal's latest slice is paused. The release changes no schema, key layout, stored data format, SDK or runtime dependency.
+
 An incompatible public change increments the experimental minor version after compatibility review. Compatible fixes, documentation and release tooling increment the patch. Experimental status does not permit data loss.
 
 ## Version sources and release evidence
