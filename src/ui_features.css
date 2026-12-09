@@ -1,0 +1,1187 @@
+/* LastCorp Studio Suite — Interactive Surfaces & Contextual Enhancements
+   Matches :root[data-theme="dark"] and :root[data-theme="light"] tokens from ui.html. */
+
+/* Sidebar Studio Group */
+.lc-studio-nav-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-bottom: 6px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid var(--border);
+}
+
+.lc-studio-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 2px 10px 3px;
+}
+
+.lc-studio-group-label {
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+}
+
+.lc-teammates-return-btn {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent);
+  padding: 1px 6px;
+  border-radius: 5px;
+  transition: background 0.12s, color 0.12s;
+}
+
+.lc-teammates-return-btn:hover {
+  background: var(--accent-soft);
+}
+
+.lc-studio-nav-group .side-nav-btn {
+  padding: 5.5px 10px;
+  font-size: 12.5px;
+}
+
+.lc-nav-label-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.lc-nav-icon {
+  font-size: 13px;
+  line-height: 1;
+  flex-shrink: 0;
+}
+
+.lc-nav-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 19px;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  background: var(--surface-elevated);
+  border: 1px solid var(--border-strong);
+  color: var(--text-secondary);
+}
+
+.lc-nav-badge.has-items {
+  background: var(--warning-soft);
+  border-color: rgba(245, 158, 11, 0.4);
+  color: var(--warning);
+}
+
+.lc-live-coding-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--text-muted);
+  opacity: 0.35;
+  position: relative;
+  flex-shrink: 0;
+}
+
+.lc-live-coding-dot.is-live {
+  background: var(--success);
+  opacity: 1;
+}
+
+.lc-live-coding-dot.is-live::after {
+  content: "";
+  position: absolute;
+  inset: -3px;
+  border-radius: 50%;
+  border: 1.5px solid var(--success);
+  animation: pulseRing 1.8s ease-out infinite;
+}
+
+/* Keyboard Keycap */
+.lc-kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 5px;
+  border-radius: 5px;
+  font-family: "SF Mono", ui-monospace, Menlo, Consolas, monospace;
+  font-size: 11px;
+  font-weight: 700;
+  background: var(--bg);
+  border: 1px solid var(--border-strong);
+  color: var(--text-secondary);
+  box-shadow: 0 1px 0 var(--border);
+  line-height: 1;
+}
+
+.quiet-btn.primary .lc-kbd {
+  background: rgba(255, 255, 255, 0.18);
+  border-color: rgba(255, 255, 255, 0.32);
+  color: #fff;
+  box-shadow: none;
+}
+
+.quiet-btn.success .lc-kbd {
+  background: rgba(34, 197, 94, 0.16);
+  border-color: rgba(34, 197, 94, 0.36);
+  color: var(--success);
+  box-shadow: none;
+}
+
+.quiet-btn.danger .lc-kbd {
+  background: rgba(239, 68, 68, 0.16);
+  border-color: rgba(239, 68, 68, 0.36);
+  color: var(--danger);
+  box-shadow: none;
+}
+
+/* Contextual Enhancement G: Compact Career Badges Sub-Strip below .agent-header */
+.lc-career-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 24px;
+  background: var(--sidebar-bg);
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+  flex-shrink: 0;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.lc-career-strip-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: nowrap;
+  overflow: hidden;
+}
+
+.lc-career-rank {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-weight: 700;
+  color: var(--text);
+  white-space: nowrap;
+}
+
+.lc-career-stat {
+  color: var(--text-secondary);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.lc-award-list {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  overflow: hidden;
+}
+
+.lc-award-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1.5px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  color: var(--text);
+  white-space: nowrap;
+}
+
+/* ==========================================================================
+   SURFACE A — Morning Coffee 30-Second Decision Deck (#stage-deck)
+   ========================================================================== */
+.lc-deck-wrap {
+  max-width: 760px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.lc-deck-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.lc-deck-counter {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.lc-deck-progress-track {
+  width: 140px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--surface-elevated);
+  border: 1px solid var(--border);
+  overflow: hidden;
+}
+
+.lc-deck-progress-fill {
+  height: 100%;
+  background: linear-gradient(90deg, var(--accent), #7c5cff);
+  border-radius: 999px;
+  transition: width 0.22s ease;
+}
+
+.lc-deck-card {
+  position: relative;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: 18px;
+  padding: 24px;
+  box-shadow: var(--shadow-lg);
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.lc-deck-card::before {
+  content: "";
+  position: absolute;
+  inset: 0 0 auto 0;
+  height: 3px;
+  border-radius: 18px 18px 0 0;
+  background: linear-gradient(90deg, var(--accent), #7c5cff, var(--warning));
+}
+
+.lc-deck-card-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.lc-deck-agent-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 10px 4px 5px;
+  border-radius: 999px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.lc-deck-mini-avatar {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 10px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.lc-deck-title {
+  font-size: 19px;
+  font-weight: 700;
+  line-height: 1.35;
+  letter-spacing: -0.01em;
+  color: var(--text);
+}
+
+.lc-deck-box {
+  padding: 13px 15px;
+  border-radius: 12px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.lc-deck-box.stuck {
+  border-left: 3px solid var(--warning);
+}
+
+.lc-deck-box.recommend {
+  border-left: 3px solid var(--accent);
+  background: var(--accent-soft);
+  border-color: rgba(79, 140, 255, 0.28);
+}
+
+.lc-deck-box-label {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-muted);
+}
+
+.lc-deck-box.stuck .lc-deck-box-label {
+  color: var(--warning);
+}
+
+.lc-deck-box.recommend .lc-deck-box-label {
+  color: var(--accent);
+}
+
+.lc-deck-box-body {
+  font-size: 13.5px;
+  line-height: 1.5;
+  color: var(--text);
+  word-break: break-word;
+}
+
+.lc-deck-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-top: 4px;
+}
+
+.lc-deck-actions .quiet-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 9px 15px;
+  font-size: 13px;
+  border-radius: 10px;
+}
+
+.lc-deck-redirect-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--bg);
+  border: 1px solid var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.lc-deck-redirect-input {
+  flex: 1;
+  background: transparent;
+  border: none;
+  outline: none;
+  font-size: 13.5px;
+  color: var(--text);
+  min-width: 0;
+}
+
+/* Inbox Zero Celebration & Highlight Reel */
+.lc-inbox-zero {
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: 18px;
+  padding: 32px 26px;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+
+.lc-inbox-zero-icon {
+  width: 56px;
+  height: 56px;
+  border-radius: 16px;
+  background: var(--success-soft);
+  border: 1px solid rgba(34, 197, 94, 0.35);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 28px;
+}
+
+.lc-highlight-reel {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  padding: 18px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.lc-reel-item {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 11px 13px;
+  border-radius: 11px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+}
+
+/* ==========================================================================
+   SURFACE B — All-Hands War Room Roundtable (#stage-war-room)
+   ========================================================================== */
+.lc-war-participants-bar {
+  padding: 10px 24px;
+  background: var(--sidebar-bg);
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+.lc-part-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  transition: all 0.12s;
+}
+
+.lc-part-chip:hover {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.lc-part-chip.active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.lc-part-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.lc-war-msg {
+  display: flex;
+  gap: 11px;
+  align-items: flex-start;
+}
+
+.lc-war-msg.from-founder {
+  flex-direction: row-reverse;
+}
+
+.lc-war-avatar {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  font-size: 11.5px;
+  font-weight: 700;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  border: 1.5px solid var(--border-strong);
+  background: var(--surface-elevated);
+}
+
+.lc-war-bubble-wrap {
+  max-width: min(700px, 84%);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.lc-war-msg.from-founder .lc-war-bubble-wrap {
+  align-items: flex-end;
+}
+
+.lc-war-speaker-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+}
+
+.lc-war-speaker-name {
+  font-weight: 700;
+}
+
+.lc-war-bubble {
+  padding: 12px 15px;
+  border-radius: 15px;
+  border-top-left-radius: 4px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  font-size: 13.5px;
+  line-height: 1.55;
+  color: var(--text);
+  word-break: break-word;
+}
+
+.lc-war-msg.from-founder .lc-war-bubble {
+  background: var(--user-bubble);
+  color: var(--user-bubble-fg);
+  border-color: transparent;
+  border-top-left-radius: 15px;
+  border-top-right-radius: 4px;
+}
+
+/* Proposed Roundtable Action Plan Card */
+.lc-plan-card {
+  background: var(--surface);
+  border: 1.5px solid var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+  border-radius: 16px;
+  padding: 18px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-top: 6px;
+}
+
+.lc-plan-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.lc-plan-task-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+  padding: 11px 13px;
+  border-radius: 11px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  cursor: pointer;
+  transition: border-color 0.12s;
+}
+
+.lc-plan-task-row:hover {
+  border-color: var(--border-strong);
+}
+
+.lc-plan-task-row input[type="checkbox"] {
+  margin-top: 3px;
+  width: 16px;
+  height: 16px;
+  accent-color: var(--accent);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+/* ==========================================================================
+   SURFACE C — Live Company Floor Studio Pulse Map (#stage-floor)
+   ========================================================================== */
+.lc-floor-pulse-bar {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 16px;
+}
+
+.lc-pulse-metric {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 12px 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.lc-pulse-metric.is-coding {
+  border-color: rgba(34, 197, 94, 0.4);
+  box-shadow: inset 0 0 24px rgba(34, 197, 94, 0.05);
+}
+
+.lc-pulse-metric.is-attention {
+  border-color: rgba(245, 158, 11, 0.4);
+}
+
+.lc-arcs-panel {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 14px 16px;
+  margin-bottom: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.lc-arcs-svg-wrap {
+  width: 100%;
+  height: 76px;
+  border-radius: 10px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  overflow: hidden;
+}
+
+.lc-arcs-svg-wrap svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.lc-arc-flow-line {
+  stroke-dasharray: 5 5;
+  animation: lcArcDash 1.6s linear infinite;
+}
+
+@keyframes lcArcDash {
+  to {
+    stroke-dashoffset: -20;
+  }
+}
+
+.lc-arcs-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.lc-arc-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 11px;
+  border-radius: 999px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--text-secondary);
+  max-width: 100%;
+}
+
+.lc-floor-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(275px, 1fr));
+  gap: 12px;
+}
+
+.lc-station-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 15px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  cursor: pointer;
+  transition: transform 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
+  min-width: 0;
+}
+
+.lc-station-card:hover {
+  border-color: var(--border-strong);
+  transform: translateY(-1px);
+}
+
+.lc-station-card.status-coding {
+  border-color: rgba(34, 197, 94, 0.55);
+  box-shadow: 0 0 0 1px rgba(34, 197, 94, 0.18), 0 10px 28px rgba(34, 197, 94, 0.08);
+}
+
+.lc-station-card.status-watching_ci {
+  border-color: rgba(79, 140, 255, 0.5);
+  box-shadow: 0 0 0 1px rgba(79, 140, 255, 0.15);
+}
+
+.lc-station-card.status-needs_founder {
+  border-color: rgba(245, 158, 11, 0.6);
+  box-shadow: 0 0 0 1px rgba(245, 158, 11, 0.2);
+}
+
+.lc-station-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.lc-station-ident {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.lc-station-task {
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 8px 10px;
+  line-height: 1.45;
+  min-height: 48px;
+  word-break: break-word;
+}
+
+.lc-station-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.lc-diff-stat-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: var(--code-bg);
+  border: 1px solid var(--border);
+  font-family: "SF Mono", ui-monospace, Menlo, Consolas, monospace;
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.lc-diff-add {
+  color: var(--success);
+}
+
+.lc-diff-del {
+  color: var(--danger);
+}
+
+/* ==========================================================================
+   SURFACE D — Arena: Scorecards, Bake-Off & Chaos Dogfood (#stage-arena)
+   ========================================================================== */
+.lc-scorecards-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
+  gap: 12px;
+}
+
+.lc-scorecard {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  transition: border-color 0.14s;
+}
+
+.lc-scorecard:hover {
+  border-color: var(--border-strong);
+}
+
+.lc-scorecard.rank-1 {
+  border-color: rgba(245, 158, 11, 0.55);
+}
+
+.lc-xp-bar-track {
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  overflow: hidden;
+}
+
+.lc-xp-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--accent), #22c55e);
+}
+
+.lc-score-metrics {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.lc-score-cell {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 7px 9px;
+}
+
+.lc-score-cell-lbl {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.lc-score-cell-val {
+  font-size: 15px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  margin-top: 1px;
+}
+
+/* Bake-Off Comparison Split */
+.lc-bakeoff-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 15px;
+  padding: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  margin-bottom: 14px;
+}
+
+.lc-bakeoff-arms {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+@media (max-width: 980px) {
+  .lc-bakeoff-arms {
+    grid-template-columns: 1fr;
+  }
+}
+
+.lc-bakeoff-arm {
+  background: var(--bg);
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.lc-bakeoff-arm.is-winner {
+  border-color: var(--success);
+  box-shadow: 0 0 0 2px var(--success-soft);
+}
+
+/* Chaos Dogfood Probe Grid */
+.lc-chaos-probes {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  gap: 10px;
+}
+
+.lc-chaos-probe-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 13px 15px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.lc-chaos-probe-card.is-pass {
+  border-left: 3px solid var(--success);
+}
+
+.lc-chaos-probe-card.is-fail {
+  border-left: 3px solid var(--danger);
+}
+
+/* ==========================================================================
+   CONTEXTUAL E — Over-the-Shoulder Live Worktree Spectator (#spectator-drawer)
+   ========================================================================== */
+.lc-spectator-backdrop {
+  z-index: 72;
+}
+
+.lc-spectator-drawer {
+  width: min(940px, 94vw);
+  height: 100%;
+  background: var(--bg);
+  border-left: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-lg);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.lc-spectator-body {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: 250px minmax(0, 1fr);
+  overflow: hidden;
+}
+
+@media (max-width: 900px) {
+  .lc-spectator-body {
+    grid-template-columns: 1fr;
+    grid-template-rows: 170px minmax(0, 1fr);
+  }
+}
+
+.lc-spectator-files {
+  border-right: 1px solid var(--border);
+  background: var(--sidebar-bg);
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 12px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.lc-spec-file-btn {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  font-size: 12px;
+  text-align: left;
+  color: var(--text-secondary);
+  transition: background 0.12s, color 0.12s;
+}
+
+.lc-spec-file-btn:hover,
+.lc-spec-file-btn.active {
+  background: var(--surface);
+  color: var(--text);
+}
+
+.lc-spec-file-path {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: "SF Mono", ui-monospace, Menlo, Consolas, monospace;
+  font-size: 11.5px;
+}
+
+.lc-spec-status-tag {
+  font-family: "SF Mono", ui-monospace, Menlo, Consolas, monospace;
+  font-size: 10.5px;
+  font-weight: 700;
+  width: 16px;
+  text-align: center;
+  flex-shrink: 0;
+}
+
+.lc-spec-status-tag.mod { color: var(--warning); }
+.lc-spec-status-tag.add { color: var(--success); }
+.lc-spec-status-tag.del { color: var(--danger); }
+
+.lc-spectator-diff-pane {
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 14px 18px;
+  background: var(--code-bg);
+}
+
+.lc-diff-block {
+  font-family: "SF Mono", ui-monospace, Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.5;
+  display: flex;
+  flex-direction: column;
+}
+
+.lc-diff-line {
+  padding: 1px 8px;
+  white-space: pre-wrap;
+  word-break: break-all;
+  border-radius: 3px;
+}
+
+.lc-diff-line.hdr {
+  color: var(--text);
+  font-weight: 700;
+  background: var(--surface);
+  padding: 5px 8px;
+  margin-top: 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.lc-diff-line.hunk {
+  color: var(--accent);
+  background: var(--accent-soft);
+  margin-top: 3px;
+}
+
+.lc-diff-line.add {
+  color: var(--success);
+  background: var(--success-soft);
+}
+
+.lc-diff-line.del {
+  color: var(--danger);
+  background: var(--danger-soft);
+}
+
+.lc-diff-line.ctx {
+  color: var(--text-secondary);
+}
+
+.lc-spectator-nudge-bar {
+  padding: 12px 18px;
+  background: var(--sidebar-bg);
+  border-top: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+.lc-spectator-nudge-input {
+  flex: 1;
+  min-width: 200px;
+  padding: 8px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  font-size: 13px;
+  color: var(--text);
+  outline: none;
+}
+
+.lc-spectator-nudge-input:focus {
+  border-color: var(--accent);
+}
+
+.lc-watch-live-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(34, 197, 94, 0.45);
+  background: var(--success-soft);
+  color: var(--success);
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  transition: filter 0.12s, transform 0.12s;
+}
+
+.lc-watch-live-btn:hover {
+  filter: brightness(1.1);
+}
+
+/* ==========================================================================
+   CONTEXTUAL F — Launch Readiness & Promotion Punchlist (#stage-projects)
+   ========================================================================== */
+.lc-readiness-panel {
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: 14px;
+  padding: 15px 17px;
+  margin-bottom: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.lc-readiness-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.lc-readiness-card {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  padding: 13px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.lc-meter-track {
+  width: 100%;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--surface-elevated);
+  border: 1px solid var(--border);
+  overflow: hidden;
+}
+
+.lc-meter-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.25s ease;
+}
+
+.lc-punchlist-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.lc-check-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 500;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-secondary);
+}
+
+.lc-check-pill.ok {
+  border-color: rgba(34, 197, 94, 0.36);
+  background: var(--success-soft);
+  color: var(--success);
+}
+
+.lc-check-pill.pending {
+  border-color: rgba(245, 158, 11, 0.35);
+  color: var(--warning);
+}
+
+.lc-public-launch-note {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--accent);
+  background: var(--accent-soft);
+  border: 1px solid rgba(79, 140, 255, 0.3);
+  padding: 5px 10px;
+  border-radius: 8px;
+}

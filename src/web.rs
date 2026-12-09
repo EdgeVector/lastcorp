@@ -32,6 +32,8 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 const EMBEDDED_UI_HTML: &str = include_str!("ui.html");
+const EMBEDDED_UI_FEATURES_CSS: &str = include_str!("ui_features.css");
+const EMBEDDED_UI_FEATURES_JS: &str = include_str!("ui_features.js");
 /// The overview's version also moves this often (server-computed ages, GitHub PR state).
 const OVERVIEW_REFRESH_SECS: u64 = 30;
 /// The shipped page's version also moves this often (local git commits).
@@ -57,6 +59,8 @@ fn split_two(
 pub fn build_router(sup: CompanySupervisor) -> Router {
     Router::new()
         .route("/", get(serve_ui))
+        .route("/ui-features.css", get(serve_ui_features_css))
+        .route("/ui-features.js", get(serve_ui_features_js))
         .route("/api/overview", get(api_overview))
         .route("/api/shipped", get(api_shipped))
         .route("/api/changes", get(api_changes))
@@ -117,6 +121,29 @@ pub fn build_router(sup: CompanySupervisor) -> Router {
         .route("/api/autonomy", post(api_update_autonomy))
         .route("/api/autonomy/tick", post(api_autonomy_tick))
         .route("/api/autonomy/self-improve", post(api_self_improve_now))
+        .route("/api/war-room", get(api_get_war_room))
+        .route("/api/war-room/discuss", post(api_war_room_discuss))
+        .route(
+            "/api/war-room/approve-plan",
+            post(api_war_room_approve_plan),
+        )
+        .route("/api/decision-deck", get(api_get_decision_deck))
+        .route("/api/decision-deck/act", post(api_decision_deck_act))
+        .route("/api/company-floor", get(api_get_company_floor))
+        .route("/api/spectator", get(api_list_spectator))
+        .route("/api/spectator/{id}", get(api_inspect_spectator))
+        .route("/api/spectator/{id}/nudge", post(api_nudge_spectator))
+        .route("/api/project-readiness", get(api_get_project_readiness))
+        .route(
+            "/api/project-readiness/{slug}/promote",
+            post(api_promote_project_readiness),
+        )
+        .route("/api/bakeoff", get(api_list_bakeoffs))
+        .route("/api/bakeoff/start", post(api_start_bakeoff))
+        .route("/api/bakeoff/{id}/pick", post(api_pick_bakeoff))
+        .route("/api/scorecards", get(api_get_scorecards))
+        .route("/api/chaos-dogfood", get(api_get_chaos_dogfood))
+        .route("/api/chaos-dogfood/run", post(api_run_chaos_dogfood))
         .layer(axum::middleware::from_fn_with_state(
             sup.clone(),
             dashboard_read_ctx,
@@ -135,6 +162,33 @@ async fn serve_ui() -> Html<String> {
         return Html(disk_html);
     }
     Html(EMBEDDED_UI_HTML.to_string())
+}
+
+async fn serve_ui_features_css() -> impl IntoResponse {
+    let root_css = crate::config_env::app_source_root().join("src/ui_features.css");
+    let body = match tokio::fs::read_to_string(&root_css).await {
+        Ok(disk_css) => disk_css,
+        Err(_) => EMBEDDED_UI_FEATURES_CSS.to_string(),
+    };
+    (
+        [(axum::http::header::CONTENT_TYPE, "text/css; charset=utf-8")],
+        body,
+    )
+}
+
+async fn serve_ui_features_js() -> impl IntoResponse {
+    let root_js = crate::config_env::app_source_root().join("src/ui_features.js");
+    let body = match tokio::fs::read_to_string(&root_js).await {
+        Ok(disk_js) => disk_js,
+        Err(_) => EMBEDDED_UI_FEATURES_JS.to_string(),
+    };
+    (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "application/javascript; charset=utf-8",
+        )],
+        body,
+    )
 }
 
 async fn api_shipped(State(sup): State<CompanySupervisor>) -> impl IntoResponse {
@@ -3952,6 +4006,174 @@ async fn api_create_work_chain(
         .unwrap_or("FOUNDER");
     match crate::rollout_chains::create_rollout_chain(&sup, req.steps, actor).await {
         Ok(items) => Json(json!({ "ok": true, "items": items })).into_response(),
+        Err(e) => err_response(e).into_response(),
+    }
+}
+
+async fn api_get_war_room(State(sup): State<CompanySupervisor>) -> impl IntoResponse {
+    match crate::war_room::get_war_room_state(&sup).await {
+        Ok(val) => Json(val).into_response(),
+        Err(e) => err_response(e).into_response(),
+    }
+}
+
+async fn api_war_room_discuss(
+    State(sup): State<CompanySupervisor>,
+    Json(req): Json<crate::war_room::WarRoomDiscussReq>,
+) -> impl IntoResponse {
+    match crate::war_room::run_war_room_discuss(&sup, req).await {
+        Ok(val) => Json(val).into_response(),
+        Err(e) => err_response(e).into_response(),
+    }
+}
+
+async fn api_war_room_approve_plan(
+    State(sup): State<CompanySupervisor>,
+    body: Option<Json<crate::war_room::WarRoomApproveReq>>,
+) -> impl IntoResponse {
+    let req = body
+        .map(|Json(r)| r)
+        .unwrap_or(crate::war_room::WarRoomApproveReq {
+            plan_id: None,
+            task_indices: None,
+        });
+    match crate::war_room::approve_war_room_plan(&sup, req).await {
+        Ok(val) => Json(val).into_response(),
+        Err(e) => err_response(e).into_response(),
+    }
+}
+
+async fn api_get_decision_deck(State(sup): State<CompanySupervisor>) -> impl IntoResponse {
+    match crate::decision_deck::build_decision_deck(&sup).await {
+        Ok(val) => Json(val).into_response(),
+        Err(e) => err_response(e).into_response(),
+    }
+}
+
+async fn api_decision_deck_act(
+    State(sup): State<CompanySupervisor>,
+    Json(req): Json<crate::decision_deck::DecisionActReq>,
+) -> impl IntoResponse {
+    match crate::decision_deck::act_on_decision_card(&sup, req).await {
+        Ok(val) => Json(val).into_response(),
+        Err(e) => err_response(e).into_response(),
+    }
+}
+
+async fn api_get_company_floor(State(sup): State<CompanySupervisor>) -> impl IntoResponse {
+    match crate::decision_deck::build_company_floor(&sup).await {
+        Ok(val) => Json(val).into_response(),
+        Err(e) => err_response(e).into_response(),
+    }
+}
+
+async fn api_list_spectator(State(sup): State<CompanySupervisor>) -> impl IntoResponse {
+    match crate::spectator::list_spectator_sessions(&sup).await {
+        Ok(val) => Json(val).into_response(),
+        Err(e) => err_response(e).into_response(),
+    }
+}
+
+async fn api_inspect_spectator(
+    State(sup): State<CompanySupervisor>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match crate::spectator::inspect_spectator_item(&sup, &id).await {
+        Ok(val) => Json(val).into_response(),
+        Err(e) => err_response(e).into_response(),
+    }
+}
+
+async fn api_nudge_spectator(
+    State(sup): State<CompanySupervisor>,
+    Path(id): Path<String>,
+    Json(req): Json<crate::spectator::SpectatorNudgeReq>,
+) -> impl IntoResponse {
+    match crate::spectator::nudge_spectator_item(&sup, &id, req).await {
+        Ok(val) => Json(val).into_response(),
+        Err(e) => err_response(e).into_response(),
+    }
+}
+
+async fn api_get_project_readiness(State(sup): State<CompanySupervisor>) -> impl IntoResponse {
+    match crate::launch_pipeline::compute_project_readiness(&sup).await {
+        Ok(val) => Json(val).into_response(),
+        Err(e) => err_response(e).into_response(),
+    }
+}
+
+async fn api_promote_project_readiness(
+    State(sup): State<CompanySupervisor>,
+    Path(slug): Path<String>,
+    body: Option<Json<crate::launch_pipeline::PromoteProjectReq>>,
+) -> impl IntoResponse {
+    let req = body
+        .map(|Json(r)| r)
+        .unwrap_or(crate::launch_pipeline::PromoteProjectReq {
+            target_status: None,
+            reason: None,
+            public_text: None,
+        });
+    match crate::launch_pipeline::promote_project_with_pipeline(&sup, &slug, req).await {
+        Ok(val) => Json(val).into_response(),
+        Err(e) => err_response(e).into_response(),
+    }
+}
+
+async fn api_list_bakeoffs(State(sup): State<CompanySupervisor>) -> impl IntoResponse {
+    match crate::arena::list_bakeoffs(&sup).await {
+        Ok(val) => Json(val).into_response(),
+        Err(e) => err_response(e).into_response(),
+    }
+}
+
+async fn api_start_bakeoff(
+    State(sup): State<CompanySupervisor>,
+    Json(req): Json<crate::arena::StartBakeoffReq>,
+) -> impl IntoResponse {
+    match crate::arena::start_bakeoff(&sup, req).await {
+        Ok(val) => Json(val).into_response(),
+        Err(e) => err_response(e).into_response(),
+    }
+}
+
+async fn api_pick_bakeoff(
+    State(sup): State<CompanySupervisor>,
+    Path(id): Path<String>,
+    Json(req): Json<crate::arena::PickBakeoffReq>,
+) -> impl IntoResponse {
+    match crate::arena::pick_bakeoff_winner(&sup, &id, req).await {
+        Ok(val) => Json(val).into_response(),
+        Err(e) => err_response(e).into_response(),
+    }
+}
+
+async fn api_get_scorecards(State(sup): State<CompanySupervisor>) -> impl IntoResponse {
+    match crate::arena::compute_guardian_scorecards(&sup).await {
+        Ok(val) => Json(val).into_response(),
+        Err(e) => err_response(e).into_response(),
+    }
+}
+
+async fn api_get_chaos_dogfood(State(sup): State<CompanySupervisor>) -> impl IntoResponse {
+    match crate::arena::get_latest_chaos_sprint(&sup).await {
+        Ok(val) => Json(val).into_response(),
+        Err(e) => err_response(e).into_response(),
+    }
+}
+
+async fn api_run_chaos_dogfood(
+    State(sup): State<CompanySupervisor>,
+    body: Option<Json<crate::arena::ChaosSprintReq>>,
+) -> impl IntoResponse {
+    let req = body
+        .map(|Json(r)| r)
+        .unwrap_or(crate::arena::ChaosSprintReq {
+            target: None,
+            auto_dispatch_fixes: None,
+        });
+    match crate::arena::run_chaos_dogfood_sprint(&sup, req).await {
+        Ok(val) => Json(val).into_response(),
         Err(e) => err_response(e).into_response(),
     }
 }

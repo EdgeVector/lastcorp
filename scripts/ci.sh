@@ -15,6 +15,7 @@ bash -n scripts/run-manifest-steps.sh
 
 echo "== ui & probe js syntax =="
 node --check scripts/dogfood_probe.mjs
+node --check src/ui_features.js
 python3 - <<'PY'
 import pathlib, subprocess, sys, tempfile
 html = pathlib.Path("src/ui.html").read_text()
