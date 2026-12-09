@@ -1003,9 +1003,10 @@ async fn run_gh_graphql(query: &str, timeout_ms: u64) -> Option<Value> {
         timeout_ms,
     )
     .await?;
-    if !out.status.success() {
-        return None;
-    }
+    // GitHub returns partial GraphQL data with a non-zero `gh` exit when one
+    // aliased repository is NOT_FOUND. Keep the valid stdout so callers can
+    // retain successful aliases and cache the missing repository as empty,
+    // rather than falling back to one `gh pr list` process per repository.
     let stdout = String::from_utf8_lossy(&out.stdout);
     serde_json::from_str::<Value>(&stdout).ok()
 }
