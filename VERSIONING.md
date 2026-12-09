@@ -30,6 +30,8 @@ Version 0.5.27 avoids nested macOS `sandbox-exec` (`sandbox_apply: Operation not
 
 Version 0.5.28 hardens `scripts/dogfood_probe.mjs` against slow `/api/overview` hydration and non-agent initial views (such as Projects view) with a `20000ms` sidebar/teammate hydration wait and Teammates nav recovery, increases `run_headless_dogfood_probe` timeout headroom to 35s, and updates `scripts/check-app-versioning.py` with the canonical Python 3.11+ bootstrap. The release changes no schema, key layout, stored data format, SDK or runtime dependency.
 
+Version 0.5.29 adds the interactive Studio suite across the web workspace and REST surface: All-Hands War Room roundtable chat and action-plan dispatch (`/api/war-room*`), the keyboard-driven Morning Decision Deck and 24-hour highlight reel (`/api/decision-deck*`), the live Company Floor pulse map and collaboration arcs (`/api/company-floor`), the Over-the-Shoulder Live Coding Spectator drawer with mid-run nudges (`/api/spectator*`), the Project Launch Readiness punchlist and auto-website promotion pipeline (`/api/project-readiness*`), Two-Approach Bake-Off mode (`/api/bakeoff*`), Guardian Scorecards and streaks (`/api/scorecards`), and local-only Chaos Dogfood sprints (`/api/chaos-dogfood*`), plus `/ui-features.css` and `/ui-features.js` assets while keeping `src/ui.html` within the Stage 4 line budget. The release changes no schema, key layout, stored data format, SDK or runtime dependency.
+
 An incompatible public change increments the experimental minor version after compatibility review. Compatible fixes, documentation and release tooling increment the patch. Experimental status does not permit data loss.
 
 ## Version sources and release evidence

@@ -388,7 +388,11 @@ pub async fn probe_lastdb_node() -> NodeSignal {
         sig.databases = format!("{} database(s) open", open);
     } else {
         let app_db = crate::lastdb::LastDbClient::from_env();
-        if app_db.changes(0, None, 0).await.is_ok() {
+        if app_db
+            .read_keys(&[(crate::schemas::SCHEMA_COMPANY_CONFIG, "settings", None)])
+            .await
+            .is_ok()
+        {
             sig.serving = true;
             sig.build = "app-capability-socket".to_string();
             sig.cloud_sync = "connected".to_string();

@@ -262,11 +262,13 @@ async fn history(sup: &CompanySupervisor, thread: &str) -> Result<Vec<Value>, La
 pub async fn show(sup: &CompanySupervisor, key: &str) -> Result<Value, LastDbError> {
     let key = project_key(key)?;
     let thread = project_thread(&key);
-    let (project, run, messages) = tokio::try_join!(
+    let run_keys = [(SCHEMA_PROJECT_RUN, key.as_str(), None)];
+    let (project, mut runs, messages) = tokio::try_join!(
         load_project(&key),
-        sup.db.read_one(SCHEMA_PROJECT_RUN, &key, None),
+        sup.db.read_keys(&run_keys),
         history(sup, &thread),
     )?;
+    let run = runs.pop().flatten();
     let active = decode_run(run.as_ref())?.active();
     Ok(
         json!({"project": project, "run": run.map(|r| r.record), "active": active, "messages": messages}),
@@ -291,11 +293,13 @@ pub async fn escalate(
     if key == other {
         return Err(error(400, "same_project", "Select two different projects."));
     }
-    let (_, _, existing) = tokio::try_join!(
+    let run_keys = [(SCHEMA_PROJECT_RUN, key.as_str(), None)];
+    let (_, _, mut runs) = tokio::try_join!(
         load_project(&key),
         load_project(&other),
-        sup.db.read_one(SCHEMA_PROJECT_RUN, &key, None),
+        sup.db.read_keys(&run_keys),
     )?;
+    let existing = runs.pop().flatten();
     let mut run = decode_run(existing.as_ref())?;
     if !run.conflict_detail.is_empty() {
         return Err(error(409, "pending_ceo_decision", "This project already has a conflict awaiting the CEO. Resolve it before reporting another."));
@@ -333,10 +337,9 @@ pub async fn run(
     let key = project_key(key)?;
     let thread = project_thread(&key);
     let brief = valid_text(brief, BRIEF_LIMIT, true)?;
-    let (project, existing) = tokio::try_join!(
-        load_project(&key),
-        sup.db.read_one(SCHEMA_PROJECT_RUN, &key, None),
-    )?;
+    let run_keys = [(SCHEMA_PROJECT_RUN, key.as_str(), None)];
+    let (project, mut runs) = tokio::try_join!(load_project(&key), sup.db.read_keys(&run_keys))?;
+    let existing = runs.pop().flatten();
     if !project.dropped_at.is_empty() && action != ProjectAction::Resolve {
         return Err(error(
             409,
@@ -396,8 +399,11 @@ pub async fn run(
         CEO
     } else if sup
         .db
-        .read_one(SCHEMA_AGENT_STATE, owner, None)
+        .read_keys(&[(SCHEMA_AGENT_STATE, owner, None)])
         .await?
+        .into_iter()
+        .flatten()
+        .next()
         .is_some()
     {
         owner
