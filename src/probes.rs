@@ -242,8 +242,8 @@ pub async fn probe_project_register() -> ProjectRegisterSignal {
 }
 
 async fn probe_project_register_uncached() -> ProjectRegisterSignal {
-    let cli_name = crate::registry_catalog::resolve_declared_project_register_cli_name()
-        .unwrap_or_default();
+    let cli_name =
+        crate::registry_catalog::resolve_declared_project_register_cli_name().unwrap_or_default();
     let Some(mut cmd) =
         crate::registry_catalog::declared_project_register_cli_command(&["list", "--json"])
     else {
@@ -614,10 +614,12 @@ async fn probe_papercuts_uncached() -> PapercutSignal {
         errors.push("`papercut list --state open --severity p0,p1` failed or timed out");
     }
     sig.open_p0_p1_total = open_p0_p1_count;
-    if let Some(p2_txt) =
-        run_defect_cli_timeout(&["count", "--state", "open,partial", "--severity", "p2"], 3500)
-            .await
-            .and_then(|s| s.trim().parse::<u64>().ok())
+    if let Some(p2_txt) = run_defect_cli_timeout(
+        &["count", "--state", "open,partial", "--severity", "p2"],
+        3500,
+    )
+    .await
+    .and_then(|s| s.trim().parse::<u64>().ok())
     {
         sig.open_p2_estimate = p2_txt;
         sig.open_p3_total = sig

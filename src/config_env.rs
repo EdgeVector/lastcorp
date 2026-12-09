@@ -121,8 +121,8 @@ pub fn worktree_root() -> PathBuf {
 
 /// Directory for out-of-Git generated logs, receipts, and runtime artifacts.
 pub fn artifacts_root() -> PathBuf {
-    if let Ok(explicit) = env::var("LASTCORP_ARTIFACTS_ROOT")
-        .or_else(|_| env::var("LAST_STACK_EVIDENCE_ROOT"))
+    if let Ok(explicit) =
+        env::var("LASTCORP_ARTIFACTS_ROOT").or_else(|_| env::var("LAST_STACK_EVIDENCE_ROOT"))
     {
         let t = explicit.trim();
         if !t.is_empty() {

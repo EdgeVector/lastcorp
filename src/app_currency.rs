@@ -559,7 +559,11 @@ pub async fn run_installed_app_currency_pass(
 
     let mut inactive_seen: Vec<String> = Vec::new();
     for item in &raw_apps {
-        let Some(aid) = item.get("app").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+        let Some(aid) = item
+            .get("app")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
             continue;
         };
         let st = item.get("state").and_then(Value::as_str).unwrap_or("");
@@ -571,8 +575,7 @@ pub async fn run_installed_app_currency_pass(
             inactive_seen.push(aid.to_string());
         }
     }
-    let upgrade_exclusions =
-        crate::registry_catalog::excluded_app_ids_for_upgrade(&inactive_seen);
+    let upgrade_exclusions = crate::registry_catalog::excluded_app_ids_for_upgrade(&inactive_seen);
 
     let mut eligible: Vec<InstalledAppEntry> = Vec::new();
     for item in raw_apps {

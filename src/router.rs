@@ -3534,27 +3534,26 @@ async fn resolve_claude_oauth_token() -> Option<String> {
         }
     }
     let topo = crate::registry_catalog::local_topology();
-    let (prog, extra_args): (String, Vec<String>) = if let Ok(raw_cmd) =
-        env::var("LASTCORP_OAUTH_TOKEN_CMD")
-    {
-        let mut parts: Vec<String> = raw_cmd.split_whitespace().map(String::from).collect();
-        if parts.is_empty() {
+    let (prog, extra_args): (String, Vec<String>) =
+        if let Ok(raw_cmd) = env::var("LASTCORP_OAUTH_TOKEN_CMD") {
+            let mut parts: Vec<String> = raw_cmd.split_whitespace().map(String::from).collect();
+            if parts.is_empty() {
+                return None;
+            }
+            let bin = parts.remove(0);
+            (bin, parts)
+        } else if !topo.oauth_token_cmd.is_empty() {
+            let mut parts = topo.oauth_token_cmd;
+            let bin = parts.remove(0);
+            (bin, parts)
+        } else if let Some(bin) = crate::registry_catalog::discover_secret_provider_cli() {
+            (
+                bin,
+                vec!["get".to_string(), "claude-code-oauth-token".to_string()],
+            )
+        } else {
             return None;
-        }
-        let bin = parts.remove(0);
-        (bin, parts)
-    } else if !topo.oauth_token_cmd.is_empty() {
-        let mut parts = topo.oauth_token_cmd;
-        let bin = parts.remove(0);
-        (bin, parts)
-    } else if let Some(bin) = crate::registry_catalog::discover_secret_provider_cli() {
-        (
-            bin,
-            vec!["get".to_string(), "claude-code-oauth-token".to_string()],
-        )
-    } else {
-        return None;
-    };
+        };
 
     let mut cmd = Command::new(prog);
     cmd.args(&extra_args);

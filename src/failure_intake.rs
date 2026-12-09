@@ -53,7 +53,9 @@ fn canonicalize_owned_repo(raw: &str, checklist_present: bool) -> Option<String>
         return None;
     }
     if crate::registry_catalog::is_self_domain(trimmed) {
-        if checklist_present || std::env::var("LASTCORP_GITHUB_ORG").is_ok_and(|v| !v.trim().is_empty()) {
+        if checklist_present
+            || std::env::var("LASTCORP_GITHUB_ORG").is_ok_and(|v| !v.trim().is_empty())
+        {
             return Some(crate::registry_catalog::self_repo());
         }
         return if trimmed.contains('/') {

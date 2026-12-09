@@ -552,14 +552,14 @@ pub async fn schedule_post_merge_verification(
     save_pending_verifications(&sup.db, guardian_id, &pending).await;
 
     let lower_repo = gh_repo.to_ascii_lowercase();
-    let (interval_secs, cadence_label) = if crate::incident_cluster::is_upstream_cloud_root_repo(
-        &lower_repo,
-    ) || crate::registry_catalog::is_registry_repo(&lower_repo)
-    {
-        (1200_u64, "20m")
-    } else {
-        (1800_u64, "30m")
-    };
+    let (interval_secs, cadence_label) =
+        if crate::incident_cluster::is_upstream_cloud_root_repo(&lower_repo)
+            || crate::registry_catalog::is_registry_repo(&lower_repo)
+        {
+            (1200_u64, "20m")
+        } else {
+            (1800_u64, "30m")
+        };
 
     let loop_id = format!("verify-{}", item_id);
     let self_prompt = format!(
