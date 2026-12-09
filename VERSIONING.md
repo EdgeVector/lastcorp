@@ -28,6 +28,8 @@ Version 0.5.25 adds project sessions and CEO conflict decisions, accessible in t
 
 Version 0.5.27 avoids nested macOS `sandbox-exec` (`sandbox_apply: Operation not permitted`) on Codex coding turns when LastCorp is already wrapped by LastDB's outer app Seatbelt sandbox (`LASTDB_IN_APP_SANDBOX=1`), preserves supervisor-supplied `GH_TOKEN`/`GITHUB_TOKEN` and configures Keychain-free Git smart HTTP inside Seatbelt, allows `ns-*` slices targeting `lastcorp` through the approved-work dispatcher, and prevents duplicate North-Star slice generation while a goal's latest slice is paused. The release changes no schema, key layout, stored data format, SDK or runtime dependency.
 
+Version 0.5.28 hardens `scripts/dogfood_probe.mjs` against slow `/api/overview` hydration and non-agent initial views (such as Projects view) with a `20000ms` sidebar/teammate hydration wait and Teammates nav recovery, increases `run_headless_dogfood_probe` timeout headroom to 35s, and updates `scripts/check-app-versioning.py` with the canonical Python 3.11+ bootstrap. The release changes no schema, key layout, stored data format, SDK or runtime dependency.
+
 An incompatible public change increments the experimental minor version after compatibility review. Compatible fixes, documentation and release tooling increment the patch. Experimental status does not permit data loss.
 
 ## Version sources and release evidence

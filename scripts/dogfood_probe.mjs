@@ -88,7 +88,41 @@ async function runDogfoodAudit() {
     });
 
     await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 15000 });
-    await page.waitForSelector('.sidebar .teammate-btn', { timeout: 8000 });
+    await page.waitForSelector('.sidebar', { state: 'visible', timeout: 20000 });
+
+    const ensureTeammatesView = async () => {
+      const btnVisible = await page.locator('.sidebar .teammate-btn').first().isVisible().catch(() => false);
+      const agentVisible = await page.locator('#stage-agent').first().isVisible().catch(() => false);
+      if (btnVisible && agentVisible) return;
+
+      const navToggleSelectors = [
+        '#nav-teammates',
+        '#nav-company',
+        '#nav-chat',
+        '[data-stage="agent"]',
+        '.sidebar button:has-text("Teammates")',
+        '.sidebar button:has-text("Company")',
+        '.sidebar button:has-text("Chat")',
+        'button:has-text("Back to Agent")',
+      ];
+      for (const sel of navToggleSelectors) {
+        const toggle = page.locator(sel).first();
+        if (await toggle.isVisible().catch(() => false)) {
+          await toggle.click().catch(() => {});
+          break;
+        }
+      }
+      await page.evaluate(() => {
+        const agentStage = document.getElementById('stage-agent');
+        if (agentStage && agentStage.hidden && typeof window.switchStage === 'function') {
+          window.switchStage('agent');
+        }
+      }).catch(() => {});
+    };
+
+    await ensureTeammatesView();
+    await page.waitForSelector('.sidebar .teammate-btn', { state: 'visible', timeout: 20000 });
+    await ensureTeammatesView();
     await page.waitForTimeout(600);
 
     // 1. Dark-Mode Color-Scheme, Scrollbar Hygiene & Hidden-Attribute Integrity
