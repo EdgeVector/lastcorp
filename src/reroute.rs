@@ -108,7 +108,11 @@ pub fn parse_wrong_repo_directive(worker_reply: &str) -> Option<(String, String)
 
         let canonical_repo = crate::registry_catalog::normalize_repo_ref(&format!(
             "{}/{}",
-            if default_org.is_empty() { owner } else { default_org.as_str() },
+            if default_org.is_empty() {
+                owner
+            } else {
+                default_org.as_str()
+            },
             slug.to_ascii_lowercase()
         ))?;
         if crate::failure_intake::is_retired_or_paused_repo_or_component(&canonical_repo, "") {
@@ -283,12 +287,7 @@ async fn sync_papercut_repo_handoff(
 
     let note = format!("Rerouted from {}: {}", old_domain, explanation);
     let Some(mut cmd) = crate::registry_catalog::declared_defect_cli_command(&[
-        "set",
-        &pc_slug,
-        "--repo",
-        new_repo,
-        "--note",
-        &note,
+        "set", &pc_slug, "--repo", new_repo, "--note", &note,
     ]) else {
         return (Some(pc_slug), false);
     };

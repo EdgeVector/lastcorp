@@ -521,7 +521,9 @@ pub async fn collect_shipped_report(db: &LastDbClient) -> Result<Value, LastDbEr
                 *count += 1;
                 let existing_id = str_field(existing_item, "id");
                 let new_id = str_field(&item, "id");
-                if ts_epoch > *existing_epoch || (ts_epoch == *existing_epoch && new_id > existing_id) {
+                if ts_epoch > *existing_epoch
+                    || (ts_epoch == *existing_epoch && new_id > existing_id)
+                {
                     *existing_item = item;
                     *existing_epoch = ts_epoch;
                 }

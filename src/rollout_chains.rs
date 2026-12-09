@@ -360,9 +360,10 @@ async fn probe_repo_deploy_surface(
     }
 
     if crate::github_budget::rest_budget_low().await {
-        if let Some(prev) =
-            previous.filter(|p| !p.detail.contains("deploy.yml check skipped: GitHub core REST budget low"))
-        {
+        if let Some(prev) = previous.filter(|p| {
+            !p.detail
+                .contains("deploy.yml check skipped: GitHub core REST budget low")
+        }) {
             let base = prev
                 .detail
                 .trim_end_matches(" (cached; GitHub REST budget low)");
@@ -551,7 +552,11 @@ async fn check_all_surfaces(
     let mut out = vec![ProductionSurfaceStatus {
         surface_id: "primary-lastdb-cloud-sync".to_string(),
         name: "Primary LastDB & Cloud Sync".to_string(),
-        owner_agent: crate::registry_catalog::resolve_guardian_from_states(&lastdb_repo, "", states),
+        owner_agent: crate::registry_catalog::resolve_guardian_from_states(
+            &lastdb_repo,
+            "",
+            states,
+        ),
         repo: lastdb_repo,
         healthy: node_ok,
         detail: node_detail,
@@ -561,8 +566,7 @@ async fn check_all_surfaces(
     for repo in deploy_repos.into_iter().take(2) {
         let slug = repo.rsplit('/').next().unwrap_or(repo.as_str());
         let surface_id = format!("{}-deploy", slug);
-        let (healthy, detail) =
-            probe_repo_deploy_surface(&repo, prev_map.get(&surface_id)).await;
+        let (healthy, detail) = probe_repo_deploy_surface(&repo, prev_map.get(&surface_id)).await;
         out.push(ProductionSurfaceStatus {
             surface_id,
             name: format!("{} Deploy", slug),
@@ -575,15 +579,22 @@ async fn check_all_surfaces(
     }
 
     if let Some((web_url, web_repo)) = web_targets.first() {
-        let web_res = run_cmd("curl", &["-fsSIL", "--max-time", "6", web_url.as_str()], false, 8).await;
+        let web_res = run_cmd(
+            "curl",
+            &["-fsSIL", "--max-time", "6", web_url.as_str()],
+            false,
+            8,
+        )
+        .await;
         let (healthy, detail) = eval_web(web_res);
         out.push(ProductionSurfaceStatus {
             surface_id: "public-web".to_string(),
-            name: web_url.trim_start_matches("https://").trim_end_matches('/').to_string(),
+            name: web_url
+                .trim_start_matches("https://")
+                .trim_end_matches('/')
+                .to_string(),
             owner_agent: crate::registry_catalog::resolve_guardian_from_states(
-                web_repo,
-                "website",
-                states,
+                web_repo, "website", states,
             ),
             repo: web_repo.clone(),
             healthy,

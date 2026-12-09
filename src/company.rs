@@ -2755,7 +2755,11 @@ impl CompanySupervisor {
                 } else {
                     "fast"
                 };
-                let dispatch_timeout_ms = if is_quick_status_query { 35_000 } else { 65_000 };
+                let dispatch_timeout_ms = if is_quick_status_query {
+                    35_000
+                } else {
+                    65_000
+                };
                 let prior_thread = self
                     .db
                     .read_range(SCHEMA_COMM_MESSAGE, thread_id, None, Some("thread_id"), 12)
@@ -3184,7 +3188,10 @@ impl CompanySupervisor {
                     let sha = d.get("commit_sha").and_then(Value::as_str).unwrap_or("");
                     let badge = d.get("badge").and_then(Value::as_str).unwrap_or("");
                     let ts_str = d.get("timestamp").and_then(Value::as_str).unwrap_or("");
-                    let ts_epoch = d.get("timestamp_epoch").and_then(Value::as_u64).unwrap_or(0);
+                    let ts_epoch = d
+                        .get("timestamp_epoch")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
                     let details = d.get("details").and_then(Value::as_str).unwrap_or("");
                     let in_24h = ts_epoch > 0 && now_secs.saturating_sub(ts_epoch) <= 86_400;
                     let belongs = is_executive
@@ -3221,10 +3228,7 @@ impl CompanySupervisor {
                             if details.is_empty() {
                                 String::new()
                             } else {
-                                format!(
-                                    " — {}",
-                                    truncate_str(&details.replace('\n', " "), 140)
-                                )
+                                format!(" — {}", truncate_str(&details.replace('\n', " "), 140))
                             }
                         );
                         if in_24h {
@@ -3235,7 +3239,10 @@ impl CompanySupervisor {
                     } else if category == "pr_review" && belongs && recent_reviews.len() < 10 {
                         let verdict = d.get("verdict").and_then(Value::as_str).unwrap_or("");
                         let age_lbl = if ts_epoch > 0 {
-                            format!("{} ago", format_duration_human(now_secs.saturating_sub(ts_epoch)))
+                            format!(
+                                "{} ago",
+                                format_duration_human(now_secs.saturating_sub(ts_epoch))
+                            )
                         } else {
                             ts_str.to_string()
                         };
@@ -3292,7 +3299,11 @@ impl CompanySupervisor {
             let empty_run = json!({});
             let run = runs_map.get(iid).unwrap_or(&empty_run);
             let pr_url = run.get("pr_url").and_then(Value::as_str).unwrap_or("");
-            let last_err = run.get("last_error").and_then(Value::as_str).unwrap_or("").trim();
+            let last_err = run
+                .get("last_error")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
             let sig_out = run
                 .get("signal_output")
                 .and_then(Value::as_str)
@@ -3443,18 +3454,18 @@ impl CompanySupervisor {
         }
 
         // 3. 5-Surface Production Alert Matrix
-        let relevant_surfaces: Vec<&crate::rollout_chains::ProductionSurfaceStatus> = if is_executive
-            || agent_id == "ObservabilityGuardian"
-        {
-            surfaces.iter().collect()
-        } else {
-            surfaces
-                .iter()
-                .filter(|s| {
-                    s.owner_agent == agent_id || repo_matches_owned(&s.repo, agent_id, &owned_repos)
-                })
-                .collect()
-        };
+        let relevant_surfaces: Vec<&crate::rollout_chains::ProductionSurfaceStatus> =
+            if is_executive || agent_id == "ObservabilityGuardian" {
+                surfaces.iter().collect()
+            } else {
+                surfaces
+                    .iter()
+                    .filter(|s| {
+                        s.owner_agent == agent_id
+                            || repo_matches_owned(&s.repo, agent_id, &owned_repos)
+                    })
+                    .collect()
+            };
         let total_healthy = surfaces.iter().filter(|s| s.healthy).count();
         let surfaces_block = if surfaces.is_empty() {
             "No production alert matrix snapshot recorded yet (`ObservabilityGuardian` has not run yet)."
@@ -3629,32 +3640,33 @@ impl CompanySupervisor {
                     .filter_map(|st| counts.get(*st).map(|n| format!("`{}={}`", st, n)))
                     .collect::<Vec<_>>()
                     .join(", ");
-            let relevant_projects: Vec<&crate::probes::ProjectRegisterItem> =
-                if is_executive || agent_id == "AppEcosystemGuardian" {
-                    project_register.projects.iter().collect()
-                } else if agent_id == "WebsiteGuardian" {
-                    project_register
-                        .projects
-                        .iter()
-                        .filter(|p| {
-                            p.status == "public"
-                                || p.areas.iter().any(|a| a.eq_ignore_ascii_case("website"))
-                                || p.owner.eq_ignore_ascii_case(agent_id)
-                        })
-                        .collect()
-                } else {
-                    project_register
-                        .projects
-                        .iter()
-                        .filter(|p| {
-                            p.owner.eq_ignore_ascii_case(agent_id)
-                                || p.links.iter().any(|lnk| {
-                                    crate::registry_catalog::parse_github_repo_from_source(lnk)
-                                        .is_some_and(|r| repo_matches_owned(&r, agent_id, &owned_repos))
-                                })
-                        })
-                        .collect()
-                };
+            let relevant_projects: Vec<&crate::probes::ProjectRegisterItem> = if is_executive
+                || agent_id == "AppEcosystemGuardian"
+            {
+                project_register.projects.iter().collect()
+            } else if agent_id == "WebsiteGuardian" {
+                project_register
+                    .projects
+                    .iter()
+                    .filter(|p| {
+                        p.status == "public"
+                            || p.areas.iter().any(|a| a.eq_ignore_ascii_case("website"))
+                            || p.owner.eq_ignore_ascii_case(agent_id)
+                    })
+                    .collect()
+            } else {
+                project_register
+                    .projects
+                    .iter()
+                    .filter(|p| {
+                        p.owner.eq_ignore_ascii_case(agent_id)
+                            || p.links.iter().any(|lnk| {
+                                crate::registry_catalog::parse_github_repo_from_source(lnk)
+                                    .is_some_and(|r| repo_matches_owned(&r, agent_id, &owned_repos))
+                            })
+                    })
+                    .collect()
+            };
             let list_to_render = if relevant_projects.is_empty() {
                 project_register.projects.iter().collect::<Vec<_>>()
             } else {
@@ -4458,7 +4470,12 @@ fn synthesize_grounded_reply(
             if items.is_empty() {
                 empty.to_string()
             } else {
-                items.iter().take(max_n).cloned().collect::<Vec<_>>().join("\n")
+                items
+                    .iter()
+                    .take(max_n)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("\n")
             }
         };
         format!(

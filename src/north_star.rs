@@ -344,11 +344,7 @@ async fn owner_has_unfinished_work(
     false
 }
 
-fn work_item_matches_goal(
-    w: &StoredRecord,
-    goal: &NorthStarGoal,
-    all_goal_ids: &[&str],
-) -> bool {
+fn work_item_matches_goal(w: &StoredRecord, goal: &NorthStarGoal, all_goal_ids: &[&str]) -> bool {
     let wid = crate::work_index::item_id(w);
     if !goal.last_slice_item_id.is_empty() && wid == goal.last_slice_item_id {
         return true;
@@ -552,11 +548,7 @@ async fn fetch_open_p2_candidates() -> Vec<P2Candidate> {
                             {
                                 return None;
                             }
-                            let slug = row
-                                .get("slug")
-                                .and_then(Value::as_str)?
-                                .trim()
-                                .to_string();
+                            let slug = row.get("slug").and_then(Value::as_str)?.trim().to_string();
                             if slug.is_empty() {
                                 return None;
                             }
@@ -616,10 +608,7 @@ fn papercut_tracked_by_work(
     done_work: &[StoredRecord],
     triaged: &[String],
 ) -> bool {
-    if triaged
-        .iter()
-        .any(|t| t.split('#').next() == Some(slug))
-    {
+    if triaged.iter().any(|t| t.split('#').next() == Some(slug)) {
         return true;
     }
     let expected_id = stable_papercut_item_id(slug);
@@ -787,14 +776,7 @@ async fn try_dispatch_first_p2_for_goal(
             }
         };
         if let Some(res) = try_dispatch_p2_papercut(
-            sup,
-            goal_id,
-            mode,
-            &cand.slug,
-            &detail,
-            &repo,
-            &owner,
-            open_work,
+            sup, goal_id, mode, &cand.slug, &detail, &repo, &owner, open_work,
         )
         .await?
         {

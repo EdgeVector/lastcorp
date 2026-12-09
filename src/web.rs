@@ -3562,7 +3562,11 @@ async fn api_work_dismiss(
                 String::new()
             };
             if !extra_note.is_empty() {
-                let prev = r.get("cto_notes").and_then(Value::as_str).unwrap_or("").trim();
+                let prev = r
+                    .get("cto_notes")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
                 r["cto_notes"] = json!(if prev.is_empty() {
                     extra_note
                 } else {
