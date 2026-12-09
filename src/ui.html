@@ -1354,6 +1354,9 @@
       <div class="roster-scroll thin-scroll" id="agent-roster"></div>
 
       <div class="sidebar-footer">
+        <button type="button" class="side-nav-btn" id="nav-projects" onclick="switchStage('projects')">
+          <span>Projects</span>
+        </button>
         <button type="button" class="side-nav-btn" id="nav-shipped" onclick="switchStage('shipped')">
           <span>Shipped</span>
           <span class="side-nav-count" id="nav-shipped-count">—</span>
@@ -1468,6 +1471,38 @@
       </section>
 
       <!-- MODE 2: Company-Wide Shipped Feed -->
+      <section class="stage-view" id="stage-projects" hidden>
+        <header class="stage-header">
+          <div class="stage-title-wrap"><h1 class="stage-title">Projects</h1></div>
+        </header>
+        <div class="chat-stream thin-scroll">
+          <div class="chat-messages-inner">
+            <p><label for="project-picker">Project</label> <select id="project-picker" onchange="loadProject()"></select></p>
+            <p id="project-outcome"></p>
+            <p id="project-state" role="status" aria-live="polite"></p>
+            <form class="composer-box" id="project-composer" onsubmit="runProject(event)" hidden>
+              <textarea id="project-brief" class="composer-input" rows="2" maxlength="4000" aria-label="Message for the project agent" placeholder="Give the project agent context…"></textarea>
+              <div class="composer-controls"><button type="submit" class="send-btn" id="project-run-btn">Launch agent</button></div>
+            </form>
+            <details id="project-conflict-form" hidden>
+              <summary>Escalate a project conflict</summary>
+              <form onsubmit="escalateProject(event)">
+                <p><label for="project-other">Other project</label> <select id="project-other" required></select></p>
+                <textarea id="project-conflict-detail" class="composer-input" rows="2" maxlength="4000" aria-label="Conflict and decision needed" placeholder="Describe the clash and the decision the CEO needs to make…" required></textarea>
+                <button type="submit" class="quiet-btn">Send to CEO</button>
+              </form>
+            </details>
+            <p><label for="project-message-view">Conversation</label>
+              <select id="project-message-view" onchange="renderProjectMessages()">
+                <option value="founder">With me</option>
+                <option value="agents">Between agents</option>
+              </select>
+            </p>
+            <div id="project-messages"></div>
+          </div>
+        </div>
+      </section>
+
       <section class="stage-view" id="stage-shipped" hidden>
         <header class="stage-header">
           <div class="stage-header-left">
@@ -1660,7 +1695,9 @@
 
     const ui = {
       theme: localStorage.getItem('lastcorp_theme') || 'dark',
-      stageMode: 'agent',          // 'agent' | 'shipped' | 'digest'
+      stageMode: 'agent',
+      project: null,
+      projectRequest: 0,
       selectedAgentId: 'CEO',
       agentTab: 'chat',            // 'chat' | 'work' | 'docs'
       useDeepLlm: localStorage.getItem('lastcorp_deep_llm') !== 'false',
@@ -2055,6 +2092,7 @@
         shippedCntEl.textContent = String(shippedTotal);
       }
 
+      document.getElementById('nav-projects')?.classList.toggle('active', ui.stageMode === 'projects');
       document.getElementById('nav-shipped')?.classList.toggle('active', ui.stageMode === 'shipped');
       document.getElementById('nav-digest')?.classList.toggle('active', ui.stageMode === 'digest');
       document.getElementById('nav-diagnostics')?.classList.toggle('active', ui.diagOpen);
@@ -3280,7 +3318,8 @@
       ui.stageMode = mode;
       syncStageVisibility();
       renderSidebar();
-      if (mode === 'shipped') renderShippedStage();
+      if (mode === 'projects') loadProjects();
+      else if (mode === 'shipped') renderShippedStage();
       else if (mode === 'digest') renderDigestStage();
       else renderAgentWorkspace(false);
       history.replaceState(null, '', mode === 'agent' ? `#agent=${encodeURIComponent(ui.selectedAgentId)}` : `#view=${mode}`);
@@ -3306,8 +3345,143 @@
 
     function syncStageVisibility() {
       document.getElementById('stage-agent').hidden = ui.stageMode !== 'agent';
+      document.getElementById('stage-projects').hidden = ui.stageMode !== 'projects';
       document.getElementById('stage-shipped').hidden = ui.stageMode !== 'shipped';
       document.getElementById('stage-digest').hidden = ui.stageMode !== 'digest';
+    }
+
+    async function projectRequest(path = '', body) {
+      const response = await fetch(`/api/projects${path}`, body === undefined ? {} : {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error?.message || 'The project request failed.');
+      return data;
+    }
+
+    function projectPath(key) {
+      return '/' + key.split('/').map(encodeURIComponent).join('/');
+    }
+
+    async function loadProjects() {
+      const picker = document.getElementById('project-picker');
+      const selected = picker.value;
+      const status = document.getElementById('project-state');
+      status.textContent = 'Loading projects…';
+      try {
+        const {projects} = await projectRequest();
+        picker.replaceChildren(...projects.map(project =>
+          new Option(project.name, `${project.yard}/${project.slug}`)
+        ));
+        if (Array.from(picker.options).some(option => option.value === selected)) picker.value = selected;
+        await loadProject();
+      } catch (err) {
+        status.textContent = err.message;
+      }
+    }
+
+    async function loadProject() {
+      const request = ++ui.projectRequest;
+      const picker = document.getElementById('project-picker');
+      const key = picker.value;
+      const status = document.getElementById('project-state');
+      const composer = document.getElementById('project-composer');
+      const conflict = document.getElementById('project-conflict-form');
+      const outcome = document.getElementById('project-outcome');
+      composer.hidden = true;
+      conflict.hidden = true;
+      outcome.textContent = '';
+      ui.project = null;
+      renderProjectMessages();
+      if (!key) {
+        status.textContent = 'No projects in the register.';
+        return;
+      }
+      status.textContent = 'Loading project…';
+      try {
+        const project = await projectRequest(projectPath(key));
+        if (request !== ui.projectRequest) return;
+        ui.project = {...project, key};
+        const {run, active} = project;
+        outcome.textContent = project.project.north_star || '';
+        const pending = !!run?.conflict_detail;
+        const action = pending ? 'resolve' : run?.run_id ? 'resume' : 'launch';
+        const button = document.getElementById('project-run-btn');
+        button.dataset.action = action;
+        button.textContent = {launch: 'Launch agent', resume: 'Resume agent', resolve: 'Ask CEO to resolve'}[action];
+        composer.hidden = !!project.project.dropped_at && !pending;
+        button.disabled = active;
+        status.textContent = active ? `${run.agent_id} is working` : pending
+          ? `Awaiting CEO · ${run.conflict_with}` : run?.agent_id
+          ? `Last session · ${run.agent_id}` : `Project lead · ${project.project.owner || 'CEO'}`;
+        const other = document.getElementById('project-other');
+        other.replaceChildren(...Array.from(picker.options).filter(option => option.value !== key)
+          .map(option => new Option(option.text, option.value)));
+        conflict.hidden = pending || !other.options.length;
+        renderProjectMessages();
+      } catch (err) {
+        if (request === ui.projectRequest) status.textContent = err.message;
+      }
+    }
+
+    function renderProjectMessages() {
+      const target = document.getElementById('project-messages');
+      const withFounder = document.getElementById('project-message-view').value === 'founder';
+      const messages = (ui.project?.messages || []).filter(message =>
+        (message.sender_id === 'FOUNDER' || message.recipient_id === 'FOUNDER') === withFounder);
+      target.replaceChildren(...messages.map(message => {
+        const entry = document.createElement('article');
+        entry.className = 'assistant-message';
+        const sender = document.createElement('strong');
+        sender.textContent = message.sender_id === 'FOUNDER' ? 'You' : message.sender_id;
+        const body = document.createElement('p');
+        body.style.whiteSpace = 'pre-wrap';
+        body.textContent = message.body;
+        entry.append(sender, body);
+        return entry;
+      }));
+    }
+
+    async function runProject(event) {
+      event.preventDefault();
+      const key = ui.project?.key;
+      if (!key) return;
+      const button = document.getElementById('project-run-btn');
+      const picker = document.getElementById('project-picker');
+      const brief = document.getElementById('project-brief');
+      const status = document.getElementById('project-state');
+      picker.disabled = button.disabled = true;
+      status.textContent = button.dataset.action === 'resolve' ? 'Waiting for the CEO…' : 'Waiting for the project agent…';
+      try {
+        await projectRequest(projectPath(key) + '/run', {action: button.dataset.action, brief: brief.value});
+        brief.value = '';
+        await loadProject();
+      } catch (err) {
+        await loadProject();
+        status.textContent = err.message;
+      } finally {
+        picker.disabled = false;
+      }
+    }
+
+    async function escalateProject(event) {
+      event.preventDefault();
+      const key = ui.project?.key;
+      if (!key) return;
+      const detail = document.getElementById('project-conflict-detail');
+      const status = document.getElementById('project-state');
+      try {
+        await projectRequest(projectPath(key) + '/conflict', {
+          other_project: document.getElementById('project-other').value,
+          detail: detail.value,
+        });
+        detail.value = '';
+        await loadProject();
+      } catch (err) {
+        status.textContent = err.message;
+      }
     }
 
     async function wakeSelectedAgent() {
@@ -3713,10 +3887,12 @@
       const hash = window.location.hash.replace(/^#/, '');
       const params = new URLSearchParams(hash);
       if (params.get('agent')) ui.selectedAgentId = params.get('agent');
+      else if (params.get('view') === 'projects') ui.stageMode = 'projects';
       else if (params.get('view') === 'shipped') ui.stageMode = 'shipped';
       else if (params.get('view') === 'digest') ui.stageMode = 'digest';
 
       syncStageVisibility();
+      if (ui.stageMode === 'projects') loadProjects();
       await Promise.all([
         loadOverview(),
         loadShipped(),

@@ -383,7 +383,7 @@ impl LastDbClient {
     /// `finished` and `finished_at` fields here (see `work_index.rs`), so no writer can leave
     /// them out. The app sends no alternate key values: LastDB computes the entries of marked
     /// fields. Returns the new revisions. A busy refusal is sent again by the crate.
-    async fn write_list(&self, mutations: Vec<Write>) -> Result<Vec<String>, Error> {
+    pub(crate) async fn write_list(&self, mutations: Vec<Write>) -> Result<Vec<String>, Error> {
         let written = blocking(&self.client, move |c| {
             retry_busy(Retry::default(), || c.write(&mutations, None))
         })

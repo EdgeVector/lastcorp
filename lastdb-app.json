@@ -1,6 +1,6 @@
 {
   "app_id": "lastcorp",
-  "version": "0.5.24",
+  "version": "0.5.25",
   "source": "https://github.com/EdgeVector/lastcorp.git",
   "metadata": {
     "display_name": "LastCorp",
@@ -55,7 +55,8 @@
       "lastcorp/CompanyConfig",
       "lastcorp/ProviderCredit",
       "lastcorp/RouteDecisionLog",
-      "lastcorp/WorkerRun"
+      "lastcorp/WorkerRun",
+      "lastcorp/ProjectRun"
     ],
     "write": [
       "lastcorp/AgentRegistry",
@@ -68,7 +69,8 @@
       "lastcorp/CompanyConfig",
       "lastcorp/ProviderCredit",
       "lastcorp/RouteDecisionLog",
-      "lastcorp/WorkerRun"
+      "lastcorp/WorkerRun",
+      "lastcorp/ProjectRun"
     ],
     "extensions": [
       "changes"
@@ -1346,6 +1348,94 @@
         "signal_output": 1,
         "worker_summary": 1,
         "last_error": 1,
+        "updated_at": 1
+      }
+    },
+    {
+      "name": "ProjectRun",
+      "owner_app_id": "lastcorp",
+      "descriptive_name": "Project Run",
+      "purpose_statement": "Latest LastCorp session for one project. The hash is the project register yard and slug. Conversation history is in CommMessage.",
+      "schema_type": "Hash",
+      "record_keys": {
+        "primary": {
+          "kind": "hash"
+        },
+        "alternates": {}
+      },
+      "fields": [
+        "run_id",
+        "agent_id",
+        "state",
+        "lease_until",
+        "route_id",
+        "conflict_with",
+        "conflict_detail",
+        "updated_at"
+      ],
+      "field_types": {
+        "run_id": "String",
+        "agent_id": "String",
+        "state": "String",
+        "lease_until": "String",
+        "route_id": "String",
+        "conflict_with": "String",
+        "conflict_detail": "String",
+        "updated_at": "String"
+      },
+      "field_descriptions": {
+        "run_id": "Unique identifier for the latest project lead or CEO session.",
+        "agent_id": "LastCorp agent assigned to the session.",
+        "state": "Running, completed, failed, or awaiting_ceo.",
+        "lease_until": "UTC deadline after which an interrupted session can be replaced.",
+        "route_id": "Provider routing record for the latest session, when available.",
+        "conflict_with": "Other project identified in a conflict awaiting a CEO decision.",
+        "conflict_detail": "Evidence and decision requested for the conflict awaiting the CEO.",
+        "updated_at": "UTC time of the last project session update."
+      },
+      "field_classifications": {},
+      "field_data_classifications": {
+        "run_id": {
+          "sensitivity_level": 0,
+          "data_domain": "general"
+        },
+        "agent_id": {
+          "sensitivity_level": 0,
+          "data_domain": "general"
+        },
+        "state": {
+          "sensitivity_level": 0,
+          "data_domain": "general"
+        },
+        "lease_until": {
+          "sensitivity_level": 0,
+          "data_domain": "general"
+        },
+        "route_id": {
+          "sensitivity_level": 0,
+          "data_domain": "general"
+        },
+        "conflict_with": {
+          "sensitivity_level": 0,
+          "data_domain": "general"
+        },
+        "conflict_detail": {
+          "sensitivity_level": 0,
+          "data_domain": "general"
+        },
+        "updated_at": {
+          "sensitivity_level": 0,
+          "data_domain": "general"
+        }
+      },
+      "field_versions": {
+        "run_id": 1,
+        "agent_id": 1,
+        "state": 1,
+        "lease_until": 1,
+        "route_id": 1,
+        "conflict_with": 1,
+        "conflict_detail": 1,
         "updated_at": 1
       }
     }

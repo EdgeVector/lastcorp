@@ -59,7 +59,7 @@ jq -e --arg version "$want_version" '
   and .version == $version
   and .audience == "public"
   and (.dependencies == {"papercuts": "^0.4.1", "shipyard": "^0.1.2"})
-  and (.schemas | length == 11)
+  and (.schemas | length == 12)
   and (.schemas | all(. as $s | $s.owner_app_id == "lastcorp" and ($s.fields | all(. as $f | $s.field_types[$f] != null and $s.field_descriptions[$f] != null))))
   and (.schemas | all(.record_keys.alternates == {}))
   and ([.schemas[] | select(has("field_keys")) | {(.name): .field_keys}] | add == {
@@ -72,8 +72,8 @@ jq -e --arg version "$want_version" '
   and ([.install.prepare[], .install.probe[], .install.post_install[]] | all(.timeout_s >= 1 and .timeout_s <= 600))
   and (.install.probe | map(.argv) == [["./dist/lastcorp", "--version"]])
   and (.access.extensions == ["changes"])
-  and (.access.read | length == 11)
-  and (.access.write | length == 11)
+  and (.access.read | length == 12)
+  and (.access.write | length == 12)
 ' lastdb-app.json >/dev/null || {
   echo "lastdb-app.json failed manifest validation (shape, the Papercuts version range, a named alternate key, or the marked fields)" >&2
   exit 1
@@ -89,7 +89,7 @@ if [ "$got_version" != "lastcorp $want_version" ]; then
   echo "lastcorp --version printed '$got_version', want 'lastcorp $want_version'" >&2
   exit 1
 fi
-./target/release/lastcorp schemas | jq -e 'length == 11' >/dev/null
+./target/release/lastcorp schemas | jq -e 'length == 12' >/dev/null
 
 case "$(head -n 1 .last-stack/pr-venue)" in
   github) ;;

@@ -24,6 +24,8 @@ Version 0.5.19 updates the public website probe URLs to `https://lastdb.com/` an
 
 Version 0.5.20 removes hardcoded sibling app rosters, static repository allowlists, and legacy worktree directory assumptions in favor of dynamic discovery through installed LastDB App Registry receipts (`$LASTDB_APPS_ROOT`), the app's own `lastdb-app.json`, optional runtime topology (`$LASTCORP_TOPOLOGY_FILE` / `~/.config/lastcorp/topology.json`), optional failure-review configuration (`unified-failure-review.toml`), local workspace checkouts, and `AgentState` ownership metadata. The release changes no schema, key layout, stored data format, SDK or runtime dependency.
 
+Version 0.5.25 adds project sessions and CEO conflict decisions, accessible in the Projects view and through `lastcorp project`. The new `ProjectRun` schema stores one current execution receipt per project. Project conversations use separate `CommMessage` inbox keys. Existing work-item, worker, and conversation records retain their keys.
+
 An incompatible public change increments the experimental minor version after compatibility review. Compatible fixes, documentation and release tooling increment the patch. Experimental status does not permit data loss.
 
 ## Version sources and release evidence

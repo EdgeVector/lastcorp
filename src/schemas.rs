@@ -13,6 +13,7 @@ pub const SCHEMA_DAILY_DIGEST: &str = "lastcorp/DailyDigest";
 pub const SCHEMA_COMPANY_CONFIG: &str = "lastcorp/CompanyConfig";
 pub const SCHEMA_PROVIDER_CREDIT: &str = "lastcorp/ProviderCredit";
 pub const SCHEMA_ROUTE_LOG: &str = "lastcorp/RouteDecisionLog";
+pub const SCHEMA_PROJECT_RUN: &str = "lastcorp/ProjectRun";
 pub const SCHEMA_WORKER_RUN: &str = "lastcorp/WorkerRun";
 
 pub const ALL_CORP_SCHEMAS: &[&str] = &[
@@ -27,6 +28,7 @@ pub const ALL_CORP_SCHEMAS: &[&str] = &[
     SCHEMA_PROVIDER_CREDIT,
     SCHEMA_ROUTE_LOG,
     SCHEMA_WORKER_RUN,
+    SCHEMA_PROJECT_RUN,
 ];
 
 fn manifest() -> &'static Value {
