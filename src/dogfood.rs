@@ -47,7 +47,7 @@ pub async fn run_headless_dogfood_probe() -> Value {
     cmd.env("LAST_CORP_URL", &url);
     cmd.kill_on_drop(true);
 
-    match tokio::time::timeout(Duration::from_secs(25), cmd.output()).await {
+    match tokio::time::timeout(Duration::from_secs(35), cmd.output()).await {
         Ok(Ok(out)) => {
             let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
             serde_json::from_str::<Value>(&stdout).unwrap_or_else(|_| {
@@ -84,7 +84,7 @@ pub async fn run_headless_dogfood_probe() -> Value {
                 "code": "probe_timeout",
                 "severity": "medium",
                 "selector": "dogfood_probe.mjs",
-                "summary": "Headless browser dogfood probe timed out after 25s",
+                "summary": "Headless browser dogfood probe timed out after 35s",
             }],
         }),
     }
