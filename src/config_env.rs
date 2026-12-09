@@ -266,3 +266,44 @@ pub fn configure_lastdb_subprocess_env(cmd: &mut tokio::process::Command, clear_
     }
     cmd.env("XDG_STATE_HOME", lastdb_cli_xdg_state_home());
 }
+
+/// True when `lastcorp` is executing inside LastDB's per-app macOS Seatbelt sandbox.
+pub fn in_app_sandbox() -> bool {
+    env::var("LASTDB_IN_APP_SANDBOX").ok().as_deref() == Some("1")
+}
+
+/// Configures GitHub CLI and Git smart HTTP credentials for subprocesses.
+///
+/// Outside `LASTDB_IN_APP_SANDBOX=1`, `scrub_when_unsandboxed` clears ambient `GH_TOKEN` /
+/// `GITHUB_TOKEN` so `gh` and `git` read the operator's macOS Keychain directly.
+/// Inside `LASTDB_IN_APP_SANDBOX=1`, `~/Library/Keychains` and `~/.ssh` are denied by Seatbelt,
+/// so supervisor-injected `GH_TOKEN` / `GITHUB_TOKEN` MUST be preserved and wired into
+/// Keychain-free `gh auth git-credential` for Git smart HTTP.
+pub fn configure_github_subprocess_env(
+    cmd: &mut tokio::process::Command,
+    scrub_when_unsandboxed: bool,
+) {
+    if in_app_sandbox() {
+        cmd.env("GIT_TERMINAL_PROMPT", "0");
+        let has_token = env::var("GH_TOKEN")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                env::var("GITHUB_TOKEN")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .is_some();
+        if has_token {
+            cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_COUNT", "2")
+                .env("GIT_CONFIG_KEY_0", "credential.helper")
+                .env("GIT_CONFIG_VALUE_0", "")
+                .env("GIT_CONFIG_KEY_1", "credential.https://github.com.helper")
+                .env("GIT_CONFIG_VALUE_1", "!gh auth git-credential");
+        }
+    } else if scrub_when_unsandboxed {
+        cmd.env_remove("GH_TOKEN");
+        cmd.env_remove("GITHUB_TOKEN");
+    }
+}

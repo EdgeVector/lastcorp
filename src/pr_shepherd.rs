@@ -310,11 +310,8 @@ async fn run_gh_output(args: &[&str], timeout_secs: u64) -> Option<GhOutput> {
         env::var("PATH").unwrap_or_default()
     );
     let mut cmd = Command::new("gh");
-    cmd.args(args)
-        .env("PATH", path_env)
-        .env_remove("GH_TOKEN")
-        .env_remove("GITHUB_TOKEN")
-        .kill_on_drop(true);
+    cmd.args(args).env("PATH", path_env).kill_on_drop(true);
+    crate::config_env::configure_github_subprocess_env(&mut cmd, true);
     let out = tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output())
         .await
         .ok()?

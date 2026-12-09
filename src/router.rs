@@ -3767,6 +3767,7 @@ async fn invoke_provider_cli(
     cmd.stdin(Stdio::piped());
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
+    crate::config_env::configure_github_subprocess_env(&mut cmd, false);
     cmd.kill_on_drop(true);
 
     let mut codex_out_file: Option<std::path::PathBuf> = None;
@@ -3776,7 +3777,14 @@ async fn invoke_provider_cli(
         "codex" => {
             let tmp = std::env::temp_dir().join(format!("last-corp-codex-{}.txt", Uuid::new_v4()));
             let sandbox_mode = if write_access {
-                "workspace-write"
+                if crate::config_env::in_app_sandbox() {
+                    // Outer LastDB Seatbelt (`LASTDB_IN_APP_SANDBOX=1`) is already enforced by the
+                    // macOS kernel on this process tree; nested `sandbox-exec` fails with
+                    // `sandbox_apply: Operation not permitted`.
+                    "danger-full-access"
+                } else {
+                    "workspace-write"
+                }
             } else {
                 "read-only"
             };

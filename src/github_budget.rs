@@ -134,8 +134,7 @@ fn build_gh_command(args: &[&str]) -> Command {
             home, base_path
         ),
     );
-    cmd.env_remove("GH_TOKEN");
-    cmd.env_remove("GITHUB_TOKEN");
+    crate::config_env::configure_github_subprocess_env(&mut cmd, true);
     cmd.kill_on_drop(true);
     cmd
 }

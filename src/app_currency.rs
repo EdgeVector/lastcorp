@@ -89,10 +89,7 @@ fn host_command_path() -> String {
 fn configure_lastdb_cli(cmd: &mut Command, clear_gh_tokens: bool) {
     crate::config_env::configure_lastdb_subprocess_env(cmd, true);
     cmd.env_remove("OBS_SENTRY_DSN");
-    if clear_gh_tokens {
-        cmd.env_remove("GH_TOKEN");
-        cmd.env_remove("GITHUB_TOKEN");
-    }
+    crate::config_env::configure_github_subprocess_env(cmd, clear_gh_tokens);
     cmd.env("PATH", host_command_path());
     cmd.stdin(Stdio::null());
     cmd.kill_on_drop(true);
