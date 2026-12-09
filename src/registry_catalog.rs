@@ -225,9 +225,9 @@ fn receipt_has_defect_schemas(receipt: &Value, manifest: Option<&Value>) -> bool
         .and_then(Value::as_array)
     {
         if schemas.iter().any(|s| {
-            s.get("name")
-                .and_then(Value::as_str)
-                .is_some_and(|n| n.eq_ignore_ascii_case("Defect") || n.eq_ignore_ascii_case("Sighting"))
+            s.get("name").and_then(Value::as_str).is_some_and(|n| {
+                n.eq_ignore_ascii_case("Defect") || n.eq_ignore_ascii_case("Sighting")
+            })
         }) {
             return true;
         }
@@ -406,7 +406,11 @@ fn resolve_declared_dependency_receipt_bin(
 /// Only when `$LASTDB_APPS_ROOT` lacks a receipt (for example in synthetic CI) does it fall back
 /// to explicit env overrides or `$PATH` lookup derived from the declared dependency command name.
 pub fn resolve_declared_defect_cli() -> Option<String> {
-    for var in ["LASTCORP_DEFECT_CLI_BIN", "LASTCORP_PAPERCUT_BIN", "PAPERCUT_BIN"] {
+    for var in [
+        "LASTCORP_DEFECT_CLI_BIN",
+        "LASTCORP_PAPERCUT_BIN",
+        "PAPERCUT_BIN",
+    ] {
         if let Ok(explicit) = env::var(var) {
             let trimmed = explicit.trim();
             if !trimmed.is_empty() && is_executable_file(Path::new(trimmed)) {
@@ -697,8 +701,7 @@ pub fn normalize_repo_ref(raw: &str) -> Option<String> {
             return None;
         }
         let default_org = self_repo_org();
-        let canonical_org = if !default_org.is_empty() && owner.eq_ignore_ascii_case(&default_org)
-        {
+        let canonical_org = if !default_org.is_empty() && owner.eq_ignore_ascii_case(&default_org) {
             default_org
         } else {
             owner.to_string()
@@ -906,8 +909,7 @@ pub fn discover_active_installed_apps() -> Vec<InstalledRegistryApp> {
     discover_installed_apps()
         .into_iter()
         .filter(|app| {
-            !app.inactive
-                && !is_app_excluded_with(&app.app_id, Some(&app.repo), &inv, &topo, true)
+            !app.inactive && !is_app_excluded_with(&app.app_id, Some(&app.repo), &inv, &topo, true)
         })
         .collect()
 }
@@ -960,10 +962,7 @@ pub fn primary_cli_command(app: &InstalledRegistryApp) -> Option<String> {
         .iter()
         .filter(|c| !c.ends_with("-mcp") && !c.ends_with("-telegram") && *c != "rad")
         .collect();
-    if let Some(exact) = non_mcp
-        .iter()
-        .find(|c| c.eq_ignore_ascii_case(&app.app_id))
-    {
+    if let Some(exact) = non_mcp.iter().find(|c| c.eq_ignore_ascii_case(&app.app_id)) {
         return Some((*exact).clone());
     }
     non_mcp
@@ -978,19 +977,20 @@ pub fn probe_args_for_installed_app(app: &InstalledRegistryApp) -> Vec<String> {
         let Some(first) = argv.first() else {
             continue;
         };
-        let args = if first.starts_with("./") || first.starts_with("bin/") || first.starts_with("dist/") {
-            &argv[1..]
-        } else if first.starts_with("python") {
-            let script_pos = argv
-                .iter()
-                .position(|tok| tok.starts_with("src/") || tok.ends_with(".py"));
-            match script_pos {
-                Some(idx) if idx + 1 < argv.len() => &argv[idx + 1..],
-                _ => continue,
-            }
-        } else {
-            continue;
-        };
+        let args =
+            if first.starts_with("./") || first.starts_with("bin/") || first.starts_with("dist/") {
+                &argv[1..]
+            } else if first.starts_with("python") {
+                let script_pos = argv
+                    .iter()
+                    .position(|tok| tok.starts_with("src/") || tok.ends_with(".py"));
+                match script_pos {
+                    Some(idx) if idx + 1 < argv.len() => &argv[idx + 1..],
+                    _ => continue,
+                }
+            } else {
+                continue;
+            };
         if let Some(flag) = args.first() {
             if matches!(
                 flag.as_str(),
@@ -1182,11 +1182,16 @@ pub fn expand_braced_repo_spec(raw: &str) -> Vec<String> {
         .collect()
 }
 
+fn strip_url_punctuation(raw: &str) -> &str {
+    raw.trim()
+        .trim_start_matches(['(', '[', '<', '"', '\'', '`'])
+        .trim_end_matches(['.', ',', ';', ':', ')', ']', '>', '"', '\'', '`'])
+}
+
 fn extract_https_urls_from_text(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     for token in text.split_whitespace() {
-        let cleaned = token
-            .trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | '"' | '\'' | ',' | ';' | '`'));
+        let cleaned = strip_url_punctuation(token);
         let Some(rest) = cleaned.strip_prefix("https://") else {
             continue;
         };
@@ -1268,7 +1273,11 @@ pub fn parse_failure_review_toml(content: &str) -> FailureReviewInventory {
                     return;
                 };
                 let lower = repo.to_ascii_lowercase();
-                let slug = lower.rsplit('/').next().unwrap_or(lower.as_str()).to_string();
+                let slug = lower
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(lower.as_str())
+                    .to_string();
                 let st_l = blk.service_status.trim().to_ascii_lowercase();
                 let cad_l = blk.cadence_source.trim().to_ascii_lowercase();
                 if st_l.starts_with("retired")
@@ -1316,19 +1325,24 @@ pub fn parse_failure_review_toml(content: &str) -> FailureReviewInventory {
             }
             UfrSection::OperationalChecks => {
                 let kind_l = blk.kind.trim().to_ascii_lowercase();
-                let is_whole_retired_app = matches!(
-                    kind_l.as_str(),
-                    "retired-app-operational-proof"
-                        | "retired-local-app"
-                        | "retired-local-routine"
-                        | "retired-local-launchagent"
-                        | "retired-github-reusable-workflow"
-                        | "retired-schema-service-surface"
-                ) || blk.repository.to_ascii_lowercase().contains("(archived");
+                let is_whole_retired_app =
+                    matches!(
+                        kind_l.as_str(),
+                        "retired-app-operational-proof"
+                            | "retired-local-app"
+                            | "retired-local-routine"
+                            | "retired-local-launchagent"
+                            | "retired-github-reusable-workflow"
+                            | "retired-schema-service-surface"
+                    ) || blk.repository.to_ascii_lowercase().contains("(archived");
                 if is_whole_retired_app {
                     if let Some(repo) = clean_ufr_repo_token(&blk.repository) {
                         let lower = repo.to_ascii_lowercase();
-                        let slug = lower.rsplit('/').next().unwrap_or(lower.as_str()).to_string();
+                        let slug = lower
+                            .rsplit('/')
+                            .next()
+                            .unwrap_or(lower.as_str())
+                            .to_string();
                         inv.excluded_repos.insert(lower);
                         inv.retired_system_slugs.insert(slug);
                     }
@@ -1337,7 +1351,8 @@ pub fn parse_failure_review_toml(content: &str) -> FailureReviewInventory {
                 if !kind_l.starts_with("retired") && !blk.id.ends_with("-retired") {
                     if let Some(repo) = clean_ufr_repo_token(&blk.repository) {
                         let hay = format!("{} {} {}", blk.url, blk.locator, blk.success_rule);
-                        for tok in hay.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';')) {
+                        for tok in hay.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';'))
+                        {
                             let clean = tok.trim_matches(|c: char| matches!(c, '"' | '\'' | '`'));
                             if clean.starts_with("http://127.0.0.1:") {
                                 let base = clean.trim_end_matches('/');
@@ -1400,8 +1415,11 @@ pub fn parse_failure_review_toml(content: &str) -> FailureReviewInventory {
                         for expanded in expand_braced_repo_spec(&raw_spec) {
                             if let Some(repo) = clean_ufr_repo_token(&expanded) {
                                 let lower = repo.to_ascii_lowercase();
-                                let slug =
-                                    lower.rsplit('/').next().unwrap_or(lower.as_str()).to_string();
+                                let slug = lower
+                                    .rsplit('/')
+                                    .next()
+                                    .unwrap_or(lower.as_str())
+                                    .to_string();
                                 inv.excluded_repos.insert(lower);
                                 inv.excluded_repo_slugs.insert(slug);
                             }
@@ -1479,8 +1497,7 @@ pub fn parse_failure_review_toml(content: &str) -> FailureReviewInventory {
                     } else if let Some(mid) = key.strip_prefix("no_") {
                         if let Some(app) = mid.strip_suffix("_commands_by_review") {
                             if !app.is_empty() && !app.contains('_') {
-                                inv.command_restricted_apps
-                                    .insert(app.to_ascii_lowercase());
+                                inv.command_restricted_apps.insert(app.to_ascii_lowercase());
                             }
                         }
                     }
@@ -1542,7 +1559,10 @@ fn is_app_excluded_with(
         if !rl.is_empty()
             && (inv.excluded_repos.contains(&rl)
                 || inv.retired_system_slugs.contains(rslug)
-                || topo.excluded_repos.iter().any(|x| x.eq_ignore_ascii_case(&rl)))
+                || topo
+                    .excluded_repos
+                    .iter()
+                    .any(|x| x.eq_ignore_ascii_case(&rl)))
         {
             return true;
         }
@@ -1656,8 +1676,7 @@ pub fn is_retired_or_paused_repo_or_component(repo: &str, component: &str) -> bo
             if inv.excluded_repos.contains(&r) {
                 return true;
             }
-        } else if inv.retired_system_slugs.contains(r_slug)
-            || inv.excluded_app_ids.contains(r_slug)
+        } else if inv.retired_system_slugs.contains(r_slug) || inv.excluded_app_ids.contains(r_slug)
         {
             return true;
         }
@@ -1822,26 +1841,33 @@ pub fn discover_web_urls() -> Vec<(String, String)> {
     let website_repo = discover_website_repo().unwrap_or_else(self_repo);
 
     if !topo.web_urls.is_empty() {
-        return topo
-            .web_urls
-            .into_iter()
-            .map(|u| {
-                let repo = inv
-                    .web_url_repos
-                    .iter()
-                    .find(|(wu, _)| wu.trim_end_matches('/') == u.trim_end_matches('/'))
-                    .map(|(_, r)| r.clone())
-                    .unwrap_or_else(|| website_repo.clone());
-                (u, repo)
-            })
-            .collect();
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for raw in topo.web_urls {
+            let u = strip_url_punctuation(&raw).to_string();
+            if u.is_empty() || !seen.insert(u.to_ascii_lowercase()) {
+                continue;
+            }
+            let repo = inv
+                .web_url_repos
+                .iter()
+                .find(|(wu, _)| wu.trim_end_matches('/') == u.trim_end_matches('/'))
+                .map(|(_, r)| r.clone())
+                .unwrap_or_else(|| website_repo.clone());
+            out.push((u, repo));
+        }
+        return out;
     }
 
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for (url, repo) in &inv.web_url_repos {
-        if seen.insert(url.to_ascii_lowercase()) {
-            out.push((url.clone(), repo.clone()));
+        let cleaned = strip_url_punctuation(url);
+        if cleaned.is_empty() {
+            continue;
+        }
+        if seen.insert(cleaned.to_ascii_lowercase()) {
+            out.push((cleaned.to_string(), repo.clone()));
         }
     }
     out
@@ -2069,7 +2095,10 @@ pub fn resolve_guardian_from_states(
 ) -> String {
     let target = repo_or_domain.trim();
     let target_norm = normalize_domain_key(target);
-    let target_slug = target_norm.rsplit('/').next().unwrap_or(target_norm.as_str());
+    let target_slug = target_norm
+        .rsplit('/')
+        .next()
+        .unwrap_or(target_norm.as_str());
     let comp_lower = component.trim().to_ascii_lowercase();
 
     let topo = local_topology();
@@ -2104,8 +2133,7 @@ pub fn resolve_guardian_from_states(
                     && !rn.contains('*')
                     && (rn == target_norm
                         || (!target_slug.is_empty() && rs == target_slug)
-                        || (!comp_lower.is_empty()
-                            && component_matches_slug(&comp_lower, rs)))
+                        || (!comp_lower.is_empty() && component_matches_slug(&comp_lower, rs)))
             });
             if direct {
                 matches.push((owned.len(), aid.to_string()));

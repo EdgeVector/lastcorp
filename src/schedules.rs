@@ -1402,9 +1402,11 @@ pub async fn execute_agent_directives(
                 status,
                 reason,
             } => {
-                if let Some(mut cmd) = crate::registry_catalog::declared_project_register_cli_command(
-                    &["--by", agent_id, "set", slug, status, "--reason", reason],
-                ) {
+                if let Some(mut cmd) =
+                    crate::registry_catalog::declared_project_register_cli_command(&[
+                        "--by", agent_id, "set", slug, status, "--reason", reason,
+                    ])
+                {
                     if let Ok(Ok(out)) =
                         tokio::time::timeout(std::time::Duration::from_secs(8), cmd.output()).await
                     {
@@ -1416,7 +1418,10 @@ pub async fn execute_agent_directives(
                                     "PROJECT_STATUS_UPDATED",
                                     slug,
                                     "ok",
-                                    &format!("Set project `{}` status to `{}`: {}", slug, status, reason),
+                                    &format!(
+                                        "Set project `{}` status to `{}`: {}",
+                                        slug, status, reason
+                                    ),
                                     json!({ "slug": slug, "status": status, "reason": reason }),
                                 )
                                 .await;

@@ -2330,7 +2330,10 @@ pub(crate) fn extract_canonical_papercut_slug(
     None
 }
 
-async fn run_declared_defect_cli(args: &[&str], timeout_ms: u64) -> Result<(bool, String, String), String> {
+async fn run_declared_defect_cli(
+    args: &[&str],
+    timeout_ms: u64,
+) -> Result<(bool, String, String), String> {
     let mut cmd = crate::registry_catalog::declared_defect_cli_command(args)
         .ok_or_else(|| "declared defect tracker CLI is unavailable".to_string())?;
     let out = tokio::time::timeout(Duration::from_millis(timeout_ms), cmd.output())
@@ -2352,9 +2355,7 @@ struct PapercutShowStatus {
 }
 
 async fn query_papercut_show_status(slug: &str) -> Option<PapercutShowStatus> {
-    let (ok, stdout, _) = run_declared_defect_cli(&["show", slug], 4_000)
-        .await
-        .ok()?;
+    let (ok, stdout, _) = run_declared_defect_cli(&["show", slug], 4_000).await.ok()?;
     if !ok || stdout.trim().is_empty() {
         return None;
     }

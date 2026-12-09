@@ -162,8 +162,7 @@ fn parse_iso_secs(raw: &str) -> Option<u64> {
     if t.len() >= 20 && t.as_bytes().get(10) == Some(&b'T') {
         let rest = &t[19..];
         let valid_utc = (rest == "Z" || rest == "+00:00")
-            || (rest.starts_with('.')
-                && (rest.ends_with('Z') || rest.ends_with("+00:00")));
+            || (rest.starts_with('.') && (rest.ends_with('Z') || rest.ends_with("+00:00")));
         if valid_utc {
             let norm = format!("{}Z", &t[..19]);
             return parse_rfc3339_secs(&norm);
@@ -410,32 +409,37 @@ async fn upsert_dossier(db: &LastDbClient, dossier: &QualificationDossier) -> us
     count
 }
 
-fn resolve_app_target(
-    raw_token: &str,
-    disc: &QualificationDiscovery,
-) -> Option<QualTarget> {
+fn resolve_app_target(raw_token: &str, disc: &QualificationDiscovery) -> Option<QualTarget> {
     let tok = raw_token.trim().to_ascii_lowercase();
     if tok.is_empty() || tok == "-" {
         return None;
     }
     let tok_slug = tok.rsplit('/').next().unwrap_or(tok.as_str()).trim();
-    let app = disc.active_apps.iter().find(|a| {
-        a.app_id.eq_ignore_ascii_case(tok_slug)
-            || (!a.repo.is_empty() && a.repo.eq_ignore_ascii_case(&tok))
-            || a.cli_commands.iter().any(|c| c.eq_ignore_ascii_case(tok_slug))
-            || (crate::registry_catalog::is_self_domain(tok_slug)
-                && a.app_id.eq_ignore_ascii_case(crate::registry_catalog::self_app_id()))
-    }).or_else(|| {
-        let base = tok_slug.strip_suffix("-ci").unwrap_or(tok_slug);
-        disc.active_apps.iter().find(|a| {
-            a.app_id.eq_ignore_ascii_case(base)
-                || a.cli_commands.iter().any(|c| c.eq_ignore_ascii_case(base))
-                || base.starts_with(&format!("{}-", a.app_id.to_ascii_lowercase()))
-                || a.cli_commands.iter().any(|c| {
-                    !c.ends_with("-mcp") && base.starts_with(&format!("{}-", c.to_ascii_lowercase()))
-                })
+    let app = disc
+        .active_apps
+        .iter()
+        .find(|a| {
+            a.app_id.eq_ignore_ascii_case(tok_slug)
+                || (!a.repo.is_empty() && a.repo.eq_ignore_ascii_case(&tok))
+                || a.cli_commands
+                    .iter()
+                    .any(|c| c.eq_ignore_ascii_case(tok_slug))
+                || (crate::registry_catalog::is_self_domain(tok_slug)
+                    && a.app_id
+                        .eq_ignore_ascii_case(crate::registry_catalog::self_app_id()))
         })
-    })?;
+        .or_else(|| {
+            let base = tok_slug.strip_suffix("-ci").unwrap_or(tok_slug);
+            disc.active_apps.iter().find(|a| {
+                a.app_id.eq_ignore_ascii_case(base)
+                    || a.cli_commands.iter().any(|c| c.eq_ignore_ascii_case(base))
+                    || base.starts_with(&format!("{}-", a.app_id.to_ascii_lowercase()))
+                    || a.cli_commands.iter().any(|c| {
+                        !c.ends_with("-mcp")
+                            && base.starts_with(&format!("{}-", c.to_ascii_lowercase()))
+                    })
+            })
+        })?;
 
     let bin = crate::registry_catalog::primary_cli_command(app)?;
     let probe_args = crate::registry_catalog::probe_args_for_installed_app(app);
@@ -512,8 +516,8 @@ fn map_target(repo: &str, comp: &str, disc: &QualificationDiscovery) -> Option<Q
         })
         .map(|(rk, url)| (rk.clone(), url.clone()))
     {
-        let canonical = crate::registry_catalog::normalize_repo_ref(&probe_url.0)
-            .unwrap_or(probe_url.0);
+        let canonical =
+            crate::registry_catalog::normalize_repo_ref(&probe_url.0).unwrap_or(probe_url.0);
         let tid = canonical.rsplit('/').next().unwrap_or(&c).to_string();
         return Some(QualTarget::LiveSurfaceRepo {
             target_id: tid,
@@ -564,7 +568,10 @@ async fn fetch_installed_app_statuses() -> HashMap<String, InstalledAppInfo> {
             .trim()
             .to_string();
         let version = receipt
-            .and_then(|r| r.get("version").or_else(|| r.pointer("/listing/app_version")))
+            .and_then(|r| {
+                r.get("version")
+                    .or_else(|| r.pointer("/listing/app_version"))
+            })
             .and_then(Value::as_str)
             .unwrap_or("unknown")
             .trim()
@@ -598,12 +605,24 @@ async fn fetch_installed_app_statuses() -> HashMap<String, InstalledAppInfo> {
     out
 }
 
-async fn fetch_prod_catalog(channel: &str) -> Result<(usize, HashMap<String, CatalogEntry>), String> {
-    let args = ["app", "list", "--env", "prod", "--channel", channel, "--json"];
+async fn fetch_prod_catalog(
+    channel: &str,
+) -> Result<(usize, HashMap<String, CatalogEntry>), String> {
+    let args = [
+        "app",
+        "list",
+        "--env",
+        "prod",
+        "--channel",
+        channel,
+        "--json",
+    ];
     let (ok, so, se, _, _) = exec_cmd("lastdb", &args, None, true, 12, "app_list").await;
     if !ok {
         let msg = clean(if se.trim().is_empty() { &so } else { &se }, 140);
-        return Err(format!("`lastdb app list --channel {channel}` failed: {msg}"));
+        return Err(format!(
+            "`lastdb app list --channel {channel}` failed: {msg}"
+        ));
     }
     let slice = so
         .find('{')
@@ -1010,8 +1029,8 @@ async fn check_local_service_health(url: &str) -> Result<String, String> {
     if status.trim() != "200" {
         return Err(format!("{url} HTTP {}", status.trim()));
     }
-    let val: Value = serde_json::from_str(body.trim())
-        .map_err(|e| format!("{url} invalid JSON: {e}"))?;
+    let val: Value =
+        serde_json::from_str(body.trim()).map_err(|e| format!("{url} invalid JSON: {e}"))?;
     if val.get("ok").and_then(Value::as_bool) != Some(true) {
         return Err(format!("{url} ok!=true"));
     }
@@ -1052,7 +1071,10 @@ async fn run_live_surface_probe(
             let (surf_ok, surf_note) = match (next_cat, stable_cat) {
                 (Ok((n_len, _)), Ok((s_len, _))) => (
                     true,
-                    format!("prod/next={} apps, prod/stable={} apps (v2 sigs valid)", n_len, s_len),
+                    format!(
+                        "prod/next={} apps, prod/stable={} apps (v2 sigs valid)",
+                        n_len, s_len
+                    ),
                 ),
                 (Err(e), _) | (_, Err(e)) => (false, e.clone()),
             };
@@ -1178,8 +1200,8 @@ async fn is_fix_covered(
                 }
                 let merged_ts = parse_iso_secs(&meta.merged_at);
                 if fix_repo.eq_ignore_ascii_case(repo) {
-                    let sha_matches = !meta.merge_commit_oid.is_empty()
-                        && meta.merge_commit_oid == inst.sha;
+                    let sha_matches =
+                        !meta.merge_commit_oid.is_empty() && meta.merge_commit_oid == inst.sha;
                     let commit_covers = meta
                         .commit_date
                         .as_deref()
@@ -1210,13 +1232,16 @@ async fn is_fix_covered(
                             format!("installed `{app_id}` is behind published channel SHA"),
                         );
                     }
-                    return (true, format!("{fix_repo}#{pr_num} covered in installed `{}`", short_sha(&inst.sha)));
+                    return (
+                        true,
+                        format!(
+                            "{fix_repo}#{pr_num} covered in installed `{}`",
+                            short_sha(&inst.sha)
+                        ),
+                    );
                 }
                 if !installed_is_current {
-                    return (
-                        false,
-                        format!("installed `{app_id}` is not current"),
-                    );
+                    return (false, format!("installed `{app_id}` is not current"));
                 }
                 if let Some(fix_pulse) = pulses.get(&fix_repo) {
                     let pulse_ts = parse_iso_secs(&fix_pulse.committed_date);
@@ -1229,7 +1254,10 @@ async fn is_fix_covered(
                         );
                     }
                 }
-                return (true, format!("cross-repo `{fix_repo}#{pr_num}` merged and `{app_id}` current"));
+                return (
+                    true,
+                    format!("cross-repo `{fix_repo}#{pr_num}` merged and `{app_id}` current"),
+                );
             }
 
             if !installed_is_current {
@@ -1237,14 +1265,21 @@ async fn is_fix_covered(
             }
             let upd_ts = parse_iso_secs(det_updated_at);
             if let (Some(rt), Some(ut)) = (release_pub_ts, upd_ts) {
-                if rt < ut && !fixed_by.to_ascii_lowercase().contains("never actually broken") {
+                if rt < ut
+                    && !fixed_by
+                        .to_ascii_lowercase()
+                        .contains("never actually broken")
+                {
                     return (
                         false,
                         format!("installed release `{release_pub}` predates fix update `{det_updated_at}`"),
                     );
                 }
             }
-            (true, format!("installed `{app_id}` current on `{}`", short_sha(&inst.sha)))
+            (
+                true,
+                format!("installed `{app_id}` current on `{}`", short_sha(&inst.sha)),
+            )
         }
         QualTarget::LiveSurfaceRepo { repo, .. } => {
             let Some(pulse) = pulses.get(repo.as_str()) else {
@@ -1258,7 +1293,10 @@ async fn is_fix_covered(
                 if pulse_ts.is_none_or(|pt| pt < after_ts) {
                     return (
                         false,
-                        format!("sighting `{after_fix_at}` is newer than main `{}`", pulse.committed_date),
+                        format!(
+                            "sighting `{after_fix_at}` is newer than main `{}`",
+                            pulse.committed_date
+                        ),
                     );
                 }
             }
@@ -1278,7 +1316,10 @@ async fn is_fix_covered(
                     if pulse_ts.zip(merged_ts).is_none_or(|(pt, mt)| pt < mt) {
                         return (
                             false,
-                            format!("`{repo}` main commit `{}` predates `{fix_repo}#{pr_num}`", pulse.committed_date),
+                            format!(
+                                "`{repo}` main commit `{}` predates `{fix_repo}#{pr_num}`",
+                                pulse.committed_date
+                            ),
                         );
                     }
                 } else if let Some(fix_pulse) = pulses.get(&fix_repo) {
@@ -1293,7 +1334,10 @@ async fn is_fix_covered(
                     }
                 }
             }
-            (true, format!("`{repo}` main green at `{}`", short_sha(&pulse.head_oid)))
+            (
+                true,
+                format!("`{repo}` main green at `{}`", short_sha(&pulse.head_oid)),
+            )
         }
     }
 }
@@ -1543,7 +1587,9 @@ pub async fn run_isolated_qualification_pass(
             {
                 if let Some(prev) = existing
                     .iter()
-                    .find(|d| d.probe_passed && d.papercut_slug == det.slug && d.published_sha == sha)
+                    .find(|d| {
+                        d.probe_passed && d.papercut_slug == det.slug && d.published_sha == sha
+                    })
                     .or_else(|| passed_app_sha.get(&(target_id.clone(), sha.clone())))
                 {
                     let ev = clean(
@@ -1602,7 +1648,10 @@ pub async fn run_isolated_qualification_pass(
 
         if force_slug.is_none() {
             if let QualTarget::LiveSurfaceRepo { repo, .. } = &target {
-                if pulses.get(repo.as_str()).is_some_and(pulse_is_pending_without_failure) {
+                if pulses
+                    .get(repo.as_str())
+                    .is_some_and(pulse_is_pending_without_failure)
+                {
                     continue;
                 }
             }
@@ -1615,7 +1664,9 @@ pub async fn run_isolated_qualification_pass(
 
         let (probe_passed, isolated_env, probe_command, output_excerpt, canonical_err) =
             match &target {
-                QualTarget::InstalledApp { bin, probe_args, .. } => {
+                QualTarget::InstalledApp {
+                    bin, probe_args, ..
+                } => {
                     if installed_info.is_none_or(|i| i.state != "current") {
                         (
                             false,
@@ -1717,13 +1768,10 @@ pub async fn run_isolated_qualification_pass(
             passed_app_sha.insert((target_id.clone(), sha.clone()), dossier.clone());
 
             if det.state.eq_ignore_ascii_case("fixed") && fix_covered {
-                let closed_ok = close_papercut_verified(
-                    &det.slug,
-                    &ev_text,
-                    &dossier.probe_command,
-                )
-                .await
-                .is_ok();
+                let closed_ok =
+                    close_papercut_verified(&det.slug, &ev_text, &dossier.probe_command)
+                        .await
+                        .is_ok();
                 if closed_ok {
                     verified_closed.push(det.slug.clone());
                 }
@@ -1750,7 +1798,14 @@ pub async fn run_isolated_qualification_pass(
                     )
                 };
                 let _ = sup
-                    .log_ledger(OWNER, act, &dossier.papercut_slug, verd, &msg, json!(&dossier))
+                    .log_ledger(
+                        OWNER,
+                        act,
+                        &dossier.papercut_slug,
+                        verd,
+                        &msg,
+                        json!(&dossier),
+                    )
                     .await;
             } else {
                 let _ = sup

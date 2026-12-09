@@ -130,10 +130,7 @@ async fn exec_cmd(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let is_lastdb = Path::new(program)
-        .file_name()
-        .and_then(|n| n.to_str())
-        == Some("lastdb");
+    let is_lastdb = Path::new(program).file_name().and_then(|n| n.to_str()) == Some("lastdb");
     if is_lastdb {
         crate::config_env::configure_lastdb_subprocess_env(&mut cmd, true);
     } else {
@@ -324,17 +321,17 @@ async fn journey_cli_guest_portability(
     let (mut tested, mut skipped, mut failures) = (Vec::new(), 0usize, Vec::new());
 
     let default_org = crate::registry_catalog::self_repo_org();
-    let lastdb_repo = crate::registry_catalog::find_repo_by_slug("lastdb")
-        .unwrap_or_else(|| {
-            if default_org.is_empty() {
-                "lastdb".to_string()
-            } else {
-                format!("{}/lastdb", default_org)
-            }
-        });
+    let lastdb_repo = crate::registry_catalog::find_repo_by_slug("lastdb").unwrap_or_else(|| {
+        if default_org.is_empty() {
+            "lastdb".to_string()
+        } else {
+            format!("{}/lastdb", default_org)
+        }
+    });
     let mut cli_targets: Vec<(String, String, String)> =
         vec![("lastdb".to_string(), "lastdb".to_string(), lastdb_repo)];
-    let mut seen_cmds: std::collections::HashSet<String> = ["lastdb".to_string()].into_iter().collect();
+    let mut seen_cmds: std::collections::HashSet<String> =
+        ["lastdb".to_string()].into_iter().collect();
 
     for app in crate::registry_catalog::discover_active_installed_apps() {
         let Some(cmd_name) = crate::registry_catalog::primary_cli_command(&app) else {
@@ -359,7 +356,9 @@ async fn journey_cli_guest_portability(
             skipped += 1;
             continue;
         }
-        match check_single_guest_cli(name, app_id, repo, &bin_path, home, &guest_env, &markers).await {
+        match check_single_guest_cli(name, app_id, repo, &bin_path, home, &guest_env, &markers)
+            .await
+        {
             Ok(()) => tested.push(name.clone()),
             Err(fail) => failures.push(fail),
         }
@@ -523,7 +522,14 @@ async fn journey_public_web_surfaces() -> JourneyCheckResult {
     for url in &urls {
         match run_cmd(
             "curl",
-            &["-fsSL", "--max-time", "6", "-w", "\n%{http_code}", url.as_str()],
+            &[
+                "-fsSL",
+                "--max-time",
+                "6",
+                "-w",
+                "\n%{http_code}",
+                url.as_str(),
+            ],
             8,
         )
         .await
@@ -553,18 +559,19 @@ async fn journey_public_web_surfaces() -> JourneyCheckResult {
     } else {
         Err(errs.join("; "))
     };
-    make_result(
-        "public-web-surfaces",
-        "Public web surfaces",
-        started,
-        res,
-    )
+    make_result("public-web-surfaces", "Public web surfaces", started, res)
 }
 
 async fn journey_clean_room_dev_node(temp_dir: &Path) -> JourneyCheckResult {
     let started = Instant::now();
+    let state_dir = temp_dir.join("s");
+    let _ = tokio::fs::create_dir_all(&state_dir).await;
     let tmp_str = temp_dir.to_string_lossy();
-    let env_kv = [("TMPDIR", tmp_str.as_ref())];
+    let state_str = state_dir.to_string_lossy();
+    let env_kv = [
+        ("TMPDIR", tmp_str.as_ref()),
+        ("XDG_STATE_HOME", state_str.as_ref()),
+    ];
     let (mut notes, mut errs) = (Vec::new(), Vec::new());
 
     match exec_cmd(
@@ -753,7 +760,13 @@ pub async fn run_ecosystem_journey_dogfood(
         return None;
     }
     let home = crate::config_env::home_dir();
-    let temp_dir = std::env::temp_dir().join(format!("lastcorp-ecodogfood-{}", Uuid::new_v4()));
+    let base_tmp = if Path::new("/tmp").is_dir() {
+        std::path::PathBuf::from("/tmp")
+    } else {
+        std::env::temp_dir()
+    };
+    let short_id = Uuid::new_v4().simple().to_string();
+    let temp_dir = base_tmp.join(format!("lc-df-{}", &short_id[..8]));
     let _ = tokio::fs::create_dir_all(&temp_dir).await;
 
     let ((cli_res, cli_failures), reg_res, web_res) = tokio::join!(
