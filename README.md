@@ -31,6 +31,23 @@ lastcorp shipped                        # Chronological feed of merged PRs & aud
 lastcorp dogfood                        # Headless browser UX & layout check
 ```
 
+## Project sessions
+
+Open **Projects** in LastCorp and choose a Shipyard project, or use the CLI:
+
+```bash
+lastcorp project list
+lastcorp project launch main/example "Review the rollout and identify the next decision"
+lastcorp project show main/example
+lastcorp project resume main/example "Continue from the last handoff"
+lastcorp project conflict main/example main/other-project "Both plans require different behavior from the same interface"
+lastcorp project resolve main/example
+```
+
+A project session runs the registered project lead, with the CEO handling projects that have no registered LastCorp lead. Each turn receives the current project outcome and recent conversation. These sessions use the existing read-only agent router. LastCorp stores the session receipt and conversation under the project key.
+
+A lead's conflict report and an operator's escalation both reach the CEO inbox and pause project sessions pending a decision. **Ask CEO to resolve** brings both project descriptions, when available, and the conflict into a CEO session. If the CEO needs a Founder decision, supply it in a new resolution turn. A completed CEO decision appears in the projects' conversation history.
+
 ## Choosing models
 
 Each provider has three tiers: `fast`, `normal` and `hard`. A tier set to `auto` uses the newest model the provider offers. For Codex that is read from `codex debug models`: the newest listed model of the `luna` (fast), `terra` (normal) and `sol` (hard) families, so a new `gpt-6.2-sol` is used without a LastCorp update. Hidden models are never chosen. If the catalog cannot be read, LastCorp falls back to built-in defaults. Claude's `haiku`, `sonnet` and `opus` already follow the latest release.

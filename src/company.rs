@@ -136,6 +136,40 @@ pub struct NewWorkRequest {
     pub auto_execute: bool,
 }
 
+pub(crate) fn comm_message(
+    inbox_id: &str,
+    thread_id: &str,
+    sender_id: &str,
+    recipient_id: &str,
+    msg_kind: &str,
+    subject: &str,
+    body: &str,
+    msg_status: &str,
+    related_work_id: &str,
+) -> (String, String, Value) {
+    let epoch_ms = now_epoch_ms();
+    let short_id = Uuid::new_v4().to_string()[..8].to_string();
+    let msg_id = format!("msg-{}-{}", epoch_ms, short_id);
+    let range_key = inv_ts_range_key(epoch_ms, &short_id);
+    let now = now_rfc3339();
+
+    let record = json!({
+        "msg_id": msg_id,
+        "thread_id": thread_id,
+        "inbox_id": inbox_id,
+        "sender_id": sender_id,
+        "recipient_id": recipient_id,
+        "msg_kind": msg_kind,
+        "subject": subject,
+        "body": body,
+        "msg_status": msg_status,
+        "related_work_id": related_work_id,
+        "created_at": now,
+        "sent_at": format_rfc3339_millis(epoch_ms),
+    });
+    (msg_id, range_key, record)
+}
+
 impl CompanySupervisor {
     pub fn new(db: LastDbClient) -> Self {
         let router = AgentRouter::new(db.clone());
@@ -748,27 +782,17 @@ impl CompanySupervisor {
         msg_status: &str,
         related_work_id: &str,
     ) -> Result<String, LastDbError> {
-        let epoch_ms = now_epoch_ms();
-        let short_id = Uuid::new_v4().to_string()[..8].to_string();
-        let msg_id = format!("msg-{}-{}", epoch_ms, short_id);
-        let range_key = inv_ts_range_key(epoch_ms, &short_id);
-        let now = now_rfc3339();
-
-        let record = json!({
-            "msg_id": msg_id,
-            "thread_id": thread_id,
-            "inbox_id": inbox_id,
-            "sender_id": sender_id,
-            "recipient_id": recipient_id,
-            "msg_kind": msg_kind,
-            "subject": subject,
-            "body": body,
-            "msg_status": msg_status,
-            "related_work_id": related_work_id,
-            "created_at": now,
-            "sent_at": format_rfc3339_millis(epoch_ms),
-        });
-
+        let (msg_id, range_key, record) = comm_message(
+            inbox_id,
+            thread_id,
+            sender_id,
+            recipient_id,
+            msg_kind,
+            subject,
+            body,
+            msg_status,
+            related_work_id,
+        );
         self.db
             .create_record(SCHEMA_COMM_MESSAGE, inbox_id, Some(&range_key), record)
             .await?;

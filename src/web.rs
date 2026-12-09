@@ -76,6 +76,13 @@ pub fn build_router(sup: CompanySupervisor) -> Router {
         .route("/api/agents/{id}/toggle", post(api_agent_toggle))
         .route("/api/agents/{id}/docs", post(api_agent_upsert_doc))
         .route("/api/agents/{id}/loops", post(api_agent_loops_action))
+        .route("/api/projects", get(api_projects))
+        .route("/api/projects/{yard}/{slug}", get(api_project))
+        .route("/api/projects/{yard}/{slug}/run", post(api_project_run))
+        .route(
+            "/api/projects/{yard}/{slug}/conflict",
+            post(api_project_conflict),
+        )
         .route("/api/work", post(api_create_work))
         .route("/api/work/{id}/action", post(api_work_action))
         .route("/api/work/{id}/retry", post(api_work_retry))
@@ -299,6 +306,65 @@ fn err_response(err: LastDbError) -> (StatusCode, Json<Value>) {
             }
         })),
     )
+}
+
+async fn api_projects() -> impl IntoResponse {
+    crate::project::list().await.map(Json).map_err(err_response)
+}
+
+async fn api_project(
+    State(sup): State<CompanySupervisor>,
+    Path((yard, slug)): Path<(String, String)>,
+) -> impl IntoResponse {
+    crate::project::show(&sup, &format!("{yard}/{slug}"))
+        .await
+        .map(Json)
+        .map_err(err_response)
+}
+
+#[derive(Deserialize)]
+struct ProjectRunRequest {
+    action: crate::project::ProjectAction,
+    #[serde(default)]
+    brief: String,
+}
+
+async fn api_project_run(
+    State(sup): State<CompanySupervisor>,
+    Path((yard, slug)): Path<(String, String)>,
+    Json(request): Json<ProjectRunRequest>,
+) -> impl IntoResponse {
+    crate::project::run(
+        &sup,
+        request.action,
+        &format!("{yard}/{slug}"),
+        &request.brief,
+    )
+    .await
+    .map(Json)
+    .map_err(err_response)
+}
+
+#[derive(Deserialize)]
+struct ProjectConflictRequest {
+    other_project: String,
+    detail: String,
+}
+
+async fn api_project_conflict(
+    State(sup): State<CompanySupervisor>,
+    Path((yard, slug)): Path<(String, String)>,
+    Json(request): Json<ProjectConflictRequest>,
+) -> impl IntoResponse {
+    crate::project::escalate(
+        &sup,
+        &format!("{yard}/{slug}"),
+        &request.other_project,
+        &request.detail,
+    )
+    .await
+    .map(Json)
+    .map_err(err_response)
 }
 
 #[derive(Deserialize)]

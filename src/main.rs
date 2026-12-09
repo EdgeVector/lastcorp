@@ -16,6 +16,7 @@ mod north_star;
 mod papercut_groomer;
 mod pr_shepherd;
 mod probes;
+mod project;
 mod qualification_runner;
 mod read_gate;
 mod registry_catalog;
@@ -271,6 +272,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .unwrap_or("")
                 );
             }
+            Ok(())
+        }
+        "project" => {
+            use project::ProjectAction;
+            let result = match &args[1..] {
+                [] => project::list().await?,
+                [action] if action == "list" => project::list().await?,
+                [action, key] if action == "show" => project::show(&sup, key).await?,
+                [action, key, other, detail] if action == "conflict" => {
+                    project::escalate(&sup, key, other, detail).await?
+                }
+                [action, key, brief @ ..]
+                    if matches!(action.as_str(), "launch" | "resume" | "resolve") && brief.len() <= 1 =>
+                {
+                    let action = match action.as_str() {
+                        "launch" => ProjectAction::Launch,
+                        "resume" => ProjectAction::Resume,
+                        _ => ProjectAction::Resolve,
+                    };
+                    project::run(&sup, action, key, brief.first().map_or("", String::as_str)).await?
+                }
+                _ => return Err("Usage: lastcorp project list | show <project> | launch <project> [brief] | resume <project> [brief] | conflict <project> <other> <detail> | resolve <project> [brief]".into()),
+            };
+            println!("{}", serde_json::to_string_pretty(&result)?);
             Ok(())
         }
         "ask" | "chat" => {
@@ -1034,9 +1059,8 @@ fn spawn_serve_rollover_watchdog(socket_path: String, pid_file: String) {
         .and_then(|p| std::fs::canonicalize(p).ok())
         .and_then(|p| p.parent().and_then(|d| d.parent()).map(|s| s.to_path_buf()));
     let current_link = {
-        let apps_root = env::var("LASTDB_APPS_ROOT").unwrap_or_else(|_| {
-            format!("{}/.local/share/lastdb-apps", config_env::home_dir())
-        });
+        let apps_root = env::var("LASTDB_APPS_ROOT")
+            .unwrap_or_else(|_| format!("{}/.local/share/lastdb-apps", config_env::home_dir()));
         std::path::PathBuf::from(apps_root)
             .join("lastcorp")
             .join("current")
@@ -1126,6 +1150,7 @@ fn print_help() {
            lastcorp schemas                      Print typed LastDB schema declarations as JSON\n\
            lastcorp agents                       List all registered leadership & teammates\n\
            lastcorp inspect <AGENT_ID>           Inspect a teammate's charter, docs & ledger\n\
+           lastcorp project [list|show|launch|resume|conflict|resolve] Work from registered projects\n\
            lastcorp ask <AGENT_ID> \"<MSG>\"       Talk directly to any teammate (--llm for CLI model)\n\
            lastcorp hire --domain <OWNER/REPO>   Register & spawn a new Domain Teammate\n\
            lastcorp propose --title ...          Submit a task through CEO -> CTO gate\n\
