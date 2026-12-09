@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::hash::Hash;
 use std::path::Path;
@@ -726,9 +726,30 @@ impl<K: Eq + Hash + Clone, V: Clone> BoundedLru<K, V> {
 type PrDiffCache = Mutex<BoundedLru<(String, u64, String), String>>;
 type RestEtagCache = Mutex<BoundedLru<String, (String, String)>>;
 
+static GITHUB_PR_REFRESH_INFLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
 fn github_pr_probe_cache() -> &'static Mutex<PrProbeCacheMap> {
     static CACHE: OnceLock<Mutex<PrProbeCacheMap>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn github_pr_refresh_inflight() -> &'static Mutex<HashSet<String>> {
+    GITHUB_PR_REFRESH_INFLIGHT.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+struct PrRefreshInflightGuard {
+    repos: Vec<String>,
+}
+
+impl Drop for PrRefreshInflightGuard {
+    fn drop(&mut self) {
+        let mut guard = github_pr_refresh_inflight()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for repo in &self.repos {
+            guard.remove(repo);
+        }
+    }
 }
 
 fn github_pr_diff_cache() -> &'static PrDiffCache {
@@ -1008,7 +1029,9 @@ async fn run_gh_graphql(query: &str, timeout_ms: u64) -> Option<Value> {
     // retain successful aliases and cache the missing repository as empty,
     // rather than falling back to one `gh pr list` process per repository.
     let stdout = String::from_utf8_lossy(&out.stdout);
-    serde_json::from_str::<Value>(&stdout).ok()
+    serde_json::from_str::<Value>(&stdout)
+        .ok()
+        .filter(|val| val.get("data").is_some())
 }
 
 /// Fetches a PR diff via `gh pr diff`, memoized immutably by `(repo, pr_number, head_ref_oid)`
@@ -1349,7 +1372,7 @@ pub async fn probe_github_prs_batched(repos: &[String]) -> HashMap<String, Vec<R
 }
 
 async fn probe_github_prs_cli_fallback(repo: &str) -> Vec<RepoPrItem> {
-    let Some(stdout) = run_cmd_timeout(
+    let parsed = match run_cmd_timeout(
         "gh",
         &[
             "pr",
@@ -1367,20 +1390,83 @@ async fn probe_github_prs_cli_fallback(repo: &str) -> Vec<RepoPrItem> {
         6000,
     )
     .await
-    else {
-        return Vec::new();
+    .and_then(|stdout| serde_json::from_str::<Value>(&stdout).ok())
+    {
+        Some(Value::Array(items)) => parse_repo_pr_items(&items),
+        _ => Vec::new(),
     };
-
-    let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&stdout) else {
-        return Vec::new();
-    };
-
-    let parsed = parse_repo_pr_items(&items);
 
     if let Ok(mut guard) = github_pr_probe_cache().lock() {
         guard.insert(repo.to_string(), (Instant::now(), parsed.clone()));
     }
     parsed
+}
+
+/// Non-blocking stale-while-revalidate GitHub PR probe for dashboard overview reads.
+/// Synchronously returns any cached `Vec<RepoPrItem>` entries (including stale entries past
+/// `GITHUB_PR_PROBE_TTL`) and schedules a deduplicated background GraphQL refresh for missing
+/// or stale repositories without waiting on any `gh` subprocess.
+pub fn probe_github_prs_nonblocking(repos: &[String]) -> HashMap<String, Vec<RepoPrItem>> {
+    let mut result = HashMap::new();
+    let mut concrete: Vec<String> = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in repos {
+        if let Some((full, _, _)) = parse_concrete_github_repo(raw) {
+            if seen.insert(full.clone()) {
+                concrete.push(full);
+            }
+        }
+    }
+    if concrete.is_empty() {
+        return result;
+    }
+
+    let mut stale_or_missing: Vec<String> = Vec::new();
+    if let Ok(guard) = github_pr_probe_cache().lock() {
+        for full in concrete {
+            match guard.get(&full) {
+                Some((at, cached)) => {
+                    result.insert(full.clone(), cached.clone());
+                    if at.elapsed() >= GITHUB_PR_PROBE_TTL {
+                        stale_or_missing.push(full);
+                    }
+                }
+                None => {
+                    stale_or_missing.push(full);
+                }
+            }
+        }
+    } else {
+        stale_or_missing = concrete;
+    }
+
+    if stale_or_missing.is_empty() {
+        return result;
+    }
+
+    let mut to_refresh: Vec<String> = Vec::new();
+    {
+        let mut inflight = github_pr_refresh_inflight()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for full in stale_or_missing {
+            if inflight.insert(full.clone()) {
+                to_refresh.push(full);
+            }
+        }
+    }
+
+    if !to_refresh.is_empty() {
+        let inflight_guard = PrRefreshInflightGuard { repos: to_refresh };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let guard = inflight_guard;
+                probe_github_prs_batched(&guard.repos).await;
+            });
+        }
+    }
+
+    result
 }
 
 pub async fn probe_github_prs(repo: &str) -> Vec<RepoPrItem> {

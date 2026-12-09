@@ -7,7 +7,6 @@ use crate::company::{
     GUARDIAN_PR_REVIEW_RESPONSE_WINDOW_SECS,
 };
 use crate::lastdb::{LastDbError, StoredRecord};
-use crate::probes::probe_github_prs_batched;
 use crate::router::{
     provider_health_state, recommend_healthiest_provider, summarize_latency_budget_breaches,
     summarize_provider_aggregates, summarize_provider_dependents,
@@ -62,6 +61,7 @@ pub fn build_router(sup: CompanySupervisor) -> Router {
         .route("/ui-features.css", get(serve_ui_features_css))
         .route("/ui-features.js", get(serve_ui_features_js))
         .route("/api/overview", get(api_overview))
+        .route("/api/roster", get(api_roster))
         .route("/api/shipped", get(api_shipped))
         .route("/api/changes", get(api_changes))
         .route(
@@ -437,7 +437,7 @@ const MAX_LEDGER_PAGE_SIZE: usize = 100;
 /// Keep the overview's finished Work history useful without turning its regular
 /// refresh into an unbounded history read. The Work tabs split this same batch
 /// into completed and rejected items locally.
-const OVERVIEW_DONE_WORK_ITEM_LIMIT: usize = 200;
+const OVERVIEW_DONE_WORK_ITEM_LIMIT: usize = 45;
 /// Keep the Digest useful at a glance while deriving it from the same bounded,
 /// newest-first finished WorkItem range as the Work view.
 const DIGEST_RECENT_REJECTION_LIMIT: usize = 6;
@@ -1305,93 +1305,57 @@ fn guardian_owned_work_rollups(
         .collect()
 }
 
-async fn api_overview(
-    State(sup): State<CompanySupervisor>,
-    Query(q): Query<OverviewQuery>,
-) -> impl IntoResponse {
-    let requested_ledger_limit = q.ledger_limit.unwrap_or(DEFAULT_LEDGER_PAGE_SIZE);
-    let ledger_limit = match requested_ledger_limit {
-        1..=MAX_LEDGER_PAGE_SIZE => requested_ledger_limit,
-        _ => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({
-                    "error": {
-                        "code": "invalid_ledger_limit",
-                        "message": format!("ledger_limit must be between 1 and {MAX_LEDGER_PAGE_SIZE}"),
-                    }
-                })),
-            )
-                .into_response();
-        }
-    };
-    let ledger_cursor = q
-        .ledger_cursor
-        .as_deref()
-        .map(str::trim)
-        .filter(|cursor| !cursor.is_empty());
-    if ledger_cursor.is_some_and(|cursor| cursor.len() > MAX_LEDGER_CURSOR_BYTES) {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "error": {
-                    "code": "invalid_ledger_cursor",
-                    "message": "ledger_cursor is too long",
-                }
-            })),
-        )
-            .into_response();
+fn truncate_utf8_chars(s: &str, max_chars: usize) -> Option<String> {
+    if max_chars == 0 {
+        return (!s.is_empty()).then(String::new);
     }
-    let ledger_filter = q
-        .work_item_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let (
-        reg_res,
-        state_res,
-        open_work_res,
-        done_work_res,
-        ledger_res,
-        contracts_res,
-        keyed_res,
-        providers_res,
-        routes_res,
-        founder_inbox_res,
-    ) = tokio::join!(
-        sup.db.read_all_in_schema(SCHEMA_AGENT_REGISTRY),
-        sup.db.read_all_in_schema(SCHEMA_AGENT_STATE),
-        // The Work view uses the indexed open range plus a bounded, newest-first
-        // finished range. Status tabs filter this one response locally; they do
-        // not create more LastDB reads or polling paths.
-        crate::work_index::open_items(&sup.db),
-        crate::work_index::done_items(&sup.db, Some(OVERVIEW_DONE_WORK_ITEM_LIMIT)),
-        sup.db.read_range_page(
-            SCHEMA_ACTION_LEDGER,
-            "GLOBAL",
-            None,
-            None,
-            ledger_cursor,
-            ledger_limit,
-        ),
-        sup.db
-            .read_range(SCHEMA_AGENT_DOC, "GLOBAL", None, None, 20),
-        sup.db.read_keys(&[
-            (SCHEMA_COMPANY_CONFIG, "settings", None),
-            (SCHEMA_DAILY_DIGEST, "LATEST", None),
-        ]),
-        sup.router.list_providers_detailed(),
-        sup.router.list_route_logs(35),
-        sup.db
-            .read_range(SCHEMA_COMM_MESSAGE, "FOUNDER", None, None, 60),
-    );
-    let (cfg_res, digest_res) = split_two(keyed_res);
+    if s.len() <= max_chars {
+        return None;
+    }
+    let mut iter = s.chars();
+    let keep = max_chars - 1;
+    let mut prefix = String::with_capacity(max_chars);
+    for _ in 0..keep {
+        let ch = iter.next()?;
+        prefix.push(ch);
+    }
+    let _boundary = iter.next()?;
+    if iter.next().is_none() {
+        return None;
+    }
+    prefix.push('…');
+    Some(prefix)
+}
 
-    let registries = match reg_res {
-        Ok(v) => v,
-        Err(e) => return err_response(e).into_response(),
+fn compact_overview_worker_run(mut worker_run: Value, is_finished_item: bool) -> Value {
+    let Some(map) = worker_run.as_object_mut() else {
+        return worker_run;
     };
-    let states = state_res.unwrap_or_default();
+    let text_cap = if is_finished_item { 320 } else { 800 };
+    let err_cap = if is_finished_item { 500 } else { 800 };
+    for field in ["signal_output", "worker_summary", "ceo_brief", "diff_stat"] {
+        if let Some(val) = map.get_mut(field) {
+            if let Some(s) = val.as_str() {
+                if let Some(truncated) = truncate_utf8_chars(s, text_cap) {
+                    *val = Value::String(truncated);
+                }
+            }
+        }
+    }
+    if let Some(val) = map.get_mut("last_error") {
+        if let Some(s) = val.as_str() {
+            if let Some(truncated) = truncate_utf8_chars(s, err_cap) {
+                *val = Value::String(truncated);
+            }
+        }
+    }
+    worker_run
+}
+
+fn merge_registry_and_state(
+    registries: Vec<StoredRecord>,
+    states: Vec<StoredRecord>,
+) -> Vec<Value> {
     let mut state_map: HashMap<String, Value> = HashMap::new();
     for s in states {
         let id = s
@@ -1463,55 +1427,345 @@ async fn api_overview(
             na.cmp(nb)
         })
     });
+    merged_agents
+}
 
-    // Each Guardian's compact Command count comes from its indexed owner-open
-    // range, not from the bounded Work history included in this overview.
-    // Run these independent owner reads together; the result is presentation
-    // telemetry only and is never retained outside this response.
-    let mut guardian_active_work_reads = tokio::task::JoinSet::new();
-    for agent in &merged_agents {
-        if agent.get("tier").and_then(Value::as_str) != Some("guardian") {
+fn extract_latest_founder_replies(
+    messages: Vec<StoredRecord>,
+) -> HashMap<String, (String, String, String)> {
+    let mut latest_founder_replies: HashMap<String, (String, String, String)> = HashMap::new();
+    for msg in messages {
+        let sender = msg
+            .record
+            .get("sender_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if sender.is_empty() || sender == "FOUNDER" || latest_founder_replies.contains_key(sender) {
             continue;
         }
-        let guardian_id = agent
+        let mid = msg
+            .record
+            .get("msg_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let cat = msg
+            .record
+            .get("created_at")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let body_preview: String = msg
+            .record
+            .get("body")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty() && !l.starts_with('#'))
+            .unwrap_or("")
+            .chars()
+            .take(96)
+            .collect();
+        if !mid.is_empty() {
+            latest_founder_replies.insert(sender.to_string(), (mid, cat, body_preview));
+        }
+    }
+    latest_founder_replies
+}
+
+async fn api_roster(State(sup): State<CompanySupervisor>) -> impl IntoResponse {
+    let (reg_res, state_res, open_work_res, founder_inbox_res) = tokio::join!(
+        sup.db.read_all_in_schema(SCHEMA_AGENT_REGISTRY),
+        sup.db.read_all_in_schema(SCHEMA_AGENT_STATE),
+        crate::work_index::open_items(&sup.db),
+        sup.db
+            .read_range(SCHEMA_COMM_MESSAGE, "FOUNDER", None, None, 60),
+    );
+    let registries = match reg_res {
+        Ok(v) => v,
+        Err(e) => return err_response(e).into_response(),
+    };
+    let mut merged_agents = merge_registry_and_state(registries, state_res.unwrap_or_default());
+    let now_secs = now_epoch_secs();
+
+    let mut seen_work_ids = HashSet::new();
+    let mut open_records = open_work_res.unwrap_or_default();
+    open_records.retain(|item| seen_work_ids.insert(item.key.hash.clone()));
+
+    let mut guardian_active_work_counts: HashMap<String, u64> = merged_agents
+        .iter()
+        .filter(|agent| agent.get("tier").and_then(Value::as_str) == Some("guardian"))
+        .filter_map(|agent| {
+            agent
+                .get("agent_id")
+                .and_then(Value::as_str)
+                .map(|id| (id.to_string(), 0_u64))
+        })
+        .collect();
+
+    let projected_open_work: Vec<Value> = open_records
+        .into_iter()
+        .map(|w| {
+            let mut obj = w.record;
+            let mut status = obj
+                .get("work_status")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if !crate::work_index::is_finished(&status) {
+                let owner = obj.get("owner_agent").and_then(Value::as_str).unwrap_or("");
+                if let Some(count) = guardian_active_work_counts.get_mut(owner) {
+                    *count += 1;
+                }
+            }
+            if status == "needs_attention" {
+                let (mapped_status, _) = crate::human_gates::classify_work_failure("");
+                status = mapped_status.to_string();
+                obj["work_status"] = json!(status);
+            }
+            if status == "waiting_on_founder" {
+                obj["blocker_reason"] =
+                    json!("Founder approval is required before this work can proceed.");
+            }
+            obj["attention_reasons"] = json!(work_attention_reasons(&obj, &Value::Null, now_secs));
+            obj
+        })
+        .collect();
+
+    let guardian_id_set: HashSet<&str> = merged_agents
+        .iter()
+        .filter(|agent| agent.get("tier").and_then(Value::as_str) == Some("guardian"))
+        .filter_map(|agent| agent.get("agent_id").and_then(Value::as_str))
+        .collect();
+    let guardian_owned_work_rollups =
+        guardian_owned_work_rollups(&projected_open_work, &guardian_id_set);
+
+    let mut open_pr_counts: HashMap<String, u64> = HashMap::new();
+    let mut pending_counts: HashMap<String, u64> = HashMap::new();
+    let mut needs_attention_counts: HashMap<String, u64> = HashMap::new();
+    for w in &projected_open_work {
+        let owner = w.get("owner_agent").and_then(Value::as_str).unwrap_or("");
+        if owner.is_empty() {
+            continue;
+        }
+        match w.get("work_status").and_then(Value::as_str).unwrap_or("") {
+            "pr_open" => *open_pr_counts.entry(owner.to_string()).or_insert(0) += 1,
+            "waiting_on_founder" => {
+                *needs_attention_counts.entry(owner.to_string()).or_insert(0) += 1;
+                *pending_counts.entry(owner.to_string()).or_insert(0) += 1;
+            }
+            "proposed" | "cto_review" | "active" | "executing" => {
+                *pending_counts.entry(owner.to_string()).or_insert(0) += 1
+            }
+            _ => {}
+        }
+    }
+
+    let latest_founder_replies =
+        extract_latest_founder_replies(founder_inbox_res.unwrap_or_default());
+
+    for agent in merged_agents.iter_mut() {
+        let id = agent
             .get("agent_id")
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
-        let supervisor = sup.clone();
-        guardian_active_work_reads.spawn(async move {
-            let active_count = supervisor
-                .active_work_for_guardian(&guardian_id)
-                .await?
-                .len() as u64;
-            Ok::<(String, u64), LastDbError>((guardian_id, active_count))
-        });
-    }
-    let mut guardian_active_work_counts: HashMap<String, u64> = HashMap::new();
-    while let Some(result) = guardian_active_work_reads.join_next().await {
-        let (guardian_id, active_count) = match result {
-            Ok(Ok(count)) => count,
-            Ok(Err(error)) => return err_response(error).into_response(),
-            Err(error) => {
-                return err_response(LastDbError {
-                    status: 500,
-                    code: "guardian_active_work_join_error".to_string(),
-                    message: error.to_string(),
-                    index: None,
-                    reason: None,
-                })
-                .into_response()
-            }
-        };
-        guardian_active_work_counts.insert(guardian_id, active_count);
+        if let Some((mid, cat, preview)) = latest_founder_replies.get(&id) {
+            agent["latest_founder_msg_id"] = json!(mid);
+            agent["latest_founder_msg_at"] = json!(cat);
+            agent["latest_founder_msg_preview"] = json!(preview);
+        }
+        let health_signal = agent
+            .get("health_signal")
+            .and_then(Value::as_str)
+            .unwrap_or("healthy")
+            .to_string();
+        let cadence_seconds = agent
+            .get("cadence_seconds")
+            .and_then(Value::as_u64)
+            .unwrap_or(60);
+        let heartbeat_age_secs = agent
+            .get("last_heartbeat_at")
+            .and_then(Value::as_str)
+            .and_then(parse_rfc3339_secs)
+            .map(|t| now_secs.saturating_sub(t));
+        let heartbeat_overdue_after_secs = cadence_seconds
+            .max(1)
+            .saturating_mul(GUARDIAN_HEARTBEAT_OVERDUE_CADENCES);
+        let heartbeat_overdue = guardian_heartbeat_is_overdue(heartbeat_age_secs, cadence_seconds);
+        let (score, label) = guardian_attention_score(
+            &health_signal,
+            heartbeat_age_secs,
+            cadence_seconds,
+            open_pr_counts.get(&id).copied().unwrap_or(0),
+            pending_counts.get(&id).copied().unwrap_or(0),
+            needs_attention_counts.get(&id).copied().unwrap_or(0),
+        );
+        agent["attention_score"] = json!(score);
+        agent["attention_label"] = json!(label);
+        agent["heartbeat_age_secs"] = json!(heartbeat_age_secs);
+        agent["heartbeat_overdue"] = json!(heartbeat_overdue);
+        agent["heartbeat_overdue_after_secs"] = json!(heartbeat_overdue_after_secs);
+        if agent.get("tier").and_then(Value::as_str) == Some("guardian") {
+            agent["active_work_item_count"] =
+                json!(guardian_active_work_counts.get(&id).copied().unwrap_or(0));
+            agent["owned_work_rollup"] = guardian_owned_work_rollups
+                .get(&id)
+                .cloned()
+                .unwrap_or_else(|| {
+                    json!({
+                        "active": 0,
+                        "blocked": 0,
+                        "needs_attention": 0,
+                        "completed": 0,
+                        "rejected": 0,
+                        "total": 0,
+                    })
+                });
+            agent["open_pr_count"] = json!(open_pr_counts.get(&id).copied().unwrap_or(0));
+        }
     }
 
-    // The overview already has each Guardian's owned repositories. Probe them
-    // concurrently and expose read-only review state and age summaries without
-    // adding data to AgentState or any other LastDB schema. Pending-review age
-    // buckets are under one hour, one to four hours, four to 24 hours, and 24
-    // hours or more (the response-window breach); PRs without a usable update
-    // timestamp remain visible in the unknown bucket.
+    let (changes_stream_id, changes_head) = sup.db.change_watch().position().await;
+    Json(json!({
+        "roster_only": true,
+        "changes_head": changes_head,
+        "changes_stream_id": changes_stream_id.unwrap_or_default(),
+        "agents": merged_agents,
+    }))
+    .into_response()
+}
+
+async fn api_overview(
+    State(sup): State<CompanySupervisor>,
+    Query(q): Query<OverviewQuery>,
+) -> impl IntoResponse {
+    let requested_ledger_limit = q.ledger_limit.unwrap_or(DEFAULT_LEDGER_PAGE_SIZE);
+    let ledger_limit = match requested_ledger_limit {
+        1..=MAX_LEDGER_PAGE_SIZE => requested_ledger_limit,
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": {
+                        "code": "invalid_ledger_limit",
+                        "message": format!("ledger_limit must be between 1 and {MAX_LEDGER_PAGE_SIZE}"),
+                    }
+                })),
+            )
+                .into_response();
+        }
+    };
+    let ledger_cursor = q
+        .ledger_cursor
+        .as_deref()
+        .map(str::trim)
+        .filter(|cursor| !cursor.is_empty());
+    if ledger_cursor.is_some_and(|cursor| cursor.len() > MAX_LEDGER_CURSOR_BYTES) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": {
+                    "code": "invalid_ledger_cursor",
+                    "message": "ledger_cursor is too long",
+                }
+            })),
+        )
+            .into_response();
+    }
+    let ledger_filter = q
+        .work_item_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let (
+        reg_res,
+        state_res,
+        open_work_res,
+        done_work_res,
+        ledger_res,
+        contracts_res,
+        keyed_res,
+        providers_res,
+        routes_res,
+        founder_inbox_res,
+        autonomy_state,
+        head_commit,
+    ) = tokio::join!(
+        sup.db.read_all_in_schema(SCHEMA_AGENT_REGISTRY),
+        sup.db.read_all_in_schema(SCHEMA_AGENT_STATE),
+        // The Work view uses the indexed open range plus a bounded, newest-first
+        // finished range. Status tabs filter this one response locally; they do
+        // not create more LastDB reads or polling paths.
+        crate::work_index::open_items(&sup.db),
+        crate::work_index::done_items(&sup.db, Some(OVERVIEW_DONE_WORK_ITEM_LIMIT)),
+        sup.db.read_range_page(
+            SCHEMA_ACTION_LEDGER,
+            "GLOBAL",
+            None,
+            None,
+            ledger_cursor,
+            ledger_limit,
+        ),
+        sup.db
+            .read_range(SCHEMA_AGENT_DOC, "GLOBAL", None, None, 20),
+        sup.db.read_keys(&[
+            (SCHEMA_COMPANY_CONFIG, "settings", None),
+            (SCHEMA_DAILY_DIGEST, "LATEST", None),
+        ]),
+        sup.router.list_providers_detailed(),
+        sup.router.list_route_logs(35),
+        sup.db
+            .read_range(SCHEMA_COMM_MESSAGE, "FOUNDER", None, None, 60),
+        crate::autonomy::read_autonomy_state(&sup.db),
+        crate::autonomy::current_repo_head_commit(),
+    );
+    let (cfg_res, digest_res) = split_two(keyed_res);
+
+    let registries = match reg_res {
+        Ok(v) => v,
+        Err(e) => return err_response(e).into_response(),
+    };
+    let mut merged_agents = merge_registry_and_state(registries, state_res.unwrap_or_default());
+
+    let mut seen_work_ids = HashSet::new();
+    let mut open_work_list = open_work_res.unwrap_or_default();
+    open_work_list.retain(|item| seen_work_ids.insert(item.key.hash.clone()));
+
+    let mut guardian_active_work_counts: HashMap<String, u64> = merged_agents
+        .iter()
+        .filter(|agent| agent.get("tier").and_then(Value::as_str) == Some("guardian"))
+        .filter_map(|agent| {
+            agent
+                .get("agent_id")
+                .and_then(Value::as_str)
+                .map(|id| (id.to_string(), 0_u64))
+        })
+        .collect();
+    for item in &open_work_list {
+        let status = item
+            .record
+            .get("work_status")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if crate::work_index::is_finished(status) {
+            continue;
+        }
+        let owner = item
+            .record
+            .get("owner_agent")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if let Some(count) = guardian_active_work_counts.get_mut(owner) {
+            *count += 1;
+        }
+    }
+
+    // The overview already has each Guardian's owned repositories. Read cached
+    // PR telemetry non-blockingly (triggering background refresh when stale) and
+    // expose read-only review state and age summaries without adding data to
+    // AgentState or any other LastDB schema.
     let now_secs = now_epoch_secs();
     let mut all_guardian_repos: Vec<String> = Vec::new();
     for agent in &merged_agents {
@@ -1531,7 +1785,7 @@ async fn api_overview(
             }
         }
     }
-    let batched_guardian_prs = probe_github_prs_batched(&all_guardian_repos).await;
+    let batched_guardian_prs = crate::probes::probe_github_prs_nonblocking(&all_guardian_repos);
 
     let mut guardian_review_state_totals = json!({
         "pending": 0_u64,
@@ -1735,9 +1989,7 @@ async fn api_overview(
     // A WorkItem can move from open to done while these concurrent indexed reads
     // are in flight. Keep its newest observed copy once, preserving the prior
     // overview payload's one-item-per-id behavior.
-    let mut seen_work_ids = HashSet::new();
-    let mut work_list = open_work_res.unwrap_or_default();
-    work_list.retain(|item| seen_work_ids.insert(item.key.hash.clone()));
+    let mut work_list = open_work_list;
     work_list.extend(
         done_work_res
             .unwrap_or_default()
@@ -1853,6 +2105,7 @@ async fn api_overview(
 
             // WorkItem has no persisted blocker field. Expose the current reason
             // already recorded by the CTO review or the linked WorkerRun instead.
+            let is_finished_item = crate::work_index::is_finished(&status);
             let blocker_reason = match status.as_str() {
                 "waiting_on_founder" => obj.get("founder_action").and_then(Value::as_str).or(Some(
                     "Founder approval is required before this work can proceed.",
@@ -1861,9 +2114,24 @@ async fn api_overview(
                 "rejected" if !worker_error.is_empty() => Some(worker_error),
                 _ => None,
             };
-            let blocker_owned = blocker_reason.map(String::from);
+            let blocker_owned = blocker_reason.map(|r| {
+                if is_finished_item {
+                    truncate_utf8_chars(r, 500).unwrap_or_else(|| r.to_string())
+                } else {
+                    r.to_string()
+                }
+            });
             if let Some(reason) = blocker_owned {
                 obj["blocker_reason"] = json!(reason);
+            }
+            if is_finished_item {
+                if let Some(summary_val) = obj.get_mut("summary") {
+                    if let Some(s) = summary_val.as_str() {
+                        if let Some(truncated) = truncate_utf8_chars(s, 600) {
+                            *summary_val = Value::String(truncated);
+                        }
+                    }
+                }
             }
             // Approval is an existing WorkItem state, not persisted UI state.
             // Keep the boolean on the response projection so Work can filter it
@@ -1873,7 +2141,7 @@ async fn api_overview(
             // values the overview already read.
             obj["attention_reasons"] = json!(work_attention_reasons(&obj, &worker_run, now_secs));
             obj["current_stage_duration"] = current_stage_duration(&obj, &worker_run, now_secs);
-            obj["worker_run"] = worker_run;
+            obj["worker_run"] = compact_overview_worker_run(worker_run, is_finished_item);
             obj
         })
         .collect();
@@ -2045,44 +2313,8 @@ async fn api_overview(
             _ => {}
         }
     }
-    let mut latest_founder_replies: HashMap<String, (String, String, String)> = HashMap::new();
-    for msg in founder_inbox_res.unwrap_or_default() {
-        let sender = msg
-            .record
-            .get("sender_id")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        if sender.is_empty() || sender == "FOUNDER" || latest_founder_replies.contains_key(sender) {
-            continue;
-        }
-        let mid = msg
-            .record
-            .get("msg_id")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        let cat = msg
-            .record
-            .get("created_at")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        let body_preview: String = msg
-            .record
-            .get("body")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .lines()
-            .map(str::trim)
-            .find(|l| !l.is_empty() && !l.starts_with('#'))
-            .unwrap_or("")
-            .chars()
-            .take(96)
-            .collect();
-        if !mid.is_empty() {
-            latest_founder_replies.insert(sender.to_string(), (mid, cat, body_preview));
-        }
-    }
+    let latest_founder_replies =
+        extract_latest_founder_replies(founder_inbox_res.unwrap_or_default());
 
     for agent in merged_agents.iter_mut() {
         let id = agent
@@ -2460,11 +2692,6 @@ async fn api_overview(
         });
     }
 
-    let (autonomy_state, head_commit) = tokio::join!(
-        crate::autonomy::read_autonomy_state(&sup.db),
-        crate::autonomy::current_repo_head_commit(),
-    );
-
     let providers = with_provider_fallback_readiness(&providers_res.unwrap_or_default());
     let route_logs = routes_res.unwrap_or_default();
     let router_latency_budget = summarize_latency_budget_breaches(&route_logs);
@@ -2500,7 +2727,16 @@ async fn api_overview(
         summarize_stale_provider_telemetry(&route_logs, now_epoch_secs());
     // Keep the original aggregate list for existing API consumers, and expose
     // status-specific sets so the Work tabs can switch synchronously without
-    // asking the server for another view of the same indexed batch.
+    // asking the server for another view of the same indexed batch. Strip the
+    // nested `worker_run` from the secondary convenience arrays because full
+    // `work_items` in the same payload already carries `worker_run` per item.
+    let strip_secondary_worker_run = |item: &Value| -> Value {
+        let mut cloned = item.clone();
+        if let Some(map) = cloned.as_object_mut() {
+            map.remove("worker_run");
+        }
+        cloned
+    };
     let active_work_items: Vec<Value> = work_items
         .iter()
         .filter(|item| {
@@ -2510,17 +2746,17 @@ async fn api_overview(
                     .unwrap_or(""),
             )
         })
-        .cloned()
+        .map(strip_secondary_worker_run)
         .collect();
     let completed_work_items: Vec<Value> = work_items
         .iter()
         .filter(|item| item.get("work_status").and_then(Value::as_str) == Some("completed"))
-        .cloned()
+        .map(strip_secondary_worker_run)
         .collect();
     let rejected_work_items: Vec<Value> = work_items
         .iter()
         .filter(|item| item.get("work_status").and_then(Value::as_str) == Some("rejected"))
-        .cloned()
+        .map(strip_secondary_worker_run)
         .collect();
     let aging_work_count = active_work_items
         .iter()
@@ -2944,6 +3180,11 @@ async fn api_changes(
             ignore_schemas: &[SCHEMA_AGENT_STATE],
         },
         PageSpec {
+            key: "roster".to_string(),
+            bucket_secs: OVERVIEW_REFRESH_SECS,
+            ignore_schemas: &[SCHEMA_AGENT_STATE],
+        },
+        PageSpec {
             key: "shipped".to_string(),
             bucket_secs: SHIPPED_REFRESH_SECS,
             ignore_schemas: &[],
@@ -3031,6 +3272,7 @@ async fn dashboard_read_ctx(
     let path = req.uri().path().to_string();
     let page = match path.as_str() {
         "/api/overview" => Some("overview".to_string()),
+        "/api/roster" => Some("roster".to_string()),
         "/api/shipped" => Some("shipped".to_string()),
         p => p
             .strip_prefix("/api/agents/")

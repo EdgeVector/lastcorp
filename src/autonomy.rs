@@ -255,10 +255,10 @@ pub async fn ensure_autonomy_state(db: &LastDbClient) -> Result<AutonomyState, L
 
 pub async fn read_autonomy_state(db: &LastDbClient) -> AutonomyState {
     let rec = db
-        .read_one(SCHEMA_AGENT_DOC, AUTONOMY_OWNER, Some(AUTONOMY_SLUG))
+        .read_keys(&[(SCHEMA_AGENT_DOC, AUTONOMY_OWNER, Some(AUTONOMY_SLUG))])
         .await
         .ok()
-        .flatten();
+        .and_then(|mut v| v.pop().flatten());
     parse_autonomy_doc(
         rec.as_ref()
             .and_then(|r| r.record.get("body_markdown"))
@@ -1995,6 +1995,20 @@ pub async fn record_self_improve_ship(db: &LastDbClient, commit_sha: &str, title
 }
 
 pub async fn current_repo_head_commit() -> String {
+    static HEAD_COMMIT_CACHE: std::sync::OnceLock<
+        std::sync::Mutex<Option<(std::time::Instant, String)>>,
+    > = std::sync::OnceLock::new();
+    const HEAD_COMMIT_TTL: Duration = Duration::from_secs(30);
+
+    let cache = HEAD_COMMIT_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((cached_at, ref val)) = *guard {
+            if cached_at.elapsed() < HEAD_COMMIT_TTL {
+                return val.clone();
+            }
+        }
+    }
+
     let repo_dir = crate::config_env::app_source_root();
     let mut cmd = Command::new("/usr/bin/git");
     cmd.arg("-C")
@@ -2004,6 +2018,9 @@ pub async fn current_repo_head_commit() -> String {
     if let Ok(Ok(out)) = tokio::time::timeout(Duration::from_millis(2000), cmd.output()).await {
         let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
         if !s.is_empty() {
+            if let Ok(mut guard) = cache.lock() {
+                *guard = Some((std::time::Instant::now(), s.clone()));
+            }
             return s;
         }
     }
