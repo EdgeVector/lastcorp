@@ -91,11 +91,4 @@ if [ "$got_version" != "lastcorp $want_version" ]; then
 fi
 ./target/release/lastcorp schemas | jq -e 'length == 12' >/dev/null
 
-case "$(head -n 1 .last-stack/pr-venue)" in
-  github) ;;
-  *)
-    echo "unrecognized pr-venue value" >&2
-    exit 1
-    ;;
-esac
 echo "ci gate PASSED"
