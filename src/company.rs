@@ -1,7 +1,7 @@
 use crate::lastdb::{LastDbClient, LastDbError, StoredRecord};
 use crate::probes::{
     metrics_summary_json, probe_failure_review_scopes, probe_github_prs, probe_github_prs_batched,
-    probe_lastdb_apps, probe_lastdb_node, probe_papercuts, RepoPrItem,
+    probe_lastdb_apps, probe_lastdb_node, probe_papercuts, probe_project_register, RepoPrItem,
 };
 use crate::router::AgentRouter;
 use crate::schemas::*;
@@ -3069,6 +3069,7 @@ impl CompanySupervisor {
             kpi_targets_res,
             papercuts,
             apps,
+            project_register,
             north_stars,
             quota,
             aut_st,
@@ -3082,6 +3083,7 @@ impl CompanySupervisor {
             crate::kpi_targets::read_kpi_targets(&self.db),
             probe_papercuts(),
             probe_lastdb_apps(),
+            probe_project_register(),
             crate::north_star::list_north_stars(&self.db),
             crate::github_budget::get_rate_limit_snapshot(),
             crate::autonomy::read_autonomy_state(&self.db),
@@ -3577,7 +3579,96 @@ impl CompanySupervisor {
                 .join("\n")
         };
 
-        // 6. GitHub API Quota Savings
+        // 6. Project Status Register (dynamically discovered via declared dependency receipt)
+        let project_register_block = if let Some(err) = &project_register.probe_error {
+            format!("Project status register probe error: {}", err)
+        } else if !project_register.available {
+            "No declared project-register app is currently active.".to_string()
+        } else if project_register.projects.is_empty() {
+            format!(
+                "Project register (`{}`): 0 active projects on the board.",
+                if project_register.cli_name.is_empty() {
+                    "project-register"
+                } else {
+                    project_register.cli_name.as_str()
+                }
+            )
+        } else {
+            let mut counts: std::collections::BTreeMap<String, usize> =
+                std::collections::BTreeMap::new();
+            for p in &project_register.projects {
+                *counts.entry(p.status.clone()).or_insert(0) += 1;
+            }
+            let counts_summary: String =
+                ["brainstorm", "spike", "building", "alpha", "beta", "public"]
+                    .iter()
+                    .filter_map(|st| counts.get(*st).map(|n| format!("`{}={}`", st, n)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+            let relevant_projects: Vec<&crate::probes::ProjectRegisterItem> =
+                if is_executive || agent_id == "AppEcosystemGuardian" {
+                    project_register.projects.iter().collect()
+                } else if agent_id == "WebsiteGuardian" {
+                    project_register
+                        .projects
+                        .iter()
+                        .filter(|p| {
+                            p.status == "public"
+                                || p.areas.iter().any(|a| a.eq_ignore_ascii_case("website"))
+                                || p.owner.eq_ignore_ascii_case(agent_id)
+                        })
+                        .collect()
+                } else {
+                    project_register
+                        .projects
+                        .iter()
+                        .filter(|p| {
+                            p.owner.eq_ignore_ascii_case(agent_id)
+                                || p.links.iter().any(|lnk| {
+                                    crate::registry_catalog::parse_github_repo_from_source(lnk)
+                                        .is_some_and(|r| repo_matches_owned(&r, agent_id, &owned_repos))
+                                })
+                        })
+                        .collect()
+                };
+            let list_to_render = if relevant_projects.is_empty() {
+                project_register.projects.iter().collect::<Vec<_>>()
+            } else {
+                relevant_projects
+            };
+            let lines: Vec<String> = list_to_render
+                .iter()
+                .map(|p| {
+                    let areas = if p.areas.is_empty() {
+                        "-".to_string()
+                    } else {
+                        p.areas.join(", ")
+                    };
+                    let ns = if p.north_star.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" | North Star: {}", truncate_str(&p.north_star, 140))
+                    };
+                    let links = if p.links.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" | Links: {}", p.links.join(", "))
+                    };
+                    format!(
+                        "- [{}] `{}` (\"{}\") | Owner: `{}` | Areas: `{}`{}{}",
+                        p.status, p.slug, p.name, p.owner, areas, ns, links
+                    )
+                })
+                .collect();
+            format!(
+                "Active Projects on Board (`{}` total · {}):\n{}",
+                project_register.projects.len(),
+                counts_summary,
+                lines.join("\n")
+            )
+        };
+
+        // 7. GitHub API Quota Savings
         let github_quota_block = format!(
             "GitHub API Budget & Savings: core_remaining=`{}/{}` (used={}), graphql_remaining=`{}/{}` (used={}), rest_calls_avoided=`{}`, cached_etag_hits=`{}`, graphql_batch_calls=`{}`",
             quota.core_remaining,
@@ -3643,6 +3734,7 @@ impl CompanySupervisor {
             surfaces_block,
             kpi_block,
             north_stars_block,
+            project_register_block,
             github_quota_block,
             roster_lines,
         }
@@ -3816,6 +3908,8 @@ impl CompanySupervisor {
              {}\n\n\
              === NORTH STAR GOALS PROGRESS ===\n\
              {}\n\n\
+             === PROJECT STATUS REGISTER (LIVE BOARD) ===\n\
+             {}\n\n\
              {}\n\n\
              {}=== INTER-AGENT COLLABORATION ===\n{}\n\n\
              === COMPANY-WIDE SHIPPED SUMMARY JSON ===\n{}\n\n\
@@ -3836,6 +3930,7 @@ impl CompanySupervisor {
             snap.kpi_block,
             snap.surfaces_block,
             snap.north_stars_block,
+            snap.project_register_block,
             loop_instructions,
             delegation_rules_section,
             consult_section,
@@ -3909,6 +4004,7 @@ struct LiveGroundingSnapshot {
     surfaces_block: String,
     kpi_block: String,
     north_stars_block: String,
+    project_register_block: String,
     github_quota_block: String,
     roster_lines: Vec<String>,
 }
@@ -4349,6 +4445,7 @@ fn synthesize_grounded_reply(
              ### Recent PR Reviews / Audits — Not Merged PRs ({})\n{}\n\n\
              ### KPIs & Production Surfaces\n{}\n\n{}\n\n\
              ### North Stars\n{}\n\n\
+             ### Project Status Register\n{}\n\n\
              ### GitHub API Quota\n{}",
             s.merged_24h.len(),
             s.company_24h_merges_total,
@@ -4364,6 +4461,7 @@ fn synthesize_grounded_reply(
             s.kpi_block,
             s.surfaces_block,
             s.north_stars_block,
+            s.project_register_block,
             s.github_quota_block,
         )
     } else {

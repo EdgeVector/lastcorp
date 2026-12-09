@@ -26,6 +26,7 @@ capture() {
 
 capture version "$bin" --version
 capture papercuts-ping papercut ping
+capture project-register-list shipyard list --json
 capture agents-initial "$bin" agents
 capture propose-first "$bin" propose --title "Review LastCorp CI work lifecycle" \
   --domain lastcorp --signal "Review the captured native app operations" \
