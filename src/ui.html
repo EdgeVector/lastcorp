@@ -1581,6 +1581,7 @@
 
     function ensureSeenBaseline(agents) {
       if (ui.seenMsgs) return;
+      if (ui.overview?.roster_only && !(agents || []).some(a => a?.latest_founder_msg_id)) return;
       ui.seenMsgs = {};
       const now = Date.now();
       for (const a of (agents || [])) {
@@ -1810,10 +1811,10 @@
     // Render Left Sidebar Roster
     function renderSidebar() {
       const agents = ui.overview?.agents || [];
-      const liveCount = agents.filter(a => (a.Status || a.status || 'active') !== 'paused').length;
+      const liveCount = agents.filter(a => (a.Status || a.status || 'active').toLowerCase() !== 'paused').length;
       const liveEl = document.getElementById('sidebar-live-summary');
-      if (liveEl) {
-        liveEl.textContent = `● ${liveCount || agents.length} live`;
+      if (liveEl && ui.overview) {
+        liveEl.textContent = `● ${liveCount} live`;
       }
 
       const deliveryItems = (ui.shipped?.deliveries || []).filter(isDeliveryItem);
@@ -2040,16 +2041,16 @@
       const pending = ui.pendingChats[meta.id] || null;
       const lastMsg = serverThread.length ? serverThread[serverThread.length - 1] : null;
       const lastId = lastMsg ? (lastMsg.msg_id || lastMsg.created_at || '') : '';
-      const threadKey = `${meta.id}::${serverThread.length}::${lastId}::${pending ? pending.startedAt : 'idle'}`;
+      const threadKey = `${meta.id}::${serverThread.length}::${lastId}::${pending ? pending.startedAt : 'idle'}::${agent.mission ? 1 : 0}`;
 
       if (!force && ui.lastRenderedThreadKey === threadKey) {
         updatePendingElapsedLabel(meta.id);
         return;
       }
 
-      const prevAgentSame = ui.lastRenderedThreadKey.startsWith(`${meta.id}::`);
+      const prevSameNonEmpty = ui.lastRenderedThreadKey.startsWith(`${meta.id}::`) && !ui.lastRenderedThreadKey.startsWith(`${meta.id}::0::`);
       const distFromBottom = scrollBox.scrollHeight - scrollBox.scrollTop - scrollBox.clientHeight;
-      const wasNearBottom = !prevAgentSame || distFromBottom < 90 || Boolean(pending);
+      const wasNearBottom = !prevSameNonEmpty || distFromBottom < 90 || Boolean(pending);
       const savedScrollTop = scrollBox.scrollTop;
 
       ui.lastRenderedThreadKey = threadKey;
@@ -2379,7 +2380,8 @@
       });
 
       if (!items.length) {
-        listEl.innerHTML = `<div class="empty-box">No matching items for ${esc(friendlyMeta(ui.selectedAgentId).name)}.</div>`;
+        const loadingWork = !ui.overview || ui.overview.roster_only;
+        listEl.innerHTML = `<div class="empty-box">${loadingWork ? 'Loading work items' : 'No matching items'} for ${esc(friendlyMeta(ui.selectedAgentId).name)}${loadingWork ? '…' : '.'}</div>`;
         return;
       }
 
@@ -2728,7 +2730,7 @@
       });
 
       if (!deliveries.length) {
-        listEl.innerHTML = `<div class="empty-box">No deliveries match this filter.</div>`;
+        listEl.innerHTML = `<div class="empty-box">${!ui.shipped ? 'Loading shipped deliveries…' : 'No deliveries match this filter.'}</div>`;
         return;
       }
 
@@ -2790,7 +2792,7 @@
       if (!slot) return;
       const digest = ui.overview?.latest_digest;
       if (!digest) {
-        slot.innerHTML = `<div class="empty-box">No briefing compiled yet today. Click "Compile Fresh Briefing" above.</div>`;
+        slot.innerHTML = `<div class="empty-box">${(!ui.overview || ui.overview.roster_only) ? 'Loading daily briefing…' : 'No briefing compiled yet today. Click "Compile Fresh Briefing" above.'}</div>`;
         return;
       }
 
@@ -3514,39 +3516,71 @@
     }
 
     // Data Fetching & Versioned Change-Watch Loop (/api/changes)
-    async function loadOverview() {
-      const resp = await fetch('/api/overview');
-      if (!resp.ok) return;
-      ui.overview = await resp.json();
-      ensureSeenBaseline(ui.overview?.agents || []);
-      if (ui.stageMode === 'agent' && ui.agentTab === 'chat') {
-        const cur = (ui.overview?.agents || []).find(a => (a.agent_id || a.AgentID) === ui.selectedAgentId);
-        if (cur?.latest_founder_msg_id) markAgentMsgSeen(ui.selectedAgentId, cur.latest_founder_msg_id);
+    async function loadFastRoster() {
+      try {
+        const resp = await fetch('/api/roster');
+        if (!resp.ok) return;
+        const data = await resp.json();
+        if (ui.overview && !ui.overview.roster_only) return;
+        ui.overview = Object.assign(
+          { work_items: [], ledger: [], providers: [], route_logs: [], global_contracts: [], schemas: [] },
+          ui.overview || {},
+          data,
+          { roster_only: true }
+        );
+        ensureSeenBaseline(ui.overview.agents || []);
+        if (ui.stageMode === 'agent' && ui.agentTab === 'chat') {
+          const cur = (ui.overview.agents || []).find(a => (a.agent_id || a.AgentID) === ui.selectedAgentId);
+          if (cur?.latest_founder_msg_id) markAgentMsgSeen(ui.selectedAgentId, cur.latest_founder_msg_id);
+        }
+        renderSidebar();
+        if (ui.stageMode === 'agent') renderAgentWorkspace(false);
+      } catch (_) {
+        // Graceful fallback to loadOverview()
       }
-      renderSidebar();
-      renderFounderBanner();
-      if (ui.stageMode === 'agent') renderAgentWorkspace(false);
-      else if (ui.stageMode === 'digest') renderDigestStage();
-      if (ui.diagOpen) renderDiagnostics();
+    }
+
+    async function loadOverview() {
+      try {
+        const resp = await fetch('/api/overview');
+        if (!resp.ok) return;
+        ui.overview = await resp.json();
+        ensureSeenBaseline(ui.overview?.agents || []);
+        if (ui.stageMode === 'agent' && ui.agentTab === 'chat') {
+          const cur = (ui.overview?.agents || []).find(a => (a.agent_id || a.AgentID) === ui.selectedAgentId);
+          if (cur?.latest_founder_msg_id) markAgentMsgSeen(ui.selectedAgentId, cur.latest_founder_msg_id);
+        }
+        renderSidebar();
+        renderFounderBanner();
+        if (ui.stageMode === 'agent') renderAgentWorkspace(false);
+        else if (ui.stageMode === 'digest') renderDigestStage();
+        if (ui.diagOpen) renderDiagnostics();
+      } catch (_) {
+        // Retry quietly on next change-watch tick
+      }
     }
 
     async function loadShipped() {
-      const resp = await fetch('/api/shipped');
-      if (!resp.ok) return;
-      ui.shipped = await resp.json();
-      renderSidebar();
-      if (ui.stageMode === 'shipped') renderShippedStage();
-      else if (ui.stageMode === 'agent') renderAgentWorkspace(false);
+      try {
+        const resp = await fetch('/api/shipped');
+        if (!resp.ok) return;
+        ui.shipped = await resp.json();
+        renderSidebar();
+        if (ui.stageMode === 'shipped') renderShippedStage();
+        else if (ui.stageMode === 'agent') renderAgentWorkspace(false);
+      } catch (_) {}
     }
 
     async function loadAgentDetail(agentId) {
       if (!agentId) return;
-      const resp = await fetch(`/api/agents/${encodeURIComponent(agentId)}`);
-      if (!resp.ok) return;
-      ui.agentDetails[agentId] = await resp.json();
-      if (ui.stageMode === 'agent' && ui.selectedAgentId === agentId) {
-        renderAgentWorkspace(false);
-      }
+      try {
+        const resp = await fetch(`/api/agents/${encodeURIComponent(agentId)}`);
+        if (!resp.ok) return;
+        ui.agentDetails[agentId] = await resp.json();
+        if (ui.stageMode === 'agent' && ui.selectedAgentId === agentId) {
+          renderAgentWorkspace(false);
+        }
+      } catch (_) {}
     }
 
     async function pollChangesLoop() {
@@ -3625,13 +3659,19 @@
       else if (params.get('view') === 'digest') ui.stageMode = 'digest';
 
       syncStageVisibility();
+      if (ui.stageMode === 'agent') renderAgentWorkspace(false);
+      else if (ui.stageMode === 'shipped') renderShippedStage();
+      else if (ui.stageMode === 'digest') renderDigestStage();
       if (ui.stageMode === 'projects') loadProjects();
-      await Promise.all([
-        loadOverview(),
-        loadShipped(),
-        loadAgentDetail(ui.selectedAgentId),
-      ]);
-      pollChangesLoop();
+
+      loadFastRoster();
+      loadAgentDetail(ui.selectedAgentId);
+      loadShipped();
+      try {
+        await loadOverview();
+      } finally {
+        pollChangesLoop();
+      }
     })();
   </script>
 </body>
