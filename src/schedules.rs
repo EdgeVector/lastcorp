@@ -78,6 +78,16 @@ pub enum AgentDirective {
         verified_by: String,
         evidence: String,
     },
+    SetProjectStatus {
+        slug: String,
+        status: String,
+        reason: String,
+    },
+    EditProject {
+        slug: String,
+        owner: Option<String>,
+        north_star: Option<String>,
+    },
     RetryWork {
         target: String,
     },
@@ -473,6 +483,8 @@ pub fn directive_prompt_instructions(agent_id: &str, existing_loops: &[SelfWakeu
            - Retire low-ROI or obsolete WorkItems (exact id or `<prefix>*` like `rsi-*`): `[[RETIRE_WORK: id=rsi-* | reason=<why>]]`\n\
            - Record a fresh source fix as fixed (not original-symptom verified): `[[CLOSE_PAPERCUT: slug=<papercut-slug> | fixed_by=<owner/repo #PR or commit> | evidence=<concrete proof>]]`\n\
            - Request original-symptom qualification (advisory only, never closes a record): `[[VERIFY_PAPERCUT: slug=<papercut-slug> | verified_by=<original command/environment/exact source> | evidence=<actual result or pending reason>]]`. CI green is only a prerequisite. Qualification requires the original app command/environment/exact source and actual result; an authorized operator performs native papercut closure explicitly.\n\
+           - Update a tracked project's owner or North Star in the project status register: `[[PROJECT_EDIT: slug=<project-slug> | owner=<GuardianOrOwner> | north_star=<optional 1-sentence outcome>]]`\n\
+           - Advance or update a tracked project's status in the project status register (requires a concrete reason/evidence): `[[PROJECT_STATUS: slug=<project-slug> | status=<brainstorm|spike|building|alpha|beta|public> | reason=<what is true now and concrete proof>]]`\n\
            - Re-queue stalled `needs_attention` work items (reconciles closed papercuts first): `[[RETRY_WORK: id=all_stalled]]` or `[[RETRY_WORK: id=<item_id>]]`"
     } else {
         "\n4. GUARDIAN SELF-SUFFICIENCY & WORK DIRECTIVES (use when you detect low-ROI work in your domain, verify an upstream papercut fix, or need to advance work):\n\
@@ -481,7 +493,8 @@ pub fn directive_prompt_instructions(agent_id: &str, existing_loops: &[SelfWakeu
            - Record a fresh source fix as fixed (not original-symptom verified): `[[CLOSE_PAPERCUT: slug=<papercut-slug> | fixed_by=<owner/repo #PR or commit> | evidence=<concrete proof>]]`\n\
            - Request original-symptom qualification (advisory only, never closes a record): `[[VERIFY_PAPERCUT: slug=<papercut-slug> | verified_by=<original command/environment/exact source> | evidence=<actual result or pending reason>]]`. CI green is only a prerequisite. Qualification requires the original app command/environment/exact source and actual result; an authorized operator performs native papercut closure explicitly.\n\
            - Re-queue a stalled `needs_attention` item you own: `[[RETRY_WORK: id=<item_id>]]`\n\
-           - Propose governed domain work (CRITICAL: `signal=` MUST name an exact runnable CLI command, HTTP endpoint, or `gh run list` check — NEVER prose rationale! Use `kind=audit` for cross-repo/read-only audits or `kind=feature`/`kind=bugfix` for concrete repo PR changes; NEVER include retired or inactive apps/repos): `[[DISPATCH_WORK: kind=<feature|bugfix|audit> | domain=<owner/repo or org/*> | owner=<Guardian> | title=<title> | signal=<exact CLI/HTTP/CI command> | summary=<engineering scope>]]`"
+           - Propose governed domain work (CRITICAL: `signal=` MUST name an exact runnable CLI command, HTTP endpoint, or `gh run list` check — NEVER prose rationale! Use `kind=audit` for cross-repo/read-only audits or `kind=feature`/`kind=bugfix` for concrete repo PR changes; NEVER include retired or inactive apps/repos): `[[DISPATCH_WORK: kind=<feature|bugfix|audit> | domain=<owner/repo or org/*> | owner=<Guardian> | title=<title> | signal=<exact CLI/HTTP/CI command> | summary=<engineering scope>]]`\n\
+           - Update a tracked project's status in the project status register when milestone proof is met: `[[PROJECT_STATUS: slug=<project-slug> | status=<brainstorm|spike|building|alpha|beta|public> | reason=<what is true now and concrete proof>]]`"
     };
 
     format!(
@@ -1055,6 +1068,68 @@ pub fn parse_agent_directives(reply: &str) -> (String, Vec<AgentDirective>) {
                     continue;
                 }
             }
+        } else if let Some(rest) = trimmed.strip_prefix("[[PROJECT_STATUS:") {
+            if let Some(inner) = rest.strip_suffix("]]") {
+                let kv = parse_kv_fields(inner);
+                let slug = kv
+                    .get("slug")
+                    .or_else(|| kv.get("project"))
+                    .map(|s| clean_token(s))
+                    .unwrap_or_default();
+                let status = kv
+                    .get("status")
+                    .map(|s| clean_token(s).to_ascii_lowercase())
+                    .unwrap_or_default();
+                let reason = kv
+                    .get("reason")
+                    .or_else(|| kv.get("evidence"))
+                    .cloned()
+                    .unwrap_or_default();
+                if !slug.is_empty()
+                    && !slug.starts_with('<')
+                    && matches!(
+                        status.as_str(),
+                        "brainstorm" | "spike" | "building" | "alpha" | "beta" | "public"
+                    )
+                    && !reason.is_empty()
+                    && !reason.starts_with('<')
+                {
+                    directives.push(AgentDirective::SetProjectStatus {
+                        slug,
+                        status,
+                        reason,
+                    });
+                    continue;
+                }
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("[[PROJECT_EDIT:") {
+            if let Some(inner) = rest.strip_suffix("]]") {
+                let kv = parse_kv_fields(inner);
+                let slug = kv
+                    .get("slug")
+                    .or_else(|| kv.get("project"))
+                    .map(|s| clean_token(s))
+                    .unwrap_or_default();
+                let owner = kv
+                    .get("owner")
+                    .map(|s| clean_token(s))
+                    .filter(|s| !s.is_empty() && !s.starts_with('<'));
+                let north_star = kv
+                    .get("north_star")
+                    .cloned()
+                    .filter(|s| !s.is_empty() && !s.starts_with('<'));
+                if !slug.is_empty()
+                    && !slug.starts_with('<')
+                    && (owner.is_some() || north_star.is_some())
+                {
+                    directives.push(AgentDirective::EditProject {
+                        slug,
+                        owner,
+                        north_star,
+                    });
+                    continue;
+                }
+            }
         } else if let Some(rest) = trimmed.strip_prefix("[[NORTH_STAR:") {
             if let Some(inner) = rest.strip_suffix("]]") {
                 let kv = parse_kv_fields(inner);
@@ -1318,6 +1393,77 @@ pub async fn execute_agent_directives(
                                 )
                                 .await;
                             receipts.push(format!("closed papercut `{}` (`{}`)", slug, fixed_by));
+                        }
+                    }
+                }
+            }
+            AgentDirective::SetProjectStatus {
+                slug,
+                status,
+                reason,
+            } => {
+                if let Some(mut cmd) = crate::registry_catalog::declared_project_register_cli_command(
+                    &["--by", agent_id, "set", slug, status, "--reason", reason],
+                ) {
+                    if let Ok(Ok(out)) =
+                        tokio::time::timeout(std::time::Duration::from_secs(8), cmd.output()).await
+                    {
+                        if out.status.success() {
+                            crate::probes::invalidate_project_register_probe_cache();
+                            let _ = sup
+                                .log_ledger(
+                                    agent_id,
+                                    "PROJECT_STATUS_UPDATED",
+                                    slug,
+                                    "ok",
+                                    &format!("Set project `{}` status to `{}`: {}", slug, status, reason),
+                                    json!({ "slug": slug, "status": status, "reason": reason }),
+                                )
+                                .await;
+                            receipts.push(format!("set project `{}` -> `{}`", slug, status));
+                        }
+                    }
+                }
+            }
+            AgentDirective::EditProject {
+                slug,
+                owner,
+                north_star,
+            } => {
+                let mut cli_args: Vec<String> = vec![
+                    "--by".to_string(),
+                    agent_id.to_string(),
+                    "edit".to_string(),
+                    slug.clone(),
+                ];
+                if let Some(o) = owner {
+                    cli_args.push("--owner".to_string());
+                    cli_args.push(o.clone());
+                }
+                if let Some(ns) = north_star {
+                    cli_args.push("--north-star".to_string());
+                    cli_args.push(ns.clone());
+                }
+                let arg_refs: Vec<&str> = cli_args.iter().map(String::as_str).collect();
+                if let Some(mut cmd) =
+                    crate::registry_catalog::declared_project_register_cli_command(&arg_refs)
+                {
+                    if let Ok(Ok(out)) =
+                        tokio::time::timeout(std::time::Duration::from_secs(8), cmd.output()).await
+                    {
+                        if out.status.success() {
+                            crate::probes::invalidate_project_register_probe_cache();
+                            let _ = sup
+                                .log_ledger(
+                                    agent_id,
+                                    "PROJECT_EDITED",
+                                    slug,
+                                    "ok",
+                                    &format!("Updated project `{}` metadata", slug),
+                                    json!({ "slug": slug, "owner": owner, "north_star": north_star }),
+                                )
+                                .await;
+                            receipts.push(format!("updated project `{}`", slug));
                         }
                     }
                 }

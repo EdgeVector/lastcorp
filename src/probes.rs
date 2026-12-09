@@ -50,6 +50,30 @@ pub struct PapercutSignal {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ProjectRegisterItem {
+    pub yard: String,
+    pub slug: String,
+    pub name: String,
+    pub areas: Vec<String>,
+    pub status: String,
+    pub status_since: String,
+    pub north_star: String,
+    pub owner: String,
+    pub public_text: String,
+    pub links: Vec<String>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ProjectRegisterSignal {
+    pub available: bool,
+    pub cli_name: String,
+    pub projects: Vec<ProjectRegisterItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct PrCheckContext {
     #[serde(default)]
     pub name: String,
@@ -180,6 +204,156 @@ async fn run_defect_cli_timeout(args: &[&str], timeout_ms: u64) -> Option<String
         return None;
     }
     Some(stdout)
+}
+
+const PROJECT_REGISTER_PROBE_TTL: Duration = Duration::from_secs(30);
+static PROJECT_REGISTER_PROBE_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+fn project_register_probe_cache() -> &'static Mutex<Option<(Instant, u64, ProjectRegisterSignal)>> {
+    static CACHE: OnceLock<Mutex<Option<(Instant, u64, ProjectRegisterSignal)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+pub fn invalidate_project_register_probe_cache() {
+    PROJECT_REGISTER_PROBE_GENERATION.fetch_add(1, Ordering::SeqCst);
+    if let Ok(mut guard) = project_register_probe_cache().lock() {
+        *guard = None;
+    }
+}
+
+pub async fn probe_project_register() -> ProjectRegisterSignal {
+    let generation = PROJECT_REGISTER_PROBE_GENERATION.load(Ordering::SeqCst);
+    if let Ok(guard) = project_register_probe_cache().lock() {
+        if let Some((at, cached_gen, sig)) = guard.as_ref() {
+            if *cached_gen == generation && at.elapsed() < PROJECT_REGISTER_PROBE_TTL {
+                return sig.clone();
+            }
+        }
+    }
+    let sig = probe_project_register_uncached().await;
+    if sig.available && sig.probe_error.is_none() {
+        if let Ok(mut guard) = project_register_probe_cache().lock() {
+            if PROJECT_REGISTER_PROBE_GENERATION.load(Ordering::SeqCst) == generation {
+                *guard = Some((Instant::now(), generation, sig.clone()));
+            }
+        }
+    }
+    sig
+}
+
+async fn probe_project_register_uncached() -> ProjectRegisterSignal {
+    let cli_name = crate::registry_catalog::resolve_declared_project_register_cli_name()
+        .unwrap_or_default();
+    let Some(mut cmd) =
+        crate::registry_catalog::declared_project_register_cli_command(&["list", "--json"])
+    else {
+        return ProjectRegisterSignal {
+            available: false,
+            cli_name,
+            projects: Vec::new(),
+            probe_error: None,
+        };
+    };
+    let out = match tokio::time::timeout(Duration::from_millis(4500), cmd.output()).await {
+        Ok(Ok(o)) => o,
+        Ok(Err(e)) => {
+            return ProjectRegisterSignal {
+                available: false,
+                cli_name,
+                projects: Vec::new(),
+                probe_error: Some(format!("failed to spawn project-register CLI: {}", e)),
+            };
+        }
+        Err(_) => {
+            return ProjectRegisterSignal {
+                available: false,
+                cli_name,
+                projects: Vec::new(),
+                probe_error: Some("project-register CLI timed out after 4500ms".to_string()),
+            };
+        }
+    };
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return ProjectRegisterSignal {
+            available: false,
+            cli_name,
+            projects: Vec::new(),
+            probe_error: Some(if stderr.is_empty() {
+                format!("project-register CLI exited with {}", out.status)
+            } else {
+                stderr
+            }),
+        };
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(stdout.trim()) else {
+        return ProjectRegisterSignal {
+            available: false,
+            cli_name,
+            projects: Vec::new(),
+            probe_error: Some("project-register CLI returned invalid JSON array".to_string()),
+        };
+    };
+    let mut projects = Vec::with_capacity(arr.len());
+    for item in arr {
+        let dropped_at = item
+            .get("dropped_at")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if !dropped_at.is_empty() {
+            continue;
+        }
+        let slug = item
+            .get("slug")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if slug.is_empty() {
+            continue;
+        }
+        let str_field = |k: &str| {
+            item.get(k)
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string()
+        };
+        let arr_field = |k: &str| -> Vec<String> {
+            item.get(k)
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        projects.push(ProjectRegisterItem {
+            yard: str_field("yard"),
+            slug,
+            name: str_field("name"),
+            areas: arr_field("areas"),
+            status: str_field("status"),
+            status_since: str_field("status_since"),
+            north_star: str_field("north_star"),
+            owner: str_field("owner"),
+            public_text: str_field("public_text"),
+            links: arr_field("links"),
+            updated_at: str_field("updated_at"),
+        });
+    }
+    ProjectRegisterSignal {
+        available: true,
+        cli_name,
+        projects,
+        probe_error: None,
+    }
 }
 
 pub async fn probe_lastdb_node() -> NodeSignal {

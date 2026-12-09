@@ -189,12 +189,11 @@ fn find_executable_on_path(cmd_name: &str, include_user_local_bin: bool) -> Opti
         return None;
     }
     let mut dirs: Vec<PathBuf> = Vec::new();
+    let home = crate::config_env::home_dir();
     if include_user_local_bin {
-        dirs.push(PathBuf::from(format!(
-            "{}/.local/bin",
-            crate::config_env::home_dir()
-        )));
+        dirs.push(PathBuf::from(format!("{}/.local/bin", home)));
     }
+    dirs.push(PathBuf::from(format!("{}/.bun/bin", home)));
     if let Ok(path_var) = env::var("PATH") {
         dirs.extend(env::split_paths(&path_var));
     }
@@ -230,6 +229,41 @@ fn receipt_has_defect_schemas(receipt: &Value, manifest: Option<&Value>) -> bool
                 .and_then(Value::as_str)
                 .is_some_and(|n| n.eq_ignore_ascii_case("Defect") || n.eq_ignore_ascii_case("Sighting"))
         }) {
+            return true;
+        }
+    }
+    false
+}
+
+fn receipt_has_project_register_schemas(receipt: &Value, manifest: Option<&Value>) -> bool {
+    for ptr in ["/listing/access/read", "/listing/access/write"] {
+        if let Some(obj) = receipt.pointer(ptr).and_then(Value::as_object) {
+            let has_project = obj
+                .keys()
+                .any(|k| k.to_ascii_lowercase().ends_with("/project"));
+            let has_history = obj
+                .keys()
+                .any(|k| k.to_ascii_lowercase().ends_with("/historyentry"));
+            if has_project && has_history {
+                return true;
+            }
+        }
+    }
+    if let Some(schemas) = manifest
+        .and_then(|m| m.get("schemas"))
+        .and_then(Value::as_array)
+    {
+        let has_project = schemas.iter().any(|s| {
+            s.get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|n| n.eq_ignore_ascii_case("Project"))
+        });
+        let has_history = schemas.iter().any(|s| {
+            s.get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|n| n.eq_ignore_ascii_case("HistoryEntry"))
+        });
+        if has_project && has_history {
             return true;
         }
     }
@@ -281,28 +315,28 @@ fn resolve_declared_dependency_receipt_bin(
     apps_root: &Path,
     dep_id: &str,
     use_launcher_links: bool,
-) -> (bool, bool, Option<String>, Option<String>) {
+) -> (bool, bool, bool, Option<String>, Option<String>) {
     let cur_dir = apps_root.join(dep_id).join("current");
     let receipt_path = cur_dir.join("lastdb-app-install.json");
     let Ok(raw_receipt) = std::fs::read_to_string(&receipt_path) else {
-        return (false, false, None, None);
+        return (false, false, false, None, None);
     };
     let Ok(receipt) = serde_json::from_str::<Value>(&raw_receipt) else {
-        return (true, false, None, None);
+        return (true, false, false, None, None);
     };
     if receipt
         .get("inactive")
         .and_then(Value::as_bool)
         .unwrap_or(false)
     {
-        return (true, false, None, None);
-    }
+        return (true, false, false, None, None);
+    };
     if receipt
         .pointer("/listing/status")
         .and_then(Value::as_str)
         .is_some_and(|st| st != "listed")
     {
-        return (true, false, None, None);
+        return (true, false, false, None, None);
     }
 
     let source_dir = cur_dir.join("source");
@@ -310,8 +344,9 @@ fn resolve_declared_dependency_receipt_bin(
         .ok()
         .and_then(|s| serde_json::from_str::<Value>(&s).ok());
     let is_defect = receipt_has_defect_schemas(&receipt, manifest.as_ref());
+    let is_project_reg = receipt_has_project_register_schemas(&receipt, manifest.as_ref());
     let Some(m) = manifest.as_ref() else {
-        return (true, is_defect, None, None);
+        return (true, is_defect, is_project_reg, None, None);
     };
     let (cmd_opt, rel_bins) = extract_manifest_command_and_sources(m);
     if use_launcher_links {
@@ -326,6 +361,7 @@ fn resolve_declared_dependency_receipt_bin(
                     return (
                         true,
                         is_defect,
+                        is_project_reg,
                         cmd_opt,
                         Some(launcher.to_string_lossy().to_string()),
                     );
@@ -346,6 +382,7 @@ fn resolve_declared_dependency_receipt_bin(
                     return (
                         true,
                         is_defect,
+                        is_project_reg,
                         cmd_opt,
                         Some(canon_cand.to_string_lossy().to_string()),
                     );
@@ -356,10 +393,10 @@ fn resolve_declared_dependency_receipt_bin(
 
     if let Some(cmd_name) = cmd_opt.as_deref() {
         if let Some(found) = find_executable_on_path(cmd_name, use_launcher_links) {
-            return (true, is_defect, cmd_opt, Some(found));
+            return (true, is_defect, is_project_reg, cmd_opt, Some(found));
         }
     }
-    (true, is_defect, cmd_opt, None)
+    (true, is_defect, is_project_reg, cmd_opt, None)
 }
 
 /// Resolves the defect-tracker CLI executable dynamically from `lastcorp`'s own declared
@@ -390,7 +427,7 @@ pub fn resolve_declared_defect_cli() -> Option<String> {
     let mut saw_any_receipt = false;
     let mut fallback_bin: Option<String> = None;
     for dep_id in &deps {
-        let (saw_receipt, is_defect, _cmd, bin_opt) =
+        let (saw_receipt, is_defect, is_project_reg, _cmd, bin_opt) =
             resolve_declared_dependency_receipt_bin(&apps_root, dep_id, use_launcher_links);
         if saw_receipt {
             saw_any_receipt = true;
@@ -399,7 +436,7 @@ pub fn resolve_declared_defect_cli() -> Option<String> {
             if is_defect {
                 return Some(bin);
             }
-            if fallback_bin.is_none() {
+            if !is_project_reg && fallback_bin.is_none() {
                 fallback_bin = Some(bin);
             }
         }
@@ -434,13 +471,13 @@ pub fn resolve_declared_defect_cli_name() -> String {
 
     let mut fallback_cmd: Option<String> = None;
     for dep_id in &deps {
-        let (_saw, is_defect, cmd_opt, _bin) =
+        let (_saw, is_defect, is_project_reg, cmd_opt, _bin) =
             resolve_declared_dependency_receipt_bin(&apps_root, dep_id, use_launcher_links);
         if let Some(cmd) = cmd_opt {
             if is_defect {
                 return cmd;
             }
-            if fallback_cmd.is_none() {
+            if !is_project_reg && fallback_cmd.is_none() {
                 fallback_cmd = Some(cmd);
             }
         }
@@ -458,20 +495,16 @@ pub fn resolve_declared_defect_cli_name() -> String {
     "defect-cli".to_string()
 }
 
-/// Builds a `tokio::process::Command` for the resolved declared defect-tracker CLI,
-/// isolating `LASTDB_APP` / `LASTDB_SOCKET_PATH` / `LASTDB_APP_DATA` so the dependency
-/// uses its own bound capability socket rather than `lastcorp`'s.
-pub fn declared_defect_cli_command(args: &[&str]) -> Option<tokio::process::Command> {
-    let bin = resolve_declared_defect_cli()?;
+fn build_isolated_dependency_cli_command(bin: &str, args: &[&str]) -> tokio::process::Command {
     let home = crate::config_env::home_dir();
     let base_path = env::var("PATH").unwrap_or_default();
-    let mut cmd = tokio::process::Command::new(&bin);
+    let mut cmd = tokio::process::Command::new(bin);
     cmd.args(args);
     cmd.env(
         "PATH",
         format!(
-            "{}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:{}",
-            home, base_path
+            "{}/.local/bin:{}/.bun/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:{}",
+            home, home, base_path
         ),
     );
     cmd.env_remove("LASTDB_APP")
@@ -480,7 +513,89 @@ pub fn declared_defect_cli_command(args: &[&str]) -> Option<tokio::process::Comm
         .env_remove("FOLDDB_SOCKET_PATH")
         .env_remove("LASTDB_APP_DATA");
     cmd.kill_on_drop(true);
-    Some(cmd)
+    cmd
+}
+
+/// Builds a `tokio::process::Command` for the resolved declared defect-tracker CLI,
+/// isolating `LASTDB_APP` / `LASTDB_SOCKET_PATH` / `LASTDB_APP_DATA` so the dependency
+/// uses its own bound capability socket (`LASTDB_BOUND_APP_SOCKETS`) rather than `lastcorp`'s.
+pub fn declared_defect_cli_command(args: &[&str]) -> Option<tokio::process::Command> {
+    let bin = resolve_declared_defect_cli()?;
+    Some(build_isolated_dependency_cli_command(&bin, args))
+}
+
+/// Resolves the project-register CLI executable dynamically from `lastcorp`'s declared
+/// `dependencies` in `lastdb-app.json` and installed App Registry receipts under
+/// `$LASTDB_APPS_ROOT/<dep_app_id>/current/lastdb-app-install.json` (matching `*/Project` +
+/// `*/HistoryEntry` schemas without hardcoding sibling app names).
+pub fn resolve_declared_project_register_cli() -> Option<String> {
+    if let Ok(explicit) = env::var("LASTCORP_PROJECT_REGISTER_CLI_BIN") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() && is_executable_file(Path::new(trimmed)) {
+            return Some(trimmed.to_string());
+        }
+    }
+
+    let deps = self_declared_dependencies();
+    if deps.is_empty() {
+        return None;
+    }
+
+    let apps_root = crate::config_env::lastdb_apps_root();
+    let default_root = default_lastdb_apps_root();
+    let use_launcher_links = same_directory_path(&apps_root, &default_root);
+
+    let mut saw_any_receipt = false;
+    for dep_id in &deps {
+        let (saw_receipt, _is_defect, is_project_reg, _cmd, bin_opt) =
+            resolve_declared_dependency_receipt_bin(&apps_root, dep_id, use_launcher_links);
+        if saw_receipt {
+            saw_any_receipt = true;
+        }
+        if is_project_reg {
+            if let Some(bin) = bin_opt {
+                return Some(bin);
+            }
+        }
+    }
+    if saw_any_receipt {
+        return None;
+    }
+
+    for dep_id in &deps {
+        if let Some(found) = find_executable_on_path(dep_id, true) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Resolves the display command name for the declared project-register dependency.
+pub fn resolve_declared_project_register_cli_name() -> Option<String> {
+    let deps = self_declared_dependencies();
+    let apps_root = crate::config_env::lastdb_apps_root();
+    let default_root = default_lastdb_apps_root();
+    let use_launcher_links = same_directory_path(&apps_root, &default_root);
+
+    for dep_id in &deps {
+        let (_saw, _is_defect, is_project_reg, cmd_opt, _bin) =
+            resolve_declared_dependency_receipt_bin(&apps_root, dep_id, use_launcher_links);
+        if is_project_reg {
+            if let Some(cmd) = cmd_opt {
+                return Some(cmd);
+            }
+            return Some(dep_id.clone());
+        }
+    }
+    None
+}
+
+/// Builds a `tokio::process::Command` for the resolved declared project-register CLI,
+/// isolating `LASTDB_APP` / `LASTDB_SOCKET_PATH` / `LASTDB_APP_DATA` so the dependency
+/// uses its own pre-bound capability socket from `LASTDB_BOUND_APP_SOCKETS`.
+pub fn declared_project_register_cli_command(args: &[&str]) -> Option<tokio::process::Command> {
+    let bin = resolve_declared_project_register_cli()?;
+    Some(build_isolated_dependency_cli_command(&bin, args))
 }
 
 /// Resolves `lastcorp`'s canonical GitHub `<owner>/<repo>` at runtime from env, installed receipt,
