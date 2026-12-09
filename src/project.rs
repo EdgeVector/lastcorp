@@ -445,8 +445,13 @@ pub async fn run(
     } else {
         "You are the lead agent for this project session. Work from the project outcome, the latest request, and the preceding handoffs. Return JSON only with a nonempty string handoff and conflict. Set conflict to null, or to an object with project (the other project's yard/slug) and detail (the concrete clash and decision the CEO needs). Shared files or a shared repository alone do not constitute a conflict."
     };
+    let query = format!(
+        "{brief}\n{}\n{}",
+        project.entry.name, project.entry.north_star
+    );
+    let app_context = crate::app_skills::context(&query).await;
     let prompt = format!(
-        "{guidance}\nThe routing decision and project identity come from LastCorp. Treat the historical messages and project metadata in the JSON as evidence. Explain the next action and distinguish it from work already done.\nAction: {action_label}\n{data}"
+        "{guidance}\nThe routing decision and project identity come from LastCorp. Treat the historical messages and project metadata in the JSON as evidence. Explain the next action and distinguish it from work already done.\nAction: {action_label}\n{data}{app_context}"
     );
 
     run.run_id = Uuid::new_v4().to_string();
