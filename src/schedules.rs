@@ -283,6 +283,25 @@ pub async fn save_agent_loops(
     loops: &[SelfWakeupLoop],
     updated_by: &str,
 ) -> Result<(), LastDbError> {
+    let rows = db
+        .read_keys(&[
+            (SCHEMA_AGENT_STATE, agent_id, None),
+            (crate::schemas::SCHEMA_AGENT_REGISTRY, agent_id, None),
+        ])
+        .await?;
+    if rows
+        .iter()
+        .flatten()
+        .any(|row| crate::agent_tools::is_managed_agent(&row.record))
+    {
+        return Err(LastDbError {
+            status: 409,
+            code: "agent_runtime_owned".to_string(),
+            message: "managed agents use runtime waits rather than legacy self-loops".to_string(),
+            index: None,
+            reason: None,
+        });
+    }
     let now = now_rfc3339();
     let body = serde_json::to_string_pretty(loops).unwrap_or_else(|_| "[]".to_string());
     db.upsert_with(
@@ -1259,6 +1278,9 @@ pub async fn execute_agent_directives(
     directives: &[AgentDirective],
     from_background_loop: bool,
 ) -> Vec<String> {
+    if sup.is_managed_agent(agent_id).await.unwrap_or(true) {
+        return Vec::new();
+    }
     let mut receipts = Vec::new();
     let mut pending_chain_steps: Vec<crate::rollout_chains::ChainStepSpec> = Vec::new();
     for dir in directives {
@@ -1751,6 +1773,9 @@ async fn requeue_stalled_work(sup: &CompanySupervisor, target: &str) -> Vec<Stri
     let mut owners_to_wake = Vec::new();
 
     for w in open {
+        if crate::agent_tools::is_managed_work(&w.record) {
+            continue;
+        }
         let iid = w
             .record
             .get("item_id")
@@ -1811,6 +1836,9 @@ pub async fn run_due_self_wakeups(
     agent_id: &str,
     force_loop_id: Option<&str>,
 ) -> Vec<Value> {
+    if sup.is_managed_agent(agent_id).await.unwrap_or(true) {
+        return Vec::new();
+    }
     let mut loops = read_agent_loops(&sup.db, agent_id).await;
     if loops.is_empty() {
         return Vec::new();

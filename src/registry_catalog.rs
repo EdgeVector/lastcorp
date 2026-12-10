@@ -2116,6 +2116,9 @@ pub fn resolve_guardian_from_states(
     if let Some(list) = states {
         let mut matches: Vec<(usize, String)> = Vec::new();
         for st in list {
+            if crate::agent_tools::is_managed_agent(&st.record) {
+                continue;
+            }
             let aid = st
                 .record
                 .get("agent_id")

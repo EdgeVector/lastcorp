@@ -1,3 +1,5 @@
+mod agent_runtime;
+mod agent_tools;
 mod app_currency;
 mod app_skills;
 mod arena;
@@ -60,10 +62,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
+    // Agent tools are a client of the running coordinator. They never bootstrap
+    // another supervisor or inherit direct LastDB execution-record access.
+    if subcmd == "tool" {
+        let result = agent_runtime::tool_client(&args[1..]).await?;
+        if result.get("ok").and_then(serde_json::Value::as_bool) == Some(false) {
+            return Err(result
+                .get("error")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("management tool refused the request")
+                .into());
+        }
+        println!("{}", serde_json::to_string_pretty(&result)?);
+        return Ok(());
+    }
+
     let db = LastDbClient::from_env();
     let sup = CompanySupervisor::new(db.clone());
 
     match subcmd {
+        "agent" => {
+            let result = agent_runtime::command(sup, &args[1..]).await?;
+            println!("{}", serde_json::to_string_pretty(&result)?);
+            Ok(())
+        }
         "-h" | "--help" | "help" => {
             print_help();
             Ok(())
@@ -283,6 +305,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         "project" => {
             use project::ProjectAction;
+            if args.iter().any(|arg| arg == "--runtime") {
+                let action = args.get(1).map(String::as_str).unwrap_or("");
+                if !matches!(action, "launch" | "resume") {
+                    return Err("--runtime supports project launch or resume".into());
+                }
+                let key = args.get(2).ok_or("a project key is required")?;
+                let workspace = parse_flag(&args, "--workspace")
+                    .ok_or("--workspace is required for an owned isolated workspace")?;
+                let id = parse_flag(&args, "--agent")
+                    .ok_or("--agent is required for the project lead")?;
+                let brief = args
+                    .get(3)
+                    .filter(|s| !s.starts_with("--"))
+                    .map(String::as_str)
+                    .unwrap_or("");
+                let result =
+                    project::run_runtime(&sup, key, brief, std::path::Path::new(&workspace), &id)
+                        .await?;
+                println!("{}", serde_json::to_string_pretty(&result)?);
+                return Ok(());
+            }
             let result = match &args[1..] {
                 [] => project::list().await?,
                 [action] if action == "list" => project::list().await?,
@@ -1159,6 +1202,8 @@ fn print_help() {
            lastcorp agents                       List all registered leadership & teammates\n\
            lastcorp inspect <AGENT_ID>           Inspect a teammate's charter, docs & ledger\n\
            lastcorp project [list|show|launch|resume|conflict|resolve] Work from registered projects\n\
+           lastcorp agent [run|manage|inspect]  Opt-in capable agents and scoped management tools\n\
+           lastcorp tool <operation> --request-id <id>  Run-scoped tool; JSON arguments on stdin\n\
            lastcorp ask <AGENT_ID> \"<MSG>\"       Talk directly to any teammate (--llm for CLI model)\n\
            lastcorp hire --domain <OWNER/REPO>   Register & spawn a new Domain Teammate\n\
            lastcorp propose --title ...          Submit a task through CEO -> CTO gate\n\

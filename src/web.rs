@@ -3693,6 +3693,16 @@ async fn api_work_retry(
         })
         .into_response();
     };
+    if crate::agent_tools::is_managed_work(&work_rec.record) {
+        return err_response(LastDbError {
+            status: 409,
+            code: "agent_runtime_owned".into(),
+            message: "Use the owning agent's scoped management tools for this work".into(),
+            index: None,
+            reason: None,
+        })
+        .into_response();
+    }
     let owner_agent = work_rec
         .record
         .get("owner_agent")
@@ -3806,6 +3816,17 @@ async fn api_work_dismiss(
         })
         .into_response();
     };
+
+    if crate::agent_tools::is_managed_work(&work_rec.record) {
+        return err_response(LastDbError {
+            status: 409,
+            code: "agent_runtime_owned".into(),
+            message: "Use the owning agent's scoped management tools for this work".into(),
+            index: None,
+            reason: None,
+        })
+        .into_response();
+    }
 
     let reason = req
         .reason

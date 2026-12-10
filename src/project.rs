@@ -247,6 +247,91 @@ pub async fn list() -> Result<Value, LastDbError> {
     Ok(json!({ "projects": register.projects }))
 }
 
+/// Opt-in project execution uses the same capable runner as standalone agents.
+/// The existing project receipt remains a conversation/ownership record, not a
+/// claim that an observed user outcome has been delivered.
+pub async fn run_runtime(
+    sup: &CompanySupervisor,
+    input: &str,
+    brief: &str,
+    workspace: &std::path::Path,
+    agent_id: &str,
+) -> Result<Value, LastDbError> {
+    let key = project_key(input)?;
+    let project = load_project(&key).await?;
+    let existing = sup
+        .db
+        .read_keys(&[(SCHEMA_PROJECT_RUN, key.as_str(), None)])
+        .await?
+        .into_iter()
+        .next()
+        .flatten();
+    let mut run = decode_run(existing.as_ref())?;
+    if run.active() {
+        return Err(error(
+            409,
+            "project_running",
+            "This project already has a running turn",
+        ));
+    }
+    let goal = format!(
+        "Project: {}\nOutcome: {}\nRequest: {}",
+        project.entry.name, project.entry.north_star, brief
+    );
+    run.run_id = Uuid::new_v4().to_string();
+    run.agent_id = agent_id.to_string();
+    run.state = "running".into();
+    run.lease_until = format_rfc3339_secs(now_epoch_secs() + 3_600);
+    run.updated_at = now_rfc3339();
+    let thread = project_thread(&key);
+    let revisions = sup
+        .db
+        .write_list(vec![
+            run_write(&key, existing.as_ref().map(|r| r.revision.as_str()), &run),
+            message(
+                &thread,
+                &thread,
+                FOUNDER,
+                agent_id,
+                "chat",
+                "Start capable project agent",
+                &goal,
+            ),
+        ])
+        .await?;
+    let revision = revisions.first().ok_or_else(|| {
+        error(
+            502,
+            "missing_revision",
+            "Project claim returned no revision",
+        )
+    })?;
+    let result =
+        crate::agent_runtime::run_project(sup.clone(), &key, &goal, workspace, agent_id).await;
+    run.state = if result.is_ok() { "handoff" } else { "failed" }.into();
+    run.lease_until.clear();
+    run.updated_at = now_rfc3339();
+    let body = match &result {
+        Ok(value) => value.to_string(),
+        Err(e) => e.message.clone(),
+    };
+    sup.db
+        .write_list(vec![
+            run_write(&key, Some(revision), &run),
+            message(
+                &thread,
+                &thread,
+                agent_id,
+                FOUNDER,
+                "chat",
+                "Capable agent result",
+                &bounded(&body, 8_000),
+            ),
+        ])
+        .await?;
+    result
+}
+
 async fn history(sup: &CompanySupervisor, thread: &str) -> Result<Vec<Value>, LastDbError> {
     let messages = sup
         .db

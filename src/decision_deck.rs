@@ -642,6 +642,9 @@ pub async fn act_on_decision_card(
             let Some(work_rec) = work_opt else {
                 return Err(not_found(format!("work item {} not found", target)));
             };
+            if crate::agent_tools::is_managed_work(&work_rec.record) {
+                return Err(bad_request("managed work uses agent runtime controls"));
+            }
             let owner_agent = str_field(&work_rec.record, "owner_agent")
                 .trim()
                 .to_string();

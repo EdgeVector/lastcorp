@@ -38,6 +38,8 @@ Version 0.5.33 repairs the work-repair pipeline: repository existence and reacha
 
 An incompatible public change increments the experimental minor version after compatibility review. Compatible fixes, documentation and release tooling increment the patch. Experimental status does not permit data loss.
 
+Version 0.5.34 adds opt-in agent-owned management and a common Codex runner. The new `agent` and run-scoped `tool` commands use existing AgentDoc/AgentState/AgentRegistry/WorkItem/CommMessage schemas and preserve their primary keys. Management-only native CI captures are separate from actual model delegation evidence. Legacy dispatch, recovery and UI controls refuse managed records; ordinary agents keep the existing execution path. Managed data is never converted back to legacy work automatically. This release is the compatibility floor after managed work is created; do not downgrade that data to 0.5.33. Browser and independently bound Brain execution are not advertised by this initial runner. No engine, SDK, schema, key, primary-data conversion or access grant changes are required.
+
 ## Version sources and release evidence
 
 `lastdb-app.json` and `Cargo.toml`'s package version produce the release. Runtime version output derives from `CARGO_PKG_VERSION`. `Cargo.lock` repeats the root version as generated resolution metadata; it is updated with the package rather than defining an independent release. Dependencies and internal data-format versions are independently versioned.
