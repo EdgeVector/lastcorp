@@ -2546,6 +2546,15 @@ fn is_resolved_papercut_state(state: &str) -> bool {
     )
 }
 
+/// Qualification work represents a required re-run of the original symptom. A source fix is
+/// only a prerequisite, so this work can complete automatically only after explicit verification.
+fn can_auto_complete_for_resolved_papercut(work_item_record: &Value, state: &str) -> bool {
+    if work_item_record.get("work_kind").and_then(Value::as_str) == Some("papercut_qualification") {
+        return state == "verified";
+    }
+    is_resolved_papercut_state(state)
+}
+
 pub(crate) async fn prune_item_worktrees(
     item_id: &str,
     domain: &str,
@@ -2739,9 +2748,10 @@ async fn complete_work_item_resolved_upstream(
     true
 }
 
-/// Checks whether a `WorkItem` references a `papercut-...` slug whose live state is already
-/// `fixed`, `verified`, `wontfix`, `retired`, or `duplicate`. If so (and the item does not own
-/// an open PR), marks it completed, prunes local worktrees, and logs an `ActionLedger` entry.
+/// Checks whether a `WorkItem` references a resolved `papercut-...` slug. Qualification work
+/// requires explicit `verified` state; other work can complete for any resolved state. If so (and
+/// the item does not own an open PR), marks it completed, prunes local worktrees, and logs an
+/// `ActionLedger` entry.
 pub async fn auto_complete_if_papercut_resolved(
     sup: &CompanySupervisor,
     work_item_record: &Value,
@@ -2790,7 +2800,7 @@ pub async fn auto_complete_if_papercut_resolved(
     let Some(info) = query_papercut_show_status(&slug).await else {
         return false;
     };
-    if !is_resolved_papercut_state(&info.state) {
+    if !can_auto_complete_for_resolved_papercut(work_item_record, &info.state) {
         return false;
     }
 
@@ -3090,7 +3100,7 @@ pub(crate) async fn reconcile_orphaned_and_upstream_resolved_work_with_report(
                     fetched
                 };
                 if let Some(info) = show_res {
-                    if is_resolved_papercut_state(&info.state)
+                    if can_auto_complete_for_resolved_papercut(&wi.record, &info.state)
                         && complete_work_item_resolved_upstream(
                             sup,
                             item_id,
