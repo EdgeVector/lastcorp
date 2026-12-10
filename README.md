@@ -88,7 +88,7 @@ A root cannot complete while its team still owns unfinished work or pending owne
 
 An agent can call `request_owner` with `kind`, `request`, optional `work_id` and an optional `payload` object below 8 KiB, plus `summary`, `next_action` and `references`. This creates a durable pending action and returns its `action_id`, requesting `run_id` and `waiting: true`. End the native provider turn immediately so the same lead can wait for an authorized operator. Native activation, credentials and other operations reserved for the owner keep their existing authorization rules. The request does not grant those permissions to the model shell.
 
-Read pending actions with `lastcorp agent actions delivery-lead`. `agent inspect` also includes fresh `owner_actions` and `work` snapshots. Use the action's `action_id` and requesting `run_id` from that output; the requesting run may belong to a child.
+Read pending actions with `lastcorp agent actions delivery-lead`. `agent inspect` also includes fresh `owner_actions` and `work` snapshots. Use the action's `action_id` and requesting `run_id` from that output; the requesting run may belong to a child. Coordinator ownership uses a native process birth marker, preserving the PID-reuse guard without requiring a `ps` child. Unknown process identity remains a recovery blocker.
 
 After performing or declining the requested operation, the owner resolves the exact action and requesting run with its actual result:
 

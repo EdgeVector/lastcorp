@@ -7,9 +7,8 @@ use crate::time_util::now_rfc3339;
 use lastdb_app_client::{Key, Write};
 use serde_json::{json, Value};
 use std::collections::HashSet;
-use std::process::Stdio;
-use std::time::Duration;
-use tokio::process::Command;
+#[cfg(target_os = "linux")]
+use std::io::Read;
 use uuid::Uuid;
 
 fn error(code: &str, message: impl Into<String>) -> LastDbError {
@@ -96,53 +95,153 @@ fn root_identity(value: &Value, id: &str) -> Result<(), LastDbError> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
 async fn process_marker(pid: u32) -> Result<Option<String>, LastDbError> {
-    let mut command = Command::new("/bin/ps");
-    command
-        .args(["-p", &pid.to_string(), "-o", "lstart="])
-        .env("LC_ALL", "C")
-        .env("TZ", "UTC")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    let output = tokio::time::timeout(Duration::from_secs(2), command.output())
-        .await
-        .map_err(|_| {
-            error(
-                "coordinator_identity_unknown",
-                "Coordinator process inspection timed out",
-            )
-        })?
-        .map_err(|_| {
-            error(
-                "coordinator_identity_unknown",
-                "Coordinator process identity cannot be inspected",
-            )
-        })?;
-    if output.stdout.len() > 1024 {
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: the native API receives a correctly sized/aligned output buffer.
+    // No field is read unless it reports that the entire structure was written.
+    let returned = unsafe {
+        *libc::__error() = 0;
+        libc::proc_pidinfo(
+            pid as libc::c_int,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    let os_error = std::io::Error::last_os_error();
+    if returned <= 0 && os_error.raw_os_error() == Some(libc::ESRCH) {
+        return Ok(None);
+    }
+    if returned != size {
         return Err(error(
             "coordinator_identity_unknown",
-            "Coordinator process identity exceeds its limit",
+            format!(
+                "proc_pidinfo(PROC_PIDTBSDINFO, pid={pid}) returned {returned}/{size} bytes (errno={}): {os_error}",
+                os_error.raw_os_error().unwrap_or(0)
+            ),
         ));
     }
-    let marker = String::from_utf8(output.stdout).map_err(|_| {
+    // SAFETY: proc_pidinfo reported initialization of all bytes above.
+    let info = unsafe { info.assume_init() };
+    if info.pbi_pid != pid || info.pbi_start_tvsec == 0 || info.pbi_start_tvusec >= 1_000_000 {
+        return Err(error(
+            "coordinator_identity_unknown",
+            format!(
+                "proc_pidinfo(PROC_PIDTBSDINFO, pid={pid}) returned an invalid process identity"
+            ),
+        ));
+    }
+    Ok(Some(format!(
+        "macos-bsd-v1:{}:{}",
+        info.pbi_start_tvsec, info.pbi_start_tvusec
+    )))
+}
+
+#[cfg(target_os = "linux")]
+fn process_file(path: &str, maximum: usize) -> Result<String, std::io::Error> {
+    let file = std::fs::File::open(path)?;
+    let mut text = String::new();
+    file.take(maximum as u64 + 1).read_to_string(&mut text)?;
+    if text.len() > maximum {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Process identity exceeds its bounded size",
+        ));
+    }
+    Ok(text)
+}
+
+#[cfg(target_os = "linux")]
+async fn process_marker(pid: u32) -> Result<Option<String>, LastDbError> {
+    let path = format!("/proc/{pid}/stat");
+    let stat = match process_file(&path, 8192) {
+        Ok(stat) => stat,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(error(
+                "coordinator_identity_unknown",
+                format!(
+                    "read({path}) failed (errno={}): {e}",
+                    e.raw_os_error().unwrap_or(0)
+                ),
+            ));
+        }
+    };
+    // comm may contain spaces and parentheses. Fields after its last ')' start
+    // at field 3 (state), so starttime (field 22) is offset 19 from there.
+    let close = stat.rfind(')').ok_or_else(|| {
         error(
             "coordinator_identity_unknown",
-            "Coordinator process identity is invalid",
+            format!("read({path}) has no process command boundary"),
         )
     })?;
-    let marker = marker.trim();
-    if output.status.success() && !marker.is_empty() {
-        return Ok(Some(marker.to_string()));
-    }
-    if !marker.is_empty() {
+    let identity = stat
+        .split_once('(')
+        .and_then(|(id, _)| id.trim().parse::<u32>().ok());
+    let start = stat[close + 1..]
+        .split_ascii_whitespace()
+        .nth(19)
+        .and_then(|value| value.parse::<u64>().ok())
+        .ok_or_else(|| {
+            error(
+                "coordinator_identity_unknown",
+                format!("read({path}) has no valid starttime"),
+            )
+        })?;
+    if identity != Some(pid) {
         return Err(error(
             "coordinator_identity_unknown",
-            "Coordinator process inspection returned an incomplete result",
+            format!("read({path}) returned a different process identity"),
         ));
     }
-    Ok(None)
+    let boot_path = "/proc/sys/kernel/random/boot_id";
+    let boot = process_file(boot_path, 80).map_err(|e| {
+        error(
+            "coordinator_identity_unknown",
+            format!(
+                "read({boot_path}) failed (errno={}): {e}",
+                e.raw_os_error().unwrap_or(0)
+            ),
+        )
+    })?;
+    let boot = Uuid::parse_str(boot.trim()).map_err(|_| {
+        error(
+            "coordinator_identity_unknown",
+            format!("read({boot_path}) returned an invalid boot identity"),
+        )
+    })?;
+    Ok(Some(format!("linux-proc-v1:{boot}:{start}")))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+async fn process_marker(_pid: u32) -> Result<Option<String>, LastDbError> {
+    Err(error(
+        "coordinator_identity_unknown",
+        "Native process identity is unsupported on this platform",
+    ))
+}
+
+fn marker_kind(marker: &str) -> Option<&'static str> {
+    let parts: Vec<_> = marker.split(':').collect();
+    match parts.as_slice() {
+        ["macos-bsd-v1", seconds, micros] => {
+            let seconds = seconds.parse::<u64>().ok()?;
+            let micros = micros.parse::<u64>().ok()?;
+            (seconds > 0
+                && micros < 1_000_000
+                && marker == format!("macos-bsd-v1:{seconds}:{micros}"))
+            .then_some("macos-bsd-v1")
+        }
+        ["linux-proc-v1", boot, ticks] => {
+            let boot = Uuid::parse_str(boot).ok()?;
+            let ticks = ticks.parse::<u64>().ok()?;
+            (marker == format!("linux-proc-v1:{boot}:{ticks}")).then_some("linux-proc-v1")
+        }
+        _ => None,
+    }
 }
 
 /// A PID alone can be reused; the marker fixes the identity to its birth time.
@@ -180,6 +279,13 @@ async fn coordinator_ended(coordinator: &Value) -> Result<(), LastDbError> {
             )
         })?;
     if let Some(actual) = process_marker(pid).await? {
+        let kind = marker_kind(expected);
+        if kind.is_none() || kind != marker_kind(&actual) {
+            return Err(error(
+                "coordinator_identity_unknown",
+                format!("Coordinator pid={pid} is present but its saved birth marker uses an unsupported format; process reuse cannot be inferred"),
+            ));
+        }
         if actual == expected {
             return Err(error(
                 "owner_coordinator_active",
@@ -189,17 +295,26 @@ async fn coordinator_ended(coordinator: &Value) -> Result<(), LastDbError> {
         // A different birth marker proves this PID now belongs to another process.
         return Ok(());
     }
-    // A denied ps observation is not proof of death. ESRCH from signal zero is.
+    // A missing process record is not proof of death. ESRCH from signal zero is.
     // SAFETY: kill takes scalar values, retains no references, and signal zero
     // only inspects the positive PID; it sends no signal to the process.
-    if unsafe { libc::kill(pid as libc::pid_t, 0) } == -1
-        && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-    {
+    let present = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    if present == 0 {
+        return Err(error(
+            "owner_coordinator_active",
+            format!("Coordinator pid={pid} is still present; its exit cannot be confirmed"),
+        ));
+    }
+    let os_error = std::io::Error::last_os_error();
+    if os_error.raw_os_error() == Some(libc::ESRCH) {
         return Ok(());
     }
     Err(error(
         "coordinator_identity_unknown",
-        "The old coordinator is present or its exit cannot be confirmed",
+        format!(
+            "kill(pid={pid}, 0) could not confirm coordinator exit (errno={}): {os_error}",
+            os_error.raw_os_error().unwrap_or(0)
+        ),
     ))
 }
 

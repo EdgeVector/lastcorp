@@ -65,6 +65,7 @@ impl AgentRuntime {
         execute_children: bool,
         concurrency: usize,
     ) -> Result<(Arc<Self>, UnixListener), LastDbError> {
+        let coordinator = crate::agent_owner::coordinator_identity().await?;
         // macOS Unix sockets have a short path limit. Runner TMPDIR values can
         // already exceed it, so keep this private, random IPC directory short.
         let directory = PathBuf::from("/tmp")
@@ -83,7 +84,6 @@ impl AgentRuntime {
             .map_err(|e| error("runtime_socket", e.to_string()))?;
         let tool_bin =
             std::env::current_exe().map_err(|e| error("runtime_executable", e.to_string()))?;
-        let coordinator = crate::agent_owner::coordinator_identity().await?;
         Ok((
             Arc::new(Self {
                 supervisor,
