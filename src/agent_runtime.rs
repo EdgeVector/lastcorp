@@ -483,11 +483,19 @@ impl AgentRuntime {
             self.tokens.lock().await.remove(&token);
             drop(permit);
             let wait = reason.lock().await.take();
-            // A committed wait is safe to resume only after the provider's owned
-            // process has actually exited/reaped. Never hide a stop failure.
-            let route = result?;
             if let Some(ToolEffect::Wait { children }) = wait {
-                self.run_record(agent_id, &run_id, "waiting", "Checkpointed wait")
+                // `wait` has already committed the checkpoint and fenced further
+                // mutations. Its native turn is now expendable: the capability is
+                // revoked above, so a provider timeout or teardown error cannot
+                // undo this ordinary delegation or leave its parent unrecoverable.
+                let summary = match &result {
+                    Ok(_) => "Checkpointed wait".to_string(),
+                    Err(error) => format!(
+                        "Checkpointed wait after native provider exit: {}",
+                        error.message
+                    ),
+                };
+                self.run_record(agent_id, &run_id, "waiting", &summary)
                     .await?;
                 agent_tools::set_status(
                     &self.supervisor.db,
@@ -499,6 +507,7 @@ impl AgentRuntime {
                 child_results = self.wait_children(agent_id, &children).await?;
                 continue;
             }
+            let route = result?;
             let state = agent_tools::read_runtime(&self.supervisor.db, agent_id).await?;
             if state.get("status").and_then(Value::as_str) == Some("stopped")
                 || state.get("stop_requested").and_then(Value::as_bool) == Some(true)
