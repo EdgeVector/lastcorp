@@ -511,6 +511,43 @@ impl AgentRuntime {
                 child_results = self.wait_children(agent_id, &children).await?;
                 continue;
             }
+            // A turn deadline is a confirmed process stop, not a terminal agent
+            // result. Preserve the completed turn record and use the next
+            // allocated turn to continue from the durable workspace/checkpoint.
+            // This lets a lead yield through an external CI wait without treating
+            // an otherwise healthy, still-budgeted delivery as a failed agent.
+            if matches!(&result, Err(error) if error.code == "operational_turn_timeout") {
+                let state = agent_tools::read_runtime(&self.supervisor.db, agent_id).await?;
+                if state.get("status").and_then(Value::as_str) == Some("stopped")
+                    || state.get("stop_requested").and_then(Value::as_bool) == Some(true)
+                {
+                    agent_tools::set_status(
+                        &self.supervisor.db,
+                        agent_id,
+                        "stopped",
+                        "Owned provider process stopped at its turn deadline",
+                    )
+                    .await?;
+                    self.run_record(agent_id, &run_id, "stopped", "Stopped by owner")
+                        .await?;
+                    return Ok(());
+                }
+                self.run_record(
+                    agent_id,
+                    &run_id,
+                    "timed_out",
+                    "Provider turn reached its deadline; continuing with remaining turn budget",
+                )
+                .await?;
+                agent_tools::set_status(
+                    &self.supervisor.db,
+                    agent_id,
+                    "ready",
+                    "Provider turn reached its deadline; continuing with remaining turn budget",
+                )
+                .await?;
+                continue;
+            }
             let route = result?;
             let state = agent_tools::read_runtime(&self.supervisor.db, agent_id).await?;
             if state.get("status").and_then(Value::as_str) == Some("stopped")
