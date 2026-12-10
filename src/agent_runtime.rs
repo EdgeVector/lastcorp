@@ -619,7 +619,13 @@ impl AgentRuntime {
             self.turn_outcome(agent_id, &run_id, outcome, confirmed, &outcome_summary)
                 .await?;
             if !confirmed {
-                return Err(result.err().expect("unconfirmed outcome is an error"));
+                return match result {
+                    Err(e) => Err(e),
+                    Ok(_) => Err(error(
+                        "operational_stop_unconfirmed",
+                        "Provider exit could not be confirmed",
+                    )),
+                };
             }
             let wait = reason.lock().await.take();
             let state = agent_tools::read_runtime(&self.supervisor.db, agent_id).await?;
