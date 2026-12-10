@@ -48,6 +48,11 @@ A project session runs the registered project lead, with the CEO handling projec
 
 A lead's conflict report and an operator's escalation both reach the CEO inbox and pause project sessions pending a decision. **Ask CEO to resolve** brings both project descriptions, when available, and the conflict into a CEO session. If the CEO needs a Founder decision, supply it in a new resolution turn. A completed CEO decision appears in the projects' conversation history.
 
+LastCorp discovers agent skills from installed LastDB apps for chat and project
+turns. When a request matches an app workflow, LastCorp loads the relevant
+instructions from that installed release before calling the provider. The
+skills guide the reply under the session's existing tool permissions.
+
 ## Choosing models
 
 Each provider has three tiers: `fast`, `normal` and `hard`. A tier set to `auto` uses the newest model the provider offers. For Codex that is read from `codex debug models`: the newest listed model of the `luna` (fast), `terra` (normal) and `sol` (hard) families, so a new `gpt-6.2-sol` is used without a LastCorp update. Hidden models are never chosen. If the catalog cannot be read, LastCorp falls back to built-in defaults. Claude's `haiku`, `sonnet` and `opus` already follow the latest release.

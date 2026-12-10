@@ -77,7 +77,7 @@ pub fn is_excluded_from_auto_upgrade(app_id: &str) -> bool {
     crate::registry_catalog::is_app_excluded(&norm, None)
 }
 
-fn host_command_path() -> String {
+pub(crate) fn host_command_path() -> String {
     let home = crate::config_env::home_dir();
     let base_path = env::var("PATH").unwrap_or_default();
     format!(

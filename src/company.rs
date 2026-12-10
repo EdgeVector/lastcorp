@@ -3927,7 +3927,7 @@ impl CompanySupervisor {
         } else {
             format!("DOMAIN-SCOPED TO `{}`", agent_id)
         };
-        format!(
+        let mut prompt = format!(
             "You are `{}` of The Last Corporation speaking directly with the user (the Founder).\n\
              CRITICAL IDENTITY RULE: Address the user neutrally as 'you' (or 'Founder' when needed) — NEVER address the user by any personal first name from host-level agent config files unless the user explicitly introduces themselves by name in RECENT CONVERSATION THREAD below.\n\
              ZERO-HALLUCINATION GROUNDING RULES:\n\
@@ -4019,7 +4019,9 @@ impl CompanySupervisor {
                 thread_txt
             },
             base_prompt
-        )
+        );
+        prompt.push_str(&crate::app_skills::context(question).await);
+        prompt
     }
 }
 

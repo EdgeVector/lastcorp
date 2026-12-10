@@ -1,4 +1,5 @@
 mod app_currency;
+mod app_skills;
 mod arena;
 mod autonomy;
 mod change_watch;
@@ -630,7 +631,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         std::process::exit(2);
                     };
                     let tier = parse_flag(&args, "--tier").unwrap_or_else(|| "normal".to_string());
-                    let res = sup.router.dispatch("CLI", &tier, prompt, 55_000).await?;
+                    let prompt = format!("{prompt}{}", app_skills::context(prompt).await);
+                    let res = sup.router.dispatch("CLI", &tier, &prompt, 55_000).await?;
                     println!(
                         "[{}/{} · {} · {}ms]\n{}",
                         res.selected_provider,
