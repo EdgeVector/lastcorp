@@ -423,12 +423,28 @@ pub async fn request_stop_tree(db: &LastDbClient, id: &str) -> Result<Vec<String
     ))
 }
 
-/// Persist an owned subtree's stop after the runtime has revoked credentials and
-/// reaped its provider processes. Status alone never establishes process death.
+/// Stop a subtree with no launched execution left to reconcile. Only never-run
+/// ready agents and already-terminal agents are eligible for this shortcut.
+/// Active providers must be reaped and finalized by their owning runtime first.
 /// Refunds and runtime records are committed together, deepest children first.
 pub async fn stop_tree(db: &LastDbClient, id: &str) -> Result<Vec<String>, LastDbError> {
     for _ in 0..4 {
         let tree = subtree(db, id).await?;
+        for (agent, _, value) in &tree {
+            let status = value["status"].as_str().unwrap_or("");
+            let never_launched = status == "ready"
+                && value["turns_used"].as_u64() == Some(0)
+                && value["current_run"].is_null();
+            if !terminal(status) && !never_launched {
+                return Err(error(
+                    409,
+                    "execution_ownership_unknown",
+                    format!(
+                        "Agent {agent} may have launched execution; its owning runtime must confirm process exit before finalizing its stop"
+                    ),
+                ));
+            }
+        }
         let ids: Vec<String> = tree.iter().map(|(agent, _, _)| agent.clone()).collect();
         let target = tree
             .iter()
@@ -475,7 +491,7 @@ pub async fn stop_tree(db: &LastDbClient, id: &str) -> Result<Vec<String>, LastD
             value["stop_requested"] = json!(true);
             if !terminal(value["status"].as_str().unwrap_or("")) {
                 value["status"] = json!("stopped");
-                value["summary"] = json!("Stopped by owner after owned execution exited");
+                value["summary"] = json!("Stopped by owner before provider launch");
             }
             value["updated_at"] = json!(now_rfc3339());
             let parent = value["spec"]["parent_agent"].as_str().map(str::to_string);

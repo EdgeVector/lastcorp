@@ -7,6 +7,7 @@ use crate::time_util::{
     format_rfc3339_secs, inv_ts_range_key, now_epoch_ms, now_epoch_secs, now_rfc3339,
     parse_rfc3339_secs,
 };
+use lastdb_app_client::{Key, Write};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::env;
@@ -2297,6 +2298,34 @@ fn seed_model(seed: &ProviderSeed, fallback: &'static str) -> &'static str {
     }
 }
 
+fn provider_seed_record(seed: &ProviderSeed, binary_path: &str, now: &str) -> Value {
+    let has_binary = !binary_path.is_empty();
+    json!({
+        "provider_id": seed.id,
+        "display_name": seed.display_name,
+        "binary_path": binary_path,
+        "priority_rank": seed.rank.to_string(),
+        "enabled": if seed.id != "agy" || has_binary { "true" } else { "false" },
+        "credit_status": if has_binary { "auth_ready" } else { "missing_binary" },
+        "fast_model": seed_model(seed, seed.fast_model),
+        "normal_model": seed_model(seed, seed.normal_model),
+        "hard_model": seed_model(seed, seed.hard_model),
+        "auth_source": seed.auth_source,
+        "remaining_note": if has_binary {
+            "Installed · click Probe Credits to verify live balance"
+        } else {
+            "CLI binary not found on PATH"
+        },
+        "cooldown_until": "",
+        "total_calls": "0",
+        "success_calls": "0",
+        "failover_count": "0",
+        "last_latency_ms": "0",
+        "last_checked_at": now,
+        "last_error": "",
+    })
+}
+
 fn normalize_model_choice(choice: &str) -> String {
     let v = choice.trim();
     if v.eq_ignore_ascii_case(AUTO_MODEL) {
@@ -2583,12 +2612,6 @@ impl AgentRouter {
         for p in DEFAULT_PROVIDERS {
             let bin_path = resolve_binary_path(p.id).unwrap_or_default();
             let has_bin = !bin_path.is_empty();
-            let initial_status = if !has_bin {
-                "missing_binary"
-            } else {
-                "auth_ready"
-            };
-            let default_enabled = if p.id == "agy" { has_bin } else { true };
             self.db
                 .upsert_with(SCHEMA_PROVIDER_CREDIT, p.id, None, |existing| {
                     if let Some(cur) = existing {
@@ -2601,30 +2624,7 @@ impl AgentRouter {
                         }
                         return rec;
                     }
-                    json!({
-                        "provider_id": p.id,
-                        "display_name": p.display_name,
-                        "binary_path": bin_path,
-                        "priority_rank": p.rank.to_string(),
-                        "enabled": if default_enabled { "true" } else { "false" },
-                        "credit_status": initial_status,
-                        "fast_model": seed_model(p, p.fast_model),
-                        "normal_model": seed_model(p, p.normal_model),
-                        "hard_model": seed_model(p, p.hard_model),
-                        "auth_source": p.auth_source,
-                        "remaining_note": if !has_bin {
-                            "CLI binary not found on PATH"
-                        } else {
-                            "Installed · click Probe Credits to verify live balance"
-                        },
-                        "cooldown_until": "",
-                        "total_calls": "0",
-                        "success_calls": "0",
-                        "failover_count": "0",
-                        "last_latency_ms": "0",
-                        "last_checked_at": now,
-                        "last_error": "",
-                    })
+                    provider_seed_record(p, &bin_path, &now)
                 })
                 .await?;
         }
@@ -2632,6 +2632,38 @@ impl AgentRouter {
         // Zero-token auth verification pass on startup (preserves existing has_credits / active cooldowns).
         self.refresh_zero_token_auth().await?;
         Ok(())
+    }
+
+    /// Operational sessions do not bootstrap the legacy company. Seed only the
+    /// provider they need, preserving every existing user choice unchanged.
+    async fn ensure_operational_codex(&self) -> Result<(), LastDbError> {
+        if self
+            .db
+            .read_keys(&[(SCHEMA_PROVIDER_CREDIT, "codex", None)])
+            .await?
+            .into_iter()
+            .any(|record| record.is_some())
+        {
+            return Ok(());
+        }
+        let seed = seed_for("codex").expect("Codex provider seed");
+        let binary_path = resolve_binary_path(seed.id).unwrap_or_default();
+        let record = provider_seed_record(seed, &binary_path, &now_rfc3339());
+        match self
+            .db
+            .write_list(vec![Write::create(
+                SCHEMA_PROVIDER_CREDIT,
+                Key::hash(seed.id),
+                record,
+            )])
+            .await
+        {
+            Ok(_) => Ok(()),
+            // Another session won the conditional create. Never replace its model,
+            // enabled flag, or health state with defaults.
+            Err(error) if error.is_conflict() => Ok(()),
+            Err(error) => Err(error.into()),
+        }
     }
 
     pub async fn refresh_zero_token_auth(&self) -> Result<(), LastDbError> {
@@ -3021,6 +3053,7 @@ impl AgentRouter {
         cancel: tokio::sync::watch::Receiver<bool>,
         timeout_ms: u64,
     ) -> Result<RouteResult, LastDbError> {
+        self.ensure_operational_codex().await?;
         let providers = self.list_providers().await?;
         let provider = providers
             .iter()
@@ -3980,36 +4013,84 @@ async fn operational_cancelled(cancel: &mut tokio::sync::watch::Receiver<bool>) 
     }
 }
 
-/// Stop the provider's own process group before reaping its leader. Normal shell
-/// descendants share this group; independently detached sessions are not tracked here.
+#[cfg(unix)]
+fn signal_operational_group(group: u32, signal: libc::c_int) -> Result<bool, OperationalFailure> {
+    let group = i32::try_from(group)
+        .ok()
+        .filter(|group| *group > 0)
+        .ok_or_else(|| {
+            OperationalFailure::runtime(
+                "operational_stop_unconfirmed",
+                "Operational provider process group is invalid; preserve work and reconcile",
+            )
+        })?;
+    // SAFETY: kill takes scalar values and retains no references. The negative,
+    // positive-owned PGID targets only the provider's separately created group.
+    if unsafe { libc::kill(-group, signal) } == 0 {
+        return Ok(true);
+    }
+    if std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+        return Ok(false);
+    }
+    Err(OperationalFailure::runtime(
+        "operational_stop_unconfirmed",
+        "Operational provider group signal failed; preserve work and reconcile",
+    ))
+}
+
+/// Stop the provider's own process group and reap its leader, then confirm the
+/// group disappeared. Independently detached sessions are not tracked here.
 async fn stop_operational_process(
     child: &mut tokio::process::Child,
+    process_group: Option<u32>,
 ) -> Result<(), OperationalFailure> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut group_failure = None;
     #[cfg(unix)]
-    if let Some(pid) = child.id() {
-        let group = format!("-{pid}");
-        let mut term = Command::new("/bin/kill");
-        term.args(["-TERM", "--", &group]);
-        term.stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        let _ = tokio::time::timeout(Duration::from_secs(1), term.status()).await;
+    if let Some(group) = process_group {
+        if let Err(error) = signal_operational_group(group, libc::SIGTERM) {
+            group_failure = Some(error);
+        }
         tokio::time::sleep(Duration::from_millis(150)).await;
-        let mut kill = Command::new("/bin/kill");
-        kill.args(["-KILL", "--", &group]);
-        kill.stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        let _ = tokio::time::timeout(Duration::from_secs(1), kill.status()).await;
+        if let Err(error) = signal_operational_group(group, libc::SIGKILL) {
+            group_failure = Some(error);
+        }
     }
     let _ = child.start_kill();
-    match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
-        Ok(Ok(_)) => Ok(()),
-        _ => Err(OperationalFailure::runtime(
+    if !matches!(
+        tokio::time::timeout_at(deadline, child.wait()).await,
+        Ok(Ok(_))
+    ) {
+        return Err(OperationalFailure::runtime(
             "operational_stop_unconfirmed",
             "Operational provider stop could not be confirmed; preserve work and reconcile",
-        )),
+        ));
     }
+    if let Some(error) = group_failure {
+        return Err(error);
+    }
+    #[cfg(unix)]
+    {
+        let group = process_group.ok_or_else(|| {
+            OperationalFailure::runtime(
+                "operational_stop_unconfirmed",
+                "Operational provider process group is unknown; preserve work and reconcile",
+            )
+        })?;
+        loop {
+            if !signal_operational_group(group, 0)? {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(OperationalFailure::runtime(
+                    "operational_stop_unconfirmed",
+                    "Operational provider group is still present; preserve work and reconcile",
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    Ok(())
 }
 
 fn redact_operational_credentials(reply: &str, extra_env: &[(String, String)]) -> String {
@@ -4134,6 +4215,7 @@ async fn invoke_operational_codex(
             "Cannot start the operational Codex process",
         )
     })?;
+    let process_group = child.id();
     let input = prompt.as_bytes().to_vec();
     let stdin = child.stdin.take();
     let writer = tokio::spawn(async move {
@@ -4174,7 +4256,7 @@ async fn invoke_operational_codex(
         &wait,
         Wait::Cancelled | Wait::TimedOut | Wait::Exited(Err(_))
     ) {
-        stop_operational_process(&mut child).await
+        stop_operational_process(&mut child, process_group).await
     } else {
         Ok(())
     };

@@ -64,8 +64,10 @@ impl AgentRuntime {
         execute_children: bool,
         concurrency: usize,
     ) -> Result<(Arc<Self>, UnixListener), LastDbError> {
-        let directory =
-            std::env::temp_dir().join(format!("lc-{}", &Uuid::new_v4().simple().to_string()[..12]));
+        // macOS Unix sockets have a short path limit. Runner TMPDIR values can
+        // already exceed it, so keep this private, random IPC directory short.
+        let directory = PathBuf::from("/tmp")
+            .join(format!("lc-{}", &Uuid::new_v4().simple().to_string()[..12]));
         tokio::fs::create_dir(&directory)
             .await
             .map_err(|e| error("runtime_directory", e.to_string()))?;
