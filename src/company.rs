@@ -10,6 +10,7 @@ use crate::time_util::{
     parse_rfc3339_secs, today_ymd,
 };
 use crate::worker::WorkerCoordinator;
+use lastdb_app_client::{Key, Write};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -181,6 +182,22 @@ impl CompanySupervisor {
             agents: Arc::new(RwLock::new(HashMap::new())),
             active_chats: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Managed agents belong to the common runner, including while their legacy
+    /// registry row is paused. Legacy entry points must not start a second owner.
+    pub(crate) async fn is_managed_agent(&self, agent_id: &str) -> Result<bool, LastDbError> {
+        let records = self
+            .db
+            .read_keys(&[
+                (SCHEMA_AGENT_STATE, agent_id, None),
+                (SCHEMA_AGENT_REGISTRY, agent_id, None),
+            ])
+            .await?;
+        Ok(records
+            .iter()
+            .flatten()
+            .any(|row| crate::agent_tools::is_managed_agent(&row.record)))
     }
 
     async fn begin_chat_turn(&self, agent_id: &str) -> (u64, tokio::sync::watch::Receiver<bool>) {
@@ -469,6 +486,9 @@ impl CompanySupervisor {
         let Some(Some(row)) = rows.into_iter().next() else {
             return;
         };
+        if crate::agent_tools::is_managed_agent(&row.record) {
+            return;
+        }
         let owned: Vec<String> = row
             .record
             .get("owned_repos_json")
@@ -521,79 +541,6 @@ impl CompanySupervisor {
     ) -> Result<bool, LastDbError> {
         let now = now_rfc3339();
         let id = spec.agent_id.trim();
-
-        let (_, created_reg) = self
-            .db
-            .upsert_with(SCHEMA_AGENT_REGISTRY, id, None, |existing| {
-                if let Some(cur) = existing {
-                    if !overwrite_state_meta {
-                        return cur.record.clone();
-                    }
-                    let created_at = cur
-                        .record
-                        .get("CreatedAt")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or(&now)
-                        .to_string();
-                    return json!({
-                        "AgentID": id,
-                        "Role": spec.title,
-                        "Capabilities": spec.capabilities,
-                        "DomainOwnership": [spec.domain],
-                        "Status": "ACTIVE",
-                        "CreatedAt": created_at,
-                    });
-                }
-                json!({
-                    "AgentID": id,
-                    "Role": spec.title,
-                    "Capabilities": spec.capabilities,
-                    "DomainOwnership": [spec.domain],
-                    "Status": "ACTIVE",
-                    "CreatedAt": now,
-                })
-            })
-            .await?;
-
-        let peers_str = serde_json::to_string(&spec.peers).unwrap_or_else(|_| "[]".to_string());
-        let repos_str =
-            serde_json::to_string(&spec.owned_repos).unwrap_or_else(|_| "[]".to_string());
-
-        self.db
-            .upsert_with(SCHEMA_AGENT_STATE, id, None, |existing| {
-                if let Some(cur) = existing {
-                    if !overwrite_state_meta {
-                        return cur.record.clone();
-                    }
-                    let mut next = cur.record.clone();
-                    next["title"] = json!(spec.title);
-                    next["tier"] = json!(spec.tier);
-                    next["manager_id"] = json!(spec.manager_id);
-                    next["mission"] = json!(spec.mission);
-                    next["cadence_seconds"] = json!(spec.cadence_seconds.to_string());
-                    next["peers_json"] = json!(peers_str);
-                    next["owned_repos_json"] = json!(repos_str);
-                    return next;
-                }
-                json!({
-                    "agent_id": id,
-                    "title": spec.title,
-                    "tier": spec.tier,
-                    "manager_id": spec.manager_id,
-                    "mission": spec.mission,
-                    "current_focus": format!("Initializing {} autonomous loop", spec.domain),
-                    "current_workflow": format!("{}-loop", spec.domain),
-                    "health_signal": "healthy",
-                    "last_signal_summary": "Awaiting initial domain telemetry pass",
-                    "cadence_seconds": spec.cadence_seconds.to_string(),
-                    "peers_json": peers_str,
-                    "owned_repos_json": repos_str,
-                    "last_heartbeat_at": now,
-                    "cycle_count": "0",
-                })
-            })
-            .await?;
-
         // Seed per-agent local documents (`goals`, `runbook`, `working-memory`) if missing.
         let default_docs = [
             (
@@ -634,13 +581,89 @@ impl CompanySupervisor {
             ),
         ];
 
-        for (slug, title, kind, body) in default_docs {
-            let ts = now_rfc3339();
-            self.db
-                .upsert_with(SCHEMA_AGENT_DOC, id, Some(slug), |existing| {
-                    if let Some(cur) = existing {
-                        return cur.record.clone();
-                    }
+        // Read all keys together and condition every write against this snapshot.
+        // A concurrent managed-agent creation therefore refuses the whole legacy seed.
+        let mut keys = vec![
+            (SCHEMA_AGENT_REGISTRY, id, None),
+            (SCHEMA_AGENT_STATE, id, None),
+        ];
+        keys.extend(
+            default_docs
+                .iter()
+                .map(|(slug, _, _, _)| (SCHEMA_AGENT_DOC, id, Some(*slug))),
+        );
+        let existing = self.db.read_keys(&keys).await?;
+        if existing
+            .iter()
+            .take(2)
+            .flatten()
+            .any(|row| crate::agent_tools::is_managed_agent(&row.record))
+        {
+            return if overwrite_state_meta {
+                Err(managed_runtime_error(id))
+            } else {
+                Ok(false)
+            };
+        }
+        let registry = existing.first().and_then(Option::as_ref);
+        let state = existing.get(1).and_then(Option::as_ref);
+        let created_registry = registry.is_none();
+        let mut writes = Vec::new();
+        if overwrite_state_meta || registry.is_none() {
+            let mut record = registry
+                .map(|row| row.record.clone())
+                .unwrap_or_else(|| json!({}));
+            record["AgentID"] = json!(id);
+            record["Role"] = json!(spec.title);
+            record["Capabilities"] = json!(spec.capabilities);
+            record["DomainOwnership"] = json!([spec.domain]);
+            record["Status"] = json!("ACTIVE");
+            if record.get("CreatedAt").is_none() {
+                record["CreatedAt"] = json!(now);
+            }
+            writes.push(match registry {
+                Some(row) => {
+                    Write::replace(SCHEMA_AGENT_REGISTRY, Key::hash(id), record, &row.revision)
+                }
+                None => Write::create(SCHEMA_AGENT_REGISTRY, Key::hash(id), record),
+            });
+        }
+        if overwrite_state_meta || state.is_none() {
+            let mut record = state.map(|row| row.record.clone()).unwrap_or_else(|| {
+                json!({
+                    "agent_id": id,
+                    "current_focus": format!("Initializing {} autonomous loop", spec.domain),
+                    "current_workflow": format!("{}-loop", spec.domain),
+                    "health_signal": "healthy",
+                    "last_signal_summary": "Awaiting initial domain telemetry pass",
+                    "last_heartbeat_at": now,
+                    "cycle_count": "0",
+                })
+            });
+            record["title"] = json!(spec.title);
+            record["tier"] = json!(spec.tier);
+            record["manager_id"] = json!(spec.manager_id);
+            record["mission"] = json!(spec.mission);
+            record["cadence_seconds"] = json!(spec.cadence_seconds.to_string());
+            record["peers_json"] =
+                json!(serde_json::to_string(&spec.peers).unwrap_or_else(|_| "[]".to_string()));
+            record["owned_repos_json"] = json!(
+                serde_json::to_string(&spec.owned_repos).unwrap_or_else(|_| "[]".to_string())
+            );
+            writes.push(match state {
+                Some(row) => {
+                    Write::replace(SCHEMA_AGENT_STATE, Key::hash(id), record, &row.revision)
+                }
+                None => Write::create(SCHEMA_AGENT_STATE, Key::hash(id), record),
+            });
+        }
+        for ((slug, title, kind, body), previous) in
+            default_docs.into_iter().zip(existing.iter().skip(2))
+        {
+            if previous.is_none() {
+                writes.push(Write::create(
+                    SCHEMA_AGENT_DOC,
+                    Key::hash_range(id, slug),
                     json!({
                         "owner_id": id,
                         "doc_slug": slug,
@@ -648,18 +671,23 @@ impl CompanySupervisor {
                         "doc_kind": kind,
                         "body_markdown": body,
                         "updated_by_agent": id,
-                        "updated_at": ts,
-                    })
-                })
-                .await?;
+                        "updated_at": now,
+                    }),
+                ));
+            }
         }
-
-        Ok(created_reg)
+        if !writes.is_empty() {
+            self.db.write_list(writes).await?;
+        }
+        Ok(created_registry)
     }
 
     pub async fn start_all_loops(&self) -> Result<(), LastDbError> {
         let reg_records = self.db.read_all_in_schema(SCHEMA_AGENT_REGISTRY).await?;
         for (idx, rec) in reg_records.into_iter().enumerate() {
+            if crate::agent_tools::is_managed_agent(&rec.record) {
+                continue;
+            }
             let agent_id = rec
                 .record
                 .get("AgentID")
@@ -684,6 +712,10 @@ impl CompanySupervisor {
         start_paused: bool,
         initial_delay_ms: u64,
     ) {
+        // A failed ownership read is not permission to launch a competing loop.
+        if self.is_managed_agent(&agent_id).await.unwrap_or(true) {
+            return;
+        }
         let mut map = self.agents.write().await;
         if map.contains_key(&agent_id) {
             return;
@@ -743,6 +775,9 @@ impl CompanySupervisor {
     }
 
     pub async fn toggle_agent_pause(&self, agent_id: &str) -> Result<String, LastDbError> {
+        if self.is_managed_agent(agent_id).await? {
+            return Err(managed_runtime_error(agent_id));
+        }
         let map = self.agents.read().await;
         let next_paused = if let Some(ctrl) = map.get(agent_id) {
             let cur = ctrl.paused.load(Ordering::Relaxed);
@@ -864,6 +899,9 @@ impl CompanySupervisor {
         agent_id: &str,
         explicit_wake: bool,
     ) -> Result<Value, LastDbError> {
+        if self.is_managed_agent(agent_id).await? {
+            return Ok(json!({ "agent": agent_id, "skipped": "managed by agent runtime" }));
+        }
         match agent_id {
             "CEO" => self.run_ceo_cycle(explicit_wake).await,
             "CTO" => self.run_cto_cycle(explicit_wake).await,
@@ -897,6 +935,9 @@ impl CompanySupervisor {
         memory_md: &str,
         explicit_wake: bool,
     ) -> Result<u64, LastDbError> {
+        if self.is_managed_agent(agent_id).await? {
+            return Err(managed_runtime_error(agent_id));
+        }
         let now = now_rfc3339();
         let mut next_cycle = 1u64;
         let mut prev_summary = String::new();
@@ -1001,6 +1042,9 @@ impl CompanySupervisor {
             .unwrap_or(false);
 
         for item in &work_items {
+            if crate::agent_tools::is_managed_work(&item.record) {
+                continue;
+            }
             let status = item
                 .record
                 .get("work_status")
@@ -1151,6 +1195,9 @@ impl CompanySupervisor {
         }
 
         for st in existing_states {
+            if crate::agent_tools::is_managed_agent(&st.record) {
+                continue;
+            }
             let aid = st
                 .record
                 .get("agent_id")
@@ -1187,6 +1234,9 @@ impl CompanySupervisor {
         let mut rejected = 0usize;
 
         for item in &work_items {
+            if crate::agent_tools::is_managed_work(&item.record) {
+                continue;
+            }
             let status = item
                 .record
                 .get("work_status")
@@ -1736,6 +1786,9 @@ impl CompanySupervisor {
     }
 
     pub async fn create_work_item(&self, req: NewWorkRequest) -> Result<Value, LastDbError> {
+        if req.work_kind == crate::agent_tools::WORK_KIND {
+            return Err(managed_runtime_error(&req.title));
+        }
         let now = now_rfc3339();
         let slug_part: String = req
             .title
@@ -1781,6 +1834,9 @@ impl CompanySupervisor {
                     .await?
             }
         };
+        if self.is_managed_agent(&owner).await? {
+            return Err(managed_runtime_error(&owner));
+        }
         self.prune_missing_owned_repos(&owner).await;
 
         let record = json!({
@@ -1888,6 +1944,9 @@ impl CompanySupervisor {
                 reason: None,
             });
         };
+        if crate::agent_tools::is_managed_work(&cur.record) {
+            return Err(managed_runtime_error(item_id));
+        }
 
         let kind = cur
             .record
@@ -2102,6 +2161,9 @@ impl CompanySupervisor {
         body_markdown: &str,
         actor: &str,
     ) -> Result<Value, LastDbError> {
+        if self.is_managed_agent(owner_id).await? {
+            return Err(managed_runtime_error(owner_id));
+        }
         let now = now_rfc3339();
         let (stored, _) = self
             .db
@@ -2477,6 +2539,9 @@ impl CompanySupervisor {
                 reason: None,
             });
         };
+        if crate::agent_tools::is_managed_agent(&state_rec.record) {
+            return Err(managed_runtime_error(agent_id));
+        }
 
         let thread_id = format!("founder--{}", agent_id);
         let msg_trimmed = user_message.trim();
@@ -3038,6 +3103,10 @@ impl CompanySupervisor {
                 reason: None,
             });
         };
+
+        if crate::agent_tools::is_managed_agent(&peer_state.record) {
+            return Err(managed_runtime_error(peer_id));
+        }
 
         let inter_thread = format!("consult--{}--{}", asker_id, peer_id);
         let _ = self
@@ -4143,6 +4212,16 @@ fn format_duration_human(secs: u64) -> String {
         } else {
             format!("{}d {}h", d, h)
         }
+    }
+}
+
+fn managed_runtime_error(target: &str) -> LastDbError {
+    LastDbError {
+        status: 409,
+        code: "agent_runtime_owned".to_string(),
+        message: format!("{target} is managed by the agent runtime; use its management tools"),
+        index: None,
+        reason: None,
     }
 }
 

@@ -1187,6 +1187,9 @@ pub async fn nudge_spectator_item(
     let Some(work_rec) = fetched.first().and_then(Option::as_ref) else {
         return Err(not_found_err(clean_id));
     };
+    if crate::agent_tools::is_managed_work(&work_rec.record) {
+        return Err(bad_request_err("managed work uses agent runtime controls"));
+    }
     let run_rec = fetched.get(1).and_then(Option::as_ref);
 
     let title = str_field(&work_rec.record, "title").to_string();

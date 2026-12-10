@@ -330,10 +330,11 @@ pub async fn reconcile_human_gates_and_recovered_workflows(
     let paused_items: Vec<&crate::lastdb::StoredRecord> = open_items
         .iter()
         .filter(|w| {
-            matches!(
-                w.record.get("work_status").and_then(Value::as_str),
-                Some("needs_attention" | "agent_paused")
-            )
+            !crate::agent_tools::is_managed_work(&w.record)
+                && matches!(
+                    w.record.get("work_status").and_then(Value::as_str),
+                    Some("needs_attention" | "agent_paused")
+                )
         })
         .collect();
     if paused_items.is_empty() {

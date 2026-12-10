@@ -1,16 +1,20 @@
 use crate::lastdb::{LastDbClient, LastDbError};
-use crate::schemas::{SCHEMA_ACTION_LEDGER, SCHEMA_PROVIDER_CREDIT, SCHEMA_ROUTE_LOG};
+use crate::schemas::{
+    SCHEMA_ACTION_LEDGER, SCHEMA_AGENT_REGISTRY, SCHEMA_AGENT_STATE, SCHEMA_PROVIDER_CREDIT,
+    SCHEMA_ROUTE_LOG,
+};
 use crate::time_util::{
     format_rfc3339_secs, inv_ts_range_key, now_epoch_ms, now_epoch_secs, now_rfc3339,
     parse_rfc3339_secs,
 };
+use lastdb_app_client::{Key, Write};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::env;
 use std::path::Path;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use uuid::Uuid;
 
@@ -2294,6 +2298,34 @@ fn seed_model(seed: &ProviderSeed, fallback: &'static str) -> &'static str {
     }
 }
 
+fn provider_seed_record(seed: &ProviderSeed, binary_path: &str, now: &str) -> Value {
+    let has_binary = !binary_path.is_empty();
+    json!({
+        "provider_id": seed.id,
+        "display_name": seed.display_name,
+        "binary_path": binary_path,
+        "priority_rank": seed.rank.to_string(),
+        "enabled": if seed.id != "agy" || has_binary { "true" } else { "false" },
+        "credit_status": if has_binary { "auth_ready" } else { "missing_binary" },
+        "fast_model": seed_model(seed, seed.fast_model),
+        "normal_model": seed_model(seed, seed.normal_model),
+        "hard_model": seed_model(seed, seed.hard_model),
+        "auth_source": seed.auth_source,
+        "remaining_note": if has_binary {
+            "Installed · click Probe Credits to verify live balance"
+        } else {
+            "CLI binary not found on PATH"
+        },
+        "cooldown_until": "",
+        "total_calls": "0",
+        "success_calls": "0",
+        "failover_count": "0",
+        "last_latency_ms": "0",
+        "last_checked_at": now,
+        "last_error": "",
+    })
+}
+
 fn normalize_model_choice(choice: &str) -> String {
     let v = choice.trim();
     if v.eq_ignore_ascii_case(AUTO_MODEL) {
@@ -2580,12 +2612,6 @@ impl AgentRouter {
         for p in DEFAULT_PROVIDERS {
             let bin_path = resolve_binary_path(p.id).unwrap_or_default();
             let has_bin = !bin_path.is_empty();
-            let initial_status = if !has_bin {
-                "missing_binary"
-            } else {
-                "auth_ready"
-            };
-            let default_enabled = if p.id == "agy" { has_bin } else { true };
             self.db
                 .upsert_with(SCHEMA_PROVIDER_CREDIT, p.id, None, |existing| {
                     if let Some(cur) = existing {
@@ -2598,30 +2624,7 @@ impl AgentRouter {
                         }
                         return rec;
                     }
-                    json!({
-                        "provider_id": p.id,
-                        "display_name": p.display_name,
-                        "binary_path": bin_path,
-                        "priority_rank": p.rank.to_string(),
-                        "enabled": if default_enabled { "true" } else { "false" },
-                        "credit_status": initial_status,
-                        "fast_model": seed_model(p, p.fast_model),
-                        "normal_model": seed_model(p, p.normal_model),
-                        "hard_model": seed_model(p, p.hard_model),
-                        "auth_source": p.auth_source,
-                        "remaining_note": if !has_bin {
-                            "CLI binary not found on PATH"
-                        } else {
-                            "Installed · click Probe Credits to verify live balance"
-                        },
-                        "cooldown_until": "",
-                        "total_calls": "0",
-                        "success_calls": "0",
-                        "failover_count": "0",
-                        "last_latency_ms": "0",
-                        "last_checked_at": now,
-                        "last_error": "",
-                    })
+                    provider_seed_record(p, &bin_path, &now)
                 })
                 .await?;
         }
@@ -2629,6 +2632,38 @@ impl AgentRouter {
         // Zero-token auth verification pass on startup (preserves existing has_credits / active cooldowns).
         self.refresh_zero_token_auth().await?;
         Ok(())
+    }
+
+    /// Operational sessions do not bootstrap the legacy company. Seed only the
+    /// provider they need, preserving every existing user choice unchanged.
+    async fn ensure_operational_codex(&self) -> Result<(), LastDbError> {
+        if self
+            .db
+            .read_keys(&[(SCHEMA_PROVIDER_CREDIT, "codex", None)])
+            .await?
+            .into_iter()
+            .any(|record| record.is_some())
+        {
+            return Ok(());
+        }
+        let seed = seed_for("codex").expect("Codex provider seed");
+        let binary_path = resolve_binary_path(seed.id).unwrap_or_default();
+        let record = provider_seed_record(seed, &binary_path, &now_rfc3339());
+        match self
+            .db
+            .write_list(vec![Write::create(
+                SCHEMA_PROVIDER_CREDIT,
+                Key::hash(seed.id),
+                record,
+            )])
+            .await
+        {
+            Ok(_) => Ok(()),
+            // Another session won the conditional create. Never replace its model,
+            // enabled flag, or health state with defaults.
+            Err(error) if error.is_conflict() => Ok(()),
+            Err(error) => Err(error.into()),
+        }
     }
 
     pub async fn refresh_zero_token_auth(&self) -> Result<(), LastDbError> {
@@ -2982,8 +3017,192 @@ impl AgentRouter {
         prompt: &str,
         timeout_ms: u64,
     ) -> Result<RouteResult, LastDbError> {
+        let caller_records = self
+            .db
+            .read_keys(&[
+                (SCHEMA_AGENT_STATE, caller_agent, None),
+                (SCHEMA_AGENT_REGISTRY, caller_agent, None),
+            ])
+            .await?;
+        if caller_records
+            .iter()
+            .flatten()
+            .any(|row| crate::agent_tools::is_managed_agent(&row.record))
+        {
+            return Err(LastDbError {
+                status: 409,
+                code: "managed_agent_route".into(),
+                message: "Managed agents require their scoped operational runner".into(),
+                index: None,
+                reason: None,
+            });
+        }
         self.dispatch_in_dir(caller_agent, tier, prompt, None, false, timeout_ms)
             .await
+    }
+
+    /// Run one acting turn with Codex's native shell/file tool loop. A started turn is
+    /// never replayed on another provider and its workspace is never reset on failure.
+    /// The runtime owns logical checkpoints and interprets cancellation as stop or yield.
+    pub async fn dispatch_operational(
+        &self,
+        caller_agent: &str,
+        prompt: &str,
+        cwd: &str,
+        extra_env: &[(String, String)],
+        cancel: tokio::sync::watch::Receiver<bool>,
+        timeout_ms: u64,
+    ) -> Result<RouteResult, LastDbError> {
+        self.ensure_operational_codex().await?;
+        let providers = self.list_providers().await?;
+        let provider = providers
+            .iter()
+            .find(|p| p.get("provider_id").and_then(Value::as_str) == Some("codex"))
+            .filter(|p| p.get("enabled").and_then(Value::as_str) != Some("false"))
+            .ok_or_else(|| LastDbError {
+                status: 503,
+                code: "operational_provider_unavailable".into(),
+                message: "The operational runner requires an enabled Codex provider".into(),
+                index: None,
+                reason: None,
+            })?;
+        let credit_status = provider
+            .get("credit_status")
+            .and_then(Value::as_str)
+            .unwrap_or("auth_ready");
+        let cooldown = provider
+            .get("cooldown_until")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if matches!(credit_status, "missing_binary" | "auth_error")
+            || (matches!(credit_status, "exhausted" | "rate_limited")
+                && !cooldown.is_empty()
+                && cooldown > now_rfc3339().as_str())
+        {
+            return Err(LastDbError {
+                status: 503,
+                code: "operational_provider_unavailable".into(),
+                message: format!("Codex is not ready for an operational turn ({credit_status})"),
+                index: None,
+                reason: None,
+            });
+        }
+        let model = effective_model(
+            "codex",
+            "normal",
+            provider
+                .get(tier_model_key("normal"))
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+        )
+        .await;
+        let started = Instant::now();
+        let result =
+            invoke_operational_codex(&model, prompt, cwd, extra_env, cancel, timeout_ms).await;
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        let (outcome, reply, failure) = match result {
+            Ok(OperationalReply::Completed(reply)) => ("ok", reply, None),
+            Ok(OperationalReply::Cancelled) => ("cancelled", String::new(), None),
+            Err(OperationalFailure::Provider(failure)) => ("failed", String::new(), Some(failure)),
+            Err(OperationalFailure::Runtime { code, message }) => {
+                // Runtime deadlines and process ownership failures say nothing about
+                // the provider's health. Keep them out of availability samples and
+                // preserve the distinct code so the owner can reconcile safely.
+                self.log_router_ledger(
+                    "OPERATIONAL_RUNTIME_FAILED",
+                    caller_agent,
+                    "warn",
+                    &message,
+                    json!({ "model": model, "latency_ms": elapsed_ms, "code": code }),
+                )
+                .await;
+                return Err(LastDbError {
+                    status: if code == "operational_turn_timeout" {
+                        504
+                    } else {
+                        502
+                    },
+                    code: code.into(),
+                    message,
+                    index: None,
+                    reason: Some("progress_preserved_no_replay".into()),
+                });
+            }
+        };
+        if outcome == "cancelled" {
+            // A deliberate yield/stop is neutral for provider availability. Existing
+            // Router SLOs treat non-ok route samples as failures, so retain this event
+            // in the ledger instead of poisoning the provider's health samples.
+            self.log_router_ledger(
+                "OPERATIONAL_TURN_CANCELLED",
+                caller_agent,
+                "info",
+                "Operational turn stopped by its owning runtime",
+                json!({ "model": model, "latency_ms": elapsed_ms }),
+            )
+            .await;
+            return Ok(RouteResult {
+                route_id: String::new(),
+                selected_provider: "codex".into(),
+                selected_model: model,
+                outcome: "cancelled".into(),
+                reply,
+                latency_ms: elapsed_ms,
+                failover_occurred: false,
+                attempts: Vec::new(),
+            });
+        }
+        let attempts = vec![json!({
+            "provider": "codex",
+            "model": model,
+            "outcome": outcome,
+            "failure_kind": failure.as_ref().map(failure_kind_tag),
+            "latency_ms": elapsed_ms,
+        })];
+        // Operational tool output may contain private context. Route telemetry records
+        // the actual outcome, not the prompt, environment, or shell transcript.
+        let route_id = self
+            .write_route_log(
+                caller_agent,
+                "normal",
+                "codex",
+                &model,
+                outcome,
+                elapsed_ms,
+                &attempts,
+                "Operational agent turn (context omitted)",
+                outcome,
+            )
+            .await
+            .unwrap_or_default();
+        if let Some(failure) = failure {
+            let reason = self
+                .record_provider_failure("codex", elapsed_ms, &failure)
+                .await
+                .unwrap_or_else(|_| "Operational provider failed; progress was preserved".into());
+            return Err(LastDbError {
+                status: 502,
+                code: "operational_provider_failed".into(),
+                message: reason,
+                index: None,
+                reason: Some("progress_preserved_no_replay".into()),
+            });
+        }
+        if outcome == "ok" {
+            let _ = self
+                .record_provider_success("codex", elapsed_ms, "Operational turn completed")
+                .await;
+        }
+        Ok(RouteResult {
+            route_id,
+            selected_provider: "codex".into(),
+            selected_model: model,
+            outcome: outcome.into(),
+            reply,
+            latency_ms: elapsed_ms,
+            failover_occurred: false,
+            attempts,
+        })
     }
 
     pub async fn dispatch_in_dir(
@@ -3728,6 +3947,392 @@ fn portal_git_add_dir_for_write(write_access: bool, cwd: Option<&str>) -> Option
         return None;
     }
     portal_git_backing_dir(cwd)
+}
+
+enum OperationalReply {
+    Completed(String),
+    Cancelled,
+}
+
+enum OperationalFailure {
+    Provider(CallFailureKind),
+    Runtime { code: &'static str, message: String },
+}
+
+impl OperationalFailure {
+    fn runtime(code: &'static str, message: impl Into<String>) -> Self {
+        Self::Runtime {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+struct OperationalOutput {
+    directory: std::path::PathBuf,
+    reply: std::path::PathBuf,
+}
+
+impl OperationalOutput {
+    fn create() -> Result<Self, OperationalFailure> {
+        let directory = env::temp_dir().join(format!("lastcorp-turn-{}", Uuid::new_v4()));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&directory).map_err(|_| {
+            OperationalFailure::runtime(
+                "operational_turn_failed",
+                "Cannot create private operational output directory",
+            )
+        })?;
+        Ok(Self {
+            reply: directory.join("reply.txt"),
+            directory,
+        })
+    }
+}
+
+impl Drop for OperationalOutput {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.reply);
+        let _ = std::fs::remove_dir(&self.directory);
+    }
+}
+
+async fn operational_cancelled(cancel: &mut tokio::sync::watch::Receiver<bool>) {
+    loop {
+        if *cancel.borrow() {
+            return;
+        }
+        if cancel.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+#[cfg(unix)]
+fn signal_operational_group(group: u32, signal: libc::c_int) -> Result<bool, OperationalFailure> {
+    let group = i32::try_from(group)
+        .ok()
+        .filter(|group| *group > 0)
+        .ok_or_else(|| {
+            OperationalFailure::runtime(
+                "operational_stop_unconfirmed",
+                "Operational provider process group is invalid; preserve work and reconcile",
+            )
+        })?;
+    // SAFETY: kill takes scalar values and retains no references. The negative,
+    // positive-owned PGID targets only the provider's separately created group.
+    if unsafe { libc::kill(-group, signal) } == 0 {
+        return Ok(true);
+    }
+    let error = std::io::Error::last_os_error();
+    if error.raw_os_error() == Some(libc::ESRCH) {
+        return Ok(false);
+    }
+    Err(OperationalFailure::runtime(
+        "operational_stop_unconfirmed",
+        format!(
+            "Operational provider group signal failed (pgid={group}, signal={signal}, errno={}): {error}; preserve work and reconcile",
+            error.raw_os_error().map(|value| value.to_string()).unwrap_or_else(|| "unknown".into()),
+        ),
+    ))
+}
+
+/// Stop the provider's own process group and reap its leader, then confirm the
+/// group disappeared. Independently detached sessions are not tracked here.
+async fn stop_operational_process(
+    child: &mut tokio::process::Child,
+    process_group: Option<u32>,
+) -> Result<(), OperationalFailure> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut group_failure = None;
+    #[cfg(unix)]
+    if let Some(group) = process_group {
+        if let Err(error) = signal_operational_group(group, libc::SIGTERM) {
+            group_failure = Some(error);
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        if let Err(error) = signal_operational_group(group, libc::SIGKILL) {
+            group_failure = Some(error);
+        }
+    }
+    let _ = child.start_kill();
+    if !matches!(
+        tokio::time::timeout_at(deadline, child.wait()).await,
+        Ok(Ok(_))
+    ) {
+        return Err(OperationalFailure::runtime(
+            "operational_stop_unconfirmed",
+            "Operational provider stop could not be confirmed; preserve work and reconcile",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        let group = process_group.ok_or_else(|| {
+            OperationalFailure::runtime(
+                "operational_stop_unconfirmed",
+                "Operational provider process group is unknown; preserve work and reconcile",
+            )
+        })?;
+        loop {
+            if !signal_operational_group(group, 0)? {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(group_failure.unwrap_or_else(|| {
+                    OperationalFailure::runtime(
+                        "operational_stop_unconfirmed",
+                        "Operational provider group is still present; preserve work and reconcile",
+                    )
+                }));
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    Ok(())
+}
+
+fn redact_operational_credentials(reply: &str, extra_env: &[(String, String)]) -> String {
+    let mut clean = reply.to_string();
+    for (key, value) in extra_env {
+        let key = key.to_ascii_uppercase();
+        if !value.is_empty()
+            && (key.contains("TOKEN")
+                || key.contains("SECRET")
+                || key.contains("CREDENTIAL")
+                || key.ends_with("_KEY"))
+        {
+            clean = clean.replace(value, "[redacted]");
+        }
+    }
+    clean
+}
+
+async fn invoke_operational_codex(
+    model: &str,
+    prompt: &str,
+    cwd: &str,
+    extra_env: &[(String, String)],
+    mut cancel: tokio::sync::watch::Receiver<bool>,
+    timeout_ms: u64,
+) -> Result<OperationalReply, OperationalFailure> {
+    if *cancel.borrow() {
+        return Ok(OperationalReply::Cancelled);
+    }
+    crate::config_env::refuse_install_tree(Path::new(cwd), "operational agent run")
+        .map_err(|message| OperationalFailure::runtime("operational_turn_failed", message))?;
+    if !Path::new(cwd).is_dir() {
+        return Err(OperationalFailure::runtime(
+            "operational_turn_failed",
+            "Operational workspace is not a directory",
+        ));
+    }
+    let bin = resolve_binary_path("codex").ok_or_else(|| {
+        OperationalFailure::runtime("operational_turn_failed", "Codex CLI binary is missing")
+    })?;
+    let output = OperationalOutput::create()?;
+    let sandbox = if crate::config_env::in_app_sandbox() {
+        // LastDB's outer Seatbelt remains enforced; nesting Codex Seatbelt fails.
+        "danger-full-access"
+    } else {
+        "workspace-write"
+    };
+    let mut cmd = Command::new(bin);
+    cmd.current_dir(cwd)
+        .env("PATH", standard_path_env())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    crate::config_env::configure_github_subprocess_env(&mut cmd, false);
+    cmd.envs(extra_env.iter().map(|(key, value)| (key, value)));
+    // Acting sessions manage LastCorp state through the scoped tool bridge. Do not
+    // give their shell the daemon's unrestricted app capability. Preserve the outer
+    // Seatbelt marker; separately bound dependency tools are a later capability.
+    for key in [
+        "LASTDB_APP",
+        "LASTDB_APP_ID",
+        "LASTDB_SOCKET_PATH",
+        "FOLDDB_SOCKET_PATH",
+        "LASTDB_APP_DATA",
+        "LASTDB_BOUND_APP_SOCKETS",
+    ] {
+        cmd.env_remove(key);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.as_std_mut().process_group(0);
+    }
+    cmd.args([
+        "-a",
+        "never",
+        "exec",
+        "--ephemeral",
+        "--sandbox",
+        sandbox,
+        "--model",
+        model,
+        "--skip-git-repo-check",
+        "--enable",
+        "shell_tool",
+        "--enable",
+        "unified_exec",
+        "--disable",
+        "multi_agent",
+        "--disable",
+        "multi_agent_v2",
+        "--disable",
+        "browser_use",
+        "--disable",
+        "computer_use",
+        "-c",
+        "mcp_servers={}",
+        "-c",
+        "notify=[]",
+        "-c",
+        "sandbox_workspace_write.network_access=true",
+        "-c",
+        "model_reasoning_effort=\"medium\"",
+        "--add-dir",
+        cwd,
+    ]);
+    if let Some(git_dir) = portal_git_backing_dir(Some(cwd)) {
+        cmd.args(["--add-dir", &git_dir]);
+    }
+    if let Some(socket_parent) = extra_env
+        .iter()
+        .find(|(key, _)| key == "LASTCORP_CONTROL_SOCKET")
+        .and_then(|(_, path)| Path::new(path).parent())
+    {
+        cmd.arg("--add-dir").arg(socket_parent);
+    }
+    cmd.arg("-o").arg(&output.reply).arg("-");
+    let mut child = cmd.spawn().map_err(|_| {
+        OperationalFailure::runtime(
+            "operational_turn_failed",
+            "Cannot start the operational Codex process",
+        )
+    })?;
+    let process_group = child.id();
+    let input = prompt.as_bytes().to_vec();
+    let stdin = child.stdin.take();
+    let writer = tokio::spawn(async move {
+        if let Some(mut stdin) = stdin {
+            let _ = stdin.write_all(&input).await;
+            let _ = stdin.shutdown().await;
+        }
+    });
+    let stderr = child.stderr.take();
+    let mut reader = tokio::spawn(async move {
+        let mut captured = Vec::new();
+        if let Some(mut stderr) = stderr {
+            let mut buf = [0u8; 8192];
+            loop {
+                match stderr.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let keep = n.min(64 * 1024usize - captured.len());
+                        captured.extend_from_slice(&buf[..keep]);
+                    }
+                }
+            }
+        }
+        captured
+    });
+    enum Wait {
+        Exited(std::io::Result<std::process::ExitStatus>),
+        Cancelled,
+        TimedOut,
+    }
+    let wait = tokio::select! {
+        biased;
+        _ = operational_cancelled(&mut cancel) => Wait::Cancelled,
+        status = child.wait() => Wait::Exited(status),
+        _ = tokio::time::sleep(Duration::from_millis(timeout_ms.max(1))) => Wait::TimedOut,
+    };
+    let stop = if matches!(
+        &wait,
+        Wait::Cancelled | Wait::TimedOut | Wait::Exited(Err(_))
+    ) {
+        stop_operational_process(&mut child, process_group).await
+    } else {
+        Ok(())
+    };
+    writer.abort();
+    let stderr = match tokio::time::timeout(Duration::from_secs(1), &mut reader).await {
+        Ok(Ok(stderr)) => stderr,
+        _ => {
+            reader.abort();
+            Vec::new()
+        }
+    };
+    stop?;
+    let status = match wait {
+        Wait::Cancelled => return Ok(OperationalReply::Cancelled),
+        Wait::TimedOut => {
+            return Err(OperationalFailure::runtime(
+                "operational_turn_timeout",
+                "Operational Codex turn timed out; progress preserved without replay",
+            ));
+        }
+        Wait::Exited(Ok(status)) => status,
+        Wait::Exited(Err(_)) => {
+            return Err(OperationalFailure::runtime(
+                "operational_turn_failed",
+                "Cannot read the operational Codex exit status; progress preserved",
+            ));
+        }
+    };
+    if !status.success() {
+        // Classify provider health without storing an arbitrary shell transcript.
+        return Err(OperationalFailure::Provider(
+            match classify_cli_failure(&String::from_utf8_lossy(&stderr), false) {
+                Some(CallFailureKind::Exhausted(_)) => {
+                    CallFailureKind::Exhausted("Operational Codex reports exhausted usage".into())
+                }
+                Some(CallFailureKind::RateLimited(_)) => {
+                    CallFailureKind::RateLimited("Operational Codex reports a rate limit".into())
+                }
+                Some(CallFailureKind::AuthError(_)) => {
+                    CallFailureKind::AuthError("Operational Codex authentication failed".into())
+                }
+                _ => CallFailureKind::Transient(format!(
+                    "Operational Codex exited unsuccessfully ({status}); progress preserved"
+                )),
+            },
+        ));
+    }
+    let file = tokio::fs::File::open(&output.reply).await.map_err(|_| {
+        OperationalFailure::runtime(
+            "operational_turn_failed",
+            "Operational Codex did not produce a final reply",
+        )
+    })?;
+    let mut reply = String::new();
+    file.take(1024 * 1024 + 1)
+        .read_to_string(&mut reply)
+        .await
+        .map_err(|_| {
+            OperationalFailure::runtime(
+                "operational_turn_failed",
+                "Cannot read the operational final reply",
+            )
+        })?;
+    if reply.len() > 1024 * 1024 || reply.trim().is_empty() {
+        return Err(OperationalFailure::runtime(
+            "operational_turn_failed",
+            "Operational Codex returned an empty or oversized final reply",
+        ));
+    }
+    Ok(OperationalReply::Completed(redact_operational_credentials(
+        &strip_spinner_noise(reply.trim()),
+        extra_env,
+    )))
 }
 
 async fn invoke_provider_cli(

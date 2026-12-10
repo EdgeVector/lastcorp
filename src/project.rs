@@ -4,7 +4,10 @@ use crate::company::{comm_message, CompanySupervisor};
 use crate::lastdb::{LastDbError, StoredRecord};
 use crate::probes::{probe_project_register, ProjectRegisterItem};
 use crate::registry_catalog::declared_project_register_cli_command;
-use crate::schemas::{SCHEMA_AGENT_STATE, SCHEMA_COMM_MESSAGE, SCHEMA_PROJECT_RUN};
+use crate::schemas::{
+    SCHEMA_AGENT_DOC, SCHEMA_AGENT_REGISTRY, SCHEMA_AGENT_STATE, SCHEMA_COMM_MESSAGE,
+    SCHEMA_PROJECT_RUN,
+};
 use crate::time_util::{format_rfc3339_secs, now_epoch_secs, now_rfc3339, parse_rfc3339_secs};
 use lastdb_app_client::{Key, Write};
 use serde::{Deserialize, Serialize};
@@ -53,6 +56,67 @@ impl ProjectRun {
             && parse_rfc3339_secs(&self.lease_until)
                 .is_some_and(|expires| expires > now_epoch_secs())
     }
+}
+
+fn validate_eligibility(
+    project: &Project,
+    run: &ProjectRun,
+    action: ProjectAction,
+    brief: &str,
+) -> Result<(), LastDbError> {
+    if !project.dropped_at.is_empty() && action != ProjectAction::Resolve {
+        return Err(error(
+            409,
+            "dropped_project",
+            "Restore the project before launching or resuming an agent.",
+        ));
+    }
+    if run.active() {
+        return Err(error(
+            409,
+            "project_running",
+            "An agent already has an active session for this project.",
+        ));
+    }
+    match action {
+        ProjectAction::Resolve if run.conflict_detail.is_empty() => {
+            return Err(error(
+                409,
+                "no_project_conflict",
+                "This project has no conflict awaiting a CEO decision.",
+            ));
+        }
+        ProjectAction::Launch | ProjectAction::Resume if !run.conflict_detail.is_empty() => {
+            return Err(error(
+                409,
+                "pending_ceo_decision",
+                "Resolve the project conflict with the CEO before continuing.",
+            ));
+        }
+        ProjectAction::Launch if !run.run_id.is_empty() => {
+            return Err(error(
+                409,
+                "project_already_started",
+                "Resume the existing project session.",
+            ));
+        }
+        ProjectAction::Launch if brief.is_empty() && project.entry.north_star.trim().is_empty() => {
+            return Err(error(
+                400,
+                "project_has_no_brief",
+                "Give the project an outcome or enter a brief.",
+            ));
+        }
+        ProjectAction::Resume if run.run_id.is_empty() => {
+            return Err(error(
+                409,
+                "project_not_started",
+                "Launch an agent for this project first.",
+            ));
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -247,6 +311,153 @@ pub async fn list() -> Result<Value, LastDbError> {
     Ok(json!({ "projects": register.projects }))
 }
 
+/// Opt-in project execution uses the same capable runner as standalone agents.
+/// The existing project receipt remains a conversation/ownership record, not a
+/// claim that an observed user outcome has been delivered.
+pub async fn run_runtime(
+    sup: &CompanySupervisor,
+    action: ProjectAction,
+    input: &str,
+    brief: &str,
+    workspace: &std::path::Path,
+    agent_id: &str,
+) -> Result<Value, LastDbError> {
+    if action == ProjectAction::Resolve {
+        return Err(error(
+            400,
+            "invalid_project_action",
+            "The capable runner supports launch or resume.",
+        ));
+    }
+    if std::env::var_os("LASTCORP_RUN_TOKEN").is_some() {
+        return Err(error(
+            403,
+            "tool_required",
+            "Agents must use their scoped management tools.",
+        ));
+    }
+    let key = project_key(input)?;
+    let brief = valid_text(brief, BRIEF_LIMIT, true)?;
+    let workspace = std::fs::canonicalize(workspace)
+        .map_err(|_| error(400, "workspace_missing", "Workspace does not exist."))?;
+    if !workspace.is_dir() {
+        return Err(error(
+            400,
+            "workspace_invalid",
+            "Workspace must be a directory.",
+        ));
+    }
+    crate::config_env::refuse_install_tree(&workspace, "agent runtime")
+        .map_err(|message| error(400, "workspace_invalid", message))?;
+    let project = load_project(&key).await?;
+    let goal = format!(
+        "Project: {}\nOutcome: {}\nRequest: {}",
+        project.entry.name, project.entry.north_star, brief
+    );
+    let spec = crate::agent_tools::AgentSpec {
+        agent_id: agent_id.to_string(),
+        parent_agent: None,
+        root_agent: agent_id.to_string(),
+        project: key.clone(),
+        goal: goal.clone(),
+        workspace: workspace.display().to_string(),
+        max_turns: 6,
+        wall_time_secs: 180,
+    };
+    crate::agent_tools::validate_spec(&spec)?;
+    let rows = sup
+        .db
+        .read_keys(&[
+            (SCHEMA_PROJECT_RUN, key.as_str(), None),
+            (
+                SCHEMA_AGENT_DOC,
+                agent_id,
+                Some(crate::agent_tools::RUNTIME_SLUG),
+            ),
+            (SCHEMA_AGENT_REGISTRY, agent_id, None),
+            (SCHEMA_AGENT_STATE, agent_id, None),
+        ])
+        .await?;
+    let existing = rows[0].as_ref();
+    let mut run = decode_run(existing)?;
+    validate_eligibility(&project, &run, action, brief)?;
+    // Refuse incompatible identities before recording a running project. Agent
+    // creation still uses its conditional writes to arbitrate concurrent changes.
+    if rows[1..].iter().any(Option::is_some) {
+        let compatible = match (&rows[1], &rows[2], &rows[3]) {
+            (Some(runtime), Some(registry), Some(state)) => {
+                let value: Value =
+                    serde_json::from_str(runtime.record["body_markdown"].as_str().unwrap_or(""))
+                        .unwrap_or(Value::Null);
+                value.get("spec") == Some(&json!(spec))
+                    && crate::agent_tools::is_managed_agent(&registry.record)
+                    && crate::agent_tools::is_managed_agent(&state.record)
+            }
+            _ => false,
+        };
+        if !compatible {
+            return Err(error(
+                409,
+                "agent_exists",
+                "Agent identity already exists with a different or incomplete spec.",
+            ));
+        }
+    }
+    run.run_id = Uuid::new_v4().to_string();
+    run.agent_id = agent_id.to_string();
+    run.state = "running".into();
+    run.lease_until = format_rfc3339_secs(now_epoch_secs() + 3_600);
+    run.route_id.clear();
+    run.updated_at = now_rfc3339();
+    let thread = project_thread(&key);
+    let revisions = sup
+        .db
+        .write_list(vec![
+            run_write(&key, existing.map(|r| r.revision.as_str()), &run),
+            message(
+                &thread,
+                &thread,
+                FOUNDER,
+                agent_id,
+                "chat",
+                "Start capable project agent",
+                &goal,
+            ),
+        ])
+        .await?;
+    let revision = revisions.first().ok_or_else(|| {
+        error(
+            502,
+            "missing_revision",
+            "Project claim returned no revision",
+        )
+    })?;
+    let result =
+        crate::agent_runtime::run_project(sup.clone(), &key, &goal, &workspace, agent_id).await;
+    run.state = if result.is_ok() { "handoff" } else { "failed" }.into();
+    run.lease_until.clear();
+    run.updated_at = now_rfc3339();
+    let body = match &result {
+        Ok(value) => value.to_string(),
+        Err(e) => e.message.clone(),
+    };
+    sup.db
+        .write_list(vec![
+            run_write(&key, Some(revision), &run),
+            message(
+                &thread,
+                &thread,
+                agent_id,
+                FOUNDER,
+                "chat",
+                "Capable agent result",
+                &bounded(&body, 8_000),
+            ),
+        ])
+        .await?;
+    result
+}
+
 async fn history(sup: &CompanySupervisor, thread: &str) -> Result<Vec<Value>, LastDbError> {
     let messages = sup
         .db
@@ -340,59 +551,8 @@ pub async fn run(
     let run_keys = [(SCHEMA_PROJECT_RUN, key.as_str(), None)];
     let (project, mut runs) = tokio::try_join!(load_project(&key), sup.db.read_keys(&run_keys))?;
     let existing = runs.pop().flatten();
-    if !project.dropped_at.is_empty() && action != ProjectAction::Resolve {
-        return Err(error(
-            409,
-            "dropped_project",
-            "Restore the project before launching or resuming an agent.",
-        ));
-    }
     let mut run = decode_run(existing.as_ref())?;
-    if run.active() {
-        return Err(error(
-            409,
-            "project_running",
-            "An agent already has an active session for this project.",
-        ));
-    }
-    match action {
-        ProjectAction::Resolve if run.conflict_detail.is_empty() => {
-            return Err(error(
-                409,
-                "no_project_conflict",
-                "This project has no conflict awaiting a CEO decision.",
-            ));
-        }
-        ProjectAction::Launch | ProjectAction::Resume if !run.conflict_detail.is_empty() => {
-            return Err(error(
-                409,
-                "pending_ceo_decision",
-                "Resolve the project conflict with the CEO before continuing.",
-            ));
-        }
-        ProjectAction::Launch if !run.run_id.is_empty() => {
-            return Err(error(
-                409,
-                "project_already_started",
-                "Resume the existing project session.",
-            ));
-        }
-        ProjectAction::Launch if brief.is_empty() && project.entry.north_star.trim().is_empty() => {
-            return Err(error(
-                400,
-                "project_has_no_brief",
-                "Give the project an outcome or enter a brief.",
-            ));
-        }
-        ProjectAction::Resume if run.run_id.is_empty() => {
-            return Err(error(
-                409,
-                "project_not_started",
-                "Launch an agent for this project first.",
-            ));
-        }
-        _ => {}
-    }
+    validate_eligibility(&project, &run, action, brief)?;
 
     let owner = project.entry.owner.trim();
     let assigned = if action == ProjectAction::Resolve || owner.is_empty() {

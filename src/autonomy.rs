@@ -509,6 +509,9 @@ pub async fn run_guardian_autonomous_pr_review(
     guardian_id: &str,
     repo_prs: &[(String, Vec<RepoPrItem>)],
 ) -> Option<String> {
+    if sup.is_managed_agent(guardian_id).await.unwrap_or(true) {
+        return None;
+    }
     let credit_mode = read_credit_mode(&sup.db).await;
     if credit_mode == "lean" {
         return None;
@@ -984,6 +987,9 @@ pub async fn reconcile_papercut_work_items(sup: &CompanySupervisor) -> Vec<Strin
     let st = read_autonomy_state(&sup.db).await;
 
     for wi in open_items {
+        if crate::agent_tools::is_managed_work(&wi.record) {
+            continue;
+        }
         let item_id = wi
             .record
             .get("item_id")
@@ -1293,6 +1299,9 @@ pub async fn retire_work_items_by_pattern(
     let mut retired = Vec::new();
 
     for w in open {
+        if crate::agent_tools::is_managed_work(&w.record) {
+            continue;
+        }
         let iid = crate::work_index::item_id(&w).to_string();
         let status = w
             .record
@@ -1888,6 +1897,9 @@ pub async fn run_autonomous_approved_work_dispatcher(
     sup: &CompanySupervisor,
     guardian_id: &str,
 ) -> Option<String> {
+    if sup.is_managed_agent(guardian_id).await.unwrap_or(true) {
+        return None;
+    }
     let _ = crate::worker::reconcile_orphaned_and_upstream_resolved_work(sup).await;
     let credit_mode = read_credit_mode(&sup.db).await;
     if credit_mode == "lean" {
@@ -1911,7 +1923,10 @@ pub async fn run_autonomous_approved_work_dispatcher(
 
     let mut my_candidates: Vec<&crate::lastdb::StoredRecord> = all_work
         .iter()
-        .filter(|w| w.record.get("owner_agent").and_then(Value::as_str) == Some(guardian_id))
+        .filter(|w| {
+            !crate::agent_tools::is_managed_work(&w.record)
+                && w.record.get("owner_agent").and_then(Value::as_str) == Some(guardian_id)
+        })
         .collect();
     // Sort upstream root-cause repos ahead of downstream consumer repos,
     // fresh `active` items ahead of `needs_attention` retries, and FIFO (`created_at`) within each tier.

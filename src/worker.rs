@@ -197,6 +197,24 @@ impl WorkerCoordinator {
         run_coding_worker: bool,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + '_>> {
         Box::pin(async move {
+            let Ok(rows) = sup
+                .db
+                .read_keys(&[(SCHEMA_WORK_ITEM, item_id.as_str(), None)])
+                .await
+            else {
+                return false;
+            };
+            let Some(work) = rows.into_iter().next().flatten() else {
+                return false;
+            };
+            if crate::agent_tools::is_managed_work(&work.record) {
+                return false;
+            }
+            if let Some(owner) = work.record.get("owner_agent").and_then(Value::as_str) {
+                if sup.is_managed_agent(owner).await.unwrap_or(true) {
+                    return false;
+                }
+            }
             {
                 let mut guard = self.in_flight.lock().await;
                 if guard.contains(&item_id) {
@@ -918,8 +936,22 @@ async fn record_worker_failure(
     item_id: &str,
     err_msg: &str,
 ) -> Result<(), LastDbError> {
-    // Clean up any temporary isolated worktree on failure so 24/7 operation never accumulates orphan directories.
-    if let Ok(Some(prev)) = sup.db.read_one(SCHEMA_WORKER_RUN, item_id, None).await {
+    let rows = sup
+        .db
+        .read_keys(&[
+            (SCHEMA_WORK_ITEM, item_id, None),
+            (SCHEMA_WORKER_RUN, item_id, None),
+        ])
+        .await?;
+    if rows
+        .first()
+        .and_then(Option::as_ref)
+        .is_some_and(|work| crate::agent_tools::is_managed_work(&work.record))
+    {
+        return Ok(());
+    }
+    // Clean up only the legacy pipeline's temporary worktree on failure.
+    if let Some(prev) = rows.get(1).and_then(Option::as_ref) {
         let wt = prev
             .record
             .get("worktree_path")
@@ -991,6 +1023,14 @@ pub async fn drive_work_item_pipeline(
     let Some(wi) = sup.db.read_one(SCHEMA_WORK_ITEM, item_id, None).await? else {
         return Ok(());
     };
+    if crate::agent_tools::is_managed_work(&wi.record) {
+        return Ok(());
+    }
+    if let Some(owner) = wi.record.get("owner_agent").and_then(Value::as_str) {
+        if sup.is_managed_agent(owner).await? {
+            return Ok(());
+        }
+    }
     if auto_complete_if_papercut_resolved(sup, &wi.record).await {
         return Ok(());
     }
@@ -2756,6 +2796,9 @@ pub async fn auto_complete_if_papercut_resolved(
     sup: &CompanySupervisor,
     work_item_record: &Value,
 ) -> bool {
+    if crate::agent_tools::is_managed_work(work_item_record) {
+        return false;
+    }
     let work_status = work_item_record
         .get("work_status")
         .and_then(Value::as_str)
@@ -2887,6 +2930,10 @@ pub(crate) async fn reconcile_orphaned_and_upstream_resolved_work_with_report(
     let Ok(open_items) = crate::work_index::open_items(&sup.db).await else {
         return (0, Vec::new());
     };
+    let open_items: Vec<_> = open_items
+        .into_iter()
+        .filter(|item| !crate::agent_tools::is_managed_work(&item.record))
+        .collect();
     if open_items.is_empty() {
         return (0, Vec::new());
     }
@@ -3300,6 +3347,10 @@ pub async fn recover_interrupted_worktree_coding_runs(db: &crate::lastdb::LastDb
             return;
         }
     };
+    let items: Vec<_> = items
+        .into_iter()
+        .filter(|item| !crate::agent_tools::is_managed_work(&item.record))
+        .collect();
     let item_ids: Vec<&str> = items
         .iter()
         .filter(|wi| wi.record.get("work_status").and_then(Value::as_str) == Some("executing"))
@@ -3380,6 +3431,9 @@ async fn wake_downstream_dependents(
     work_items: &[crate::lastdb::StoredRecord],
 ) {
     for w in work_items {
+        if crate::agent_tools::is_managed_work(&w.record) {
+            continue;
+        }
         let sum = w
             .record
             .get("summary")
@@ -3423,7 +3477,8 @@ pub async fn poll_open_worker_prs(
     let open: Vec<&crate::lastdb::StoredRecord> = work_items
         .iter()
         .filter(|wi| {
-            wi.record.get("owner_agent").and_then(|v| v.as_str()) == Some(guardian_id)
+            !crate::agent_tools::is_managed_work(&wi.record)
+                && wi.record.get("owner_agent").and_then(|v| v.as_str()) == Some(guardian_id)
                 && wi.record.get("work_status").and_then(|v| v.as_str()) == Some("pr_open")
         })
         .collect();
