@@ -34,6 +34,8 @@ Version 0.5.29 adds the interactive Studio suite across the web workspace and RE
 
 Version 0.5.30 adds the fast teammates roster endpoint (`GET /api/roster`) and progressive initial UI hydration, converts overview GitHub pull-request probing to non-blocking stale-while-revalidate refresh with negative caching for missing repositories and partial GraphQL `NOT_FOUND` response parsing, eliminates redundant per-guardian active-work reads and uncached `git log` subprocess spawns on `GET /api/overview`, and compacts finished work-item log projections in `/api/overview`. The release changes no schema, key layout, stored data format, SDK or runtime dependency.
 
+Version 0.5.33 repairs the work-repair pipeline: repository existence and reachability are checked before work is queued or a worker starts (confirmed-missing repositories are pruned from Guardian ownership and refused for new work), cross-repo reroutes that contradict the item's own evidence are refused with an explicit owner-decision reason, worker infrastructure, provider and checkout failures carry stable error prefixes instead of being reported as clean no-change exits and are not retried as code attempts, papercut repairs carry the original failing command and environment and are only closed verified after a recorded `QUALIFIED:` re-run, and paused items are re-dispatched only when new evidence changes their evidence key. The release changes no schema, key layout, stored data format, SDK or runtime dependency.
+
 An incompatible public change increments the experimental minor version after compatibility review. Compatible fixes, documentation and release tooling increment the patch. Experimental status does not permit data loss.
 
 ## Version sources and release evidence

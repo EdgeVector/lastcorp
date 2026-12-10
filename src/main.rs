@@ -24,6 +24,7 @@ mod project;
 mod qualification_runner;
 mod read_gate;
 mod registry_catalog;
+mod repo_preflight;
 mod reroute;
 mod review_actions;
 mod rollout_chains;

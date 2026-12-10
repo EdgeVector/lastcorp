@@ -803,6 +803,158 @@ pub fn extract_papercut_slug(
     crate::worker::extract_canonical_papercut_slug("", summary, "", item_id, triaged_papercuts)
 }
 
+/// Marker line stored in a papercut WorkItem summary: hash of the evidence the item was last
+/// dispatched on. A paused/failed item is re-dispatched only when this key changes.
+const EVIDENCE_KEY_PREFIX: &str = "EVIDENCE_KEY: ";
+/// Line added to the brief when no failing command/environment can be extracted.
+pub const ORIGINAL_SYMPTOM_UNKNOWN_LINE: &str = "ORIGINAL_SYMPTOM: unknown - worker must state the failing command and environment before editing";
+
+fn scan_original_symptom(symptom: &str, sightings: &str) -> (Vec<String>, Vec<String>) {
+    let mut commands: Vec<String> = Vec::new();
+    let mut envs: Vec<String> = Vec::new();
+    for raw in symptom.lines().chain(sightings.lines()) {
+        let line = raw.trim().trim_start_matches(['-', '*', '>', ' ']).trim();
+        if line.is_empty() {
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+        let clip = |t: &str| -> String { t.trim().chars().take(300).collect() };
+        if ["env:", "environment:", "runtime:", "version:", "host:"]
+            .iter()
+            .any(|k| lower.starts_with(k))
+        {
+            if envs.len() < 2 {
+                envs.push(clip(line));
+            }
+            continue;
+        }
+        let cmd = if let Some(rest) = line.strip_prefix("$ ") {
+            Some(clip(rest))
+        } else if let Some(k) = ["command:", "cmd:", "repro:", "run:", "workflow:", "steps:"]
+            .iter()
+            .find(|k| lower.starts_with(**k))
+        {
+            Some(clip(&line[k.len()..]))
+        } else {
+            line.split('`')
+                .nth(1)
+                .filter(|_| line.matches('`').count() >= 2)
+                .map(clip)
+        };
+        if let Some(c) = cmd.filter(|c| !c.is_empty()) {
+            if commands.len() < 3 && !commands.contains(&c) {
+                commands.push(c);
+            }
+        }
+    }
+    (commands, envs)
+}
+
+/// First failing command/workflow found in a papercut's symptom or sightings, if any.
+pub fn original_symptom_command(symptom: &str, sightings: &str) -> Option<String> {
+    scan_original_symptom(symptom, sightings)
+        .0
+        .into_iter()
+        .next()
+}
+
+/// Worker-brief block for a papercut-fix item: the `ORIGINAL SYMPTOM` (command + environment) when
+/// extractable, otherwise the explicit `ORIGINAL_SYMPTOM: unknown` line, followed by the
+/// requirement to re-run it after the change and report `QUALIFIED: <command> -> <result>`.
+pub fn original_symptom_brief(symptom: &str, sightings: &str) -> String {
+    let (cmds, envs) = scan_original_symptom(symptom, sightings);
+    let mut out = if cmds.is_empty() {
+        ORIGINAL_SYMPTOM_UNKNOWN_LINE.to_string()
+    } else {
+        let env = if envs.is_empty() {
+            "not stated - worker must state it".to_string()
+        } else {
+            envs.join("; ")
+        };
+        format!(
+            "ORIGINAL SYMPTOM:\n- failing command/workflow: {}\n- environment: {}",
+            cmds.join(" | "),
+            env
+        )
+    };
+    out.push_str(
+        "\nAfter the change, run that original command/path in the same environment and report `QUALIFIED: <command> -> <result>`. A merged PR alone leaves the papercut at `fixed`; only a successful re-run qualifies it as `verified`.",
+    );
+    out
+}
+
+/// Coarse failure class used in the evidence key (so a new kind of failure counts as new evidence).
+pub fn failure_class(last_error: &str) -> &'static str {
+    let l = last_error.to_ascii_lowercase();
+    if l.is_empty() {
+        "none"
+    } else if l.contains("provider")
+        || l.contains("rate limit")
+        || l.contains("rate_limit")
+        || l.contains("credits")
+    {
+        "provider"
+    } else if l.contains("checkout") || l.contains("worktree") || l.contains("git ") {
+        "repo"
+    } else if l.contains("ci") && (l.contains("fail") || l.contains("check")) {
+        "ci"
+    } else {
+        "other"
+    }
+}
+
+/// Evidence key: FNV-1a hash of latest-sighting marker + runtime version + failure class.
+pub fn papercut_evidence_key(
+    latest_sighting: &str,
+    runtime_version: &str,
+    failure_class: &str,
+) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in latest_sighting
+        .bytes()
+        .chain([0u8])
+        .chain(runtime_version.bytes())
+        .chain([0u8])
+        .chain(failure_class.bytes())
+    {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}")
+}
+
+/// Evidence key for a live papercut detail under the current runtime.
+pub fn papercut_detail_evidence_key(
+    detail: &crate::probes::PapercutDetail,
+    failure_class: &str,
+) -> String {
+    papercut_evidence_key(
+        &format!("{}#{}", detail.updated_at, detail.seen_count),
+        env!("CARGO_PKG_VERSION"),
+        failure_class,
+    )
+}
+
+/// Reads the `EVIDENCE_KEY:` marker out of a WorkItem summary.
+pub fn evidence_key_from_summary(summary: &str) -> Option<String> {
+    summary
+        .lines()
+        .find_map(|l| l.trim().strip_prefix(EVIDENCE_KEY_PREFIX))
+        .map(|k| k.trim().to_string())
+        .filter(|k| !k.is_empty())
+}
+
+/// Returns `summary` with exactly one `EVIDENCE_KEY:` marker line set to `key`.
+pub fn with_evidence_key(summary: &str, key: &str) -> String {
+    let mut kept: Vec<&str> = summary
+        .lines()
+        .filter(|l| !l.trim().starts_with(EVIDENCE_KEY_PREFIX))
+        .collect();
+    let marker = format!("{EVIDENCE_KEY_PREFIX}{key}");
+    kept.push(&marker);
+    kept.join("\n")
+}
+
 /// Status written when a papercut WorkItem is retired because its repo or component is paused.
 /// `completed` is finished (`work_index::is_finished`). `retired` is not, so the item would
 /// stay on the open index and be rewritten on every reconciliation.
@@ -1525,12 +1677,36 @@ pub async fn run_autonomous_papercut_intake(
                 )
             }
         );
+        let summary = format!(
+            "{}\n\n{}",
+            summary,
+            original_symptom_brief(&detail.symptom, &detail.sightings)
+        );
+        let summary = with_evidence_key(&summary, &papercut_detail_evidence_key(&detail, "intake"));
         let title = format!("[{}] {}", detail.severity.to_uppercase(), detail.title);
 
         let open_work = crate::work_index::open_items(&sup.db)
             .await
             .unwrap_or_default();
         let now_s = now_epoch_secs();
+        let regression_prefix = format!("{}-r", base_item_id);
+        if open_work.iter().any(|w| {
+            let id = w
+                .record
+                .get("item_id")
+                .and_then(Value::as_str)
+                .unwrap_or(&w.key.hash);
+            let st = w
+                .record
+                .get("work_status")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            (id == base_item_id.as_str() || id.starts_with(&regression_prefix))
+                && !matches!(st, "completed" | "verified" | "retired" | "rejected")
+        }) {
+            // An open or paused item already exists for this slug: never create a duplicate.
+            continue;
+        }
         let deferred_upstream = crate::incident_cluster::should_defer_downstream_cloud_symptom(
             &target_repo,
             &title,
@@ -1800,6 +1976,7 @@ pub async fn run_autonomous_approved_work_dispatcher(
             .to_string();
 
         let mut retry_stamp: Option<String> = None;
+        let mut new_evidence_key: Option<String> = None;
         if work_status == "active" {
             // Ready once cloud incident clustering and per-repo single-flight queue clear
         } else if matches!(work_status, "agent_paused" | "needs_attention") {
@@ -1823,6 +2000,26 @@ pub async fn run_autonomous_approved_work_dispatcher(
                 .unwrap_or("");
             if !is_recoverable_worker_error(last_err, sig_out) {
                 continue;
+            }
+            if item_id.starts_with("pc-") {
+                let item_summary = w
+                    .record
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if let Some(slug) =
+                    extract_papercut_slug(item_summary, &item_id, &st.triaged_papercuts)
+                {
+                    if let Some(d) = probe_papercut_detail(&slug).await {
+                        let key = papercut_detail_evidence_key(&d, failure_class(last_err));
+                        if evidence_key_from_summary(item_summary).as_deref() == Some(key.as_str())
+                        {
+                            // Same evidence as the last dispatch: stay paused.
+                            continue;
+                        }
+                        new_evidence_key = Some(key);
+                    }
+                }
             }
             let next_tag = if sig_out.contains("[auto-retry-1]") {
                 "[auto-retry-2]"
@@ -1933,6 +2130,10 @@ pub async fn run_autonomous_approved_work_dispatcher(
                 let mut r = cur.map(|c| c.record.clone()).unwrap_or_else(|| json!({}));
                 r["work_status"] = json!("executing");
                 r["updated_at"] = json!(now_iso);
+                if let Some(key) = new_evidence_key.as_deref() {
+                    let cur_summary = r.get("summary").and_then(Value::as_str).unwrap_or("");
+                    r["summary"] = json!(with_evidence_key(cur_summary, key));
+                }
                 r
             })
             .await;
