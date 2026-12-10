@@ -4255,14 +4255,11 @@ async fn invoke_operational_codex(
         status = child.wait() => Wait::Exited(status),
         _ = tokio::time::sleep(Duration::from_millis(timeout_ms.max(1))) => Wait::TimedOut,
     };
-    let stop = if matches!(
-        &wait,
-        Wait::Cancelled | Wait::TimedOut | Wait::Exited(Err(_))
-    ) {
-        stop_operational_process(&mut child, process_group).await
-    } else {
-        Ok(())
-    };
+    // A completed leader can leave native background shells in its group. Drain
+    // and confirm that group on every exit before the runtime releases its slot
+    // or resumes the shared workspace. Retain `wait` so normal route outcomes
+    // still reflect the provider's original exit status, not cleanup signals.
+    let stop = stop_operational_process(&mut child, process_group).await;
     writer.abort();
     let stderr = match tokio::time::timeout(Duration::from_secs(1), &mut reader).await {
         Ok(Ok(stderr)) => stderr,

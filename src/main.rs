@@ -1,3 +1,4 @@
+mod agent_owner;
 mod agent_runtime;
 mod agent_tools;
 mod app_currency;
@@ -1214,7 +1215,7 @@ fn print_help() {
            lastcorp agents                       List all registered leadership & teammates\n\
            lastcorp inspect <AGENT_ID>           Inspect a teammate's charter, docs & ledger\n\
            lastcorp project [list|show|launch|resume|conflict|resolve] Work from registered projects\n\
-           lastcorp agent [run|manage|inspect]  Opt-in capable agents and scoped management tools\n\
+           lastcorp agent [run|manage|inspect|actions|resume|reconcile|resolve]  Capable agents and owner controls\n\
            lastcorp tool <operation> --request-id <id>  Run-scoped tool; JSON arguments on stdin\n\
            lastcorp ask <AGENT_ID> \"<MSG>\"       Talk directly to any teammate (--llm for CLI model)\n\
            lastcorp hire --domain <OWNER/REPO>   Register & spawn a new Domain Teammate\n\

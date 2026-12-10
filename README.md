@@ -55,12 +55,12 @@ skills guide the reply under the session's existing tool permissions.
 
 ## Capable agents (opt-in)
 
-The foreground agent runner gives a Codex agent shell/file access in an existing owned workspace, plus scoped LastCorp management tools. It can create child agents, send messages, manage work, save checkpoints and wait for child results. Start with a new agent ID and an isolated worktree you own:
+The foreground agent runner gives a Codex agent shell/file access in an existing owned workspace, plus scoped LastCorp management tools. It can create child agents, send messages, manage work, checkpoint, wait for children or external progress, and request an owner action. Start with a new agent ID and an isolated worktree you own:
 
 ```bash
 lastcorp agent run --agent delivery-lead --workspace /path/to/owned-worktree \
   --goal "Implement the agreed change and report the observed result" \
-  --max-turns 6 --concurrency 1
+  --max-turns 6 --timeout-secs 180 --concurrency 1
 lastcorp agent inspect delivery-lead
 ```
 
@@ -76,11 +76,55 @@ Without `--runtime`, project launch/resume keeps the read-only conversation beha
 
 During an active run, agents invoke `"$LASTCORP_TOOL_BIN" tool OP --request-id ID` with one JSON arguments object on stdin. The runtime supplies the caller identity over a private authenticated IPC connection. Stable request IDs make repeated mutations return their original receipt; reuse an ID only for the same operation and arguments. `inspect_agent` and `list_work` read current records. Work updates use the current `claim_generation` returned by creation or listing.
 
-Each child receives part of its parent's remaining turn allowance, leaving a turn for the parent to continue. Concurrency bounds active provider processes; `--timeout-secs` bounds each provider turn. These controls do not impose a dollar budget or serialize file writes. Children share their parent's workspace, so the lead must coordinate conflicting edits. A successful `wait` saves context and yields until its children finish. The first runner supports Codex execution; browser control and shared Brain execution are not integrated into this path.
+Each child receives part of its parent's remaining turn allowance, leaving a turn for the parent to continue. The default root allocation is six turns; `--max-turns` accepts up to 64. Concurrency bounds active provider processes; `--timeout-secs` bounds each provider turn. The turn context includes its deadline and a fresh snapshot of team work, so an agent can see its remaining work before deciding to finish. These controls do not impose a dollar budget or serialize file writes. Children share their parent's workspace, so the lead must coordinate conflicting edits. The runner supports Codex execution; browser control and shared Brain execution are not integrated into this path.
 
-Codex's separate native delegation is disabled in this path so child execution uses LastCorp's recorded scope and allowance. A wait yields cooperatively: the agent ends its provider turn after the checkpoint reply, and the runner releases its slot after exit. Stops and turn deadlines revoke management credentials and terminate the owned provider process group. Independently detached processes are not tracked. If process exit cannot be confirmed, the agent remains in `reconciliation_required`, retaining its allocation. Interrupted claims and waits require explicit ownership review before recovery; this release does not automatically adopt them in another coordinator.
+Use `wait` for unfinished direct children. For an external operation such as CI, call `yield` with `summary`, `next_action`, `references` and `resume_after_secs` (1–300, default 60). End the native provider turn immediately after the checkpoint reply. The runner releases its slot after exit, waits outside the provider, then continues the same agent and work from fresh context. It does not create a replacement team or repeat external actions on the agent's behalf.
 
-`lastcorp agent manage --agent ID --workspace /path/to/owned-worktree` opens a management-only session. It reads newline-delimited JSON requests with `request_id`, `operation` and `arguments`, sends them through the same authenticated transport and returns their replies. It does not invoke Codex, and spawning through this command creates a ready child without executing it. CI captures native management creation, retries, reads and checkpoints on a generated LastDB session. That capture establishes the management operations it records; real model execution and delivered product outcomes require separate observed runs.
+Codex's separate native delegation is disabled in this path so child execution uses LastCorp's recorded scope and allowance. A confirmed provider-turn timeout records the interrupted turn and continues the same actor when allocated turns remain. The continuation receives the saved context and must inspect actual files, PRs and other external results before acting again. Stops and turn deadlines revoke management credentials and attempt to stop the owned provider process group. Independently detached processes are not tracked. An unconfirmed exit remains `reconciliation_required`; it is never swallowed to start another turn.
+
+A root cannot complete while its team still owns unfinished work or pending owner actions. Mark each item done with an observed result and disposition, or keep the lead waiting for the remaining action. A final model reply or completed child alone is not work completion. If execution or turn allocation ends before the goal is achieved, inspect the saved state and use explicit owner recovery; do not start another team to hide the old records.
+
+### Owner actions and recovery
+
+An agent can call `request_owner` with `kind`, `request`, optional `work_id` and an optional `payload` object below 8 KiB, plus `summary`, `next_action` and `references`. This creates a durable pending action and returns its `action_id`, requesting `run_id` and `waiting: true`. End the native provider turn immediately so the same lead can wait for an authorized operator. Native activation, credentials and other operations reserved for the owner keep their existing authorization rules. The request does not grant those permissions to the model shell.
+
+Read pending actions with `lastcorp agent actions delivery-lead`. `agent inspect` also includes fresh `owner_actions` and `work` snapshots. Use the action's `action_id` and requesting `run_id` from that output; the requesting run may belong to a child.
+
+After performing or declining the requested operation, the owner resolves the exact action and requesting run with its actual result:
+
+```bash
+lastcorp agent resolve --agent delivery-lead --action "$action_id" \
+  --expected-run "$requesting_run" --request-id owner-activation-result \
+  --outcome completed --result "Observed installed version and original command result" \
+  --references-json "$evidence_json"
+```
+
+Use `denied` or `failed` when that is the actual outcome. Resolution is a durable management record, not a success flag inferred from a PR. It wakes the waiting lead with the result; files may remain evidence, but are not the owner-request control channel.
+
+For an interrupted managed agent, inspect its stored run and confirm that its old coordinator and provider processes have stopped before resuming the same identity:
+
+```bash
+lastcorp agent resume --agent delivery-lead --expected-run "$run_id" \
+  --request-id owner-resume-1 \
+  --confirm-stopped --reason "Confirmed the old execution stopped; inspected its current work"
+```
+
+The expected run fences a concurrent claimant. A resume preserves the existing agent, work membership, workspace and unused allocation; its stored goal does not need to be retyped. An owner may explicitly grant up to 12 additional turns with `--additional-turns`; a retry does not imply that grant. Each owner mutation requires a stable `--request-id`: repeat it only for the same intended action and arguments. A repeated receipt does not allocate another budget or launch another coordinator. If a prepared resume loses its coordinator before execution, inspect that state and recover with a new request ID and `--additional-turns 0`. Live or uncertain ownership is refused. A saved wait can be resumed only after the old coordinator is proved gone, provider exit is confirmed and descendants are terminal. Resolve an owner action normally while its coordinator is still waiting. For a ready agent that never launched execution, the expected-run value is `none`.
+
+If the actual goal is already satisfied, an owner can reconcile a specific work item without asking a model to redo it:
+
+```bash
+lastcorp agent reconcile --agent delivery-lead --expected-run "$run_id" \
+  --work "$work_id" --claim-generation "$generation" \
+  --request-id owner-work-result --confirm-stopped \
+  --reason "Reviewed stopped execution and the delivered result" \
+  --result "Observed the original operation on the identified installed release" \
+  --disposition already_satisfied --references-json '[]'
+```
+
+Use the current generation from work inspection and supply the real evidence references. Supported dispositions are `completed`, `already_satisfied`, `cancelled` and `superseded`. Children must be terminal before owner recovery or reconciliation; parked ready children must first be explicitly stopped. These controls do not turn an unconfirmed process exit into proof of death or mutate legacy work.
+
+`lastcorp agent manage --agent ID --workspace /path/to/owned-worktree` opens a management-only session. It reads newline-delimited JSON requests with `request_id`, `operation` and `arguments`, sends them through the same authenticated transport and returns their replies. It does not invoke Codex, and spawning through this command creates a ready child without executing it. CI captures native management creation, retries, reads, checkpoints, a stop of a ready child and owner reconciliation of the actual created work. That capture establishes the operations it records; same-actor deadline recovery, real delegation, owner-action wake-up and delivered product outcomes require their actual observed execution paths.
 
 Runtime agent/work metadata uses the existing `AgentDoc` schema; the registry schemas are unchanged. Runtime agents remain paused for legacy company loops, and legacy workers, schedulers and reconciliation leave managed work to the new runner. Once managed records have been created, do not roll back below **0.5.34**, whose isolation guards protect those records.
 
@@ -100,9 +144,7 @@ Codex records written before 0.5.13 hold `gpt-5.6-luna`, `gpt-5.6-terra` and `gp
 
 ## Interrupted work
 
-Ordinary commands such as `status`, `agents` and `inspect` do not requeue executing work. Server startup requeues only an interrupted `worktree_coding` attempt: its provider process belongs to the prior daemon task and is killed when that task drops. Other executing stages remain unchanged because they do not have that ownership proof.
-
-The recovered WorkItem returns to `active` and its WorkerRun returns to `queued`, so the owning Guardian can dispatch a fresh isolated worker. This also lets papercut reconciliation inspect a previously blocked work item again.
+Ordinary commands such as `status`, `agents` and `inspect` do not requeue executing work. Legacy server startup has a separate `worktree_coding` recovery path that returns those legacy records to `active`/`queued`; other executing stages are left for their existing reconciliation. Managed records are excluded from that path and use the explicit runtime continuation and owner controls above. A saved stage or a service restart alone is not evidence that every old process has stopped.
 
 ## Papercut qualification
 

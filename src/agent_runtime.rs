@@ -4,7 +4,7 @@ use crate::agent_tools::{self, AgentContext, AgentSpec, ToolEffect, ToolRequest}
 use crate::company::CompanySupervisor;
 use crate::lastdb::LastDbError;
 use crate::schemas::{SCHEMA_AGENT_DOC, SCHEMA_COMM_MESSAGE};
-use crate::time_util::now_rfc3339;
+use crate::time_util::{format_rfc3339_secs, now_epoch_secs, now_rfc3339, parse_rfc3339_secs};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -56,6 +56,7 @@ pub struct AgentRuntime {
     slots: Semaphore,
     tool_bin: PathBuf,
     execute_children: bool,
+    coordinator: Value,
 }
 
 impl AgentRuntime {
@@ -82,6 +83,7 @@ impl AgentRuntime {
             .map_err(|e| error("runtime_socket", e.to_string()))?;
         let tool_bin =
             std::env::current_exe().map_err(|e| error("runtime_executable", e.to_string()))?;
+        let coordinator = crate::agent_owner::coordinator_identity().await?;
         Ok((
             Arc::new(Self {
                 supervisor,
@@ -94,6 +96,7 @@ impl AgentRuntime {
                 slots: Semaphore::new(concurrency.clamp(1, 4)),
                 tool_bin,
                 execute_children,
+                coordinator,
             }),
             listener,
         ))
@@ -156,7 +159,9 @@ impl AgentRuntime {
                         ToolEffect::Spawn { agent_id } if self.execute_children => {
                             self.schedule(agent_id.clone()).await
                         }
-                        ToolEffect::Wait { .. } => {
+                        ToolEffect::Wait { .. }
+                        | ToolEffect::Yield { .. }
+                        | ToolEffect::OwnerWait { .. } => {
                             *turn.reason.lock().await = Some(effect.clone());
                             // Yield cooperatively: the committed waiting state
                             // fences further mutations. Let the native provider
@@ -178,8 +183,8 @@ impl AgentRuntime {
     }
 
     async fn cancel_agent(self: &Arc<Self>, agent_id: &str) -> Result<(), LastDbError> {
-        let mut ids = agent_tools::descendant_ids(&self.supervisor.db, agent_id).await?;
-        ids.push(agent_id.to_string());
+        let tree = agent_tools::subtree(&self.supervisor.db, agent_id).await?;
+        let ids: HashSet<String> = tree.iter().map(|(id, _, _)| id.clone()).collect();
         let mut tokens = self.tokens.lock().await;
         let revoke: Vec<String> = tokens
             .iter()
@@ -193,14 +198,44 @@ impl AgentRuntime {
         }
         drop(tokens);
         self.changed.notify_waiters();
-        if !self
-            .scheduled
-            .lock()
-            .await
+        let mut scheduled = self.scheduled.lock().await.clone();
+        for (id, _, value) in &tree {
+            if value["status"] == "waiting"
+                && value["owner_attention"].is_object()
+                && value["process_exit_confirmed"].as_bool() == Some(true)
+                && value["stop_requested"].as_bool() == Some(true)
+            {
+                // Parking has finished its provider and cannot launch again.
+                // Its task may still be removing itself from the scheduled set.
+                scheduled.remove(id);
+            }
+        }
+        let eligible: HashSet<String> = tree
             .iter()
-            .any(|id| ids.contains(id))
-        {
-            agent_tools::stop_tree(&self.supervisor.db, agent_id).await?;
+            .filter(|(id, _, _)| {
+                !scheduled.contains(id)
+                    && !tree.iter().any(|(child, _, value)| {
+                        scheduled.contains(child)
+                            && value["ancestors"].as_array().is_some_and(|ancestors| {
+                                ancestors
+                                    .iter()
+                                    .any(|ancestor| ancestor.as_str() == Some(id.as_str()))
+                            })
+                    })
+            })
+            .map(|(id, _, _)| id.clone())
+            .collect();
+        // Finalize disjoint unscheduled branches, deepest first. A scheduled
+        // parent must not leave virgin ready or already parked children behind.
+        // No selected branch includes a locally scheduled provider.
+        for (id, _, value) in tree {
+            if eligible.contains(&id)
+                && !value["spec"]["parent_agent"]
+                    .as_str()
+                    .is_some_and(|parent| eligible.contains(parent))
+            {
+                agent_tools::stop_tree(&self.supervisor.db, &id).await?;
+            }
         }
         Ok(())
     }
@@ -217,7 +252,25 @@ impl AgentRuntime {
             tokio::spawn(async move {
                 let result = runtime.run_agent(&agent_id).await;
                 if let Err(e) = result {
-                    if e.code == "operational_stop_unconfirmed" {
+                    if !runtime.owned_runs.lock().await.contains_key(&agent_id) {
+                        runtime.scheduled.lock().await.remove(&agent_id);
+                        runtime.changed.notify_waiters();
+                        return;
+                    }
+                    if matches!(
+                        e.code.as_str(),
+                        "turn_budget_exhausted" | "budget_exhausted"
+                    ) {
+                        let _ = runtime.park_for_owner(&agent_id, &e.code, &e.message).await;
+                    } else if e.code == "child_reconciliation_required" {
+                        let _ = agent_tools::set_status(
+                            &runtime.supervisor.db,
+                            &agent_id,
+                            "reconciliation_required",
+                            &e.message,
+                        )
+                        .await;
+                    } else if e.code == "operational_stop_unconfirmed" {
                         let summary = match runtime.stop_after_failure(&agent_id).await {
                             Ok(()) => e.message.clone(),
                             Err(cleanup) => format!(
@@ -318,17 +371,17 @@ impl AgentRuntime {
     }
 
     async fn wait_children(
-        &self,
+        self: &Arc<Self>,
         agent_id: &str,
         ids: &[String],
     ) -> Result<Vec<Value>, LastDbError> {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
         loop {
             let notified = self.changed.notified();
             let own = agent_tools::read_runtime(&self.supervisor.db, agent_id).await?;
             if own.get("status").and_then(Value::as_str) == Some("stopped")
                 || own.get("stop_requested").and_then(Value::as_bool) == Some(true)
             {
+                self.stop_after_failure(agent_id).await?;
                 agent_tools::set_status(
                     &self.supervisor.db,
                     agent_id,
@@ -339,6 +392,12 @@ impl AgentRuntime {
                 return Err(error("agent_stopped", "agent was stopped while waiting"));
             }
             let children = self.children(ids).await?;
+            if children
+                .iter()
+                .any(|c| c["status"] == "reconciliation_required")
+            {
+                return Err(error("child_reconciliation_required", "A child has unconfirmed execution; reconcile its process before resuming the parent"));
+            }
             if children.iter().all(|c| {
                 matches!(
                     c.get("status").and_then(Value::as_str),
@@ -347,27 +406,76 @@ impl AgentRuntime {
             }) {
                 return Ok(children);
             }
-            if tokio::time::Instant::now() >= deadline {
-                break;
+            let scheduled = self.scheduled.lock().await.clone();
+            for child in &children {
+                let id = child["spec"]["agent_id"]
+                    .as_str()
+                    .ok_or_else(|| error("child_invalid", "Child identity is missing"))?;
+                if child["status"] == "ready" && !scheduled.contains(id) && self.execute_children {
+                    self.schedule(id.to_string()).await;
+                } else if child["status"] == "waiting"
+                    && !scheduled.contains(id)
+                    && child["owner_attention"].is_object()
+                {
+                    // Give the live manager the parked child's facts. It may stop
+                    // and take over the work, or request an owner resource grant.
+                    return Ok(children);
+                } else if !matches!(
+                    child["status"].as_str(),
+                    Some("completed" | "failed" | "stopped" | "ready")
+                ) && !scheduled.contains(id)
+                {
+                    // Completion can race the first read and local task removal.
+                    let current = agent_tools::read_runtime(&self.supervisor.db, id).await?;
+                    if matches!(
+                        current["status"].as_str(),
+                        Some("completed" | "failed" | "stopped")
+                    ) {
+                        continue;
+                    }
+                    if current["status"] == "waiting" && current["owner_attention"].is_object() {
+                        return Ok(children);
+                    }
+                    return Err(error("child_reconciliation_required", "A referenced child has no locally owned execution; inspect ownership before recovery"));
+                }
             }
-            tokio::select! { _ = notified => {}, _ = tokio::time::sleep_until(deadline.min(tokio::time::Instant::now() + Duration::from_secs(5))) => {} }
+            // Turn deadlines bound providers, not the lifetime of a multi-turn
+            // child. Waiting consumes neither a provider slot nor another turn.
+            tokio::select! { _ = notified => {}, _ = tokio::time::sleep(Duration::from_secs(5)) => {} }
         }
-        Err(error(
-            "wait_timeout",
-            "children did not finish within the bounded wait; inspect and resume explicitly",
-        ))
     }
 
     async fn run_agent(self: &Arc<Self>, agent_id: &str) -> Result<(), LastDbError> {
         let spec = agent_tools::read_spec(&self.supervisor.db, agent_id).await?;
         let mut child_results = Vec::<Value>::new();
-        for _ in 0..spec.max_turns.clamp(1, 12) {
+        loop {
             let state = agent_tools::read_runtime(&self.supervisor.db, agent_id).await?;
+            if state["current_run"].is_string()
+                && (state["coordinator"]["id"] != self.coordinator["id"]
+                    || self
+                        .owned_runs
+                        .lock()
+                        .await
+                        .get(agent_id)
+                        .map(String::as_str)
+                        != state["current_run"].as_str())
+            {
+                return Err(error(
+                    "run_already_active",
+                    "Another coordinator owns this agent; explicit owner recovery is required",
+                ));
+            }
             if matches!(
                 state.get("status").and_then(Value::as_str),
                 Some("completed" | "stopped")
             ) {
                 return Ok(());
+            }
+            self.honor_wait(agent_id, &state, &mut child_results)
+                .await?;
+            let state = agent_tools::read_runtime(&self.supervisor.db, agent_id).await?;
+            if state["turns_remaining"].as_u64().unwrap_or(0) == 0 {
+                return Err(error("turn_budget_exhausted", "The granted turn budget is exhausted; use owner resume with an explicit additional allocation"));
             }
             let permit = self
                 .slots
@@ -376,7 +484,8 @@ impl AgentRuntime {
                 .map_err(|_| error("runtime_stopped", "runtime is stopping"))?;
             let run_id = Uuid::new_v4().to_string();
             if let Err(e) = self.claim_run(agent_id, &run_id).await {
-                if e.code == "agent_stopped" {
+                if e.code == "agent_stopped" && self.owned_runs.lock().await.contains_key(agent_id)
+                {
                     let _ = agent_tools::set_status(
                         &self.supervisor.db,
                         agent_id,
@@ -451,10 +560,21 @@ impl AgentRuntime {
                 .await?;
             let inbox: Vec<Value> = inbox.records.into_iter().map(|r| r.record).collect();
             let guides = crate::app_skills::context(&spec.goal).await;
+            let work = agent_tools::work_snapshot(&self.supervisor.db, agent_id).await?;
+            let owner_actions =
+                agent_tools::owner_actions_snapshot(&self.supervisor.db, agent_id).await?;
+            let turn_context = json!({
+                "run_id": run_id,
+                "deadline_at": format_rfc3339_secs(now_epoch_secs() + spec.wall_time_secs.clamp(15, 600)),
+                "wall_time_secs": spec.wall_time_secs, "turns_remaining": launch_state["turns_remaining"],
+                "last_outcome": launch_state["last_outcome"], "resume_reason": launch_state["resume_reason"],
+                "work": work, "owner_actions": owner_actions,
+            });
             let prompt = format!(
                 "You are a working LastCorp agent. Act on your assignment using shell/files and the management tools.\nAssignment: {}\nAgent: {}\nProject: {}\nWorkspace: {}\nCheckpoint: {}\nChild results: {}\n{}\nUse the executable in LASTCORP_TOOL_BIN, never another installed version: printf '%s' '<JSON arguments>' | \"$LASTCORP_TOOL_BIN\" tool <operation> --request-id <stable-id>. Do not print or inspect run credentials. Keep request IDs stable on retries. Children share your existing scope and turn budget. To await a child, call wait with a working summary and child IDs. If its reply says waiting=true, immediately end this provider turn with a brief final reply; do not poll or perform more work. The runner releases your slot after you exit and resumes you with child results. When resumed, use those results to continue. Do not claim a working outcome from a PR alone. Follow repository/user instructions; tests are retired. Use isolated owned workspaces and existing merge gates. You may commit, open PRs, and manage your assignment when authorized. Do not alter host automations or primary data. Browser and shared knowledge execution are not advertised in this first runtime.\n{}",
-                spec.goal, spec.agent_id, spec.project, spec.workspace, json!({"checkpoint":checkpoint,"inbox":inbox}), json!(child_results), agent_tools::tool_guide(), guides
+                spec.goal, spec.agent_id, spec.project, spec.workspace, json!({"checkpoint":checkpoint,"inbox":inbox,"turn":turn_context}), json!(child_results), agent_tools::tool_guide(), guides
             );
+            let prompt = format!("{prompt}\nThe turn deadline is absolute. External CI/release/owner waits can outlive a turn: save concrete progress and references, call yield with a suitable resume_after_secs, then finish your reply. Do not spend the turn in a watch command. Request owner actions through request_owner; a file is an artifact, not an owner-control channel. On a confirmed timeout you continue as the SAME agent with remaining budget: reconcile real Git/work/PR/action state before acting again, and never blindly repeat an external effect. Before a root finishes, close every unfinished item from the current work snapshot using observed evidence or an explicit disposition. Prose alone does not complete owned work.\n");
             let env = vec![
                 (
                     "LASTCORP_CONTROL_SOCKET".into(),
@@ -468,6 +588,8 @@ impl AgentRuntime {
                 ),
             ];
             self.run_record(agent_id, &run_id, "running", "").await?;
+            self.turn_outcome(agent_id, &run_id, "running", false, "Provider turn started")
+                .await?;
             let result = self
                 .supervisor
                 .router
@@ -482,13 +604,48 @@ impl AgentRuntime {
                 .await;
             self.tokens.lock().await.remove(&token);
             drop(permit);
+            let (outcome, confirmed, outcome_summary) = match &result {
+                Ok(route) => (
+                    route.outcome.as_str(),
+                    true,
+                    "Native provider exited".to_string(),
+                ),
+                Err(e) => (
+                    e.code.as_str(),
+                    e.code != "operational_stop_unconfirmed",
+                    e.message.clone(),
+                ),
+            };
+            self.turn_outcome(agent_id, &run_id, outcome, confirmed, &outcome_summary)
+                .await?;
+            if !confirmed {
+                return match result {
+                    Err(e) => Err(e),
+                    Ok(_) => Err(error(
+                        "operational_stop_unconfirmed",
+                        "Provider exit could not be confirmed",
+                    )),
+                };
+            }
             let wait = reason.lock().await.take();
-            if let Some(ToolEffect::Wait { children }) = wait {
-                if let Err(error) = &result {
-                    if error.code == "operational_stop_unconfirmed" {
-                        return Err(error.clone());
-                    }
-                }
+            let state = agent_tools::read_runtime(&self.supervisor.db, agent_id).await?;
+            if state["stop_requested"].as_bool() == Some(true) || state["status"] == "stopped" {
+                self.stop_after_failure(agent_id).await?;
+                agent_tools::set_status(
+                    &self.supervisor.db,
+                    agent_id,
+                    "stopped",
+                    "Owned execution stopped",
+                )
+                .await?;
+                return Ok(());
+            }
+            if let Some(
+                effect @ (ToolEffect::Wait { .. }
+                | ToolEffect::Yield { .. }
+                | ToolEffect::OwnerWait { .. }),
+            ) = wait
+            {
                 // `wait` has already committed the checkpoint and fenced further
                 // mutations. Continue only after the owned provider process has
                 // exited; an unconfirmed stop requires reconciliation instead.
@@ -505,47 +662,20 @@ impl AgentRuntime {
                     &self.supervisor.db,
                     agent_id,
                     "waiting",
-                    "Waiting for child results",
+                    match effect {
+                        ToolEffect::Wait { .. } => "Waiting for child results",
+                        ToolEffect::Yield { .. } => "Checkpointed external wait",
+                        _ => "Waiting for owner response",
+                    },
                 )
                 .await?;
-                child_results = self.wait_children(agent_id, &children).await?;
                 continue;
             }
-            // A turn deadline is a confirmed process stop, not a terminal agent
-            // result. Preserve the completed turn record and use the next
-            // allocated turn to continue from the durable workspace/checkpoint.
-            // This lets a lead yield through an external CI wait without treating
-            // an otherwise healthy, still-budgeted delivery as a failed agent.
-            if matches!(&result, Err(error) if error.code == "operational_turn_timeout") {
-                let state = agent_tools::read_runtime(&self.supervisor.db, agent_id).await?;
-                if state.get("status").and_then(Value::as_str) == Some("stopped")
-                    || state.get("stop_requested").and_then(Value::as_bool) == Some(true)
-                {
-                    agent_tools::set_status(
-                        &self.supervisor.db,
-                        agent_id,
-                        "stopped",
-                        "Owned provider process stopped at its turn deadline",
-                    )
-                    .await?;
-                    self.run_record(agent_id, &run_id, "stopped", "Stopped by owner")
-                        .await?;
-                    return Ok(());
-                }
-                self.run_record(
-                    agent_id,
-                    &run_id,
-                    "timed_out",
-                    "Provider turn reached its deadline; continuing with remaining turn budget",
-                )
-                .await?;
-                agent_tools::set_status(
-                    &self.supervisor.db,
-                    agent_id,
-                    "ready",
-                    "Provider turn reached its deadline; continuing with remaining turn budget",
-                )
-                .await?;
+            if result
+                .as_ref()
+                .is_err_and(|e| e.code == "operational_turn_timeout")
+            {
+                self.park_continuation(agent_id, &run_id, "Confirmed turn timeout; reconcile saved work and external state before continuing", true).await?;
                 continue;
             }
             let route = result?;
@@ -553,6 +683,7 @@ impl AgentRuntime {
             if state.get("status").and_then(Value::as_str) == Some("stopped")
                 || state.get("stop_requested").and_then(Value::as_bool) == Some(true)
             {
+                self.stop_after_failure(agent_id).await?;
                 agent_tools::set_status(
                     &self.supervisor.db,
                     agent_id,
@@ -594,17 +725,259 @@ impl AgentRuntime {
                     Some("completed" | "failed" | "stopped")
                 )
             }) {
-                agent_tools::set_status(&self.supervisor.db, agent_id, "waiting", &summary).await?;
-                child_results = self.wait_children(agent_id, &children).await?;
+                self.park_continuation(agent_id, &run_id, &summary, true)
+                    .await?;
                 continue;
             }
-            agent_tools::set_status(&self.supervisor.db, agent_id, "completed", &summary).await?;
-            return Ok(());
+            let work = agent_tools::work_snapshot(&self.supervisor.db, agent_id).await?;
+            let owner_actions =
+                agent_tools::owner_actions_snapshot(&self.supervisor.db, agent_id).await?;
+            if spec.parent_agent.is_none()
+                && (work["all_terminal"].as_bool() != Some(true)
+                    || owner_actions["pending_count"].as_u64().unwrap_or(0) > 0)
+            {
+                self.park_continuation(agent_id, &run_id, "The previous reply ended but team work or owner requests remain unresolved; inspect the current snapshot and finish or explicitly disposition them", false).await?;
+                continue;
+            }
+            match agent_tools::set_status(&self.supervisor.db, agent_id, "completed", &summary)
+                .await
+            {
+                Ok(()) => return Ok(()),
+                Err(e)
+                    if matches!(e.code.as_str(), "unfinished_work" | "pending_owner_actions") =>
+                {
+                    self.park_continuation(agent_id, &run_id, &e.message, false)
+                        .await?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    async fn update_owned<F>(&self, agent: &str, run: &str, update: F) -> Result<(), LastDbError>
+    where
+        F: Fn(&mut Value) + Send + Sync,
+    {
+        for _ in 0..4 {
+            let row = self
+                .supervisor
+                .db
+                .read_keys(&[(SCHEMA_AGENT_DOC, agent, Some("runtime"))])
+                .await?
+                .into_iter()
+                .next()
+                .flatten()
+                .ok_or_else(|| error("agent_missing", "Runtime record is missing"))?;
+            let mut body = agent_tools::body(&row)?;
+            if body["current_run"].as_str() != Some(run)
+                || body["coordinator"]["id"] != self.coordinator["id"]
+            {
+                return Err(error(
+                    "runtime_claim_conflict",
+                    "This coordinator no longer owns the run",
+                ));
+            }
+            update(&mut body);
+            body["updated_at"] = json!(now_rfc3339());
+            let write = agent_tools::doc_write(agent, "runtime", &body, agent, Some(&row))?;
+            match self.supervisor.db.write_list(vec![write]).await {
+                Ok(_) => return Ok(()),
+                Err(e) if e.is_conflict() => continue,
+                Err(e) => return Err(e.into()),
+            }
         }
         Err(error(
-            "turn_budget_exhausted",
-            "agent reached its turn limit; inspect unfinished work before resuming",
+            "runtime_claim_conflict",
+            "Run state changed concurrently",
         ))
+    }
+
+    async fn turn_outcome(
+        &self,
+        agent: &str,
+        run: &str,
+        outcome: &str,
+        confirmed: bool,
+        summary: &str,
+    ) -> Result<(), LastDbError> {
+        let summary: String = summary.chars().take(1000).collect();
+        self.update_owned(agent, run, |state| {
+            state["process_exit_confirmed"] = json!(confirmed);
+            state["last_outcome"] = json!({"run_id":run,"outcome":outcome,"process_exit_confirmed":confirmed,"summary":summary,"at":now_rfc3339()});
+        }).await?;
+        self.run_record(agent, run, outcome, &summary).await
+    }
+
+    async fn park_continuation(
+        &self,
+        agent: &str,
+        run: &str,
+        summary: &str,
+        await_children: bool,
+    ) -> Result<(), LastDbError> {
+        self.update_owned(agent, run, |state| {
+            state["wait_kind"] = if await_children {
+                json!("children")
+            } else {
+                Value::Null
+            };
+            state["wait_children"] = if await_children {
+                state["children"].clone()
+            } else {
+                json!([])
+            };
+        })
+        .await?;
+        agent_tools::set_status(&self.supervisor.db, agent, "waiting", summary).await
+    }
+
+    async fn park_for_owner(
+        self: &Arc<Self>,
+        agent: &str,
+        code: &str,
+        summary: &str,
+    ) -> Result<(), LastDbError> {
+        let state = agent_tools::read_runtime(&self.supervisor.db, agent).await?;
+        if state["stop_requested"].as_bool() == Some(true) {
+            self.stop_after_failure(agent).await?;
+            return agent_tools::set_status(
+                &self.supervisor.db,
+                agent,
+                "stopped",
+                "Stopped instead of parking an exhausted allocation",
+            )
+            .await;
+        }
+        let run = state["current_run"]
+            .as_str()
+            .ok_or_else(|| error("runtime_invalid", "Parked run is missing"))?;
+        self.update_owned(agent, run, |body| {
+            body["owner_attention"] =
+                json!({"code":code,"message":summary,"run_id":run,"at":now_rfc3339()});
+            body["wait_kind"] = Value::Null;
+        })
+        .await?;
+        agent_tools::set_status(&self.supervisor.db, agent, "waiting", summary).await?;
+        // A stop may have committed while the park was being saved. Honor it
+        // before this task leaves the coordinator's scheduled set.
+        let state = agent_tools::read_runtime(&self.supervisor.db, agent).await?;
+        if state["stop_requested"].as_bool() == Some(true) {
+            self.stop_after_failure(agent).await?;
+            agent_tools::set_status(
+                &self.supervisor.db,
+                agent,
+                "stopped",
+                "Stopped while parking an exhausted allocation",
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn honor_wait(
+        self: &Arc<Self>,
+        agent: &str,
+        state: &Value,
+        child_results: &mut Vec<Value>,
+    ) -> Result<(), LastDbError> {
+        if state["status"] != "waiting" {
+            return Ok(());
+        }
+        if state["stop_requested"].as_bool() == Some(true) {
+            self.stop_after_failure(agent).await?;
+            agent_tools::set_status(
+                &self.supervisor.db,
+                agent,
+                "stopped",
+                "Stopped while waiting",
+            )
+            .await?;
+            return Err(error("agent_stopped", "Agent stopped while waiting"));
+        }
+        match state["wait_kind"].as_str() {
+            Some("children") => {
+                let ids: Vec<String> = state["wait_children"]
+                    .as_array()
+                    .map(|ids| {
+                        ids.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                *child_results = self.wait_children(agent, &ids).await?;
+            }
+            Some("external") => {
+                let wake = state["wake_at"]
+                    .as_str()
+                    .and_then(parse_rfc3339_secs)
+                    .ok_or_else(|| error("wait_invalid", "External wait has no valid wake time"))?;
+                while now_epoch_secs() < wake {
+                    self.wait_tick(
+                        agent,
+                        Duration::from_secs(wake.saturating_sub(now_epoch_secs()).clamp(1, 5)),
+                    )
+                    .await?;
+                }
+            }
+            Some("owner") => {
+                let action_id = state["owner_action_id"]
+                    .as_str()
+                    .ok_or_else(|| error("wait_invalid", "Owner wait has no action identity"))?;
+                let slug = format!("runtime-owner-{action_id}");
+                let root = state["spec"]["root_agent"]
+                    .as_str()
+                    .ok_or_else(|| error("runtime_invalid", "Owner wait has no root"))?;
+                loop {
+                    let row = self
+                        .supervisor
+                        .db
+                        .read_keys(&[(SCHEMA_AGENT_DOC, root, Some(&slug))])
+                        .await?
+                        .into_iter()
+                        .next()
+                        .flatten()
+                        .ok_or_else(|| error("owner_action_missing", "Owner action is missing"))?;
+                    let action = agent_tools::body(&row)?;
+                    if action["agent_id"] != agent || action["run_id"] != state["current_run"] {
+                        return Err(error(
+                            "owner_action_stale",
+                            "Owner action no longer belongs to this waiting run",
+                        ));
+                    }
+                    if matches!(action["status"].as_str(), Some("resolved" | "cancelled")) {
+                        break;
+                    }
+                    if action["status"] != "pending" {
+                        return Err(error(
+                            "owner_action_invalid",
+                            "Owner action status is invalid",
+                        ));
+                    }
+                    self.wait_tick(agent, Duration::from_secs(5)).await?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    async fn wait_tick(self: &Arc<Self>, agent: &str, delay: Duration) -> Result<(), LastDbError> {
+        let notified = self.changed.notified();
+        let state = agent_tools::read_runtime(&self.supervisor.db, agent).await?;
+        if state["stop_requested"].as_bool() == Some(true) {
+            self.stop_after_failure(agent).await?;
+            agent_tools::set_status(
+                &self.supervisor.db,
+                agent,
+                "stopped",
+                "Stopped during a non-provider wait",
+            )
+            .await?;
+            return Err(error("agent_stopped", "Agent stopped while waiting"));
+        }
+        tokio::select! { _ = notified => {}, _ = tokio::time::sleep(delay) => {} }
+        Ok(())
     }
 
     async fn run_record(
@@ -645,20 +1018,28 @@ impl AgentRuntime {
         .map_err(|_| error("runtime_invalid", "agent runtime record is invalid"))?;
         match body.get("status").and_then(Value::as_str) {
             Some("running" | "claiming" | "reconciliation_required") => return Err(error("run_already_active", "an active or interrupted run already owns this agent; inspect its process before recovery")),
-            Some("waiting") => {
+            Some("waiting" | "ready") if body["current_run"].is_string() => {
                 let owned = self.owned_runs.lock().await.get(agent).cloned();
-                if owned.as_deref() != body.get("current_run").and_then(Value::as_str) || owned.is_none() {
+                if owned.as_deref() != body.get("current_run").and_then(Value::as_str) || owned.is_none() || body["coordinator"]["id"] != self.coordinator["id"] {
                     return Err(error("run_already_active", "another coordinator owns this waiting agent; inspect it before recovery"));
                 }
             }
-            Some("stopped" | "completed") => return Err(error("agent_stopped", "agent is terminal")),
-            _ => {}
+            Some("stopped" | "completed" | "failed") => return Err(error("agent_stopped", "agent is terminal; explicit owner resume is required")),
+            Some("ready") if body["current_run"].is_null() => {}
+            _ => return Err(error("runtime_invalid", "Agent state cannot be claimed; inspect before recovery")),
         }
         if body.get("stop_requested").and_then(Value::as_bool) == Some(true) {
             return Err(error("agent_stopped", "agent has a pending stop"));
         }
         body["status"] = json!("claiming");
         body["current_run"] = json!(run);
+        body["coordinator"] = self.coordinator.clone();
+        body["process_exit_confirmed"] = json!(true);
+        body["owner_attention"] = Value::Null;
+        body["wait_kind"] = Value::Null;
+        body["wait_children"] = json!([]);
+        body["wake_at"] = Value::Null;
+        body["owner_action_id"] = Value::Null;
         record["body_markdown"] = json!(body.to_string());
         record["updated_at"] = json!(now_rfc3339());
         self.supervisor
@@ -691,6 +1072,25 @@ impl AgentRuntime {
         self.tokens.lock().await.clear();
         let _ = tokio::fs::remove_file(&self.socket).await;
         let _ = tokio::fs::remove_dir(&self.directory).await;
+    }
+
+    async fn execute_root(self: &Arc<Self>, id: &str) -> Result<Value, LastDbError> {
+        self.schedule(id.to_string()).await;
+        loop {
+            let notified = self.changed.notified();
+            if self.scheduled.lock().await.is_empty() {
+                break;
+            }
+            tokio::select! {_ = notified=>{},_ = tokio::time::sleep(Duration::from_secs(2))=>{}}
+        }
+        let mut state = agent_tools::read_runtime(&self.supervisor.db, id).await?;
+        state["work"] = agent_tools::work_snapshot(&self.supervisor.db, id).await?;
+        state["owner_actions"] =
+            agent_tools::owner_actions_snapshot(&self.supervisor.db, id).await?;
+        if state["status"] != "completed" {
+            return Err(error("agent_incomplete", format!("Agent {id} is {}; {}. Inspect its durable work and owner actions before recovery", state["status"], state["summary"])));
+        }
+        Ok(state)
     }
 }
 
@@ -798,15 +1198,97 @@ pub async fn command(supervisor: CompanySupervisor, args: &[String]) -> Result<V
         ));
     }
     let action = args.first().map(String::as_str).unwrap_or("help");
+    if action == "reconcile" {
+        return crate::agent_owner::owner_reconcile(&supervisor.db, args).await;
+    }
+    if action == "resolve" {
+        return crate::agent_owner::owner_resolve(&supervisor.db, args).await;
+    }
     if action == "inspect" {
         let id = args
             .get(1)
             .ok_or_else(|| error("usage", "lastcorp agent inspect <agent-id>"))?;
-        return agent_tools::read_runtime(&supervisor.db, id).await;
+        let mut state = agent_tools::read_runtime(&supervisor.db, id).await?;
+        state["work"] = agent_tools::work_snapshot(&supervisor.db, id).await?;
+        state["owner_actions"] = agent_tools::owner_actions_snapshot(&supervisor.db, id).await?;
+        return Ok(state);
+    }
+    if action == "actions" {
+        let id = args
+            .get(1)
+            .ok_or_else(|| error("usage", "lastcorp agent actions <agent-id>"))?;
+        return agent_tools::owner_actions_snapshot(&supervisor.db, id).await;
+    }
+    if action == "resume" {
+        let id = flag(args, "--agent").ok_or_else(|| error("usage", "--agent is required"))?;
+        let expected = flag(args, "--expected-run")
+            .ok_or_else(|| error("usage", "--expected-run is required"))?;
+        let request =
+            flag(args, "--request-id").ok_or_else(|| error("usage", "--request-id is required"))?;
+        let reason = flag(args, "--reason")
+            .ok_or_else(|| error("usage", "--reason must explain observed recovery evidence"))?;
+        let additional = flag(args, "--additional-turns")
+            .map(|s| {
+                s.parse::<u32>()
+                    .map_err(|_| error("usage", "--additional-turns must be an integer"))
+            })
+            .transpose()?
+            .unwrap_or(0);
+        let spec = agent_tools::read_spec(&supervisor.db, &id).await?;
+        let workspace = std::fs::canonicalize(&spec.workspace)
+            .map_err(|_| error("workspace_missing", "Stored workspace does not exist"))?;
+        if !workspace.is_dir() {
+            return Err(error(
+                "workspace_invalid",
+                "Stored workspace must be a directory",
+            ));
+        }
+        crate::config_env::refuse_install_tree(&workspace, "agent runtime")
+            .map_err(|e| error("workspace_invalid", e))?;
+        let (runtime, listener) = AgentRuntime::new(
+            supervisor,
+            true,
+            flag(args, "--concurrency")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(2),
+        )
+        .await?;
+        let listener_task = runtime.listen(listener);
+        let result = async {
+            let state = crate::agent_owner::prepare_resume(
+                &runtime.supervisor.db,
+                crate::agent_owner::ResumeRequest {
+                    agent_id: &id,
+                    expected_run: &expected,
+                    request_id: request,
+                    reason: &reason,
+                    confirmed_stopped: args.iter().any(|s| s == "--confirm-stopped"),
+                    new_coordinator: runtime.coordinator.clone(),
+                    additional_turns: additional,
+                },
+            )
+            .await?;
+            if state["replayed"].as_bool() == Some(true) {
+                return Ok(state);
+            }
+            let old_run = state["current_run"]
+                .as_str()
+                .ok_or_else(|| error("runtime_invalid", "Resume has no prior run identity"))?;
+            runtime
+                .owned_runs
+                .lock()
+                .await
+                .insert(id.clone(), old_run.to_string());
+            runtime.execute_root(&id).await
+        }
+        .await;
+        listener_task.abort();
+        runtime.close().await;
+        return result;
     }
     if !matches!(action, "run" | "manage") {
         return Ok(
-            json!({"usage":"lastcorp agent run|manage --agent <id> --workspace <isolated-path> [--project <yard/slug>] [--goal <goal>] [--max-turns 6] [--timeout-secs 180]"}),
+            json!({"usage":"lastcorp agent run|manage --agent <id> --workspace <isolated-path> [--project <yard/slug>] [--goal <goal>] [--max-turns 6] [--timeout-secs 180]; inspect|actions <id>; resume --agent <id> --expected-run <run> --request-id <id> --reason <evidence> [--confirm-stopped] [--additional-turns 1..12]; reconcile|resolve: see installed skill"}),
         );
     }
     let id = flag(args, "--agent").ok_or_else(|| {
@@ -835,7 +1317,7 @@ pub async fn command(supervisor: CompanySupervisor, args: &[String]) -> Result<V
         max_turns: flag(args, "--max-turns")
             .and_then(|s| s.parse().ok())
             .unwrap_or(6)
-            .clamp(1, 12),
+            .clamp(1, 64),
         wall_time_secs: flag(args, "--timeout-secs")
             .and_then(|s| s.parse().ok())
             .unwrap_or(180)
@@ -919,25 +1401,7 @@ pub async fn command(supervisor: CompanySupervisor, args: &[String]) -> Result<V
             }
             Ok(json!({"agent_id":id,"execution":"management_only","results":results}))
         } else {
-            runtime.schedule(id.clone()).await;
-            loop {
-                let notified = runtime.changed.notified();
-                if runtime.scheduled.lock().await.is_empty() {
-                    break;
-                }
-                tokio::select! {_ = notified=>{},_ = tokio::time::sleep(Duration::from_secs(2))=>{}}
-            }
-            let state = agent_tools::read_runtime(&runtime.supervisor.db, &id).await?;
-            if state.get("status").and_then(Value::as_str) != Some("completed") {
-                return Err(error(
-                    "agent_incomplete",
-                    state
-                        .get("summary")
-                        .and_then(Value::as_str)
-                        .unwrap_or("agent did not complete; inspect its runtime record"),
-                ));
-            }
-            Ok(state)
+            runtime.execute_root(&id).await
         }
     }
     .await;

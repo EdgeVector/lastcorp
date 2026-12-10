@@ -6,7 +6,9 @@ use crate::schemas::{
     SCHEMA_AGENT_DOC, SCHEMA_AGENT_REGISTRY, SCHEMA_AGENT_STATE, SCHEMA_COMM_MESSAGE,
     SCHEMA_WORK_ITEM,
 };
-use crate::time_util::{format_rfc3339_millis, inv_ts_range_key, now_epoch_ms, now_rfc3339};
+use crate::time_util::{
+    format_rfc3339_millis, format_rfc3339_secs, inv_ts_range_key, now_epoch_ms, now_rfc3339,
+};
 use lastdb_app_client::{Key, Write};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -21,6 +23,8 @@ pub const CHECKPOINT_SLUG: &str = "runtime-checkpoint";
 const MAX_CHILDREN: usize = 16;
 const MAX_WORK: usize = 64;
 const MAX_BODY: usize = 24 * 1024;
+const MAX_RUNTIME_SUMMARY: usize = 2 * 1024;
+const MAX_RUNTIME_RESULT: usize = 3 * 1024;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct AgentSpec {
@@ -62,6 +66,8 @@ pub enum ToolEffect {
     Spawn { agent_id: String },
     Stop { agent_id: String },
     Wait { children: Vec<String> },
+    Yield { resume_after_secs: u64 },
+    OwnerWait { action_id: String },
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -80,7 +86,7 @@ fn error(status: u16, code: &str, message: impl Into<String>) -> LastDbError {
     }
 }
 
-fn identifier(value: &str, label: &str) -> Result<(), LastDbError> {
+pub(crate) fn identifier(value: &str, label: &str) -> Result<(), LastDbError> {
     if value.is_empty()
         || value.len() > 80
         || !value
@@ -148,7 +154,7 @@ fn strings(value: Option<&Value>) -> Result<Vec<String>, LastDbError> {
         .collect()
 }
 
-fn body(record: &StoredRecord) -> Result<Value, LastDbError> {
+pub(crate) fn body(record: &StoredRecord) -> Result<Value, LastDbError> {
     let raw = record
         .record
         .get("body_markdown")
@@ -177,9 +183,35 @@ fn body(record: &StoredRecord) -> Result<Value, LastDbError> {
     Ok(value)
 }
 
+fn bounded_text(value: &str, maximum: usize) -> String {
+    let mut end = value.len().min(maximum);
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    value[..end].to_string()
+}
+
+fn turn_capacity(runtime: &Value) -> u64 {
+    runtime["turns_granted"]
+        .as_u64()
+        .unwrap_or_else(|| runtime["spec"]["max_turns"].as_u64().unwrap_or(0))
+}
+
 fn doc_record(owner: &str, slug: &str, value: &Value, actor: &str) -> Result<Value, LastDbError> {
-    let raw =
-        serde_json::to_string(value).map_err(|e| error(400, "invalid_arguments", e.to_string()))?;
+    let mut value = value.clone();
+    if slug == RUNTIME_SLUG {
+        for (field, maximum) in [
+            ("summary", MAX_RUNTIME_SUMMARY),
+            ("result", MAX_RUNTIME_RESULT),
+        ] {
+            if let Some(text) = value.get(field).and_then(Value::as_str) {
+                let text = bounded_text(text, maximum);
+                value[field] = json!(text);
+            }
+        }
+    }
+    let raw = serde_json::to_string(&value)
+        .map_err(|e| error(400, "invalid_arguments", e.to_string()))?;
     if raw.len() > MAX_BODY {
         return Err(error(
             413,
@@ -194,7 +226,7 @@ fn doc_record(owner: &str, slug: &str, value: &Value, actor: &str) -> Result<Val
     }))
 }
 
-fn doc_write(
+pub(crate) fn doc_write(
     owner: &str,
     slug: &str,
     value: &Value,
@@ -219,7 +251,7 @@ fn doc_write(
     })
 }
 
-async fn doc(
+pub(crate) async fn doc(
     db: &LastDbClient,
     owner: &str,
     slug: &str,
@@ -256,7 +288,7 @@ pub(crate) fn validate_spec(spec: &AgentSpec) -> Result<(), LastDbError> {
         || spec.project.len() > 256
         || spec.workspace.len() > 4096
         || !Path::new(&spec.workspace).is_absolute()
-        || !(1..=32).contains(&spec.max_turns)
+        || !(1..=64).contains(&spec.max_turns)
         || !(10..=1800).contains(&spec.wall_time_secs)
     {
         return Err(error(
@@ -272,7 +304,7 @@ fn agent_writes(spec: &AgentSpec, ancestors: &[String]) -> Result<Vec<Write>, La
     validate_spec(spec)?;
     let now = now_rfc3339();
     let runtime = json!({"spec":spec,"status":"ready","summary":"","result":"",
-        "children":[],"work_ids":[],"ancestors":ancestors,"turns_remaining":spec.max_turns,
+        "children":[],"work_ids":[],"owner_action_ids":[],"ancestors":ancestors,"turns_remaining":spec.max_turns,"turns_granted":spec.max_turns,
         "turns_used":0,"budget_returned":false,"stop_requested":false,"updated_at":now});
     Ok(vec![
         Write::create(
@@ -325,7 +357,7 @@ pub async fn read_spec(db: &LastDbClient, id: &str) -> Result<AgentSpec, LastDbE
 
 /// A bounded owned tree, deepest descendants first. Each edge is checked before
 /// cancellation is allowed to follow it, so a corrupt reference cannot stop a peer.
-async fn subtree(
+pub(crate) async fn subtree(
     db: &LastDbClient,
     id: &str,
 ) -> Result<Vec<(String, StoredRecord, Value)>, LastDbError> {
@@ -423,8 +455,8 @@ pub async fn request_stop_tree(db: &LastDbClient, id: &str) -> Result<Vec<String
     ))
 }
 
-/// Stop a subtree with no launched execution left to reconcile. Only never-run
-/// ready agents and already-terminal agents are eligible for this shortcut.
+/// Stop a subtree with no launched execution left to reconcile. Never-run ready,
+/// terminal, or explicitly stopped/process-confirmed parked agents are eligible.
 /// Active providers must be reaped and finalized by their owning runtime first.
 /// Refunds and runtime records are committed together, deepest children first.
 pub async fn stop_tree(db: &LastDbClient, id: &str) -> Result<Vec<String>, LastDbError> {
@@ -435,7 +467,12 @@ pub async fn stop_tree(db: &LastDbClient, id: &str) -> Result<Vec<String>, LastD
             let never_launched = status == "ready"
                 && value["turns_used"].as_u64() == Some(0)
                 && value["current_run"].is_null();
-            if !terminal(status) && !never_launched {
+            let confirmed_stop = value["stop_requested"].as_bool() == Some(true)
+                && value["process_exit_confirmed"].as_bool() == Some(true);
+            if status == "reconciliation_required"
+                || value["process_exit_confirmed"].as_bool() == Some(false)
+                || (!terminal(status) && !never_launched && !confirmed_stop)
+            {
                 return Err(error(
                     409,
                     "execution_ownership_unknown",
@@ -491,7 +528,8 @@ pub async fn stop_tree(db: &LastDbClient, id: &str) -> Result<Vec<String>, LastD
             value["stop_requested"] = json!(true);
             if !terminal(value["status"].as_str().unwrap_or("")) {
                 value["status"] = json!("stopped");
-                value["summary"] = json!("Stopped by owner before provider launch");
+                value["summary"] =
+                    json!("Stopped by owner with execution absent or confirmed exited");
             }
             value["updated_at"] = json!(now_rfc3339());
             let parent = value["spec"]["parent_agent"].as_str().map(str::to_string);
@@ -526,7 +564,7 @@ pub async fn stop_tree(db: &LastDbClient, id: &str) -> Result<Vec<String>, LastD
                     .as_u64()
                     .unwrap_or(0)
                     .checked_add(refund)
-                    .filter(|n| *n <= value["spec"]["max_turns"].as_u64().unwrap_or(0))
+                    .filter(|n| *n <= turn_capacity(value))
                     .ok_or_else(|| {
                         error(
                             409,
@@ -616,7 +654,7 @@ pub async fn create_agent(db: &LastDbClient, spec: &AgentSpec) -> Result<Value, 
     read_runtime(db, &spec.agent_id).await
 }
 
-fn terminal(status: &str) -> bool {
+pub(crate) fn terminal(status: &str) -> bool {
     matches!(status, "completed" | "failed" | "stopped")
 }
 
@@ -659,7 +697,7 @@ async fn refund_owner(
             .as_u64()
             .unwrap_or(0)
             .checked_add(amount)
-            .filter(|n| *n <= value["spec"]["max_turns"].as_u64().unwrap_or(0))
+            .filter(|n| *n <= turn_capacity(&value))
             .ok_or_else(|| {
                 error(
                     409,
@@ -731,6 +769,19 @@ pub async fn set_status(
                 }
             }
         }
+        if status == "completed" && runtime["spec"]["parent_agent"].is_null() {
+            let work = match work_snapshot_from_root(db, id, &runtime, &cur.revision).await {
+                Err(error) if error.code == "work_snapshot_changed" => continue,
+                result => result?,
+            };
+            if work["all_terminal"].as_bool() != Some(true) {
+                return Err(error(409, "unfinished_work", "Team work remains unfinished; inspect the work snapshot and close or explicitly resolve it before completing"));
+            }
+            let actions = owner_actions_snapshot_from_root(db, id, &runtime).await?;
+            if actions["pending_count"].as_u64().unwrap_or(0) != 0 {
+                return Err(error(409, "pending_owner_actions", "Owner actions are still pending; wait for their resolution or cancel them before completing"));
+            }
+        }
         if status == "running" && runtime["stop_requested"].as_bool() == Some(true) {
             return Err(error(
                 409,
@@ -777,9 +828,9 @@ pub async fn set_status(
         }
         runtime["turns_remaining"] = json!(remaining);
         runtime["status"] = json!(status);
-        runtime["summary"] = json!(summary.chars().take(6000).collect::<String>());
+        runtime["summary"] = json!(bounded_text(summary, MAX_RUNTIME_SUMMARY));
         if status == "completed" {
-            runtime["result"] = runtime["summary"].clone();
+            runtime["result"] = json!(bounded_text(summary, MAX_RUNTIME_RESULT));
         }
         runtime["updated_at"] = json!(now_rfc3339());
         let mut writes = vec![doc_write(id, RUNTIME_SLUG, &runtime, id, Some(cur))?];
@@ -811,7 +862,7 @@ pub async fn set_status(
     ))
 }
 
-fn scoped(runtime: &Value, ctx: &AgentContext) -> Result<(), LastDbError> {
+pub(crate) fn scoped(runtime: &Value, ctx: &AgentContext) -> Result<(), LastDbError> {
     if runtime["spec"]["root_agent"].as_str() != Some(ctx.root_agent.as_str())
         || runtime["spec"]["project"].as_str() != Some(ctx.project.as_str())
     {
@@ -846,8 +897,440 @@ async fn target_runtime(
     Ok((record, value))
 }
 
-fn work_slug(id: &str) -> String {
+pub(crate) fn work_slug(id: &str) -> String {
     format!("runtime-work-{id}")
+}
+
+fn member_ids(
+    value: Option<&Value>,
+    limit: usize,
+    label: &str,
+) -> Result<Vec<String>, LastDbError> {
+    let ids = value.and_then(Value::as_array).ok_or_else(|| {
+        error(
+            409,
+            "invalid_runtime_record",
+            format!("{label} membership is invalid"),
+        )
+    })?;
+    if ids.len() > limit {
+        return Err(error(
+            409,
+            "invalid_runtime_record",
+            format!("{label} membership exceeds its bound"),
+        ));
+    }
+    let mut seen = HashSet::new();
+    ids.iter()
+        .map(|id| {
+            let id = id.as_str().ok_or_else(|| {
+                error(
+                    409,
+                    "invalid_runtime_record",
+                    format!("{label} identity is invalid"),
+                )
+            })?;
+            identifier(id, label)?;
+            if !seen.insert(id) {
+                return Err(error(
+                    409,
+                    "invalid_runtime_record",
+                    format!("{label} membership contains a duplicate"),
+                ));
+            }
+            Ok(id.to_string())
+        })
+        .collect()
+}
+
+/// Current work for the whole scoped team. Membership is explicit and bounded;
+/// no record list or cached copy is used to decide completion.
+pub async fn work_snapshot(db: &LastDbClient, agent_id: &str) -> Result<Value, LastDbError> {
+    for _ in 0..4 {
+        match work_snapshot_once(db, agent_id).await {
+            Err(error) if error.code == "work_snapshot_changed" => continue,
+            result => return result,
+        }
+    }
+    Err(error(
+        409,
+        "work_snapshot_changed",
+        "Team changed while reading its work; fetch current context",
+    ))
+}
+
+async fn work_snapshot_once(db: &LastDbClient, agent_id: &str) -> Result<Value, LastDbError> {
+    identifier(agent_id, "agent_id")?;
+    let actor = doc(db, agent_id, RUNTIME_SLUG)
+        .await?
+        .ok_or_else(|| error(404, "agent_not_found", "Runtime agent does not exist"))?;
+    let actor_value = body(&actor)?;
+    let root_id = actor_value["spec"]["root_agent"]
+        .as_str()
+        .ok_or_else(|| error(409, "invalid_runtime_record", "Agent has no root identity"))?;
+    identifier(root_id, "root_agent")?;
+    let root = if root_id == agent_id {
+        actor.clone()
+    } else {
+        doc(db, root_id, RUNTIME_SLUG)
+            .await?
+            .ok_or_else(|| error(409, "invalid_runtime_record", "Team root is missing"))?
+    };
+    let value = body(&root)?;
+    if value["spec"]["project"] != actor_value["spec"]["project"] {
+        return Err(error(
+            409,
+            "invalid_runtime_record",
+            "Agent and root project disagree",
+        ));
+    }
+    let snapshot = work_snapshot_from_root(db, root_id, &value, &root.revision).await?;
+    let current = doc(db, root_id, RUNTIME_SLUG)
+        .await?
+        .ok_or_else(|| error(409, "invalid_runtime_record", "Team root is missing"))?;
+    if current.revision != root.revision {
+        return Err(error(
+            409,
+            "work_snapshot_changed",
+            "Team changed while reading its work; fetch current context",
+        ));
+    }
+    Ok(snapshot)
+}
+
+pub(crate) async fn work_snapshot_from_root(
+    db: &LastDbClient,
+    root_id: &str,
+    root: &Value,
+    revision: &str,
+) -> Result<Value, LastDbError> {
+    if root["spec"]["agent_id"].as_str() != Some(root_id)
+        || root["spec"]["root_agent"].as_str() != Some(root_id)
+        || !root["spec"]["parent_agent"].is_null()
+    {
+        return Err(error(
+            409,
+            "invalid_runtime_record",
+            "Team root identity is invalid",
+        ));
+    }
+    let ids = member_ids(root.get("work_ids"), MAX_WORK, "work")?;
+    let slugs: Vec<String> = ids.iter().map(|id| work_slug(id)).collect();
+    let mut keys = Vec::with_capacity(ids.len() * 2);
+    for (id, slug) in ids.iter().zip(&slugs) {
+        keys.push((SCHEMA_WORK_ITEM, id.as_str(), None));
+        keys.push((SCHEMA_AGENT_DOC, root_id, Some(slug.as_str())));
+    }
+    let records = if keys.is_empty() {
+        Vec::new()
+    } else {
+        db.read_keys(&keys).await?
+    };
+    let mut work = Vec::with_capacity(ids.len());
+    let mut owner_ids = Vec::new();
+    for (id, pair) in ids.iter().zip(records.chunks(2)) {
+        let (Some(item), Some(metadata)) = (&pair[0], &pair[1]) else {
+            return Err(error(
+                409,
+                "invalid_runtime_record",
+                "Team work membership is incomplete",
+            ));
+        };
+        let meta = body(metadata)?;
+        let owner = item.record["owner_agent"]
+            .as_str()
+            .ok_or_else(|| error(409, "invalid_runtime_record", "Work has no owner"))?;
+        identifier(owner, "owner_agent")?;
+        if !is_managed_work(&item.record)
+            || item.record["item_id"].as_str() != Some(id.as_str())
+            || meta["id"].as_str() != Some(id.as_str())
+            || meta["root_agent"].as_str() != Some(root_id)
+            || meta["project"] != root["spec"]["project"]
+            || meta["owner"].as_str() != Some(owner)
+            || meta["claim_generation"].as_u64().unwrap_or(0) == 0
+        {
+            return Err(error(
+                409,
+                "invalid_runtime_record",
+                "Work identity, owner or generation disagrees with its team",
+            ));
+        }
+        owner_ids.push(owner.to_string());
+        work.push((id.clone(), item.record.clone(), meta));
+    }
+    owner_ids.sort();
+    owner_ids.dedup();
+    let owner_keys: Vec<_> = owner_ids
+        .iter()
+        .map(|id| (SCHEMA_AGENT_DOC, id.as_str(), Some(RUNTIME_SLUG)))
+        .collect();
+    let owner_records = if owner_keys.is_empty() {
+        Vec::new()
+    } else {
+        db.read_keys(&owner_keys).await?
+    };
+    let mut owners = BTreeMap::new();
+    for (owner, record) in owner_ids.into_iter().zip(owner_records) {
+        let record = record
+            .ok_or_else(|| error(409, "invalid_runtime_record", "A work owner is missing"))?;
+        let value = body(&record)?;
+        if value["spec"]["agent_id"].as_str() != Some(owner.as_str())
+            || value["spec"]["root_agent"].as_str() != Some(root_id)
+            || value["spec"]["project"] != root["spec"]["project"]
+        {
+            return Err(error(
+                409,
+                "invalid_runtime_record",
+                "Work owner belongs to a different team",
+            ));
+        }
+        if owner == root_id && record.revision != revision {
+            return Err(error(
+                409,
+                "work_snapshot_changed",
+                "Team changed while reading its work; fetch current context",
+            ));
+        }
+        owners.insert(owner, value);
+    }
+    let detail_budget = (8192 / work.len().max(1)).min(512);
+    let detail_part = detail_budget / 3;
+    let mut items = Vec::with_capacity(work.len());
+    let mut unfinished = 0;
+    for (id, item, meta) in work {
+        let status = meta["status"].as_str().unwrap_or("unknown");
+        let disposition = meta["disposition"].as_str().unwrap_or("");
+        let result = meta["result"].as_str().unwrap_or("");
+        let finished = status == "done"
+            && item["work_status"] == "completed"
+            && item["finished"].as_bool() == Some(true)
+            && !result.trim().is_empty()
+            && matches!(
+                disposition,
+                "completed" | "cancelled" | "superseded" | "already_satisfied"
+            );
+        if !finished {
+            unfinished += 1;
+        }
+        let owner = meta["owner"].as_str().expect("validated owner");
+        let owner_status = owners
+            .get(owner)
+            .and_then(|value| value["status"].as_str())
+            .unwrap_or("unknown");
+        items.push(json!({"id":id,"owner":owner,"status":status,"work_status":item["work_status"],
+            "claim_generation":meta["claim_generation"],"terminal":finished,"owner_status":owner_status,
+            "goal":bounded_text(item["summary"].as_str().unwrap_or(""),detail_part),
+            "next_action":bounded_text(meta["next_action"].as_str().unwrap_or(""),detail_part),
+            "result":bounded_text(result,detail_budget - detail_part * 2),"disposition":meta["disposition"]}));
+    }
+    Ok(
+        json!({"root_agent":root_id,"project":root["spec"]["project"],"revision":revision,
+        "total":items.len(),"unfinished_count":unfinished,"all_terminal":unfinished == 0,"items":items}),
+    )
+}
+
+fn accepts_work(runtime: &Value) -> Result<(), LastDbError> {
+    if terminal(runtime["status"].as_str().unwrap_or(""))
+        || runtime["status"] == "reconciliation_required"
+        || runtime
+            .get("owner_attention")
+            .is_some_and(|value| !value.is_null())
+        || runtime["stop_requested"].as_bool() == Some(true)
+        || runtime["budget_returned"].as_bool() == Some(true)
+    {
+        return Err(error(
+            409,
+            "work_owner_unavailable",
+            "Work owner is finished, stopping or requires reconciliation",
+        ));
+    }
+    Ok(())
+}
+
+pub async fn owner_actions_snapshot(
+    db: &LastDbClient,
+    agent_id: &str,
+) -> Result<Value, LastDbError> {
+    identifier(agent_id, "agent_id")?;
+    let actor = read_runtime(db, agent_id).await?;
+    let root_id = actor["spec"]["root_agent"]
+        .as_str()
+        .ok_or_else(|| error(409, "invalid_runtime_record", "Agent has no root identity"))?;
+    identifier(root_id, "root_agent")?;
+    let root = if root_id == agent_id {
+        actor.clone()
+    } else {
+        read_runtime(db, root_id).await?
+    };
+    if root["spec"]["project"] != actor["spec"]["project"] {
+        return Err(error(
+            409,
+            "invalid_runtime_record",
+            "Agent and root project disagree",
+        ));
+    }
+    owner_actions_snapshot_from_root(db, root_id, &root).await
+}
+
+async fn owner_actions_snapshot_from_root(
+    db: &LastDbClient,
+    root_id: &str,
+    root: &Value,
+) -> Result<Value, LastDbError> {
+    if root["spec"]["agent_id"].as_str() != Some(root_id)
+        || root["spec"]["root_agent"].as_str() != Some(root_id)
+        || !root["spec"]["parent_agent"].is_null()
+    {
+        return Err(error(
+            409,
+            "invalid_runtime_record",
+            "Owner action root is invalid",
+        ));
+    }
+    let empty = json!([]);
+    let ids = member_ids(
+        Some(root.get("owner_action_ids").unwrap_or(&empty)),
+        MAX_CHILDREN,
+        "owner action",
+    )?;
+    let slugs: Vec<String> = ids.iter().map(|id| format!("runtime-owner-{id}")).collect();
+    let keys: Vec<_> = slugs
+        .iter()
+        .map(|slug| (SCHEMA_AGENT_DOC, root_id, Some(slug.as_str())))
+        .collect();
+    let rows = if keys.is_empty() {
+        Vec::new()
+    } else {
+        db.read_keys(&keys).await?
+    };
+    let work_ids = member_ids(root.get("work_ids"), MAX_WORK, "work")?;
+    let mut validated = Vec::with_capacity(ids.len());
+    let mut requester_ids = Vec::new();
+    let mut pending = 0;
+    for (id, row) in ids.into_iter().zip(rows) {
+        let action = body(&row.ok_or_else(|| {
+            error(
+                409,
+                "invalid_runtime_record",
+                "Owner action membership is incomplete",
+            )
+        })?)?;
+        if action["action_id"].as_str() != Some(id.as_str())
+            || action["root_agent"].as_str() != Some(root_id)
+            || action["project"] != root["spec"]["project"]
+            || !matches!(
+                action["status"].as_str(),
+                Some("pending" | "resolved" | "cancelled")
+            )
+        {
+            return Err(error(
+                409,
+                "invalid_runtime_record",
+                "Owner action does not match its membership",
+            ));
+        }
+        identifier(action["agent_id"].as_str().unwrap_or(""), "agent_id")?;
+        identifier(action["run_id"].as_str().unwrap_or(""), "run_id")?;
+        let work_id = action["work_id"].as_str().ok_or_else(|| {
+            error(
+                409,
+                "invalid_runtime_record",
+                "Owner action work identity is invalid",
+            )
+        })?;
+        if (!work_id.is_empty() && !work_ids.iter().any(|id| id == work_id))
+            || !action["payload"].is_object()
+            || serde_json::to_vec(&action["payload"])
+                .map_err(|e| error(409, "invalid_runtime_record", e.to_string()))?
+                .len()
+                > 8 * 1024
+        {
+            return Err(error(
+                409,
+                "invalid_runtime_record",
+                "Owner action scope or payload is invalid",
+            ));
+        }
+        requester_ids.push(
+            action["agent_id"]
+                .as_str()
+                .expect("validated requester")
+                .to_string(),
+        );
+        pending += usize::from(action["status"] == "pending");
+        validated.push((id, action));
+    }
+    requester_ids.sort();
+    requester_ids.dedup();
+    let keys: Vec<_> = requester_ids
+        .iter()
+        .map(|id| (SCHEMA_AGENT_DOC, id.as_str(), Some(RUNTIME_SLUG)))
+        .collect();
+    let rows = if keys.is_empty() {
+        Vec::new()
+    } else {
+        db.read_keys(&keys).await?
+    };
+    for (id, row) in requester_ids.iter().zip(rows) {
+        let requester = body(&row.ok_or_else(|| {
+            error(
+                409,
+                "invalid_runtime_record",
+                "Owner action requester is missing",
+            )
+        })?)?;
+        if requester["spec"]["agent_id"].as_str() != Some(id.as_str())
+            || requester["spec"]["root_agent"].as_str() != Some(root_id)
+            || requester["spec"]["project"] != root["spec"]["project"]
+        {
+            return Err(error(
+                409,
+                "invalid_runtime_record",
+                "Owner action requester belongs to another team",
+            ));
+        }
+    }
+    let mut actions = Vec::with_capacity(validated.len());
+    for (id, action) in validated {
+        let references = strings(action.get("references"))?;
+        let references_truncated =
+            references.len() > 4 || references.iter().any(|value| value.len() > 256);
+        let references: Vec<String> = references
+            .iter()
+            .take(4)
+            .map(|value| bounded_text(value, 256))
+            .collect();
+        actions.push(json!({"action_id":id,"agent_id":action["agent_id"],"run_id":action["run_id"],
+            "root_agent":root_id,"work_id":action["work_id"],"kind":action["kind"],"status":action["status"],
+            "request":bounded_text(action["request"].as_str().unwrap_or(""),512),"payload":action["payload"],
+            "outcome":action["outcome"],"result":bounded_text(action["result"].as_str().unwrap_or(""),1024),
+            "references":references,"references_truncated":references_truncated,"resolved_at":action["resolved_at"],"resolved_by":action["resolved_by"]}));
+    }
+    Ok(
+        json!({"root_agent":root_id,"pending_count":pending,"total":actions.len(),"actions":actions}),
+    )
+}
+
+fn request_references(args: &Value) -> Result<Vec<String>, LastDbError> {
+    if args.get("references").is_some()
+        && args.get("refs").is_some()
+        && args["references"] != args["refs"]
+    {
+        return Err(error(
+            400,
+            "invalid_arguments",
+            "Use the same value for references and refs, or supply only references",
+        ));
+    }
+    let references = strings(args.get("references").or_else(|| args.get("refs")))?;
+    if references.iter().any(|value| value.len() > 2048) {
+        return Err(error(
+            400,
+            "invalid_arguments",
+            "Keep each reference below 2048 bytes",
+        ));
+    }
+    Ok(references)
 }
 
 async fn owned_work(
@@ -906,7 +1389,17 @@ async fn owned_work(
 }
 
 fn generation(args: &Value, meta: &Value) -> Result<(), LastDbError> {
-    if args["claim_generation"].as_u64() != meta["claim_generation"].as_u64() {
+    let expected = meta["claim_generation"]
+        .as_u64()
+        .filter(|value| *value > 0)
+        .ok_or_else(|| {
+            error(
+                409,
+                "invalid_runtime_record",
+                "Work claim generation is missing or invalid",
+            )
+        })?;
+    if args["claim_generation"].as_u64() != Some(expected) {
         return Err(error(
             409,
             "stale_claim",
@@ -981,7 +1474,10 @@ pub async fn execute(
         if !read_only {
             let status = actor["status"].as_str().unwrap_or("");
             if ctx.run_id.starts_with("operator-") {
-                if matches!(status, "running" | "claiming" | "waiting") {
+                if matches!(
+                    status,
+                    "running" | "claiming" | "waiting" | "reconciliation_required"
+                ) {
                     return Err(error(
                         409,
                         "run_already_active",
@@ -1028,6 +1524,7 @@ pub async fn execute(
         }
         let mut writes = Vec::new();
         let mut actor_touched = false;
+        let mut root_touched = false;
         let args = &req.arguments;
         let mut effect = None;
         let result = match req.operation.as_str() {
@@ -1043,7 +1540,7 @@ pub async fn execute(
                 }
                 let remaining = actor["turns_remaining"].as_u64().unwrap_or(0);
                 let turns = args["max_turns"].as_u64().unwrap_or(1);
-                if turns == 0 || turns > u64::from(ctx.max_turns) || turns >= remaining {
+                if turns == 0 || turns > turn_capacity(&actor).min(64) || turns >= remaining {
                     return Err(error(
                         409,
                         "budget_exhausted",
@@ -1159,13 +1656,25 @@ pub async fn execute(
                     .as_str()
                     .unwrap_or(&ctx.agent_id)
                     .to_string();
-                let (_, owner_runtime) = target_runtime(db, &owner, ctx).await?;
+                let (owner_record, owner_runtime) = target_runtime(db, &owner, ctx).await?;
                 if !manages(&owner_runtime, ctx) {
                     return Err(error(
                         403,
                         "out_of_scope",
                         "Assign work only to yourself or your descendants",
                     ));
+                }
+                accepts_work(&owner_runtime)?;
+                if owner != ctx.agent_id {
+                    writes.push(doc_write(
+                        &owner,
+                        RUNTIME_SLUG,
+                        &owner_runtime,
+                        &ctx.agent_id,
+                        Some(&owner_record),
+                    )?);
+                } else if owner_record.revision != actor_record.revision {
+                    continue;
                 }
                 let parent = optional_text(args, "parent_id", 80)?;
                 if !parent.is_empty() {
@@ -1212,6 +1721,7 @@ pub async fn execute(
                     Some(root_record),
                 )?);
                 actor_touched |= ctx.agent_id == ctx.root_agent;
+                root_touched = true;
                 meta
             }
             "assign_work" | "update_work" => {
@@ -1227,13 +1737,25 @@ pub async fn execute(
                 meta["execution_started"] = json!(execution_started);
                 if req.operation == "assign_work" {
                     let owner = text(args, "owner_agent", 80)?;
-                    let (_, owner_runtime) = target_runtime(db, &owner, ctx).await?;
+                    let (owner_record, owner_runtime) = target_runtime(db, &owner, ctx).await?;
                     if !manages(&owner_runtime, ctx) {
                         return Err(error(
                             403,
                             "out_of_scope",
                             "New owner must be in your managed subtree",
                         ));
+                    }
+                    accepts_work(&owner_runtime)?;
+                    if owner != ctx.agent_id {
+                        writes.push(doc_write(
+                            &owner,
+                            RUNTIME_SLUG,
+                            &owner_runtime,
+                            &ctx.agent_id,
+                            Some(&owner_record),
+                        )?);
+                    } else if owner_record.revision != actor_record.revision {
+                        continue;
                     }
                     if meta["status"] == "doing" {
                         return Err(error(409,"work_in_progress","Stop/reconcile the current owner, then mark the work blocked before reassignment"));
@@ -1262,6 +1784,7 @@ pub async fn execute(
                             Some(&previous_owner_record),
                         )?);
                         actor_touched |= previous_owner == ctx.agent_id;
+                        root_touched |= previous_owner == ctx.root_agent;
                     }
                     meta["owner"] = json!(owner);
                     record["owner_agent"] = meta["owner"].clone();
@@ -1420,10 +1943,181 @@ pub async fn execute(
                 }
                 json!({"items":items,"next_offset":if offset+names.len()<ids.len(){Some(offset+names.len())}else{None}})
             }
-            "checkpoint" | "wait" => {
+            "request_owner" => {
+                let summary = text(args, "summary", 6000)?;
+                let next = text(args, "next_action", 2000)?;
+                let kind = text(args, "kind", 80)?;
+                let request = text(args, "request", 6000)?;
+                let work_id = optional_text(args, "work_id", 80)?;
+                if !work_id.is_empty() {
+                    owned_work(db, ctx, &work_id).await?;
+                }
+                let payload = args.get("payload").cloned().unwrap_or_else(|| json!({}));
+                if !payload.is_object()
+                    || serde_json::to_vec(&payload)
+                        .map_err(|e| error(400, "invalid_arguments", e.to_string()))?
+                        .len()
+                        > 8 * 1024
+                {
+                    return Err(error(
+                        400,
+                        "invalid_arguments",
+                        "Owner payload must be a JSON object below 8 KiB",
+                    ));
+                }
+                let empty = json!([]);
+                let mut actions = member_ids(
+                    Some(root.get("owner_action_ids").unwrap_or(&empty)),
+                    MAX_CHILDREN,
+                    "owner action",
+                )?;
+                if actions.len() >= MAX_CHILDREN {
+                    return Err(error(
+                        409,
+                        "owner_action_limit",
+                        "This team supports at most 16 owner action references",
+                    ));
+                }
+                let action_id = Uuid::new_v4().to_string();
+                let slug = format!("runtime-owner-{action_id}");
+                let now = now_rfc3339();
+                let action = json!({"action_id":action_id,"root_agent":ctx.root_agent,"project":ctx.project,
+                    "agent_id":ctx.agent_id,"run_id":ctx.run_id,"work_id":work_id,"kind":kind,"request":request,
+                    "payload":payload,"status":"pending","result":"","references":[],"created_at":now,"updated_at":now});
+                let checkpoint = json!({"summary":summary,"next_action":next,"references":request_references(args)?,"run_id":ctx.run_id,"owner_action_id":action_id,"updated_at":now});
+                let current = doc(db, &ctx.agent_id, CHECKPOINT_SLUG).await?;
+                writes.push(doc_write(
+                    &ctx.agent_id,
+                    CHECKPOINT_SLUG,
+                    &checkpoint,
+                    &ctx.agent_id,
+                    current.as_ref(),
+                )?);
+                writes.push(doc_write(
+                    &ctx.root_agent,
+                    &slug,
+                    &action,
+                    &ctx.agent_id,
+                    None,
+                )?);
+                actions.push(action_id.clone());
+                root["owner_action_ids"] = json!(actions);
+                actor["status"] = json!("waiting");
+                actor["wait_kind"] = json!("owner");
+                actor["owner_action_id"] = json!(action_id);
+                actor["summary"] = checkpoint["summary"].clone();
+                if ctx.agent_id == ctx.root_agent {
+                    actor["owner_action_ids"] = root["owner_action_ids"].clone();
+                } else {
+                    writes.push(doc_write(
+                        &ctx.root_agent,
+                        RUNTIME_SLUG,
+                        &root,
+                        &ctx.agent_id,
+                        Some(root_record),
+                    )?);
+                }
+                root_touched = true;
+                writes.push(doc_write(
+                    &ctx.agent_id,
+                    RUNTIME_SLUG,
+                    &actor,
+                    &ctx.agent_id,
+                    Some(actor_record),
+                )?);
+                actor_touched = true;
+                effect = Some(ToolEffect::OwnerWait {
+                    action_id: action_id.clone(),
+                });
+                json!({"action_id":action_id,"root_agent":ctx.root_agent,"agent_id":ctx.agent_id,"run_id":ctx.run_id,"status":"pending","waiting":true})
+            }
+            "cancel_owner" => {
+                let action_id = text(args, "action_id", 80)?;
+                identifier(&action_id, "action_id")?;
+                let reason = text(args, "reason", 6000)?;
+                let empty = json!([]);
+                let actions = member_ids(
+                    Some(root.get("owner_action_ids").unwrap_or(&empty)),
+                    MAX_CHILDREN,
+                    "owner action",
+                )?;
+                if !actions.contains(&action_id) {
+                    return Err(error(
+                        403,
+                        "out_of_scope",
+                        "Owner action is not in this team",
+                    ));
+                }
+                let slug = format!("runtime-owner-{action_id}");
+                let current = doc(db, &ctx.root_agent, &slug).await?.ok_or_else(|| {
+                    error(409, "invalid_runtime_record", "Owner action is missing")
+                })?;
+                let mut action = body(&current)?;
+                if action["action_id"].as_str() != Some(action_id.as_str())
+                    || action["root_agent"].as_str() != Some(ctx.root_agent.as_str())
+                    || action["project"].as_str() != Some(ctx.project.as_str())
+                {
+                    return Err(error(
+                        409,
+                        "invalid_runtime_record",
+                        "Owner action identity is inconsistent",
+                    ));
+                }
+                if action["status"] != "pending" {
+                    return Err(error(
+                        409,
+                        "owner_action_finished",
+                        "Only a pending owner action may be cancelled",
+                    ));
+                }
+                let requester = action["agent_id"].as_str().ok_or_else(|| {
+                    error(
+                        409,
+                        "invalid_runtime_record",
+                        "Owner action has no requester",
+                    )
+                })?;
+                let (requester_record, requester_value) =
+                    target_runtime(db, requester, ctx).await?;
+                if !manages(&requester_value, ctx) {
+                    return Err(error(
+                        403,
+                        "out_of_scope",
+                        "Cancel only your own or your descendants' requests",
+                    ));
+                }
+                if requester != ctx.agent_id && requester != ctx.root_agent {
+                    writes.push(doc_write(
+                        requester,
+                        RUNTIME_SLUG,
+                        &requester_value,
+                        &ctx.agent_id,
+                        Some(&requester_record),
+                    )?);
+                } else if requester == ctx.agent_id
+                    && requester_record.revision != actor_record.revision
+                {
+                    continue;
+                }
+                action["status"] = json!("cancelled");
+                action["outcome"] = json!("cancelled");
+                action["result"] = json!(reason);
+                action["resolved_by"] = json!(ctx.agent_id);
+                action["resolved_at"] = json!(now_rfc3339());
+                action["updated_at"] = action["resolved_at"].clone();
+                writes.push(doc_write(
+                    &ctx.root_agent,
+                    &slug,
+                    &action,
+                    &ctx.agent_id,
+                    Some(&current),
+                )?);
+                json!({"action_id":action_id,"status":"cancelled"})
+            }
+            "checkpoint" | "wait" | "yield" => {
                 let summary = text(args, "summary", 6000)?;
                 let next = optional_text(args, "next_action", 2000)?;
-                let checkpoint = json!({"summary":summary,"next_action":next,"references":strings(args.get("references"))?,"run_id":ctx.run_id,"updated_at":now_rfc3339()});
+                let checkpoint = json!({"summary":summary,"next_action":next,"references":request_references(args)?,"run_id":ctx.run_id,"updated_at":now_rfc3339()});
                 let current = doc(db, &ctx.agent_id, CHECKPOINT_SLUG).await?;
                 writes.push(doc_write(
                     &ctx.agent_id,
@@ -1463,6 +2157,7 @@ pub async fn execute(
                     }
                     if unfinished {
                         actor["status"] = json!("waiting");
+                        actor["wait_kind"] = json!("children");
                         actor["wait_children"] = json!(children);
                         actor["summary"] = checkpoint["summary"].clone();
                         writes.push(doc_write(
@@ -1476,7 +2171,49 @@ pub async fn execute(
                         effect = Some(ToolEffect::Wait { children });
                     }
                 }
-                json!({"checkpoint":checkpoint,"waiting":effect.is_some()})
+                if req.operation == "yield" {
+                    let resume_after_secs = args
+                        .get("resume_after_secs")
+                        .map(|value| {
+                            value.as_u64().ok_or_else(|| {
+                                error(
+                                    400,
+                                    "invalid_arguments",
+                                    "resume_after_secs must be an integer",
+                                )
+                            })
+                        })
+                        .transpose()?
+                        .unwrap_or(60);
+                    if !(1..=300).contains(&resume_after_secs) || next.is_empty() {
+                        return Err(error(
+                            400,
+                            "invalid_arguments",
+                            "yield requires next_action and resume_after_secs between 1 and 300",
+                        ));
+                    }
+                    let now = now_epoch_ms();
+                    actor["status"] = json!("waiting");
+                    actor["wait_kind"] = json!("external");
+                    actor["wake_at"] = json!(format_rfc3339_secs(
+                        now.saturating_add(resume_after_secs * 1000)
+                            .saturating_add(999)
+                            / 1000
+                    ));
+                    actor["summary"] = checkpoint["summary"].clone();
+                    writes.push(doc_write(
+                        &ctx.agent_id,
+                        RUNTIME_SLUG,
+                        &actor,
+                        &ctx.agent_id,
+                        Some(actor_record),
+                    )?);
+                    actor_touched = true;
+                    effect = Some(ToolEffect::Yield { resume_after_secs });
+                    json!({"checkpoint_saved":true,"waiting":true,"resume_after_secs":resume_after_secs,"wake_at":actor["wake_at"]})
+                } else {
+                    json!({"checkpoint":checkpoint,"waiting":effect.is_some()})
+                }
             }
             _ => {
                 return Err(error(
@@ -1490,6 +2227,22 @@ pub async fn execute(
         if matches!(req.operation.as_str(), "inspect_agent" | "list_work") {
             // Reads stay live: storing their replies would be a second record cache.
             return Ok(reply);
+        }
+        if matches!(
+            req.operation.as_str(),
+            "create_work" | "assign_work" | "update_work" | "cancel_owner"
+        ) && ctx.agent_id != ctx.root_agent
+            && !root_touched
+        {
+            // Completion conditionally writes this same record. Every work/action
+            // mutation therefore participates in one atomic team fence.
+            writes.push(doc_write(
+                &ctx.root_agent,
+                RUNTIME_SLUG,
+                &root,
+                &ctx.agent_id,
+                Some(root_record),
+            )?);
         }
         if !actor_touched {
             // Fence every mutation against a concurrent stop/reassignment. Stop
@@ -1531,5 +2284,8 @@ pub fn tool_guide() -> String {
 - update_work: {"work_id":"ID","claim_generation":1,"status":"doing","next_action":"..."}. Status is open/doing/blocked/done. Blocked requires next_action. Done requires result describing the actual operation/version/environment/observation; optional result_links is an array and disposition is completed/cancelled/superseded/already_satisfied. Read and use the current generation from create_work or list_work.
 - checkpoint: {"summary":"concise current facts","next_action":"next action","references":[]}.
 - wait: {"children":["your child ID"],"summary":"current facts","next_action":"what to do after results"}. This persists your checkpoint. If waiting=true, immediately end your native provider turn with a brief final reply, allowing the runner to release your slot. Do not poll or perform more work. On resume, inspect children and continue from the checkpoint. Already-finished children return immediately.
-Use isolated workspaces and existing build/review/release gates. Check actual PR/app state before repeating external actions. A source fix or merged PR is not original-symptom verification. Finish, stop, or transfer child responsibilities before your own final reply. These tools provide management; use your ordinary file/shell tools to do the assigned product work."#.to_string()
+- yield: {"summary":"current facts","next_action":"the external state to inspect on resume","references":[],"resume_after_secs":60}. Checkpoint without requiring a child, then immediately end this native turn. The same agent resumes after 1-300 seconds (default 60), subject to its remaining budget. Use this instead of polling external CI inside a long provider turn. The refs alias is accepted for references.
+- request_owner: {"summary":"current facts","next_action":"what to inspect after the owner responds","kind":"install_app","request":"concrete authorized owner operation","work_id":"optional owned work ID","payload":{},"references":[]}. Payload is a JSON object below 8 KiB. This saves a durable pending owner action and checkpoint; the reply includes action_id, agent_id, run_id, root_agent and waiting=true. Immediately end this provider turn. Use this for authorized operations outside your scoped binding, not direct owner-socket access or a file-handshake workaround. The same agent resumes with the recorded owner outcome.
+- cancel_owner: {"action_id":"owned pending action ID","reason":"why it is no longer needed"}. Cancel your own or your descendants' pending request. This does not claim the requester process stopped.
+Your turn context lists existing work and owner actions. Update those work IDs; creating a second item does not finish the first. A root can complete only after every team work item has an explicit done disposition/result and no owner action is pending. A child can return results to its live parent; the parent retains responsibility to verify and close or explicitly resolve the work. Blocked work requires yield, owner action or reconciliation, not a claim of completion. Use isolated workspaces and existing build/review/release gates. Check actual PR/app state before repeating external actions. A source fix or merged PR is not original-symptom verification. Finish, stop, or transfer child responsibilities before your own final reply. These tools provide management; use your ordinary file/shell tools to do the assigned product work."#.to_string()
 }
