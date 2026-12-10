@@ -3070,7 +3070,31 @@ impl AgentRouter {
         let (outcome, reply, failure) = match result {
             Ok(OperationalReply::Completed(reply)) => ("ok", reply, None),
             Ok(OperationalReply::Cancelled) => ("cancelled", String::new(), None),
-            Err(failure) => ("failed", String::new(), Some(failure)),
+            Err(OperationalFailure::Provider(failure)) => ("failed", String::new(), Some(failure)),
+            Err(OperationalFailure::Runtime { code, message }) => {
+                // Runtime deadlines and process ownership failures say nothing about
+                // the provider's health. Keep them out of availability samples and
+                // preserve the distinct code so the owner can reconcile safely.
+                self.log_router_ledger(
+                    "OPERATIONAL_RUNTIME_FAILED",
+                    caller_agent,
+                    "warn",
+                    &message,
+                    json!({ "model": model, "latency_ms": elapsed_ms, "code": code }),
+                )
+                .await;
+                return Err(LastDbError {
+                    status: if code == "operational_turn_timeout" {
+                        504
+                    } else {
+                        502
+                    },
+                    code: code.into(),
+                    message,
+                    index: None,
+                    reason: Some("progress_preserved_no_replay".into()),
+                });
+            }
         };
         if outcome == "cancelled" {
             // A deliberate yield/stop is neutral for provider availability. Existing
@@ -3897,13 +3921,27 @@ enum OperationalReply {
     Cancelled,
 }
 
+enum OperationalFailure {
+    Provider(CallFailureKind),
+    Runtime { code: &'static str, message: String },
+}
+
+impl OperationalFailure {
+    fn runtime(code: &'static str, message: impl Into<String>) -> Self {
+        Self::Runtime {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
 struct OperationalOutput {
     directory: std::path::PathBuf,
     reply: std::path::PathBuf,
 }
 
 impl OperationalOutput {
-    fn create() -> Result<Self, CallFailureKind> {
+    fn create() -> Result<Self, OperationalFailure> {
         let directory = env::temp_dir().join(format!("lastcorp-turn-{}", Uuid::new_v4()));
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
@@ -3912,7 +3950,10 @@ impl OperationalOutput {
             builder.mode(0o700);
         }
         builder.create(&directory).map_err(|_| {
-            CallFailureKind::Transient("Cannot create private operational output directory".into())
+            OperationalFailure::runtime(
+                "operational_turn_failed",
+                "Cannot create private operational output directory",
+            )
         })?;
         Ok(Self {
             reply: directory.join("reply.txt"),
@@ -3943,7 +3984,7 @@ async fn operational_cancelled(cancel: &mut tokio::sync::watch::Receiver<bool>) 
 /// descendants share this group; independently detached sessions are not tracked here.
 async fn stop_operational_process(
     child: &mut tokio::process::Child,
-) -> Result<(), CallFailureKind> {
+) -> Result<(), OperationalFailure> {
     #[cfg(unix)]
     if let Some(pid) = child.id() {
         let group = format!("-{pid}");
@@ -3964,8 +4005,9 @@ async fn stop_operational_process(
     let _ = child.start_kill();
     match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
         Ok(Ok(_)) => Ok(()),
-        _ => Err(CallFailureKind::Transient(
-            "Operational provider stop could not be confirmed; preserve work and reconcile".into(),
+        _ => Err(OperationalFailure::runtime(
+            "operational_stop_unconfirmed",
+            "Operational provider stop could not be confirmed; preserve work and reconcile",
         )),
     }
 }
@@ -3993,19 +4035,21 @@ async fn invoke_operational_codex(
     extra_env: &[(String, String)],
     mut cancel: tokio::sync::watch::Receiver<bool>,
     timeout_ms: u64,
-) -> Result<OperationalReply, CallFailureKind> {
+) -> Result<OperationalReply, OperationalFailure> {
     if *cancel.borrow() {
         return Ok(OperationalReply::Cancelled);
     }
     crate::config_env::refuse_install_tree(Path::new(cwd), "operational agent run")
-        .map_err(CallFailureKind::Transient)?;
+        .map_err(|message| OperationalFailure::runtime("operational_turn_failed", message))?;
     if !Path::new(cwd).is_dir() {
-        return Err(CallFailureKind::Transient(
-            "Operational workspace is not a directory".into(),
+        return Err(OperationalFailure::runtime(
+            "operational_turn_failed",
+            "Operational workspace is not a directory",
         ));
     }
-    let bin = resolve_binary_path("codex")
-        .ok_or_else(|| CallFailureKind::Transient("Codex CLI binary is missing".into()))?;
+    let bin = resolve_binary_path("codex").ok_or_else(|| {
+        OperationalFailure::runtime("operational_turn_failed", "Codex CLI binary is missing")
+    })?;
     let output = OperationalOutput::create()?;
     let sandbox = if crate::config_env::in_app_sandbox() {
         // LastDB's outer Seatbelt remains enforced; nesting Codex Seatbelt fails.
@@ -4055,6 +4099,10 @@ async fn invoke_operational_codex(
         "--enable",
         "unified_exec",
         "--disable",
+        "multi_agent",
+        "--disable",
+        "multi_agent_v2",
+        "--disable",
         "browser_use",
         "--disable",
         "computer_use",
@@ -4081,7 +4129,10 @@ async fn invoke_operational_codex(
     }
     cmd.arg("-o").arg(&output.reply).arg("-");
     let mut child = cmd.spawn().map_err(|_| {
-        CallFailureKind::Transient("Cannot start the operational Codex process".into())
+        OperationalFailure::runtime(
+            "operational_turn_failed",
+            "Cannot start the operational Codex process",
+        )
     })?;
     let input = prompt.as_bytes().to_vec();
     let stdin = child.stdin.take();
@@ -4119,7 +4170,10 @@ async fn invoke_operational_codex(
         status = child.wait() => Wait::Exited(status),
         _ = tokio::time::sleep(Duration::from_millis(timeout_ms.max(1))) => Wait::TimedOut,
     };
-    let stop = if matches!(&wait, Wait::Cancelled | Wait::TimedOut) {
+    let stop = if matches!(
+        &wait,
+        Wait::Cancelled | Wait::TimedOut | Wait::Exited(Err(_))
+    ) {
         stop_operational_process(&mut child).await
     } else {
         Ok(())
@@ -4136,20 +4190,22 @@ async fn invoke_operational_codex(
     let status = match wait {
         Wait::Cancelled => return Ok(OperationalReply::Cancelled),
         Wait::TimedOut => {
-            return Err(CallFailureKind::Transient(
-                "Operational Codex turn timed out; progress preserved without replay".into(),
+            return Err(OperationalFailure::runtime(
+                "operational_turn_timeout",
+                "Operational Codex turn timed out; progress preserved without replay",
             ));
         }
         Wait::Exited(Ok(status)) => status,
         Wait::Exited(Err(_)) => {
-            return Err(CallFailureKind::Transient(
-                "Cannot read the operational Codex exit status; progress preserved".into(),
+            return Err(OperationalFailure::runtime(
+                "operational_turn_failed",
+                "Cannot read the operational Codex exit status; progress preserved",
             ));
         }
     };
     if !status.success() {
         // Classify provider health without storing an arbitrary shell transcript.
-        return Err(
+        return Err(OperationalFailure::Provider(
             match classify_cli_failure(&String::from_utf8_lossy(&stderr), false) {
                 Some(CallFailureKind::Exhausted(_)) => {
                     CallFailureKind::Exhausted("Operational Codex reports exhausted usage".into())
@@ -4164,21 +4220,28 @@ async fn invoke_operational_codex(
                     "Operational Codex exited unsuccessfully ({status}); progress preserved"
                 )),
             },
-        );
+        ));
     }
     let file = tokio::fs::File::open(&output.reply).await.map_err(|_| {
-        CallFailureKind::Transient("Operational Codex did not produce a final reply".into())
+        OperationalFailure::runtime(
+            "operational_turn_failed",
+            "Operational Codex did not produce a final reply",
+        )
     })?;
     let mut reply = String::new();
     file.take(1024 * 1024 + 1)
         .read_to_string(&mut reply)
         .await
         .map_err(|_| {
-            CallFailureKind::Transient("Cannot read the operational final reply".into())
+            OperationalFailure::runtime(
+                "operational_turn_failed",
+                "Cannot read the operational final reply",
+            )
         })?;
     if reply.len() > 1024 * 1024 || reply.trim().is_empty() {
-        return Err(CallFailureKind::Transient(
-            "Operational Codex returned an empty or oversized final reply".into(),
+        return Err(OperationalFailure::runtime(
+            "operational_turn_failed",
+            "Operational Codex returned an empty or oversized final reply",
         ));
     }
     Ok(OperationalReply::Completed(redact_operational_credentials(

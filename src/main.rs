@@ -320,9 +320,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .filter(|s| !s.starts_with("--"))
                     .map(String::as_str)
                     .unwrap_or("");
-                let result =
-                    project::run_runtime(&sup, key, brief, std::path::Path::new(&workspace), &id)
-                        .await?;
+                let result = project::run_runtime(
+                    &sup,
+                    if action == "launch" {
+                        ProjectAction::Launch
+                    } else {
+                        ProjectAction::Resume
+                    },
+                    key,
+                    brief,
+                    std::path::Path::new(&workspace),
+                    &id,
+                )
+                .await?;
                 println!("{}", serde_json::to_string_pretty(&result)?);
                 return Ok(());
             }

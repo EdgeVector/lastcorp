@@ -51,6 +51,7 @@ pub struct AgentRuntime {
     directory: PathBuf,
     tokens: Mutex<HashMap<String, ActiveTurn>>,
     scheduled: Mutex<HashSet<String>>,
+    owned_runs: Mutex<HashMap<String, String>>,
     changed: Notify,
     slots: Semaphore,
     tool_bin: PathBuf,
@@ -86,6 +87,7 @@ impl AgentRuntime {
                 directory,
                 tokens: Mutex::new(HashMap::new()),
                 scheduled: Mutex::new(HashSet::new()),
+                owned_runs: Mutex::new(HashMap::new()),
                 changed: Notify::new(),
                 slots: Semaphore::new(concurrency.clamp(1, 4)),
                 tool_bin,
@@ -156,7 +158,11 @@ impl AgentRuntime {
                             *turn.reason.lock().await = Some(effect.clone());
                             let _ = turn.cancel.send(true);
                         }
-                        ToolEffect::Stop { agent_id } => self.cancel_agent(agent_id).await,
+                        ToolEffect::Stop { agent_id } => {
+                            if let Err(e) = self.cancel_agent(agent_id).await {
+                                return json!({"ok":false,"error":e.message,"code":e.code});
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -167,10 +173,8 @@ impl AgentRuntime {
         }
     }
 
-    async fn cancel_agent(self: &Arc<Self>, agent_id: &str) {
-        let mut ids = agent_tools::descendant_ids(&self.supervisor.db, agent_id)
-            .await
-            .unwrap_or_default();
+    async fn cancel_agent(self: &Arc<Self>, agent_id: &str) -> Result<(), LastDbError> {
+        let mut ids = agent_tools::descendant_ids(&self.supervisor.db, agent_id).await?;
         ids.push(agent_id.to_string());
         let mut tokens = self.tokens.lock().await;
         let revoke: Vec<String> = tokens
@@ -192,8 +196,9 @@ impl AgentRuntime {
             .iter()
             .any(|id| ids.contains(id))
         {
-            let _ = agent_tools::stop_tree(&self.supervisor.db, agent_id).await;
+            agent_tools::stop_tree(&self.supervisor.db, agent_id).await?;
         }
+        Ok(())
     }
 
     fn schedule(
@@ -208,14 +213,32 @@ impl AgentRuntime {
             tokio::spawn(async move {
                 let result = runtime.run_agent(&agent_id).await;
                 if let Err(e) = result {
-                    if !matches!(
-                        e.code.as_str(),
-                        "run_already_active" | "runtime_claim_conflict" | "agent_stopped"
-                    ) {
+                    if e.code == "operational_stop_unconfirmed" {
+                        let _ = runtime.stop_after_failure(&agent_id).await;
                         let _ = agent_tools::set_status(
                             &runtime.supervisor.db,
                             &agent_id,
-                            "failed",
+                            "reconciliation_required",
+                            &e.message,
+                        )
+                        .await;
+                    } else if !matches!(
+                        e.code.as_str(),
+                        "run_already_active" | "runtime_claim_conflict" | "agent_stopped"
+                    ) {
+                        // A failed manager cannot leave descendants executing and
+                        // refund their reserved turns to an ancestor. Fence the
+                        // tree, revoke capabilities, then await confirmed stops.
+                        let drained = runtime.stop_after_failure(&agent_id).await;
+                        let terminal = if drained.is_ok() {
+                            "failed"
+                        } else {
+                            "reconciliation_required"
+                        };
+                        let _ = agent_tools::set_status(
+                            &runtime.supervisor.db,
+                            &agent_id,
+                            terminal,
                             &e.message,
                         )
                         .await;
@@ -225,6 +248,31 @@ impl AgentRuntime {
                 runtime.changed.notify_waiters();
             });
         })
+    }
+
+    async fn stop_after_failure(self: &Arc<Self>, agent: &str) -> Result<(), LastDbError> {
+        agent_tools::request_stop_tree(&self.supervisor.db, agent).await?;
+        self.cancel_agent(agent).await?;
+        let ids = agent_tools::descendant_ids(&self.supervisor.db, agent).await?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let notified = self.changed.notified();
+            if self.children(&ids).await?.iter().all(|c| {
+                matches!(
+                    c.get("status").and_then(Value::as_str),
+                    Some("completed" | "failed" | "stopped")
+                )
+            }) {
+                return Ok(());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(error(
+                    "descendants_unconfirmed",
+                    "Descendant stops require reconciliation",
+                ));
+            }
+            tokio::select! { _ = notified => {}, _ = tokio::time::sleep_until(deadline.min(tokio::time::Instant::now() + Duration::from_millis(250))) => {} }
+        }
     }
 
     async fn children(&self, ids: &[String]) -> Result<Vec<Value>, LastDbError> {
@@ -257,7 +305,8 @@ impl AgentRuntime {
         agent_id: &str,
         ids: &[String],
     ) -> Result<Vec<Value>, LastDbError> {
-        for _ in 0..120 {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
+        loop {
             let notified = self.changed.notified();
             let own = agent_tools::read_runtime(&self.supervisor.db, agent_id).await?;
             if own.get("status").and_then(Value::as_str) == Some("stopped")
@@ -281,7 +330,10 @@ impl AgentRuntime {
             }) {
                 return Ok(children);
             }
-            tokio::select! { _ = notified => {}, _ = tokio::time::sleep(Duration::from_secs(5)) => {} }
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::select! { _ = notified => {}, _ = tokio::time::sleep_until(deadline.min(tokio::time::Instant::now() + Duration::from_secs(5))) => {} }
         }
         Err(error(
             "wait_timeout",
@@ -318,13 +370,25 @@ impl AgentRuntime {
                 }
                 return Err(e);
             }
-            agent_tools::set_status(
+            if let Err(e) = agent_tools::set_status(
                 &self.supervisor.db,
                 agent_id,
                 "running",
                 "Tool-enabled agent turn",
             )
-            .await?;
+            .await
+            {
+                if e.code == "agent_stopped" {
+                    agent_tools::set_status(
+                        &self.supervisor.db,
+                        agent_id,
+                        "stopped",
+                        "Stopped before provider launch",
+                    )
+                    .await?;
+                }
+                return Err(e);
+            }
             let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
             let context = AgentContext {
                 agent_id: spec.agent_id.clone(),
@@ -341,12 +405,18 @@ impl AgentRuntime {
                 token.clone(),
                 ActiveTurn {
                     context,
-                    cancel,
+                    cancel: cancel.clone(),
                     reason: reason.clone(),
                     expires: std::time::Instant::now()
                         + Duration::from_secs(spec.wall_time_secs + 60),
                 },
             );
+            // A stop committed before capability insertion cannot be missed;
+            // a later stop sees this capability and cancels its owned process.
+            let launch_state = agent_tools::read_runtime(&self.supervisor.db, agent_id).await?;
+            if launch_state.get("stop_requested").and_then(Value::as_bool) == Some(true) {
+                let _ = cancel.send(true);
+            }
             let checkpoint = self
                 .supervisor
                 .db
@@ -507,7 +577,13 @@ impl AgentRuntime {
         )
         .map_err(|_| error("runtime_invalid", "agent runtime record is invalid"))?;
         match body.get("status").and_then(Value::as_str) {
-            Some("running" | "claiming") => return Err(error("run_already_active", "an active or interrupted run already owns this agent; inspect its process before recovery")),
+            Some("running" | "claiming" | "reconciliation_required") => return Err(error("run_already_active", "an active or interrupted run already owns this agent; inspect its process before recovery")),
+            Some("waiting") => {
+                let owned = self.owned_runs.lock().await.get(agent).cloned();
+                if owned.as_deref() != body.get("current_run").and_then(Value::as_str) || owned.is_none() {
+                    return Err(error("run_already_active", "another coordinator owns this waiting agent; inspect it before recovery"));
+                }
+            }
             Some("stopped" | "completed") => return Err(error("agent_stopped", "agent is terminal")),
             _ => {}
         }
@@ -534,6 +610,10 @@ impl AgentRuntime {
                     e.into()
                 }
             })?;
+        self.owned_runs
+            .lock()
+            .await
+            .insert(agent.to_string(), run.to_string());
         Ok(())
     }
 
@@ -709,7 +789,7 @@ pub async fn command(supervisor: CompanySupervisor, args: &[String]) -> Result<V
             let state = agent_tools::read_runtime(&runtime.supervisor.db, &id).await?;
             if matches!(
                 state.get("status").and_then(Value::as_str),
-                Some("running" | "claiming")
+                Some("running" | "claiming" | "waiting" | "reconciliation_required")
             ) {
                 return Err(error(
                     "run_already_active",

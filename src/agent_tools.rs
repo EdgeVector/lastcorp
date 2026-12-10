@@ -245,7 +245,7 @@ pub fn is_managed_agent(value: &Value) -> bool {
             .is_some_and(|v| v.iter().any(|s| s.as_str() == Some(RUNTIME_WORKFLOW)))
 }
 
-fn validate_spec(spec: &AgentSpec) -> Result<(), LastDbError> {
+pub(crate) fn validate_spec(spec: &AgentSpec) -> Result<(), LastDbError> {
     identifier(&spec.agent_id, "agent_id")?;
     identifier(&spec.root_agent, "root_agent")?;
     if let Some(parent) = &spec.parent_agent {
@@ -397,6 +397,30 @@ pub async fn descendant_ids(db: &LastDbClient, id: &str) -> Result<Vec<String>, 
         .map(|(agent, _, _)| agent)
         .filter(|agent| agent != id)
         .collect())
+}
+
+/// Fence every owned provider before cancellation. Terminal status and turn
+/// refunds must wait until the runtime confirms those processes have exited.
+pub async fn request_stop_tree(db: &LastDbClient, id: &str) -> Result<Vec<String>, LastDbError> {
+    for _ in 0..4 {
+        let tree = subtree(db, id).await?;
+        let ids = tree.iter().map(|(agent, _, _)| agent.clone()).collect();
+        let mut writes = Vec::with_capacity(tree.len());
+        for (agent, record, mut value) in tree {
+            value["stop_requested"] = json!(true);
+            writes.push(doc_write(&agent, RUNTIME_SLUG, &value, id, Some(&record))?);
+        }
+        match db.write_list(writes).await {
+            Ok(_) => return Ok(ids),
+            Err(e) if e.is_conflict() => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(error(
+        409,
+        "conflict",
+        "Owned execution changed while requesting its stop; retry before cancellation",
+    ))
 }
 
 /// Persist an owned subtree's stop after the runtime has revoked credentials and
@@ -645,7 +669,13 @@ pub async fn set_status(
 ) -> Result<(), LastDbError> {
     if !matches!(
         status,
-        "ready" | "running" | "waiting" | "completed" | "failed" | "stopped"
+        "ready"
+            | "running"
+            | "waiting"
+            | "completed"
+            | "failed"
+            | "stopped"
+            | "reconciliation_required"
     ) {
         return Err(error(400, "invalid_agent_status", "Unknown runtime status"));
     }
@@ -661,7 +691,7 @@ pub async fn set_status(
             .ok_or_else(|| error(404, "agent_not_found", "Runtime agent does not exist"))?;
         let mut runtime = body(cur)?;
         let previous = runtime["status"].as_str().unwrap_or("").to_string();
-        if status == "completed" {
+        if terminal(status) {
             let children = strings(runtime.get("children"))?;
             let keys: Vec<_> = children
                 .iter()
@@ -680,16 +710,28 @@ pub async fn set_status(
                     return Err(error(
                         409,
                         "children_active",
-                        "Finish, stop, or wait for owned children before completing",
+                        "Owned children must finish or stop before their parent becomes terminal",
                     ));
                 }
             }
         }
-        if status == "running" && matches!(previous.as_str(), "stopped" | "completed") {
+        if status == "running" && runtime["stop_requested"].as_bool() == Some(true) {
+            return Err(error(
+                409,
+                "agent_stopped",
+                "An agent with a pending stop cannot start another turn",
+            ));
+        }
+        if status == "running"
+            && matches!(
+                previous.as_str(),
+                "stopped" | "completed" | "reconciliation_required"
+            )
+        {
             return Err(error(
                 409,
                 "agent_finished",
-                "A stopped or completed agent cannot start another turn",
+                "A finished agent or an unresolved process cannot start another turn",
             ));
         }
         if status == "stopped" && terminal(&previous) {
@@ -709,12 +751,13 @@ pub async fn set_status(
         }
         let parent = runtime["spec"]["parent_agent"].as_str().map(str::to_string);
         let mut parent_update = None;
-        if terminal(status) && runtime["budget_returned"].as_bool() != Some(true) {
-            if parent.is_some() {
-                parent_update = Some(refund_owner(db, &runtime, remaining).await?);
-                remaining = 0;
-                runtime["budget_returned"] = json!(true);
-            }
+        if terminal(status)
+            && runtime["budget_returned"].as_bool() != Some(true)
+            && parent.is_some()
+        {
+            parent_update = Some(refund_owner(db, &runtime, remaining).await?);
+            remaining = 0;
+            runtime["budget_returned"] = json!(true);
         }
         runtime["turns_remaining"] = json!(remaining);
         runtime["status"] = json!(status);
@@ -795,7 +838,7 @@ async fn owned_work(
     db: &LastDbClient,
     ctx: &AgentContext,
     id: &str,
-) -> Result<(StoredRecord, StoredRecord, Value), LastDbError> {
+) -> Result<(StoredRecord, StoredRecord, Value, StoredRecord, Value), LastDbError> {
     identifier(id, "work_id")?;
     let slug = work_slug(id);
     let rows = db
@@ -835,7 +878,7 @@ async fn owned_work(
             "Work ownership metadata disagrees with its record",
         ));
     }
-    let (_, owner_runtime) = target_runtime(db, owner, ctx).await?;
+    let (owner_record, owner_runtime) = target_runtime(db, owner, ctx).await?;
     if !manages(&owner_runtime, ctx) {
         return Err(error(
             403,
@@ -843,7 +886,7 @@ async fn owned_work(
             "Only the owner or its manager may change this work",
         ));
     }
-    Ok((work, meta, value))
+    Ok((work, meta, value, owner_record, owner_runtime))
 }
 
 fn generation(args: &Value, meta: &Value) -> Result<(), LastDbError> {
@@ -906,14 +949,6 @@ pub async fn execute(
                 "Run context does not match its agent",
             ));
         }
-        if !ctx.run_id.starts_with("operator-")
-            && actor
-                .get("current_run")
-                .and_then(Value::as_str)
-                .is_some_and(|run| run != ctx.run_id)
-        {
-            return Err(error(409, "stale_run", "This run no longer owns the agent"));
-        }
         if let Some(receipt) = &rows[2] {
             let prior = body(receipt)?;
             if prior["operation"] != req.operation || prior["arguments"] != req.arguments {
@@ -926,9 +961,33 @@ pub async fn execute(
             return serde_json::from_value(prior["reply"].clone())
                 .map_err(|_| error(409, "invalid_runtime_record", "Invalid tool receipt"));
         }
+        let read_only = matches!(req.operation.as_str(), "inspect_agent" | "list_work");
+        if !read_only {
+            let status = actor["status"].as_str().unwrap_or("");
+            if ctx.run_id.starts_with("operator-") {
+                if matches!(status, "running" | "claiming" | "waiting") {
+                    return Err(error(
+                        409,
+                        "run_already_active",
+                        "Operator management cannot mutate an active or waiting agent",
+                    ));
+                }
+            } else {
+                if actor["current_run"].as_str() != Some(ctx.run_id.as_str()) {
+                    return Err(error(409, "stale_run", "This run no longer owns the agent"));
+                }
+                if status != "running" {
+                    return Err(error(
+                        409,
+                        "agent_not_running",
+                        "Mutation requires the current active provider turn",
+                    ));
+                }
+            }
+        }
         if (terminal(actor["status"].as_str().unwrap_or(""))
             || actor["stop_requested"].as_bool() == Some(true))
-            && !matches!(req.operation.as_str(), "inspect_agent" | "list_work")
+            && !read_only
         {
             return Err(error(
                 409,
@@ -1119,7 +1178,7 @@ pub async fn execute(
                 crate::work_index::complete_work_fields(SCHEMA_WORK_ITEM, &mut record);
                 writes.push(Write::create(SCHEMA_WORK_ITEM, Key::hash(&id), record));
                 let meta = json!({"id":id,"parent_id":parent,"root_agent":ctx.root_agent,"project":ctx.project,"owner":owner,
-                    "creator":ctx.agent_id,"claim_generation":1,"status":"open","next_action":"","result":"","result_links":[],"disposition":null});
+                    "creator":ctx.agent_id,"claim_generation":1,"status":"open","execution_started":false,"next_action":"","result":"","result_links":[],"disposition":null});
                 writes.push(doc_write(
                     &ctx.root_agent,
                     &work_slug(&id),
@@ -1141,9 +1200,15 @@ pub async fn execute(
             }
             "assign_work" | "update_work" => {
                 let id = text(args, "work_id", 80)?;
-                let (work, metadata, mut meta) = owned_work(db, ctx, &id).await?;
+                let (work, metadata, mut meta, previous_owner_record, previous_owner_runtime) =
+                    owned_work(db, ctx, &id).await?;
                 generation(args, &meta)?;
                 let mut record = work.record.clone();
+                // Records created before this marker existed are treated as
+                // started. Reopening or marking done must never erase execution.
+                let execution_started = meta["execution_started"].as_bool() != Some(false)
+                    || matches!(meta["status"].as_str(), Some("doing" | "done"));
+                meta["execution_started"] = json!(execution_started);
                 if req.operation == "assign_work" {
                     let owner = text(args, "owner_agent", 80)?;
                     let (_, owner_runtime) = target_runtime(db, &owner, ctx).await?;
@@ -1156,6 +1221,31 @@ pub async fn execute(
                     }
                     if meta["status"] == "doing" {
                         return Err(error(409,"work_in_progress","Stop/reconcile the current owner, then mark the work blocked before reassignment"));
+                    }
+                    if meta["owner"].as_str() != Some(owner.as_str()) && execution_started {
+                        if !terminal(previous_owner_runtime["status"].as_str().unwrap_or("")) {
+                            return Err(error(
+                                409,
+                                "work_owner_active",
+                                "Started work can change owners only after its previous owner has stopped or finished",
+                            ));
+                        }
+                        let previous_owner = meta["owner"].as_str().ok_or_else(|| {
+                            error(409, "invalid_runtime_record", "Work has no previous owner")
+                        })?;
+                        if previous_owner == ctx.agent_id
+                            && previous_owner_record.revision != actor_record.revision
+                        {
+                            continue;
+                        }
+                        writes.push(doc_write(
+                            previous_owner,
+                            RUNTIME_SLUG,
+                            &previous_owner_runtime,
+                            &ctx.agent_id,
+                            Some(&previous_owner_record),
+                        )?);
+                        actor_touched |= previous_owner == ctx.agent_id;
                     }
                     meta["owner"] = json!(owner);
                     record["owner_agent"] = meta["owner"].clone();
@@ -1207,6 +1297,9 @@ pub async fn execute(
                         ));
                     }
                     meta["status"] = json!(status);
+                    if matches!(status.as_str(), "doing" | "done") {
+                        meta["execution_started"] = json!(true);
+                    }
                     meta["next_action"] = json!(next);
                     meta["result"] = json!(result);
                     meta["result_links"] = json!(links);
@@ -1418,7 +1511,7 @@ pub fn tool_guide() -> String {
 - stop_agent: {"agent_id":"your child ID"}. Stops owned execution; unfinished work remains.
 - create_work: {"goal":"assignment","owner_agent":"your ID or descendant","parent_id":"optional existing work ID"}. Returns id and claim_generation.
 - list_work: {"offset":0,"limit":3}. Returns a page of this project's work and runtime metadata, including claim_generation and next_offset; limit is at most 5. inspect_agent/list_work always reread current data rather than caching read replies.
-- assign_work: {"work_id":"ID","owner_agent":"your ID or descendant","claim_generation":1}. Stop/reconcile a doing owner and mark its work blocked before reassignment.
+- assign_work: {"work_id":"ID","owner_agent":"your ID or descendant","claim_generation":1}. Once execution_started is true, stop/reconcile the previous owner and mark doing work blocked before changing ownership. Open work whose execution never started can be reassigned directly.
 - update_work: {"work_id":"ID","claim_generation":1,"status":"doing","next_action":"..."}. Status is open/doing/blocked/done. Blocked requires next_action. Done requires result describing the actual operation/version/environment/observation; optional result_links is an array and disposition is completed/cancelled/superseded/already_satisfied. Read and use the current generation from create_work or list_work.
 - checkpoint: {"summary":"concise current facts","next_action":"next action","references":[]}.
 - wait: {"children":["your child ID"],"summary":"current facts","next_action":"what to do after results"}. This persists your checkpoint and yields the provider turn if children remain active. Stop working after successful wait. On resume, inspect children and continue from the checkpoint. Already-finished children return immediately.

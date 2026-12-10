@@ -44,8 +44,10 @@ capture digest-repeated "$bin" digest --compile
 
 # This is the real management transport in the native app context. It records
 # scoped mutations and their retry/readback behavior without starting a model.
+management_workspace="$RUNNER_TEMP/lastcorp-agent-workspace"
+mkdir -p "$management_workspace"
 capture agent-management "$bin" agent manage --agent ci-runtime-lead \
-  --workspace "$PWD" --project ci-management --max-turns 6 <<'EOF'
+  --workspace "$management_workspace" --project ci-management --max-turns 6 <<'EOF'
 {"request_id":"ci-create-work","operation":"create_work","arguments":{"goal":"Review the captured native management operations"}}
 {"request_id":"ci-create-work","operation":"create_work","arguments":{"goal":"Review the captured native management operations"}}
 {"request_id":"ci-spawn-child","operation":"spawn_agent","arguments":{"agent_id":"ci-runtime-child","goal":"Review the captured work membership without executing a provider","max_turns":3}}
