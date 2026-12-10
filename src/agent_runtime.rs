@@ -484,10 +484,14 @@ impl AgentRuntime {
             drop(permit);
             let wait = reason.lock().await.take();
             if let Some(ToolEffect::Wait { children }) = wait {
+                if let Err(error) = &result {
+                    if error.code == "operational_stop_unconfirmed" {
+                        return Err(error.clone());
+                    }
+                }
                 // `wait` has already committed the checkpoint and fenced further
-                // mutations. Its native turn is now expendable: the capability is
-                // revoked above, so a provider timeout or teardown error cannot
-                // undo this ordinary delegation or leave its parent unrecoverable.
+                // mutations. Continue only after the owned provider process has
+                // exited; an unconfirmed stop requires reconciliation instead.
                 let summary = match &result {
                     Ok(_) => "Checkpointed wait".to_string(),
                     Err(error) => format!(
