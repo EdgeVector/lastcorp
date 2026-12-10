@@ -45,6 +45,7 @@ mod worker;
 use company::{default_guardian_spec_for_domain, CompanySupervisor, NewWorkRequest};
 use lastdb::LastDbClient;
 use schemas::*;
+use std::collections::BTreeMap;
 use std::env;
 use std::net::SocketAddr;
 
@@ -154,17 +155,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let changes = db.changes(0, Some(ALL_CORP_SCHEMAS), 0).await?;
             let cfg = db.read_one(SCHEMA_COMPANY_CONFIG, "settings", None).await?;
 
-            let waiting = work
+            let mut work_statuses = BTreeMap::<String, usize>::new();
+            for item in &work {
+                let status = item
+                    .record
+                    .get("work_status")
+                    .and_then(|v| v.as_str())
+                    .filter(|status| !status.is_empty())
+                    .unwrap_or("unknown");
+                *work_statuses.entry(status.to_string()).or_default() += 1;
+            }
+            let workload_breakdown = work_statuses
                 .iter()
-                .filter(|w| {
-                    w.record.get("work_status").and_then(|v| v.as_str())
-                        == Some("waiting_on_founder")
-                })
-                .count();
-            let active = work
-                .iter()
-                .filter(|w| w.record.get("work_status").and_then(|v| v.as_str()) == Some("active"))
-                .count();
+                .map(|(status, count)| format!("{status}: {count}"))
+                .collect::<Vec<_>>()
+                .join(", ");
 
             println!("The Last Corporation — Status");
             println!("  LastDB socket : {}", db.socket_path());
@@ -179,10 +184,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .unwrap_or_else(|| "lean".to_string())
             );
             println!("  Agents        : {}", agents.len());
-            println!(
-                "  Active work   : {} ({} waiting on Founder)",
-                active, waiting
-            );
+            println!("  Open work     : {} ({workload_breakdown})", work.len());
             Ok(())
         }
         "agents" => {
