@@ -450,8 +450,68 @@ impl CompanySupervisor {
 
         for spec in seeds {
             self.ensure_agent_records(&spec, false).await?;
+            // Seeded rows persist across restarts; drop owned repos that no longer exist.
+            self.prune_missing_owned_repos(spec.agent_id.trim()).await;
         }
         Ok(())
+    }
+
+    /// Best-effort: removes repos from a Guardian's `owned_repos_json` only when GitHub
+    /// confirms a 404 (`repo_missing`). Unreachable/auth failures never delete anything.
+    pub async fn prune_missing_owned_repos(&self, agent_id: &str) {
+        let Ok(rows) = self
+            .db
+            .read_keys(&[(SCHEMA_AGENT_STATE, agent_id, None)])
+            .await
+        else {
+            return;
+        };
+        let Some(Some(row)) = rows.into_iter().next() else {
+            return;
+        };
+        let owned: Vec<String> = row
+            .record
+            .get("owned_repos_json")
+            .and_then(Value::as_str)
+            .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+            .unwrap_or_default();
+        let mut missing: Vec<String> = Vec::new();
+        for repo in &owned {
+            if let Err(e) = crate::repo_preflight::preflight_repo(repo).await {
+                if crate::repo_preflight::is_confirmed_missing(&e) {
+                    missing.push(repo.clone());
+                }
+            }
+        }
+        if missing.is_empty() {
+            return;
+        }
+        let pruned = self
+            .db
+            .upsert_with(SCHEMA_AGENT_STATE, agent_id, None, |existing| {
+                let mut next = existing
+                    .map(|c| c.record.clone())
+                    .unwrap_or_else(|| json!({}));
+                let current: Vec<String> = next
+                    .get("owned_repos_json")
+                    .and_then(Value::as_str)
+                    .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+                    .unwrap_or_default();
+                let kept: Vec<String> = current
+                    .into_iter()
+                    .filter(|r| !missing.contains(r))
+                    .collect();
+                next["owned_repos_json"] =
+                    json!(serde_json::to_string(&kept).unwrap_or_else(|_| "[]".to_string()));
+                next
+            })
+            .await;
+        if pruned.is_ok() {
+            eprintln!(
+                "[company] pruned non-existent repos from {agent_id}.owned_repos: {}",
+                missing.join(", ")
+            );
+        }
     }
 
     pub async fn ensure_agent_records(
@@ -1699,6 +1759,20 @@ impl CompanySupervisor {
             short
         );
 
+        // Refuse work for a repo GitHub confirms is missing instead of queueing it for a worker
+        // to discover later. Unreachable/auth failures do not block creation.
+        if let Err(e) = crate::repo_preflight::preflight_repo(&req.domain).await {
+            if crate::repo_preflight::is_confirmed_missing(&e) {
+                return Err(LastDbError {
+                    status: 422,
+                    code: "repo_missing".to_string(),
+                    message: e,
+                    index: None,
+                    reason: Some("repo_missing".to_string()),
+                });
+            }
+        }
+
         let all_states = self.db.read_all_in_schema(SCHEMA_AGENT_STATE).await?;
         let owner = match req.owner_agent.filter(|s| !s.trim().is_empty()) {
             Some(explicit) => explicit,
@@ -1707,6 +1781,7 @@ impl CompanySupervisor {
                     .await?
             }
         };
+        self.prune_missing_owned_repos(&owner).await;
 
         let record = json!({
             "item_id": item_id,

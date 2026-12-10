@@ -469,7 +469,7 @@ fn resolve_repo_target(domain: &str) -> Result<RepoTarget, String> {
 
     let Some(local_dir) = crate::config_env::find_local_repo_checkout(org.as_deref(), &slug) else {
         return Err(format!(
-            "local repository checkout not found for domain '{}' (set LASTCORP_WORKSPACE or pass owner/repo)",
+            "repo_missing: no local checkout found for domain '{}' (set LASTCORP_WORKSPACE or pass owner/repo)",
             domain
         ));
     };
@@ -481,6 +481,43 @@ fn resolve_repo_target(domain: &str) -> Result<RepoTarget, String> {
         github_repo: gh_repo,
         is_portal,
     })
+}
+
+/// Maps a failed `gh repo clone` to a stable error prefix: `repo_auth`, `repo_missing`,
+/// `repo_unreachable` or (fallback) `checkout_failed`.
+fn classify_clone_failure(domain: &str, gh_repo: &str, out: &str, err: &str) -> String {
+    let detail = format!("{} {}", out.trim(), err.trim());
+    let lower = detail.to_ascii_lowercase();
+    let prefix = if lower.contains("authentication failed")
+        || lower.contains("gh auth login")
+        || lower.contains("bad credentials")
+        || lower.contains("permission denied")
+        || lower.contains("http 401")
+        || lower.contains("http 403")
+    {
+        "repo_auth"
+    } else if lower.contains("not found")
+        || lower.contains("could not resolve to a repository")
+        || lower.contains("does not exist")
+        || lower.contains("http 404")
+    {
+        "repo_missing"
+    } else if lower.contains("could not resolve host")
+        || lower.contains("timed out")
+        || lower.contains("connection")
+        || lower.contains("network")
+    {
+        "repo_unreachable"
+    } else {
+        "checkout_failed"
+    };
+    format!(
+        "{}: clone of '{}' for domain '{}' failed: {}",
+        prefix,
+        gh_repo,
+        domain,
+        detail.trim()
+    )
 }
 
 pub(crate) async fn resolve_or_clone_repo_target(domain: &str) -> Result<RepoTarget, String> {
@@ -524,10 +561,9 @@ pub(crate) async fn resolve_or_clone_repo_target(domain: &str) -> Result<RepoTar
     )
     .await?;
     if !ok || !dest.exists() {
-        return Err(format!(
-            "local repository checkout not found for '{}' and `gh repo clone {}` failed: {} {}",
-            domain, gh_repo, out, err
-        ));
+        // Stable prefix so a missing/unreachable/unauthorised repo is never mistaken for a code
+        // failure and is not auto-retried as one.
+        return Err(classify_clone_failure(domain, &gh_repo, &out, &err));
     }
 
     Ok(RepoTarget {
@@ -641,7 +677,10 @@ async fn provision_isolated_worktree(
                     }
                 }
             }
-            return Err(format!("portal wt start failed: {} {}", out, err));
+            return Err(format!(
+                "checkout_failed: portal wt start failed: {} {}",
+                out, err
+            ));
         }
         if wt_path.exists() {
             return Ok((wt_path, branch));
@@ -662,7 +701,7 @@ async fn provision_isolated_worktree(
             }
         }
         return Err(format!(
-            "portal wt start succeeded but worktree not found at {}",
+            "checkout_failed: portal wt start succeeded but worktree not found at {}",
             wt_path.display()
         ));
     }
@@ -804,7 +843,10 @@ async fn provision_isolated_worktree(
         }
     }
     if !ok {
-        return Err(format!("git worktree add failed: {} {}", out, err));
+        return Err(format!(
+            "checkout_failed: git worktree add failed: {} {}",
+            out, err
+        ));
     }
 
     Ok((wt_path, branch))
@@ -1566,6 +1608,19 @@ pub async fn drive_work_item_pipeline(
     if auto_complete_if_papercut_resolved(sup, &wi.record).await {
         return Ok(());
     }
+    // Repo preflight BEFORE any checkout/worktree/provider spend: a missing or unreachable repo
+    // pauses the item with a precise, stable-prefixed error and never starts a worker.
+    if let Err(pre) = crate::repo_preflight::preflight_repo(&domain).await {
+        let trimmed = pre.trim();
+        let stable = crate::repo_preflight::is_preflight_failure(trimmed)
+            || trimmed.starts_with("checkout_failed");
+        return Err(if stable {
+            trimmed.to_string()
+        } else {
+            format!("repo_unreachable: {}", trimmed)
+        }
+        .into());
+    }
     let target = resolve_or_clone_repo_target(&domain).await?;
     let (wt_path, branch_name) = provision_isolated_worktree(&target, item_id).await?;
     let wt_str = wt_path.to_string_lossy().to_string();
@@ -1653,11 +1708,82 @@ pub async fn drive_work_item_pipeline(
             true,
             300_000,
         )
-        .await?;
+        .await
+        .map_err(|e| {
+            // Router-level failure: the worker never produced output. Classify, never "clean exit".
+            let msg = e.to_string();
+            let lower = msg.to_ascii_lowercase();
+            if lower.contains("all_providers_exhausted")
+                || lower.contains("providers failed")
+                || lower.contains("out of credits")
+                || lower.contains("rate_limit")
+                || lower.contains("rate limit")
+                || lower.contains("unauthorized")
+                || lower.contains("authentication")
+                || lower.contains("api key")
+                || lower.contains("401")
+                || lower.contains("403")
+            {
+                format!("provider_unavailable: {}", msg)
+            } else {
+                format!(
+                    "worker_infra_failure: no worker output (route=none) router error: {}",
+                    msg
+                )
+            }
+        })?;
     let worker_route_label = format!(
         "{}/{}",
         worker_res.selected_provider, worker_res.selected_model
     );
+    // Infra classification: the worker "ran" only if it produced a reply or selected a route.
+    // Computed here, consumed only on the no-file-change path below (real edits always win).
+    let worker_infra_error: Option<String> = {
+        let reply_empty = worker_res.reply.trim().is_empty();
+        let route_empty = worker_res.selected_provider.trim().is_empty()
+            && worker_res.selected_model.trim().is_empty();
+        let attempts_text = worker_res
+            .attempts
+            .iter()
+            .map(|a| a.to_string())
+            .collect::<Vec<_>>()
+            .join(" | ");
+        let attempts_short: String = attempts_text.chars().take(600).collect();
+        let lower = format!("{} {}", worker_res.outcome, attempts_text).to_ascii_lowercase();
+        let provider_problem = lower.contains("all_providers_exhausted")
+            || lower.contains("providers failed")
+            || lower.contains("out of credits")
+            || lower.contains("rate_limit")
+            || lower.contains("rate limit")
+            || lower.contains("unauthorized")
+            || lower.contains("authentication")
+            || lower.contains("api key")
+            || lower.contains("invalid_api_key");
+        if reply_empty && provider_problem {
+            Some(format!(
+                "provider_unavailable: no worker output (route={}) outcome={} {}",
+                if route_empty {
+                    "none"
+                } else {
+                    worker_route_label.as_str()
+                },
+                worker_res.outcome,
+                attempts_short
+            ))
+        } else if reply_empty && route_empty {
+            Some(format!(
+                "worker_infra_failure: no worker output (route=none) outcome={} {}",
+                worker_res.outcome, attempts_short
+            ))
+        } else if reply_empty {
+            Some(format!(
+                "worker_infra_failure: no worker output (route={}) outcome={} {}",
+                worker_route_label, worker_res.outcome, attempts_short
+            ))
+        } else {
+            None
+        }
+    };
 
     // ---------------------------------------------------------
     // STAGE 4: Post-Edit CTO Diff Guard, Commit, and PR / Local Merge
@@ -1815,9 +1941,32 @@ pub async fn drive_work_item_pipeline(
             }),
         )
         .await;
-        return Err(
-            "Coding worker exited cleanly without modifying any files in the worktree".into(),
-        );
+        // Infra/provider failures are NOT a clean exit: they keep their own stable prefix so
+        // retry policy does not treat them as "worker found nothing".
+        if let Some(infra) = worker_infra_error {
+            let _ = upsert_worker_run(
+                sup,
+                item_id,
+                json!({ "exec_stage": "failed", "last_error": infra }),
+            )
+            .await;
+            return Err(infra.into());
+        }
+        let excerpt: String = worker_res
+            .reply
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(240)
+            .collect();
+        // Keep the legacy phrase "without modifying any files" so the existing single
+        // auto-retry for real no-change results continues to apply to this variant only.
+        return Err(format!(
+            "worker_no_change: coding worker replied but exited without modifying any files in the worktree (route={}): {}",
+            worker_route_label, excerpt
+        )
+        .into());
     }
 
     if !status_porcelain.is_empty() {
@@ -2686,7 +2835,10 @@ pub(crate) fn is_transient_provider_pause_error(last_error: &str) -> bool {
     {
         return false;
     }
-    lower.contains("all_providers_exhausted")
+    // `provider_unavailable:` is transient (bounded by `[transient-retry-N]`); `repo_missing`,
+    // `repo_auth` and `worker_infra_failure` are deliberately not.
+    lower.contains("provider_unavailable:")
+        || lower.contains("all_providers_exhausted")
         || lower.contains("timed out")
         || lower.contains("503")
 }

@@ -2,7 +2,7 @@ use crate::company::CompanySupervisor;
 use crate::github_budget::{fetch_repos_main_pulse_batched, RepoMainPulse};
 use crate::lastdb::LastDbClient;
 use crate::probes::{invalidate_papercut_probe_cache, probe_papercut_detail};
-use crate::schemas::SCHEMA_AGENT_DOC;
+use crate::schemas::{SCHEMA_AGENT_DOC, SCHEMA_WORK_ITEM};
 use crate::time_util::{now_epoch_secs, now_rfc3339, parse_rfc3339_secs};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -1364,11 +1364,128 @@ fn pulse_is_pending_without_failure(pulse: &RepoMainPulse) -> bool {
         || pulse.workflow_runs.is_empty()
 }
 
+/// True when the papercut text records a `QUALIFIED: <command> -> <result>` line whose result
+/// is not a failure. A merged PR alone never satisfies this, so the papercut stays `fixed`.
+fn original_path_requalified(det: &crate::probes::PapercutDetail) -> bool {
+    [
+        &det.symptom,
+        &det.sightings,
+        &det.fixed_by,
+        &det.verified_by,
+    ]
+    .iter()
+    .flat_map(|t| t.lines())
+    .any(|l| {
+        let Some(rest) = l.trim().split("QUALIFIED:").nth(1) else {
+            return false;
+        };
+        let Some((cmd, result)) = rest.split_once("->") else {
+            return false;
+        };
+        let r = result.to_ascii_lowercase();
+        !cmd.trim().is_empty()
+            && !r.trim().is_empty()
+            && !["fail", "error", "unknown", "not run", "pending", "panic"]
+                .iter()
+                .any(|bad| r.contains(bad))
+    })
+}
+
+/// Queues original-symptom qualification WorkItems for at most `max` `fixed` papercuts that carry
+/// a runnable original command and no recorded `QUALIFIED:` result, oldest fix first. The item id
+/// is deterministic per slug and creation is create-only, so an already-queued, in-flight or
+/// finished qualification for the same slug is never duplicated. Returns the queued slugs.
+pub async fn queue_original_symptom_qualifications(
+    sup: &CompanySupervisor,
+    max: usize,
+) -> Vec<String> {
+    let mut queued = Vec::new();
+    if max == 0 {
+        return queued;
+    }
+    let disc = QualificationDiscovery::load();
+    let mut items = fetch_fixed_items(&disc).await;
+    items.sort_by(
+        |a, b| match (a.after_fix_at.is_empty(), b.after_fix_at.is_empty()) {
+            (true, false) => std::cmp::Ordering::Greater,
+            (false, true) => std::cmp::Ordering::Less,
+            _ => a.after_fix_at.cmp(&b.after_fix_at),
+        },
+    );
+    let open_work = crate::work_index::open_items(&sup.db)
+        .await
+        .unwrap_or_default();
+    for item in items {
+        if queued.len() >= max {
+            break;
+        }
+        let Some(det) = probe_papercut_detail(&item.slug).await else {
+            continue;
+        };
+        if !det.state.eq_ignore_ascii_case("fixed") || original_path_requalified(&det) {
+            continue;
+        }
+        let Some(cmd) = crate::autonomy::original_symptom_command(&det.symptom, &det.sightings)
+        else {
+            continue;
+        };
+        let item_id = format!(
+            "qual-{}",
+            crate::autonomy::stable_papercut_item_id(&det.slug).trim_start_matches("pc-")
+        );
+        let in_flight = open_work
+            .iter()
+            .any(|w| w.record.get("item_id").and_then(Value::as_str) == Some(item_id.as_str()));
+        if in_flight {
+            continue;
+        }
+        let repo = crate::registry_catalog::normalize_repo_ref(&det.repo)
+            .unwrap_or_else(|| det.repo.trim().to_string());
+        let now = now_rfc3339();
+        let record = json!({
+            "item_id": item_id,
+            "title": format!("[QUALIFY] {}", det.title),
+            "work_kind": "papercut_qualification",
+            "owner_agent": OWNER,
+            "requested_by": OWNER,
+            "work_status": "cto_review",
+            "domain": repo,
+            "summary": format!(
+                "Qualify `{}` against its original symptom.\n{}",
+                det.slug,
+                crate::autonomy::original_symptom_brief(&det.symptom, &det.sightings)
+            ),
+            "validation_signal": format!("QUALIFIED: {} -> <result>", cmd),
+            "cto_verdict": "pending",
+            "cto_notes": "Bounded original-symptom qualification for a fixed-but-unverified papercut.",
+            "created_at": now,
+            "updated_at": now,
+        });
+        if sup
+            .db
+            .create_record(SCHEMA_WORK_ITEM, &item_id, None, record)
+            .await
+            .is_ok()
+        {
+            queued.push(det.slug.clone());
+        }
+    }
+    queued
+}
+
 async fn close_papercut_verified(
     slug: &str,
     evidence: &str,
     verified_by: &str,
 ) -> Result<String, String> {
+    if let Some(det) = probe_papercut_detail(slug).await {
+        if !original_path_requalified(&det) {
+            return Err(
+                "no successful `QUALIFIED: <command> -> <result>` re-run of the original symptom recorded; keeping `fixed`"
+                    .to_string(),
+            );
+        }
+    }
     let cli_bin = crate::registry_catalog::resolve_declared_defect_cli()
         .ok_or_else(|| "declared defect tracker CLI is unavailable".to_string())?;
     let (ok, so, se, _, _) = exec_cmd(
@@ -1889,6 +2006,11 @@ pub async fn run_isolated_qualification_pass(
         qualified_dossiers.push(dossier);
     }
 
+    let queued_qualifications = if force_slug.is_none() {
+        queue_original_symptom_qualifications(sup, MAX_QUALIFY_PER_PASS).await
+    } else {
+        Vec::new()
+    };
     let first_qualified = qualified_dossiers
         .first()
         .map(|d| json!(d))
@@ -1898,6 +2020,7 @@ pub async fn run_isolated_qualification_pass(
         "qualified": first_qualified,
         "qualified_dossiers": qualified_dossiers,
         "verified_closed": verified_closed,
+        "queued_qualifications": queued_qualifications,
         "skipped_deduped": skipped_deduped,
         "filed_portability_papercuts": filed_portability_papercuts,
         "total_dossiers": total_dossiers,

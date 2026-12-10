@@ -155,6 +155,53 @@ fn validate_reroute_for_item(
     Some((new_repo, explanation))
 }
 
+/// Phrases in a note that introduce where a failure lives ("the failure is in <place>").
+const FAILURE_LOCATION_MARKERS: [&str; 10] = [
+    "failure is in",
+    "fails in",
+    "failing in",
+    "root cause is in",
+    "root cause:",
+    "broken in",
+    "regression in",
+    "defect is in",
+    "bug is in",
+    "originates in",
+];
+
+/// Evidence guard: when the item's own note (summary / latest sighting) says the failure lives
+/// in some place and that place never names the reroute target, the evidence contradicts the
+/// reroute. Returns the quoted location phrase so the caller can pause with a clear reason.
+/// Notes with no failure-location phrase never block a reroute.
+fn evidence_contradicts_target(summary: &str, target_repo: &str) -> Option<String> {
+    let target = canonical_slug(target_repo);
+    let mut first_phrase: Option<String> = None;
+    for line in summary.lines() {
+        if line.contains(REROUTED_MARKER_PREFIX) {
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+        for marker in FAILURE_LOCATION_MARKERS {
+            let Some(idx) = lower.find(marker) else {
+                continue;
+            };
+            let phrase: String = lower[idx + marker.len()..].chars().take(120).collect();
+            let phrase = phrase.trim();
+            if phrase.chars().count() < 8 {
+                continue;
+            }
+            let names_target = phrase
+                .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')))
+                .any(|tok| !tok.is_empty() && canonical_slug(tok) == target);
+            if names_target {
+                return None;
+            }
+            first_phrase.get_or_insert_with(|| phrase.to_string());
+        }
+    }
+    first_phrase
+}
+
 async fn guardian_for_repo(sup: &CompanySupervisor, new_repo: &str) -> String {
     let states = sup
         .db
@@ -329,6 +376,20 @@ pub fn try_reroute_wrong_repo<'a>(
         else {
             return Ok(false);
         };
+
+        // Never reroute into a repo that does not exist or cannot be verified.
+        if let Err(e) = crate::repo_preflight::preflight_repo(&new_repo).await {
+            return Err(format!("Cross-repo reroute to {new_repo} refused: {e}").into());
+        }
+        // Keep the original repo and pause for the owner rather than reroute into a repo that
+        // the item's own evidence contradicts (e.g. note blames a different runtime path).
+        if let Some(phrase) = evidence_contradicts_target(ctx.summary, &new_repo) {
+            return Err(format!(
+                "needs_owner_decision: WRONG_REPO suggested {new_repo}, but the item note places the failure in \"{phrase}\"; kept {} and did not reroute",
+                ctx.old_domain
+            )
+            .into());
+        }
 
         let new_guardian = guardian_for_repo(sup, &new_repo).await;
         cleanup_unused_worktree(ctx.local_dir, ctx.wt_path, ctx.branch_name).await;
