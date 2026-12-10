@@ -158,7 +158,9 @@ impl AgentRuntime {
                         }
                         ToolEffect::Wait { .. } => {
                             *turn.reason.lock().await = Some(effect.clone());
-                            let _ = turn.cancel.send(true);
+                            // Yield cooperatively: the committed waiting state
+                            // fences further mutations. Let the native provider
+                            // finish its reply before releasing its process slot.
                         }
                         ToolEffect::Stop { agent_id } => {
                             if let Err(e) = self.cancel_agent(agent_id).await {
@@ -216,12 +218,18 @@ impl AgentRuntime {
                 let result = runtime.run_agent(&agent_id).await;
                 if let Err(e) = result {
                     if e.code == "operational_stop_unconfirmed" {
-                        let _ = runtime.stop_after_failure(&agent_id).await;
+                        let summary = match runtime.stop_after_failure(&agent_id).await {
+                            Ok(()) => e.message.clone(),
+                            Err(cleanup) => format!(
+                                "{}; cleanup {}: {}",
+                                e.message, cleanup.code, cleanup.message
+                            ),
+                        };
                         let _ = agent_tools::set_status(
                             &runtime.supervisor.db,
                             &agent_id,
                             "reconciliation_required",
-                            &e.message,
+                            &summary,
                         )
                         .await;
                     } else if !matches!(
@@ -237,11 +245,18 @@ impl AgentRuntime {
                         } else {
                             "reconciliation_required"
                         };
+                        let summary = match drained {
+                            Ok(()) => e.message.clone(),
+                            Err(cleanup) => format!(
+                                "{}; cleanup {}: {}",
+                                e.message, cleanup.code, cleanup.message
+                            ),
+                        };
                         let _ = agent_tools::set_status(
                             &runtime.supervisor.db,
                             &agent_id,
                             terminal,
-                            &e.message,
+                            &summary,
                         )
                         .await;
                     }
@@ -437,7 +452,7 @@ impl AgentRuntime {
             let inbox: Vec<Value> = inbox.records.into_iter().map(|r| r.record).collect();
             let guides = crate::app_skills::context(&spec.goal).await;
             let prompt = format!(
-                "You are a working LastCorp agent. Act on your assignment using shell/files and the management tools.\nAssignment: {}\nAgent: {}\nProject: {}\nWorkspace: {}\nCheckpoint: {}\nChild results: {}\n{}\nUse the executable in LASTCORP_TOOL_BIN, never another installed version: printf '%s' '<JSON arguments>' | \"$LASTCORP_TOOL_BIN\" tool <operation> --request-id <stable-id>. Do not print or inspect run credentials. Keep request IDs stable on retries. Children share your existing scope and turn budget. To await a child, call wait with a working summary and child IDs; this checkpoints and yields the turn. When resumed, use the child results to continue. Do not claim a working outcome from a PR alone. Follow repository/user instructions; tests are retired. Use isolated owned workspaces and existing merge gates. You may commit, open PRs, and manage your assignment when authorized. Do not alter host automations or primary data. Browser and shared knowledge execution are not advertised in this first runtime.\n{}",
+                "You are a working LastCorp agent. Act on your assignment using shell/files and the management tools.\nAssignment: {}\nAgent: {}\nProject: {}\nWorkspace: {}\nCheckpoint: {}\nChild results: {}\n{}\nUse the executable in LASTCORP_TOOL_BIN, never another installed version: printf '%s' '<JSON arguments>' | \"$LASTCORP_TOOL_BIN\" tool <operation> --request-id <stable-id>. Do not print or inspect run credentials. Keep request IDs stable on retries. Children share your existing scope and turn budget. To await a child, call wait with a working summary and child IDs. If its reply says waiting=true, immediately end this provider turn with a brief final reply; do not poll or perform more work. The runner releases your slot after you exit and resumes you with child results. When resumed, use those results to continue. Do not claim a working outcome from a PR alone. Follow repository/user instructions; tests are retired. Use isolated owned workspaces and existing merge gates. You may commit, open PRs, and manage your assignment when authorized. Do not alter host automations or primary data. Browser and shared knowledge execution are not advertised in this first runtime.\n{}",
                 spec.goal, spec.agent_id, spec.project, spec.workspace, json!({"checkpoint":checkpoint,"inbox":inbox}), json!(child_results), agent_tools::tool_guide(), guides
             );
             let env = vec![

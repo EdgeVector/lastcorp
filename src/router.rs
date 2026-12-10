@@ -4029,12 +4029,16 @@ fn signal_operational_group(group: u32, signal: libc::c_int) -> Result<bool, Ope
     if unsafe { libc::kill(-group, signal) } == 0 {
         return Ok(true);
     }
-    if std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+    let error = std::io::Error::last_os_error();
+    if error.raw_os_error() == Some(libc::ESRCH) {
         return Ok(false);
     }
     Err(OperationalFailure::runtime(
         "operational_stop_unconfirmed",
-        "Operational provider group signal failed; preserve work and reconcile",
+        format!(
+            "Operational provider group signal failed (pgid={group}, signal={signal}, errno={}): {error}; preserve work and reconcile",
+            error.raw_os_error().map(|value| value.to_string()).unwrap_or_else(|| "unknown".into()),
+        ),
     ))
 }
 
@@ -4066,9 +4070,6 @@ async fn stop_operational_process(
             "Operational provider stop could not be confirmed; preserve work and reconcile",
         ));
     }
-    if let Some(error) = group_failure {
-        return Err(error);
-    }
     #[cfg(unix)]
     {
         let group = process_group.ok_or_else(|| {
@@ -4082,10 +4083,12 @@ async fn stop_operational_process(
                 break;
             }
             if tokio::time::Instant::now() >= deadline {
-                return Err(OperationalFailure::runtime(
-                    "operational_stop_unconfirmed",
-                    "Operational provider group is still present; preserve work and reconcile",
-                ));
+                return Err(group_failure.unwrap_or_else(|| {
+                    OperationalFailure::runtime(
+                        "operational_stop_unconfirmed",
+                        "Operational provider group is still present; preserve work and reconcile",
+                    )
+                }));
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
