@@ -1087,7 +1087,7 @@ pub async fn prepare_ack(
         writes.push(mutation::replace(
             SCHEMA_COMM_MESSAGE,
             mutation::key_range(&ctx.agent_id, range),
-            record,
+            mutation::object(record)?,
             &row.revision,
         ));
     }

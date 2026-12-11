@@ -302,8 +302,13 @@ pub async fn rename(sup: &CompanySupervisor, args: &[String]) -> Result<Value, L
         record["updated_at"] = json!(now);
         let key = mutation::key_range(&to, &range);
         let write = match copied.get(&range) {
-            Some(revision) => mutation::replace(SCHEMA_AGENT_DOC, key, record.clone(), revision),
-            None => mutation::create(SCHEMA_AGENT_DOC, key, record.clone()),
+            Some(revision) => mutation::replace(
+                SCHEMA_AGENT_DOC,
+                key,
+                mutation::object(record.clone())?,
+                revision,
+            ),
+            None => mutation::create(SCHEMA_AGENT_DOC, key, mutation::object(record.clone())?),
         };
         doc_writes.push((size_of(&record), write));
     }
@@ -330,8 +335,16 @@ pub async fn rename(sup: &CompanySupervisor, args: &[String]) -> Result<Value, L
     state["last_signal_summary"] = json!(format!("Renamed from {from} at {now}"));
     sup.db
         .write_list(vec![
-            mutation::create(SCHEMA_AGENT_REGISTRY, mutation::key(&to), registry),
-            mutation::create(SCHEMA_AGENT_STATE, mutation::key(&to), state),
+            mutation::create(
+                SCHEMA_AGENT_REGISTRY,
+                mutation::key(&to),
+                mutation::object(registry)?,
+            ),
+            mutation::create(
+                SCHEMA_AGENT_STATE,
+                mutation::key(&to),
+                mutation::object(state)?,
+            ),
         ])
         .await?;
 
@@ -403,7 +416,7 @@ pub async fn rename_repo(sup: &CompanySupervisor, args: &[String]) -> Result<Val
             mutation::replace(
                 SCHEMA_AGENT_STATE,
                 mutation::key(&row.key.hash),
-                record,
+                mutation::object(record)?,
                 &row.revision,
             ),
         ));
@@ -439,7 +452,7 @@ pub async fn rename_repo(sup: &CompanySupervisor, args: &[String]) -> Result<Val
             mutation::replace(
                 SCHEMA_AGENT_REGISTRY,
                 mutation::key(&row.key.hash),
-                record,
+                mutation::object(record)?,
                 &row.revision,
             ),
         ));

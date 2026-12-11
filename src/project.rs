@@ -260,12 +260,16 @@ fn message(
     )
 }
 
-fn run_write(key: &str, revision: Option<&str>, run: &ProjectRun) -> WriteItem {
-    let value = json!(run);
-    match revision {
+fn run_write(
+    key: &str,
+    revision: Option<&str>,
+    run: &ProjectRun,
+) -> Result<WriteItem, LastDbError> {
+    let value = mutation::object(json!(run))?;
+    Ok(match revision {
         Some(rev) => mutation::replace(SCHEMA_PROJECT_RUN, mutation::key(key), value, rev),
         None => mutation::create(SCHEMA_PROJECT_RUN, mutation::key(key), value),
-    }
+    })
 }
 
 fn decode_run(record: Option<&StoredRecord>) -> Result<ProjectRun, LastDbError> {
@@ -420,7 +424,7 @@ async fn run_intake(
                 &key,
                 existing.as_ref().map(|row| row.revision.as_str()),
                 &run,
-            ),
+            )?,
             message(
                 &project_thread(&key),
                 &project_thread(&key),
@@ -499,7 +503,7 @@ pub async fn escalate(
     let thread = project_thread(&key);
     sup.db
         .write_list(vec![
-            run_write(&key, existing.as_ref().map(|r| r.revision.as_str()), &run),
+            run_write(&key, existing.as_ref().map(|r| r.revision.as_str()), &run)?,
             message(
                 &thread,
                 &thread,
@@ -603,7 +607,7 @@ pub async fn run(
     let revisions = sup
         .db
         .write_list(vec![
-            run_write(&key, existing.as_ref().map(|r| r.revision.as_str()), &run),
+            run_write(&key, existing.as_ref().map(|r| r.revision.as_str()), &run)?,
             message(
                 &thread,
                 &thread,
@@ -688,7 +692,7 @@ pub async fn run(
             };
             run.updated_at = now_rfc3339();
             sup.db
-                .write_list(vec![run_write(&key, Some(revision), &run)])
+                .write_list(vec![run_write(&key, Some(revision), &run)?])
                 .await?;
             return Err(err);
         }
@@ -760,7 +764,7 @@ pub async fn run(
         "awaiting_ceo".into()
     };
     run.updated_at = now_rfc3339();
-    writes.insert(0, run_write(&key, Some(revision), &run));
+    writes.insert(0, run_write(&key, Some(revision), &run)?);
     sup.db.write_list(writes).await?;
     if action != ProjectAction::Resolve && run.state == "awaiting_ceo" {
         sup.wake_agent(CEO).await;

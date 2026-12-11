@@ -9,18 +9,16 @@
 
 use lastdb_api::limits::READS_PER_REQUEST;
 use lastdb_api::{
-    CliOpsJson, CliStatusJson, KeyInput, OnlyTrue, OrderValue, Range, RangeAll, RangeFieldPrefix,
-    RangePrefix, RangeSorted, ReadByKey, ReadByRange, ReadKeyList, ReadRecordsPage, Record,
-    SchemaName,
+    CliOpsJson, KeyInput, OnlyTrue, OrderValue, Range, RangeAll, RangeFieldPrefix, RangePrefix,
+    RangeSorted, ReadByKey, ReadByRange, ReadKeyList, ReadRecordsPage, Record, SchemaName,
+    StatusReply,
 };
 use lastdb_app_client::{
     ApiError, CallOptions, ChangesRequest, Client, Error, ErrorCode, ReadItem, ReadRequest,
     ReadResult, Retry, WriteItem, WriteReply, WriteRequest,
 };
-use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::fmt;
-use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -146,6 +144,34 @@ pub mod mutation {
     use lastdb_app_client::WriteItem;
     use serde_json::{Map, Value};
 
+    /// The fields of one record: the contract's field map. A record is a JSON object by type.
+    pub type Fields = Map<String, Value>;
+
+    /// The fields of a record held as a JSON value. A record is a JSON object; any other
+    /// value is refused here, before a request is built, and nothing is encoded in its place.
+    pub fn object(record: Value) -> Result<Fields, super::LastDbError> {
+        match record {
+            Value::Object(fields) => Ok(fields),
+            other => Err(super::LastDbError {
+                status: 400,
+                code: "record_not_object".to_string(),
+                message: format!(
+                    "a LastDB record is a JSON object of fields, not {}",
+                    match other {
+                        Value::Null => "null",
+                        Value::Bool(_) => "a boolean",
+                        Value::Number(_) => "a number",
+                        Value::String(_) => "a string",
+                        Value::Array(_) => "an array",
+                        Value::Object(_) => unreachable!(),
+                    }
+                ),
+                index: None,
+                reason: None,
+            }),
+        }
+    }
+
     /// A key with a hash only.
     pub fn key(hash: &str) -> KeyInput {
         KeyInput {
@@ -162,37 +188,27 @@ pub mod mutation {
         }
     }
 
-    /// The fields of a record. A record is a JSON object. Any other value is sent under the
-    /// empty field name, which no schema declares, so the node refuses the whole list
-    /// (`unknown_fields`) and writes nothing.
-    fn fields(record: Value) -> FieldValues {
-        match record {
-            Value::Object(map) => FieldValues(map),
-            other => FieldValues(Map::from_iter([(String::new(), other)])),
-        }
-    }
-
     /// `op: create`: the key must be absent.
-    pub fn create(schema: &str, key: KeyInput, record: Value) -> WriteItem {
+    pub fn create(schema: &str, key: KeyInput, record: Fields) -> WriteItem {
         WriteItem::Create(WriteCreate {
             database: None,
             schema: SchemaName(schema.to_string()),
             op: OpCreate,
             key,
-            record: fields(record),
+            record: FieldValues(record),
             file: None,
             inline_file: None,
         })
     }
 
     /// `op: replace` at `revision`.
-    pub fn replace(schema: &str, key: KeyInput, record: Value, revision: &str) -> WriteItem {
+    pub fn replace(schema: &str, key: KeyInput, record: Fields, revision: &str) -> WriteItem {
         WriteItem::Replace(WriteReplace {
             database: None,
             schema: SchemaName(schema.to_string()),
             op: OpReplace,
             key,
-            record: fields(record),
+            record: FieldValues(record),
             revision: revision.to_string(),
             file: FilePatch::Absent,
             inline_file: FilePatch::Absent,
@@ -302,51 +318,44 @@ where
         .map_err(join_error)?
 }
 
-/// One `lastdb <args> --json` run of the node's own command, parsed as its contract type. The
-/// command finds the owner socket itself, so this app's socket variable is removed.
-async fn node_cli<T: DeserializeOwned>(args: &[&str], timeout: Duration) -> Result<T, LastDbError> {
-    let label = format!("lastdb {}", args.join(" "));
-    let fail = |what: String| LastDbError {
-        status: 503,
-        code: "socket_error".to_string(),
-        message: format!("{label}: {what}"),
-        index: None,
-        reason: None,
+/// A client for the owner socket: `owner.sock` in `LASTDB_HOME`, else in `~/.lastdb`, by the
+/// contract's socket rule. The app socket the launcher hands over (`LASTDB_SOCKET_PATH`) serves
+/// only the `/v1` routes, so the owner routes (`/api/status`, `/api/ops`) go here. No app id is
+/// sent: the owner socket does not take one.
+fn owner_client(timeout: Duration) -> Result<Client, Error> {
+    let rule = lastdb_app_client::SOCKET_RULE;
+    let var = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
+    let home = match var(rule.home_env) {
+        Some(home) => std::path::PathBuf::from(home),
+        None => std::path::PathBuf::from(var("HOME").ok_or_else(|| {
+            Error::NoSocket(format!("neither {} nor HOME is set", rule.home_env))
+        })?)
+        .join(rule.default_home),
     };
-    let mut command = tokio::process::Command::new("lastdb");
-    command
-        .args(args)
-        .env_remove("LASTDB_SOCKET_PATH")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    let output = tokio::time::timeout(timeout, command.output())
-        .await
-        .map_err(|_| fail(format!("did not end within {} ms", timeout.as_millis())))?
-        .map_err(|error| fail(format!("cannot run: {error}")))?;
-    serde_json::from_slice(&output.stdout).map_err(|error| {
-        let text = String::from_utf8_lossy(if output.stdout.is_empty() {
-            &output.stderr
-        } else {
-            &output.stdout
-        });
-        fail(format!(
-            "{}, not the contract reply ({error}): {}",
-            output.status,
-            text.trim().chars().take(300).collect::<String>()
-        ))
-    })
+    Ok(Client::at(&home.join(rule.owner_socket), "lastcorp")
+        .with_app_id("")
+        .with_timeout(timeout))
 }
 
-/// `lastdb status --json` as the contract's `CliStatusJson`.
-pub async fn status_json(timeout: Duration) -> Result<CliStatusJson, LastDbError> {
-    node_cli(&["status", "--json"], timeout).await
+/// One attempt, bounded by the client timeout: a health probe reports what it saw and does
+/// not wait through the default retry.
+fn one_shot() -> CallOptions {
+    CallOptions {
+        retry: Some(Retry::NONE),
+        ..CallOptions::NONE
+    }
 }
 
-/// `lastdb ops --json` as the contract's `CliOpsJson`.
+/// `GET /api/status` on the owner socket, through the generated `status`.
+pub async fn status_json(timeout: Duration) -> Result<StatusReply, LastDbError> {
+    let client = owner_client(timeout)?;
+    Ok(blocking(&client, |c| c.status(&one_shot())).await?)
+}
+
+/// `GET /api/ops` on the owner socket, through the generated `ops`.
 pub async fn ops_json(timeout: Duration) -> Result<CliOpsJson, LastDbError> {
-    node_cli(&["ops", "--json"], timeout).await
+    let client = owner_client(timeout)?;
+    Ok(blocking(&client, |c| c.ops(&one_shot())).await?)
 }
 
 impl LastDbClient {
@@ -613,7 +622,7 @@ impl LastDbClient {
         mut record: Value,
     ) -> Result<String, LastDbError> {
         crate::work_index::complete_work_fields(schema, &mut record);
-        let m = mutation::create(schema, key_of(hash, range), record);
+        let m = mutation::create(schema, key_of(hash, range), mutation::object(record)?);
         Ok(self
             .write_list(vec![m])
             .await?
@@ -641,8 +650,10 @@ impl LastDbClient {
             crate::work_index::complete_work_fields(schema, &mut to_write);
             let key = key_of(hash, range);
             let mutation = match &existing {
-                None => mutation::create(schema, key, to_write),
-                Some(cur) => mutation::replace(schema, key, to_write, &cur.revision),
+                None => mutation::create(schema, key, mutation::object(to_write)?),
+                Some(cur) => {
+                    mutation::replace(schema, key, mutation::object(to_write)?, &cur.revision)
+                }
             };
             match self.write_list(vec![mutation]).await {
                 Ok(revisions) => {

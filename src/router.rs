@@ -2750,7 +2750,7 @@ impl AgentRouter {
             .write_list(vec![mutation::create(
                 SCHEMA_PROVIDER_CREDIT,
                 mutation::key(seed.id),
-                record,
+                mutation::object(record)?,
             )])
             .await
         {

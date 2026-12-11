@@ -1204,7 +1204,7 @@ impl AgentRuntime {
                 mutation::replace(
                     SCHEMA_AGENT_STATE,
                     mutation::key(agent),
-                    state,
+                    mutation::object(state)?,
                     &state_row.revision,
                 ),
             ];
@@ -1537,7 +1537,7 @@ impl AgentRuntime {
             writes.push(mutation::replace(
                 SCHEMA_AGENT_DOC,
                 mutation::key_range(agent, "runtime"),
-                record,
+                mutation::object(record)?,
                 &row.revision,
             ));
             match self.supervisor.db.write_list(writes).await {

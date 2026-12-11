@@ -410,18 +410,18 @@ async fn inactive_team(
     Ok(members)
 }
 
-fn fence_root(id: &str, row: &StoredRecord) -> WriteItem {
+fn fence_root(id: &str, row: &StoredRecord) -> Result<WriteItem, LastDbError> {
     // Preserve the historical runtime body exactly. A fresh wrapper author
     // makes the revision change even when two owner actions occur in one second.
     let mut record = row.record.clone();
     record["updated_by_agent"] = json!(format!("owner:{}", Uuid::new_v4()));
     record["updated_at"] = json!(now_rfc3339());
-    mutation::replace(
+    Ok(mutation::replace(
         SCHEMA_AGENT_DOC,
         mutation::key_range(id, RUNTIME_SLUG),
-        record,
+        mutation::object(record)?,
         &row.revision,
-    )
+    ))
 }
 
 fn receipt_matches(
@@ -654,7 +654,7 @@ pub async fn owner_pause(db: &LastDbClient, args: &[String]) -> Result<Value, La
             }
             // Fence the observed terminal membership without rewriting results,
             // work, budgets or runtime bodies.
-            child_fences.push(fence_root(&member, &record));
+            child_fences.push(fence_root(&member, &record)?);
         }
         // Recheck native identity immediately before the conditional admission.
         // A changed run or newly claimed provider conflicts on the root revision.
@@ -777,7 +777,7 @@ pub async fn owner_message(db: &LastDbClient, args: &[String]) -> Result<Value, 
         let audit =
             json!({"intent":intent,"reply":reply,"created_at":now_rfc3339(),"updated_by":"owner"});
         let mut writes = vec![
-            fence_root(&id, root_row),
+            fence_root(&id, root_row)?,
             mutation::create(
                 SCHEMA_COMM_MESSAGE,
                 mutation::key_range(&id, &range),
@@ -928,11 +928,11 @@ pub async fn owner_reconcile(db: &LastDbClient, args: &[String]) -> Result<Value
         let reply = json!({"root_agent":id,"work_id":work_id,"claim_generation":generation,"status":"done","request_id":request,"reconciled":true});
         let audit = json!({"intent":intent,"reply":reply,"previous_agent_status":root["status"],"previous_work":prior,"updated_by":"owner","created_at":now_rfc3339()});
         let writes = vec![
-            fence_root(&id, root_row),
+            fence_root(&id, root_row)?,
             mutation::replace(
                 SCHEMA_WORK_ITEM,
                 mutation::key(&work_id),
-                value,
+                mutation::object(value)?,
                 &work.revision,
             ),
             doc_write(&id, &meta_slug, &meta, "owner", Some(metadata))?,
@@ -1064,12 +1064,12 @@ pub async fn owner_resolve(db: &LastDbClient, args: &[String]) -> Result<Value, 
         let audit =
             json!({"intent":intent,"reply":reply,"created_at":now_rfc3339(),"updated_by":"owner"});
         let mut writes = vec![
-            fence_root(&id, root_row),
+            fence_root(&id, root_row)?,
             doc_write(&id, &action_slug, &action, "owner", Some(action_row))?,
             doc_write(&id, &receipt_slug, &audit, "owner", None)?,
         ];
         if requester != id {
-            writes.push(fence_root(&requester, &actor_row));
+            writes.push(fence_root(&requester, &actor_row)?);
         }
         match db.write_list(writes).await {
             Ok(_) => return Ok(reply),
@@ -1248,7 +1248,7 @@ pub async fn prepare_resume(
             writes.push(mutation::replace(
                 SCHEMA_AGENT_STATE,
                 mutation::key(id),
-                value,
+                mutation::object(value)?,
                 &state.revision,
             ));
         } else {

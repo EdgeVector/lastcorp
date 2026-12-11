@@ -262,10 +262,14 @@ pub(crate) fn doc_write(
         Some(cur) => mutation::replace(
             SCHEMA_AGENT_DOC,
             mutation::key_range(owner, slug),
-            record,
+            mutation::object(record)?,
             &cur.revision,
         ),
-        None => mutation::create(SCHEMA_AGENT_DOC, mutation::key_range(owner, slug), record),
+        None => mutation::create(
+            SCHEMA_AGENT_DOC,
+            mutation::key_range(owner, slug),
+            mutation::object(record)?,
+        ),
     })
 }
 
@@ -339,21 +343,21 @@ pub(crate) fn agent_writes(
         mutation::create(
             SCHEMA_AGENT_REGISTRY,
             mutation::key(&spec.agent_id),
-            json!({
+            mutation::object(json!({
                 "AgentID":spec.agent_id,"Role":"Project agent","Capabilities":[RUNTIME_WORKFLOW],
                 "DomainOwnership":[spec.project],"Status":"PAUSED","CreatedAt":now
-            }),
+            }))?,
         ),
         mutation::create(
             SCHEMA_AGENT_STATE,
             mutation::key(&spec.agent_id),
-            json!({
+            mutation::object(json!({
                 "agent_id":spec.agent_id,"title":"Project agent","tier":"runtime",
                 "manager_id":spec.parent_agent.as_deref().unwrap_or("FOUNDER"),"mission":spec.goal,
                 "current_focus":spec.goal,"current_workflow":RUNTIME_WORKFLOW,"health_signal":"ready",
                 "last_signal_summary":"Awaiting managed execution","cadence_seconds":"0",
                 "peers_json":"[]","owned_repos_json":"[]","last_heartbeat_at":now,"cycle_count":"0"
-            }),
+            }))?,
         ),
         doc_write(
             &spec.agent_id,
@@ -635,7 +639,7 @@ pub async fn stop_tree(db: &LastDbClient, id: &str) -> Result<Vec<String>, LastD
             writes.push(mutation::replace(
                 SCHEMA_AGENT_STATE,
                 mutation::key(agent),
-                record,
+                mutation::object(record)?,
                 &state.revision,
             ));
         }
@@ -907,7 +911,7 @@ pub async fn set_status(
             writes.push(mutation::replace(
                 SCHEMA_AGENT_STATE,
                 mutation::key(id),
-                value,
+                mutation::object(value)?,
                 &state.revision,
             ));
         }
@@ -1731,12 +1735,12 @@ pub async fn execute(
                 let short = Uuid::new_v4().simple().to_string();
                 let id = format!("rm-{short}");
                 let range = inv_ts_range_key(epoch, &short);
-                writes.push(mutation::create(SCHEMA_COMM_MESSAGE,mutation::key_range(&recipient,&range),json!({
+                writes.push(mutation::create(SCHEMA_COMM_MESSAGE,mutation::key_range(&recipient,&range),mutation::object(json!({
                     "msg_id":id,"thread_id":format!("runtime/{}",ctx.root_agent),"inbox_id":recipient,
                     "sender_id":ctx.agent_id,"recipient_id":recipient,"msg_kind":"runtime",
                     "subject":"Agent message","body":message,"msg_status":"unread","related_work_id":"",
                     "created_at":now_rfc3339(),"sent_at":format_rfc3339_millis(epoch)
-                })));
+                }))?));
                 json!({"message_id":id,"recipient":recipient})
             }
             "stop_agent" => {
@@ -1835,7 +1839,7 @@ pub async fn execute(
                 writes.push(mutation::create(
                     SCHEMA_WORK_ITEM,
                     mutation::key(&id),
-                    record,
+                    mutation::object(record)?,
                 ));
                 let meta = json!({"id":id,"parent_id":parent,"root_agent":ctx.root_agent,"project":ctx.project,"owner":owner,
                     "creator":ctx.agent_id,"claim_generation":1,"completion_scope":completion_scope,"status":"open","execution_started":false,"next_action":"","result":"","result_links":[],"disposition":null});
@@ -1996,7 +2000,7 @@ pub async fn execute(
                 writes.push(mutation::replace(
                     SCHEMA_WORK_ITEM,
                     mutation::key(&id),
-                    record,
+                    mutation::object(record)?,
                     &work.revision,
                 ));
                 writes.push(doc_write(

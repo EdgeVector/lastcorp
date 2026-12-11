@@ -360,8 +360,8 @@ async fn probe_project_register_uncached() -> ProjectRegisterSignal {
 pub async fn probe_lastdb_node() -> NodeSignal {
     let mut sig = NodeSignal::default();
 
-    // Node facts come from the node's own `lastdb status --json` / `lastdb ops --json`, parsed
-    // as the contract's `CliStatusJson` / `CliOpsJson`; the command finds the owner socket.
+    // Node facts come from the owner routes `GET /api/status` (`StatusReply`) and `GET /api/ops`
+    // (`CliOpsJson`) on the owner socket, through the generated client.
     // Inside the per-app capability sandbox (`LASTDB_IN_APP_SANDBOX=1`), owner-socket access is
     // denied by design; fall back to probing our bound capability socket directly so Guardians
     // never report a false `cloud_sync: offline` / `degraded` state.
@@ -375,17 +375,18 @@ pub async fn probe_lastdb_node() -> NodeSignal {
     };
 
     if let Ok(status) = owner_status {
-        sig.serving = status.daemon_status == "serving";
-        sig.build = status.daemon_build.unwrap_or_default();
-        let connected = status
-            .cloud_sync
-            .as_ref()
-            .is_some_and(|sync| sync.connected);
-        sig.cloud_sync = if connected { "connected" } else { "offline" }.to_string();
-        let open = status
-            .databases
-            .as_ref()
-            .map_or(0, |databases| databases.open);
+        // A status reply is the daemon serving: the same fact `lastdb status` prints as
+        // `serving` after its health call answers.
+        sig.serving = status.ok;
+        sig.build = status.status.build.version;
+        sig.uptime_secs = status.status.uptime_secs;
+        sig.cloud_sync = if status.status.cloud_sync.connected {
+            "connected"
+        } else {
+            "offline"
+        }
+        .to_string();
+        let open = status.status.databases.open;
         sig.databases = format!("{} database(s) open", open);
     } else {
         let app_db = crate::lastdb::LastDbClient::from_env();

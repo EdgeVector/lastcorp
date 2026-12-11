@@ -145,14 +145,14 @@ pub(crate) fn comm_message(
     body: &str,
     msg_status: &str,
     related_work_id: &str,
-) -> (String, String, Value) {
+) -> (String, String, crate::lastdb::mutation::Fields) {
     let epoch_ms = now_epoch_ms();
     let short_id = Uuid::new_v4().to_string()[..8].to_string();
     let msg_id = format!("msg-{}-{}", epoch_ms, short_id);
     let range_key = inv_ts_range_key(epoch_ms, &short_id);
     let now = now_rfc3339();
 
-    let record = json!({
+    let Value::Object(record) = json!({
         "msg_id": msg_id,
         "thread_id": thread_id,
         "inbox_id": inbox_id,
@@ -165,7 +165,9 @@ pub(crate) fn comm_message(
         "related_work_id": related_work_id,
         "created_at": now,
         "sent_at": format_rfc3339_millis(epoch_ms),
-    });
+    }) else {
+        unreachable!("a json! object literal is an object")
+    };
     (msg_id, range_key, record)
 }
 
@@ -612,10 +614,14 @@ impl CompanySupervisor {
                 Some(row) => mutation::replace(
                     SCHEMA_AGENT_REGISTRY,
                     mutation::key(id),
-                    record,
+                    mutation::object(record)?,
                     &row.revision,
                 ),
-                None => mutation::create(SCHEMA_AGENT_REGISTRY, mutation::key(id), record),
+                None => mutation::create(
+                    SCHEMA_AGENT_REGISTRY,
+                    mutation::key(id),
+                    mutation::object(record)?,
+                ),
             });
         }
         if overwrite_state_meta || state.is_none() {
@@ -641,10 +647,17 @@ impl CompanySupervisor {
                 serde_json::to_string(&spec.owned_repos).unwrap_or_else(|_| "[]".to_string())
             );
             writes.push(match state {
-                Some(row) => {
-                    mutation::replace(SCHEMA_AGENT_STATE, mutation::key(id), record, &row.revision)
-                }
-                None => mutation::create(SCHEMA_AGENT_STATE, mutation::key(id), record),
+                Some(row) => mutation::replace(
+                    SCHEMA_AGENT_STATE,
+                    mutation::key(id),
+                    mutation::object(record)?,
+                    &row.revision,
+                ),
+                None => mutation::create(
+                    SCHEMA_AGENT_STATE,
+                    mutation::key(id),
+                    mutation::object(record)?,
+                ),
             });
         }
         for ((slug, title, kind, body), previous) in
@@ -654,7 +667,7 @@ impl CompanySupervisor {
                 writes.push(mutation::create(
                     SCHEMA_AGENT_DOC,
                     mutation::key_range(id, slug),
-                    json!({
+                    mutation::object(json!({
                         "owner_id": id,
                         "doc_slug": slug,
                         "title": title,
@@ -662,7 +675,7 @@ impl CompanySupervisor {
                         "body_markdown": body,
                         "updated_by_agent": id,
                         "updated_at": now,
-                    }),
+                    }))?,
                 ));
             }
         }
@@ -896,7 +909,12 @@ impl CompanySupervisor {
             related_work_id,
         );
         self.db
-            .create_record(SCHEMA_COMM_MESSAGE, inbox_id, Some(&range_key), record)
+            .create_record(
+                SCHEMA_COMM_MESSAGE,
+                inbox_id,
+                Some(&range_key),
+                Value::Object(record),
+            )
             .await?;
         Ok(msg_id)
     }

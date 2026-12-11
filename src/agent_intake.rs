@@ -146,11 +146,16 @@ fn validate_template(value: &Value) -> Result<PathBuf, LastDbError> {
     Ok(workspace)
 }
 
-fn write_work(id: &str, record: Value, current: Option<&StoredRecord>) -> WriteItem {
-    match current {
+fn write_work(
+    id: &str,
+    record: Value,
+    current: Option<&StoredRecord>,
+) -> Result<WriteItem, LastDbError> {
+    let record = mutation::object(record)?;
+    Ok(match current {
         Some(row) => mutation::replace(SCHEMA_WORK_ITEM, mutation::key(id), record, &row.revision),
         None => mutation::create(SCHEMA_WORK_ITEM, mutation::key(id), record),
-    }
+    })
 }
 
 /// An exclusive directory claim and immutable ancestor markers arbitrate all
@@ -217,7 +222,7 @@ pub(crate) async fn workspace_claim(
                     }
                     // Preserve original work/scope provenance. This conditional
                     // same-root assertion is an ownership fence, not renewal.
-                    writes.push(mutation::replace(SCHEMA_AGENT_DOC, mutation::key_range(OWNER, key), row.record.clone(), &row.revision));
+                    writes.push(mutation::replace(SCHEMA_AGENT_DOC, mutation::key_range(OWNER, key), mutation::object(row.record.clone())?, &row.revision));
                 }
                 _ => return Err(error("intake_workspace_lease", "Native workspace claim has an unknown ownership format")),
             }
@@ -286,7 +291,7 @@ async fn blocked(
         .transpose()?
         .is_some_and(|p| p["reason"] == reason && p["status"] == "blocked");
     let mut writes = vec![
-        write_work(&id, record.clone(), current),
+        write_work(&id, record.clone(), current)?,
         agent_tools::doc_write(OWNER, &receipt_key(&id), &receipt, "owner-intake", prior)?,
     ];
     // This is a real paused native intake owner, not an invented runnable root
@@ -316,17 +321,17 @@ async fn blocked(
             writes.push(mutation::create(
                 SCHEMA_AGENT_REGISTRY,
                 mutation::key(OWNER),
-                json!({
+                mutation::object(json!({
                 "AgentID":OWNER,"Role":"Native work intake","Capabilities":["native-intake"],
-                "DomainOwnership":[],"Status":"PAUSED","CreatedAt":now}),
+                "DomainOwnership":[],"Status":"PAUSED","CreatedAt":now}))?,
             ));
         } else {
-            writes.push(mutation::create(SCHEMA_AGENT_STATE, mutation::key(OWNER), json!({
+            writes.push(mutation::create(SCHEMA_AGENT_STATE, mutation::key(OWNER), mutation::object(json!({
                 "agent_id":OWNER,"title":"Native work intake","tier":"native-intake","manager_id":"FOUNDER",
                 "mission":"Retain blocked work until its native owner policy and isolated workspace are registered",
                 "current_focus":"Owner policy required; no runnable agent or workspace has been invented",
                 "current_workflow":"native-intake","health_signal":"blocked","last_signal_summary":"Intentional native intake block",
-                "cadence_seconds":"0","peers_json":"[]","owned_repos_json":"[]","last_heartbeat_at":now,"cycle_count":"0"})));
+                "cadence_seconds":"0","peers_json":"[]","owned_repos_json":"[]","last_heartbeat_at":now,"cycle_count":"0"}))?));
         }
     }
     if !unchanged {
@@ -497,7 +502,7 @@ async fn prepare(
                 "native-intake",
                 None,
             )?,
-            write_work(&id, work.clone(), rows[0].as_ref()),
+            write_work(&id, work.clone(), rows[0].as_ref())?,
             agent_tools::doc_write(
                 &root,
                 &agent_tools::work_slug(&id),
@@ -516,7 +521,7 @@ async fn prepare(
             mutation::replace(
                 SCHEMA_AGENT_DOC,
                 mutation::key_range(OWNER, &template_slug),
-                template_row.record.clone(),
+                mutation::object(template_row.record.clone())?,
                 &template_row.revision,
             ),
         ]);

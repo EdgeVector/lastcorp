@@ -132,16 +132,16 @@ impl Drop for ActionGuard {
     }
 }
 
-fn root_fence(root: &str, row: &StoredRecord) -> WriteItem {
+fn root_fence(root: &str, row: &StoredRecord) -> Result<WriteItem, LastDbError> {
     let mut value = row.record.clone();
     value["updated_by_agent"] = json!(format!("native-action:{}", uuid::Uuid::new_v4()));
     value["updated_at"] = json!(now_rfc3339());
-    mutation::replace(
+    Ok(mutation::replace(
         SCHEMA_AGENT_DOC,
         mutation::key_range(root, agent_tools::RUNTIME_SLUG),
-        value,
+        mutation::object(value)?,
         &row.revision,
-    )
+    ))
 }
 
 fn action_budget(policy: &Value) -> Result<usize, LastDbError> {
@@ -231,10 +231,14 @@ fn action_index_write(
         Some(row) => mutation::replace(
             SCHEMA_AGENT_DOC,
             mutation::key_range(root, INDEX),
-            record,
+            mutation::object(record)?,
             &row.revision,
         ),
-        None => mutation::create(SCHEMA_AGENT_DOC, mutation::key_range(root, INDEX), record),
+        None => mutation::create(
+            SCHEMA_AGENT_DOC,
+            mutation::key_range(root, INDEX),
+            mutation::object(record)?,
+        ),
     })
 }
 
@@ -407,7 +411,7 @@ pub async fn owner_policy(
     policy["updated_at"] = json!(now_rfc3339());
     let result = json!({"root_agent":root,"policy_digest":digest(&policy),"request_id":request_id,"updated":true});
     db.write_list(vec![
-        root_fence(root, current),
+        root_fence(root, current)?,
         agent_tools::doc_write(root, POLICY, &policy, "owner", rows[1].as_ref())?,
         agent_tools::doc_write(
             root,
@@ -486,7 +490,7 @@ pub async fn owner_hold(
     policy["updated_at"] = json!(now_rfc3339());
     let result = json!({"root_agent":root,"hold_id":hold_id,"cleared":clear,"policy_revision":policy["revision_id"]});
     db.write_list(vec![
-        root_fence(root, root_row),
+        root_fence(root, root_row)?,
         agent_tools::doc_write(root, POLICY, &policy, "owner", Some(row))?,
         agent_tools::doc_write(
             root,
@@ -1021,7 +1025,7 @@ async fn admit(
         action["last_denial"] = denial;
     }
     let mut writes = vec![
-        root_fence(&ctx.root_agent, rows[1].as_ref().expect("root")),
+        root_fence(&ctx.root_agent, rows[1].as_ref().expect("root"))?,
         agent_tools::doc_write(
             &ctx.root_agent,
             &action_slug,
@@ -1032,20 +1036,20 @@ async fn admit(
         action_index_write(&ctx.root_agent, &ids, rows[5].as_ref())?,
     ];
     if ctx.agent_id != ctx.root_agent {
-        writes.push(root_fence(&ctx.agent_id, rows[2].as_ref().expect("actor")));
+        writes.push(root_fence(&ctx.agent_id, rows[2].as_ref().expect("actor"))?);
     }
     // Policy and work revisions are fenced in the same transaction as admission.
     writes.push(mutation::replace(
         SCHEMA_AGENT_DOC,
         mutation::key_range(&ctx.root_agent, POLICY),
-        policy_row.record.clone(),
+        mutation::object(policy_row.record.clone())?,
         &policy_row.revision,
     ));
     let work_row = rows[3].as_ref().expect("work");
     writes.push(mutation::replace(
         SCHEMA_AGENT_DOC,
         mutation::key_range(&ctx.root_agent, &work_slug),
-        work_row.record.clone(),
+        mutation::object(work_row.record.clone())?,
         &work_row.revision,
     ));
     db.write_list(writes).await?;
@@ -1224,17 +1228,17 @@ async fn start_effect(
             "native",
             Some(&a.action_row),
         )?,
-        root_fence(&ctx.root_agent, rows[0].as_ref().expect("root")),
+        root_fence(&ctx.root_agent, rows[0].as_ref().expect("root"))?,
     ];
     if ctx.agent_id != ctx.root_agent {
-        writes.push(root_fence(&ctx.agent_id, rows[1].as_ref().expect("actor")));
+        writes.push(root_fence(&ctx.agent_id, rows[1].as_ref().expect("actor"))?);
     }
     for (index, key) in [(2, work_key.as_str()), (3, POLICY)] {
         let row = rows[index].as_ref().expect("fenced record");
         writes.push(mutation::replace(
             SCHEMA_AGENT_DOC,
             mutation::key_range(&ctx.root_agent, key),
-            row.record.clone(),
+            mutation::object(row.record.clone())?,
             &row.revision,
         ));
     }
