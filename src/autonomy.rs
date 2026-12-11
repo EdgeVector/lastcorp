@@ -550,7 +550,6 @@ pub async fn run_guardian_autonomous_pr_review(
             if snap.head_sha.is_empty() || snap.base_sha.is_empty() {
                 continue;
             }
-            let pr_key = format!("{}#{}@{}:{}", repo, pr.number, snap.head_sha, snap.base_sha);
 
             // Deterministic contract pre-scan (0 tokens)
             let mut det_flags: Vec<String> = Vec::new();
