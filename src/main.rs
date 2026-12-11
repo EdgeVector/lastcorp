@@ -63,7 +63,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("{}", serde_json::to_string_pretty(&schemas::all())?);
         return Ok(());
     }
-
+    if command_help_requested(&args) {
+        print_command_help(subcmd);
+        return Ok(());
+    }
     // Agent tools are a client of the running coordinator. They never bootstrap
     // another supervisor or inherit direct LastDB execution-record access.
     if subcmd == "tool" {
@@ -1109,6 +1112,140 @@ fn parse_flag(args: &[String], flag: &str) -> Option<String> {
     args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
 }
 
+/// Recognize a command help flag before creating a LastDB client or bootstrapping the company.
+///
+/// `--` remains an operand delimiter, and values and positional payloads remain opaque. Help is
+/// recognized only where the command grammar is accepting options, never inside a message, brief,
+/// conflict detail, project key, or other text payload.
+fn command_help_requested(args: &[String]) -> bool {
+    let Some(command) = args.first().map(String::as_str) else {
+        return false;
+    };
+    let help = |arg: Option<&String>| matches!(arg.map(String::as_str), Some("--help" | "-h"));
+
+    if help(args.get(1)) {
+        return true;
+    }
+    match command {
+        // The agent id is followed by free-form message text, so only a help token in the
+        // agent-id slot is command help. `ask CEO --help` remains a literal message.
+        "ask" | "chat" => return false,
+        // Tool operations have an option-only suffix. Recognize trailing help before the client
+        // can connect, but do not reinterpret a request id value as help.
+        "tool" => return help_in_options(&args[2..], |option| option == "--request-id"),
+        "project" => return project_help_requested(args),
+        "router" => return router_help_requested(args),
+        // `autonomy cap <number>` has a required positional operand, so `--help` in that slot
+        // remains an invalid number rather than command help.
+        "autonomy" => return false,
+        // Agent actions are flag-only after their action token. Continue through that option
+        // segment so `agent run --goal "..." --help` stays local, while option values remain
+        // opaque below.
+        "agent" => {
+            if help(args.get(2)) {
+                return true;
+            }
+            return help_in_options(&args[2..], |option| {
+                command_option_takes_value(command, args.get(1).map(String::as_str), option)
+            });
+        }
+        _ => {}
+    }
+
+    help_in_options(&args[1..], |option| {
+        command_option_takes_value(command, args.get(1).map(String::as_str), option)
+    })
+}
+
+fn help_in_options<F>(args: &[String], takes_value: F) -> bool
+where
+    F: Fn(&str) -> bool,
+{
+    let mut index = 0;
+    while let Some(arg) = args.get(index).map(String::as_str) {
+        if arg == "--" {
+            return false;
+        }
+        if matches!(arg, "--help" | "-h") {
+            return true;
+        }
+        index += if takes_value(arg) { 2 } else { 1 };
+    }
+    false
+}
+
+fn project_help_requested(args: &[String]) -> bool {
+    let action = args.get(1).map(String::as_str).unwrap_or_default();
+    match action {
+        // These forms consist entirely of literal project identifiers and text payloads.
+        "show" | "conflict" => false,
+        "launch" | "resume" | "resolve" => {
+            let Some(key) = args.get(2) else {
+                return false;
+            };
+            let after_key = &args[3..];
+            // A first `--help` after the key is the optional brief, not a flag. Once a known
+            // project option starts the suffix, ordinary trailing help is command help.
+            if after_key
+                .first()
+                .is_some_and(|arg| matches!(arg.as_str(), "--workspace" | "--agent" | "--runtime"))
+            {
+                return help_in_options(after_key, |option| {
+                    matches!(option, "--workspace" | "--agent")
+                });
+            }
+            let _ = key;
+            false
+        }
+        _ => help_in_options(&args[2..], |_| false),
+    }
+}
+
+fn router_help_requested(args: &[String]) -> bool {
+    match args.get(1).map(String::as_str).unwrap_or("status") {
+        // The prompt is free-form; only the option suffix is help syntax.
+        "run" => args
+            .get(2)
+            .is_some_and(|_| help_in_options(&args[3..], |option| option == "--tier")),
+        // Model operands are enum-like command syntax, so help is valid at any incomplete
+        // position instead of attempting a provider update after bootstrap.
+        "model" => help_in_options(&args[2..], |_| false),
+        // Other router actions have option-free operands and accept help after the action.
+        _ => help_in_options(&args[2..], |_| false),
+    }
+}
+
+fn command_option_takes_value(command: &str, nested: Option<&str>, option: &str) -> bool {
+    match command {
+        "hire" => matches!(option, "--domain" | "--id" | "--title"),
+        "propose" => matches!(option, "--title" | "--domain" | "--signal" | "--summary"),
+        "project" => matches!(option, "--workspace" | "--agent"),
+        "agent" => matches!(
+            option,
+            "--agent"
+                | "--workspace"
+                | "--project"
+                | "--goal"
+                | "--max-turns"
+                | "--timeout-secs"
+                | "--concurrency"
+                | "--expected-run"
+                | "--request-id"
+                | "--reason"
+                | "--additional-turns"
+        ),
+        "router" => match nested.unwrap_or_default() {
+            "run" => matches!(option, "--tier"),
+            _ => false,
+        },
+        "autonomy" => false,
+        "shipped" => matches!(option, "--limit" | "--kind"),
+        "ledger" => matches!(option, "--actor" | "--limit"),
+        "inspect" | "execute" => false,
+        _ => false,
+    }
+}
+
 /// Self-healing rollover watchdog for `lastcorp serve`:
 /// 1. If `lastdbd` restarts/upgrades and rotates `/tmp/lastdb-app-<session>/<n>`, the old
 ///    bound socket path disappears (`ENOENT`). Exiting cleanly lets `launchd` (`KeepAlive=true`)
@@ -1200,6 +1337,18 @@ fn print_shipped_row(d: &serde_json::Value) {
         "{:<20}  {:<21}  {:<22}  {} ({}){}",
         ts, badge, actor, title, ref_tag, route_suffix
     );
+}
+
+fn print_command_help(command: &str) {
+    match command {
+        "hire" => println!("usage: lastcorp hire --domain <REPO_OR_DOMAIN> [--id <AGENT_ID>] [--title <TITLE>]"),
+        "propose" => println!("usage: lastcorp propose --title \"...\" --domain \"owner/repo\" --signal \"...\" [--summary \"...\"]"),
+        "execute" => println!("usage: lastcorp execute <WORK_ITEM_ID>"),
+        "ask" | "chat" => println!("usage: lastcorp ask <AGENT_ID> \"<MESSAGE>\" [--llm]"),
+        "project" => println!("usage: lastcorp project list | show <project> | launch <project> [brief] | resume <project> [brief] | conflict <project> <other> <detail> | resolve <project> [brief]"),
+        "agent" => println!("usage: lastcorp agent run|manage --agent <id> --workspace <isolated-path> [--project <yard/slug>] [--goal <goal>] [--max-turns 6] [--timeout-secs 180]"),
+        _ => print_help(),
+    }
 }
 
 fn print_help() {
