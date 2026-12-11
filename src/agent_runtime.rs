@@ -1276,7 +1276,7 @@ impl AgentRuntime {
             if spec.agent_id != agent {
                 return Err(error("runtime_invalid", "Agent spec identity changed"));
             }
-            let workspace =
+            let mut writes =
                 crate::agent_intake::workspace_claim(&self.supervisor.db, &spec).await?;
             body["status"] = json!("claiming");
             body["current_run"] = json!(run);
@@ -1289,20 +1289,13 @@ impl AgentRuntime {
             body["owner_action_id"] = Value::Null;
             record["body_markdown"] = json!(body.to_string());
             record["updated_at"] = json!(now_rfc3339());
-            match self
-                .supervisor
-                .db
-                .write_list(vec![
-                    workspace,
-                    Write::replace(
-                        SCHEMA_AGENT_DOC,
-                        Key::hash_range(agent, "runtime"),
-                        record,
-                        &row.revision,
-                    ),
-                ])
-                .await
-            {
+            writes.push(Write::replace(
+                SCHEMA_AGENT_DOC,
+                Key::hash_range(agent, "runtime"),
+                record,
+                &row.revision,
+            ));
+            match self.supervisor.db.write_list(writes).await {
                 Ok(_) => {}
                 Err(e) if e.is_conflict() => continue,
                 Err(e) => return Err(e.into()),

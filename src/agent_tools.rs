@@ -648,33 +648,43 @@ pub async fn create_agent(db: &LastDbClient, spec: &AgentSpec) -> Result<Value, 
         (SCHEMA_AGENT_REGISTRY, spec.agent_id.as_str(), None),
         (SCHEMA_AGENT_STATE, spec.agent_id.as_str(), None),
     ];
-    let existing = db.read_keys(&keys).await?;
-    if existing.iter().any(Option::is_some) {
-        if let (Some(runtime), Some(registry), Some(state)) =
-            (&existing[0], &existing[1], &existing[2])
-        {
-            let value = body(runtime)?;
-            if value.get("spec")
-                == Some(
-                    &serde_json::to_value(spec)
-                        .map_err(|e| error(400, "invalid_agent_spec", e.to_string()))?,
-                )
-                && is_managed_agent(&registry.record)
-                && is_managed_agent(&state.record)
+    for _ in 0..4 {
+        let existing = db.read_keys(&keys).await?;
+        if existing.iter().any(Option::is_some) {
+            if let (Some(runtime), Some(registry), Some(state)) =
+                (&existing[0], &existing[1], &existing[2])
             {
-                return Ok(value);
+                let value = body(runtime)?;
+                if value.get("spec")
+                    == Some(
+                        &serde_json::to_value(spec)
+                            .map_err(|e| error(400, "invalid_agent_spec", e.to_string()))?,
+                    )
+                    && is_managed_agent(&registry.record)
+                    && is_managed_agent(&state.record)
+                {
+                    return Ok(value);
+                }
             }
+            return Err(error(
+                409,
+                "agent_exists",
+                "Agent identity already exists with a different or incomplete spec",
+            ));
         }
-        return Err(error(
-            409,
-            "agent_exists",
-            "Agent identity already exists with a different or incomplete spec",
-        ));
+        let mut writes = agent_writes(spec, &[])?;
+        writes.extend(crate::agent_intake::workspace_claim(db, spec).await?);
+        match db.write_list(writes).await {
+            Ok(_) => return read_runtime(db, &spec.agent_id).await,
+            Err(e) if e.is_conflict() => continue,
+            Err(e) => return Err(e.into()),
+        }
     }
-    let mut writes = agent_writes(spec, &[])?;
-    writes.push(crate::agent_intake::workspace_claim(db, spec).await?);
-    db.write_list(writes).await?;
-    read_runtime(db, &spec.agent_id).await
+    Err(error(
+        409,
+        "conflict",
+        "Root or workspace claim changed during creation; retry the same identity",
+    ))
 }
 
 pub(crate) fn terminal(status: &str) -> bool {

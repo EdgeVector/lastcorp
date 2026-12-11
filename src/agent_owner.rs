@@ -981,12 +981,11 @@ pub async fn prepare_resume(
         let audit = json!({"intent":intent,"reply":reply,"previous":previous,"created_at":now_rfc3339(),"updated_by":"owner"});
         let spec: crate::agent_tools::AgentSpec = serde_json::from_value(actor["spec"].clone())
             .map_err(|_| error("invalid_runtime_record", "Root spec is invalid"))?;
-        let workspace = crate::agent_intake::workspace_claim(db, &spec).await?;
-        let mut writes = vec![
-            workspace,
+        let mut writes = crate::agent_intake::workspace_claim(db, &spec).await?;
+        writes.extend([
             doc_write(id, RUNTIME_SLUG, &actor, "owner", Some(row))?,
             doc_write(id, &receipt_slug, &audit, "owner", None)?,
-        ];
+        ]);
         if let Some(state) = &rows[2] {
             if !agent_tools::is_managed_agent(&state.record) {
                 return Err(error(

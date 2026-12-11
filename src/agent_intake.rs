@@ -152,40 +152,90 @@ fn write_work(id: &str, record: Value, current: Option<&StoredRecord>) -> Write 
     }
 }
 
-/// Native manual roots and WorkItem intake share one workspace authority. Child
-/// creation inherits its parent's root instead of reserving a second workspace.
+/// An exclusive directory claim and immutable ancestor markers arbitrate all
+/// overlapping roots without a scan or a growing list of historical owners.
+/// Children inherit root_agent; all returned writes commit with run admission.
 pub(crate) async fn workspace_claim(
     db: &LastDbClient,
     spec: &AgentSpec,
-) -> Result<Write, LastDbError> {
+) -> Result<Vec<Write>, LastDbError> {
     let supplied = Path::new(&spec.workspace);
     let canonical = supplied
         .canonicalize()
         .map_err(|_| error("intake_workspace", "Workspace is unavailable"))?;
-    if canonical != supplied || !canonical.is_dir() {
+    if canonical != supplied || !canonical.is_dir() || canonical.parent().is_none() {
         return Err(error(
             "intake_workspace",
-            "Workspace must remain its original canonical directory",
+            "Workspace must remain its original canonical non-root directory",
         ));
     }
-    let key = format!("runtime-workspace-{}", hash(&spec.workspace));
-    let current = agent_tools::doc(db, OWNER, &key).await?;
-    if let Some(row) = &current {
-        let body = agent_tools::body(row)?;
-        if body["root_agent"] != spec.root_agent {
-            return Err(error("intake_workspace_owned", "Another root owns this workspace. Inspect that owner or select a fresh isolated workspace; no automatic reuse is allowed."));
+    let mut paths = vec![spec.workspace.clone()];
+    let mut ancestor = supplied.parent();
+    while let Some(path) = ancestor {
+        if paths.len() > 32 {
+            return Err(error(
+                "intake_workspace_depth",
+                "Workspace may have at most 32 canonical ancestors",
+            ));
         }
-        // Preserve the original work/scope provenance. Replacing the exact
-        // record is a conditional ownership fence, not a lease renewal.
-        return Ok(Write::replace(
-            SCHEMA_AGENT_DOC,
-            Key::hash_range(OWNER, &key),
-            row.record.clone(),
-            &row.revision,
-        ));
+        paths.push(path.to_string_lossy().into_owned());
+        ancestor = path.parent();
     }
-    let value = json!({"workspace":spec.workspace,"root_agent":spec.root_agent,"scope":spec.project,"created_at":now_rfc3339()});
-    agent_tools::doc_write(OWNER, &key, &value, "owner-intake", current.as_ref())
+    let slugs: Vec<_> = paths
+        .iter()
+        .map(|path| format!("runtime-workspace-{}", hash(path)))
+        .collect();
+    let keys: Vec<_> = slugs
+        .iter()
+        .map(|key| (SCHEMA_AGENT_DOC, OWNER, Some(key.as_str())))
+        .collect();
+    let rows = db.read_keys(&keys).await?;
+    let mut writes = Vec::new();
+    for (index, ((path, key), row)) in paths.iter().zip(&slugs).zip(&rows).enumerate() {
+        if let Some(row) = row {
+            let value = agent_tools::body(row)?;
+            if value["workspace"] != path.as_str() {
+                return Err(error(
+                    "intake_workspace_lease",
+                    "Native workspace claim path does not match its key",
+                ));
+            }
+            let kind = value["lease_kind"].as_str().unwrap_or_else(|| {
+                if value["root_agent"].as_str().is_some_and(|v| !v.is_empty()) {
+                    "exclusive"
+                } else {
+                    "invalid"
+                }
+            });
+            match kind {
+                "descendants" if index == 0 => return Err(error("intake_workspace_overlap", "Another root owns a directory below this workspace. Choose a disjoint isolated workspace; no expiry or automatic reuse is allowed.")),
+                "descendants" => {}, // Shared and immutable: never update a sentinel.
+                "exclusive" => {
+                    if value["root_agent"] != spec.root_agent {
+                        return Err(error("intake_workspace_owned", "Another root owns this workspace or an ancestor directory. Inspect that owner or choose a disjoint isolated workspace; no expiry or automatic reuse is allowed."));
+                    }
+                    // Preserve original work/scope provenance. This conditional
+                    // same-root assertion is an ownership fence, not renewal.
+                    writes.push(Write::replace(SCHEMA_AGENT_DOC, Key::hash_range(OWNER, key), row.record.clone(), &row.revision));
+                }
+                _ => return Err(error("intake_workspace_lease", "Native workspace claim has an unknown ownership format")),
+            }
+        } else {
+            let value = if index == 0 {
+                json!({"lease_kind":"exclusive","workspace":path,"root_agent":spec.root_agent,"scope":spec.project,"created_at":now_rfc3339()})
+            } else {
+                json!({"lease_kind":"descendants","workspace":path,"created_at":now_rfc3339()})
+            };
+            writes.push(agent_tools::doc_write(
+                OWNER,
+                key,
+                &value,
+                "owner-intake",
+                None,
+            )?);
+        }
+    }
+    Ok(writes)
 }
 
 fn owner_message(id: &str, title: &str, detail: &str) -> Write {
@@ -364,21 +414,10 @@ async fn prepare(
             .await;
         }
         let root = root_id(&id);
-        let workspace_slug = format!("runtime-workspace-{}", hash(&path.to_string_lossy()));
-        let claims = db
-            .read_keys(&[
-                (SCHEMA_AGENT_DOC, OWNER, Some(&workspace_slug)),
-                (SCHEMA_AGENT_DOC, &root, Some(agent_tools::RUNTIME_SLUG)),
-            ])
-            .await?;
-        if let Some(lease) = &claims[0] {
-            let lease = agent_tools::body(lease)?;
-            if lease["root_agent"] != root {
-                return blocked(db, record, rows[0].as_ref(), rows[1].as_ref(), &target,
-                    "This workspace belongs to another root. Native intake never reuses or resets a prior root's workspace; register a fresh owner-approved clean isolated workspace.").await;
-            }
-        }
-        if claims[1].is_some() {
+        if agent_tools::doc(db, &root, agent_tools::RUNTIME_SLUG)
+            .await?
+            .is_some()
+        {
             return Err(error("intake_root_unknown", "Root already exists without this intake's completed ownership receipt; inspect native state"));
         }
         let title = record["title"].as_str().unwrap_or("Operational work");
@@ -389,6 +428,20 @@ async fn prepare(
             goal: format!("Original WorkItem: {id}\nTitle: {}\nAssignment: {}\nAcceptance: {}\nRead the full original record with get_work. Own planning, delegation and delivery under native policy. Preserve this original work ID; do not create a duplicate of it.", bounded(title, 500), bounded(summary, 4900), bounded(signal, 1600)),
             workspace: path.display().to_string(), max_turns: template["max_turns"].as_u64().expect("validated") as u32,
             wall_time_secs: template["wall_time_secs"].as_u64().expect("validated") };
+        let workspace_writes = match workspace_claim(db, &spec).await {
+            Ok(writes) => writes,
+            Err(e) => {
+                return blocked(
+                    db,
+                    record,
+                    rows[0].as_ref(),
+                    rows[1].as_ref(),
+                    &target,
+                    &e.message,
+                )
+                .await
+            }
+        };
         let original_kind = rows[1]
             .as_ref()
             .map(agent_tools::body)
@@ -426,9 +479,9 @@ async fn prepare(
         policy["intake_template_revision"] = json!(template_row.revision);
         let receipt = json!({"work_id":id,"scope":target,"root_agent":root,"status":"ready","original_kind":original_kind,
             "spec":spec,"concurrency":template["concurrency"],"template_revision":template_row.revision,"created_at":now_rfc3339()});
-        let lease = json!({"workspace":spec.workspace,"root_agent":root,"work_id":id,"scope":target,"created_at":now_rfc3339()});
         let mut writes = agent_tools::agent_writes(&spec, &[])?;
         writes.pop(); // Replace the initial empty membership with original work membership.
+        writes.extend(workspace_writes);
         writes.extend([
             agent_tools::doc_write(
                 &root,
@@ -452,13 +505,6 @@ async fn prepare(
                 &receipt,
                 "owner-intake",
                 rows[1].as_ref(),
-            )?,
-            agent_tools::doc_write(
-                OWNER,
-                &workspace_slug,
-                &lease,
-                "owner-intake",
-                claims[0].as_ref(),
             )?,
             Write::replace(
                 SCHEMA_AGENT_DOC,
