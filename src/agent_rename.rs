@@ -56,25 +56,66 @@ fn valid_agent_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric())
 }
 
-/// Replace text in every string of a JSON value, in the given order.
-fn rewrite(value: &Value, pairs: &[(String, String)]) -> Value {
-    match value {
-        Value::String(s) => {
-            let mut out = s.clone();
-            for (from, to) in pairs {
-                if !from.is_empty() {
-                    out = out.replace(from.as_str(), to.as_str());
-                }
-            }
-            Value::String(out)
+/// Text replacements, in order, that never touch a protected identifier.
+struct Rewrite {
+    pairs: Vec<(String, String)>,
+    /// A token (ASCII letters, digits, `-`, `_`) that starts with one of these prefixes is
+    /// copied unchanged: papercut slugs and work ids are permanent references.
+    keeps: Vec<String>,
+}
+
+fn is_token_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '-' || c == '_'
+}
+
+impl Rewrite {
+    fn replace_all(&self, text: &str) -> String {
+        let mut out = text.to_string();
+        for (from, to) in &self.pairs {
+            out = out.replace(from.as_str(), to.as_str());
         }
-        Value::Array(items) => Value::Array(items.iter().map(|v| rewrite(v, pairs)).collect()),
-        Value::Object(map) => Value::Object(
-            map.iter()
-                .map(|(k, v)| (k.clone(), rewrite(v, pairs)))
-                .collect(),
-        ),
-        other => other.clone(),
+        out
+    }
+
+    fn text(&self, s: &str) -> String {
+        if self.keeps.is_empty() {
+            return self.replace_all(s);
+        }
+        let mut out = String::with_capacity(s.len());
+        let mut plain_start = 0usize;
+        let mut i = 0usize;
+        while i < s.len() {
+            let at_token_start = !s[..i].chars().next_back().is_some_and(is_token_char);
+            if at_token_start && self.keeps.iter().any(|k| s[i..].starts_with(k.as_str())) {
+                let end = s[i..]
+                    .char_indices()
+                    .find(|(_, c)| !is_token_char(*c))
+                    .map(|(j, _)| i + j)
+                    .unwrap_or(s.len());
+                out.push_str(&self.replace_all(&s[plain_start..i]));
+                out.push_str(&s[i..end]);
+                plain_start = end;
+                i = end;
+                continue;
+            }
+            i += s[i..].chars().next().map_or(1, char::len_utf8);
+        }
+        out.push_str(&self.replace_all(&s[plain_start..]));
+        out
+    }
+
+    /// Apply to every string of a JSON value.
+    fn value(&self, value: &Value) -> Value {
+        match value {
+            Value::String(s) => Value::String(self.text(s)),
+            Value::Array(items) => Value::Array(items.iter().map(|v| self.value(v)).collect()),
+            Value::Object(map) => Value::Object(
+                map.iter()
+                    .map(|(k, v)| (k.clone(), self.value(v)))
+                    .collect(),
+            ),
+            other => other.clone(),
+        }
     }
 }
 
@@ -143,7 +184,7 @@ async fn delete_old(
 }
 
 pub async fn rename(sup: &CompanySupervisor, args: &[String]) -> Result<Value, LastDbError> {
-    let usage = "lastcorp agent rename --from <old-id> --to <new-id> [--title <title>] [--mission <text>] [--replace <old=new>]...";
+    let usage = "lastcorp agent rename --from <old-id> --to <new-id> [--title <title>] [--mission <text>] [--replace <old=new>]... [--keep <id-prefix>]...";
     let from = flag(args, "--from").ok_or_else(|| error("usage", usage))?;
     let to = flag(args, "--to").ok_or_else(|| error("usage", usage))?;
     if !valid_agent_id(&from) || !valid_agent_id(&to) || from == to {
@@ -165,6 +206,13 @@ pub async fn rename(sup: &CompanySupervisor, args: &[String]) -> Result<Value, L
         }
         pairs.push((old.to_string(), new.to_string()));
     }
+
+    let keeps: Vec<String> = flags(args, "--keep")
+        .into_iter()
+        .filter(|k| !k.is_empty())
+        .collect();
+    let replacements = pairs.len();
+    let rw = Rewrite { pairs, keeps };
 
     let keys = [
         (SCHEMA_AGENT_REGISTRY, from.as_str(), None),
@@ -241,7 +289,7 @@ pub async fn rename(sup: &CompanySupervisor, args: &[String]) -> Result<Value, L
     let mut doc_writes = Vec::new();
     for row in &old_docs {
         let range = doc_range(row)?;
-        let mut record = rewrite(&row.record, &pairs);
+        let mut record = rw.value(&row.record);
         record["owner_id"] = json!(to);
         record["updated_at"] = json!(now);
         doc_writes.push((
@@ -254,7 +302,7 @@ pub async fn rename(sup: &CompanySupervisor, args: &[String]) -> Result<Value, L
     }
 
     // 2. Create the new registry and state in one batch.
-    let mut registry = rewrite(&old_reg.record, &pairs);
+    let mut registry = rw.value(&old_reg.record);
     registry["AgentID"] = json!(to);
     registry["RenamedFrom"] = json!(from);
     registry["RenamedAt"] = json!(now);
@@ -262,7 +310,7 @@ pub async fn rename(sup: &CompanySupervisor, args: &[String]) -> Result<Value, L
         registry["Role"] = json!(t);
     }
     let mut state = old_state
-        .map(|row| rewrite(&row.record, &pairs))
+        .map(|row| rw.value(&row.record))
         .unwrap_or_else(|| json!({}));
     state["agent_id"] = json!(to);
     if let Some(t) = &title {
@@ -289,7 +337,7 @@ pub async fn rename(sup: &CompanySupervisor, args: &[String]) -> Result<Value, L
             &to,
             "approved",
             &format!("Renamed agent {from} to {to}"),
-            json!({ "from": from, "to": to, "docs": old_docs.len(), "replacements": pairs.len() }),
+            json!({ "from": from, "to": to, "docs": old_docs.len(), "replacements": replacements }),
         )
         .await;
 
