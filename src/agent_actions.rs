@@ -1288,6 +1288,21 @@ pub async fn assert_root_completion(db: &LastDbClient, root: &str) -> Result<(),
     Ok(())
 }
 
+fn implemented_by(actions: &[Value], metadata: &Value, actor: &str, head: &str) -> bool {
+    metadata["implementers"]
+        .as_array()
+        .is_some_and(|v| v.iter().any(|id| id == actor))
+        || actions.iter().any(|action| {
+            action["status"] == "completed"
+                && action["intent"]["operation"] == "github_push"
+                && action["intent"]["actor"] == actor
+                && action["result"]["repository"] == metadata["repository"]
+                && (action["result"]["head_sha"] == head
+                    || (metadata["branch"].as_str().is_some_and(|v| !v.is_empty())
+                        && action["result"]["branch"] == metadata["branch"]))
+        })
+}
+
 fn approved_review(
     actions: &[Value],
     metadata: &Value,
@@ -1308,9 +1323,12 @@ fn approved_review(
             && action["result"]["base_sha"] == *base
             && action["result"]["verdict"] == "approve"
             && action["result"]["discussion_digest"] == digest(discussion)
-            && !metadata["implementers"]
-                .as_array()
-                .is_some_and(|v| v.contains(&action["result"]["reviewer"]))
+            && !implemented_by(
+                actions,
+                metadata,
+                action["result"]["reviewer"].as_str().unwrap_or(""),
+                head,
+            )
     })
 }
 
@@ -1622,15 +1640,26 @@ async fn push(
     let policy = a.policy.clone();
     let head = head(args)?;
     let branch = branch(args, &policy)?;
-    let workspace = Path::new(&ctx.workspace)
+    let original_workspace = Path::new(&ctx.workspace);
+    let workspace = original_workspace
         .canonicalize()
         .map_err(|_| error("action_workspace", "Workspace is unavailable"))?;
+    if workspace != original_workspace {
+        return Err(error(
+            "action_workspace",
+            "The native-approved workspace path changed",
+        ));
+    }
     let expected = format!(
         "https://github.com/{}",
         policy["repository"].as_str().expect("repository")
     );
     let scratch = Scratch::create()?;
-    let bundle = snapshot_bundle(&workspace, &text(args, "bundle_path", 4096)?, &scratch)?;
+    let bundle = snapshot_bundle(
+        original_workspace,
+        &text(args, "bundle_path", 4096)?,
+        &scratch,
+    )?;
     git(
         &scratch.0,
         &["init".into(), "--bare".into(), ".".into()],
@@ -2043,11 +2072,10 @@ async fn logs(
     let run: Value = serde_json::from_slice(&bytes)
         .map_err(|_| error("action_external_reply", "Invalid CI run JSON"))?;
     if run["id"] != run_id
-        || run["repository"]["full_name"]
+        || !run["repository"]["full_name"]
             .as_str()
             .unwrap_or("")
-            .to_ascii_lowercase()
-            != repo.to_ascii_lowercase()
+            .eq_ignore_ascii_case(&repo)
         || (!correlated && run["head_sha"] != expected)
     {
         return Err(error(
@@ -2249,10 +2277,8 @@ async fn review(
             "This actor has not read the complete exact-head PR snapshot",
         ));
     }
-    if pr_record["implementers"]
-        .as_array()
-        .is_some_and(|v| v.iter().any(|id| id == &ctx.agent_id))
-    {
+    let actions = all_actions(db, &ctx.root_agent).await?;
+    if implemented_by(&actions, &pr_record, &ctx.agent_id, &expected) {
         return Err(error(
             "action_review_independence",
             "An implementer cannot issue the independent review receipt",
@@ -2303,7 +2329,7 @@ async fn review(
             "Only an approving independent review may explicitly resolve bounded finding IDs",
         ));
     }
-    let active = open_findings(&all_actions(db, &ctx.root_agent).await?);
+    let active = open_findings(&actions);
     for id in &resolves {
         if !id.is_string()
             || !read["read_findings"]
@@ -2428,11 +2454,10 @@ async fn verify_run(token: &str, proof: &Value) -> Result<Value, LastDbError> {
         proof["workflow"].as_str().unwrap_or("")
     );
     if run["id"] != id
-        || run["repository"]["full_name"]
+        || !run["repository"]["full_name"]
             .as_str()
             .unwrap_or("")
-            .to_ascii_lowercase()
-            != repo.to_ascii_lowercase()
+            .eq_ignore_ascii_case(repo)
         || run["event"] != "workflow_dispatch"
         || run["path"].as_str().unwrap_or("").split('@').next() != Some(expected_path.as_str())
         || run["head_branch"] != proof["workflow_ref"]
@@ -2754,20 +2779,20 @@ async fn merge(
     }
     let actions = all_actions(db, &ctx.root_agent).await?;
     clean_action_history(&actions, &request.request_id)?;
-    if a.policy["require_independent_review"] != false {
-        if !approved_review(
+    if a.policy["require_independent_review"] != false
+        && !approved_review(
             &actions,
             &pr_receipt,
             number,
             &head,
             &current["baseRefOid"],
             &discussion,
-        ) {
-            return Err(error(
-                "action_review_required",
-                "A distinct actor's current full-read review receipt is required",
-            ));
-        }
+        )
+    {
+        return Err(error(
+            "action_review_required",
+            "A distinct actor's current full-read review receipt is required",
+        ));
     }
     verify_required_proofs(&actions, &a.policy, &head, token).await?;
     // Re-read source/discussion just before the external conditional operation.

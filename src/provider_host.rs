@@ -471,7 +471,7 @@ async fn refresh_lifecycle(lifecycle: &Mutex<Lifecycle>, _state: &HostState) -> 
         let observed = crate::agent_owner::process_marker(record.pid).await;
         observations.push((record, observed));
     }
-    let installed = stable.map(|path| std::fs::metadata(path));
+    let installed = stable.map(std::fs::metadata);
     let mut value = lifecycle
         .lock()
         .map_err(|_| "Provider lifecycle lock failed".to_string())?;

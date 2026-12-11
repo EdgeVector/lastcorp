@@ -3983,66 +3983,6 @@ async fn reset_dirty_worktree(dir: &str) {
     let _ = r2.output().await;
 }
 
-fn split_agy_model_and_effort(model: &str) -> (&str, Option<&str>) {
-    if model.starts_with("gemini-4-") || model.starts_with("claude-") {
-        for effort in ["xhigh", "medium", "high", "low"] {
-            if let Some(base) = model.strip_suffix(&format!("-{}", effort)) {
-                return (base, Some(effort));
-            }
-        }
-    }
-    (model, None)
-}
-
-fn portal_git_backing_dir(cwd: Option<&str>) -> Option<String> {
-    let dir = cwd?;
-    let dot_git = Path::new(dir).join(".git");
-    if !dot_git.is_file() {
-        return None;
-    }
-    let raw = std::fs::read_to_string(&dot_git).ok()?;
-    let gitdir_line = raw.lines().find(|l| l.starts_with("gitdir:"))?;
-    let gitdir_str = gitdir_line.trim_start_matches("gitdir:").trim();
-    let gitdir_path = if Path::new(gitdir_str).is_absolute() {
-        std::path::PathBuf::from(gitdir_str)
-    } else {
-        Path::new(dir).join(gitdir_str)
-    };
-    // Walk ancestors for `.portal` or `.git`, else use two levels up (`.../worktrees/<name>` -> bare git root)
-    for anc in gitdir_path.ancestors() {
-        if let Some(name) = anc.file_name().and_then(|n| n.to_str()) {
-            if name == ".portal" || name == ".git" || name.ends_with(".git") {
-                return Some(anc.to_string_lossy().to_string());
-            }
-        }
-    }
-    gitdir_path
-        .parent()
-        .and_then(|p| p.parent())
-        .map(|p| p.to_string_lossy().to_string())
-}
-
-fn shared_cargo_target_for_cwd(home: &str, cwd: Option<&str>) -> Option<String> {
-    let dir = cwd?;
-    let p = Path::new(dir);
-    if !p.join("Cargo.toml").exists() {
-        return None;
-    }
-    // Never configure local cargo targets for LastDB core engine worktrees.
-    if dir.contains("/lastdb-lastcorp-") || dir.ends_with("/lastdb") {
-        return None;
-    }
-    // Always isolate worktree Cargo artifacts outside main repo checkouts so workers never get write paths into main.
-    Some(format!("{}/.cache/lastcorp-cargo-target", home))
-}
-
-fn portal_git_add_dir_for_write(write_access: bool, cwd: Option<&str>) -> Option<String> {
-    if !write_access {
-        return None;
-    }
-    portal_git_backing_dir(cwd)
-}
-
 pub(crate) enum OperationalReply {
     Completed(String),
     Cancelled,
