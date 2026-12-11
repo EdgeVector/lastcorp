@@ -248,14 +248,10 @@ pub async fn rename(sup: &CompanySupervisor, args: &[String]) -> Result<Value, L
         ));
     }
 
-    let renamed_from = new_reg
-        .and_then(|row| row.record.get("RenamedFrom"))
-        .and_then(Value::as_str)
-        == Some(from.as_str());
-
-    // A finished rename: delete what an in-flight cycle wrote back under the old id.
+    // A finished rename (the old registry is gone and the new one exists): delete what an
+    // in-flight cycle wrote back under the old id.
     if old_reg.is_none() {
-        if !renamed_from {
+        if new_reg.is_none() {
             return Err(error("not_found", format!("agent {from} not found")));
         }
         let deleted = delete_old(sup, &from, None, old_state, &old_docs).await?;
@@ -270,32 +266,45 @@ pub async fn rename(sup: &CompanySupervisor, args: &[String]) -> Result<Value, L
             format!("agent {to} already exists; choose another id"),
         ));
     }
+    // Documents already under the new id must be copies from an interrupted run of this
+    // rename (same range as an old document); they are replaced, anything else refuses.
     let new_docs_existing = sup
         .db
-        .read_range(SCHEMA_AGENT_DOC, &to, None, None, 1)
+        .read_range(SCHEMA_AGENT_DOC, &to, None, None, MAX_DOCS)
         .await?;
-    if !new_docs_existing.is_empty() {
-        return Err(error(
-            "exists",
-            format!("agent {to} already has documents; choose another id"),
-        ));
+    let old_ranges = old_docs
+        .iter()
+        .map(doc_range)
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut copied = std::collections::HashMap::new();
+    for row in &new_docs_existing {
+        let range = doc_range(row)?;
+        if !old_ranges.contains(&range) {
+            return Err(error(
+                "exists",
+                format!("agent {to} already has other documents; choose another id"),
+            ));
+        }
+        copied.insert(range, row.revision.clone());
     }
 
     let now = now_rfc3339();
     let title = flag(args, "--title");
     let mission = flag(args, "--mission");
 
-    // 1. Copy the documents (creates refuse an existing key).
+    // 1. Copy the documents (a create refuses an existing key; an interrupted copy is replaced).
     let mut doc_writes = Vec::new();
     for row in &old_docs {
         let range = doc_range(row)?;
         let mut record = rw.value(&row.record);
         record["owner_id"] = json!(to);
         record["updated_at"] = json!(now);
-        doc_writes.push((
-            size_of(&record),
-            Write::create(SCHEMA_AGENT_DOC, Key::hash_range(&to, &range), record),
-        ));
+        let key = Key::hash_range(&to, &range);
+        let write = match copied.get(&range) {
+            Some(revision) => Write::replace(SCHEMA_AGENT_DOC, key, record.clone(), revision),
+            None => Write::create(SCHEMA_AGENT_DOC, key, record.clone()),
+        };
+        doc_writes.push((size_of(&record), write));
     }
     for batch in batches(doc_writes) {
         sup.db.write_list(batch).await?;
@@ -304,8 +313,6 @@ pub async fn rename(sup: &CompanySupervisor, args: &[String]) -> Result<Value, L
     // 2. Create the new registry and state in one batch.
     let mut registry = rw.value(&old_reg.record);
     registry["AgentID"] = json!(to);
-    registry["RenamedFrom"] = json!(from);
-    registry["RenamedAt"] = json!(now);
     if let Some(t) = &title {
         registry["Role"] = json!(t);
     }
