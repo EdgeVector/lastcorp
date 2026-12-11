@@ -949,17 +949,8 @@ async fn record_worker_failure(
     {
         return Ok(());
     }
-    // Clean up only the legacy pipeline's temporary worktree on failure.
-    if let Some(prev) = rows.get(1).and_then(Option::as_ref) {
-        let wt = prev
-            .record
-            .get("worktree_path")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        if crate::config_env::is_managed_worktree_path(Path::new(wt)) && Path::new(wt).exists() {
-            let _ = tokio::fs::remove_dir_all(wt).await;
-        }
-    }
+    // Failure is not evidence that partial work is disposable. Preserve its
+    // directory and locator for explicit reconciliation or managed adoption.
 
     let now = now_rfc3339();
     upsert_worker_run(
@@ -967,7 +958,6 @@ async fn record_worker_failure(
         item_id,
         json!({
             "exec_stage": "failed",
-            "worktree_path": "",
             "last_error": err_msg,
         }),
     )
