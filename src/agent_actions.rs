@@ -139,7 +139,7 @@ fn root_fence(root: &str, row: &StoredRecord) -> Write {
     )
 }
 
-fn validate_policy(value: &Value) -> Result<(), LastDbError> {
+pub(crate) fn validate_policy(value: &Value) -> Result<(), LastDbError> {
     if value["schema_version"] != 1 || !repository(value["repository"].as_str().unwrap_or("")) {
         return Err(error(
             "action_policy",
@@ -156,6 +156,14 @@ fn validate_policy(value: &Value) -> Result<(), LastDbError> {
     text(value, "base_branch", 100)?;
     text(&value["credential"], "app_id", 80)?;
     text(&value["credential"], "key", 160)?;
+    if value["require_installed_delivery"] == true
+        || value.get("installed_delivery").is_some()
+        || value["allowed_actions"]
+            .as_array()
+            .is_some_and(|ops| ops.iter().any(|op| op == "app_deliver"))
+    {
+        validate_installed_target(&value["installed_delivery"])?;
+    }
     if let Some(dirs) = value.get("filesystem_git_dirs") {
         let dirs = dirs
             .as_array()
@@ -241,6 +249,11 @@ fn validate_policy(value: &Value) -> Result<(), LastDbError> {
         }
     }
     Ok(())
+}
+
+fn validate_installed_target(target: &Value) -> Result<(), LastDbError> {
+    crate::provider_host::validate_app_delivery_target(target)
+        .map_err(|message| error("action_policy", message))
 }
 
 /// Owner-only integration: do not expose this function as a model tool.
@@ -719,7 +732,11 @@ async fn admit(
 ) -> Result<Result<Admission, Value>, LastDbError> {
     let read_only = matches!(
         request.operation.as_str(),
-        "github_inspect" | "github_read" | "github_action_status" | "github_logs"
+        "github_inspect"
+            | "github_read"
+            | "github_action_status"
+            | "github_logs"
+            | "app_delivery_status"
     );
     agent_tools::identifier(&request.request_id, "request ID")?;
     let action_slug = slug("action", &request.request_id);
@@ -816,8 +833,14 @@ async fn admit(
     } else {
         Value::Null
     };
-    let intent = json!({"operation":request.operation,"arguments":request.arguments,"actor":ctx.agent_id,"project":ctx.project,
+    let mut intent = json!({"operation":request.operation,"arguments":request.arguments,"actor":ctx.agent_id,"project":ctx.project,
         "work_id":work_id,"claim_generation":generation,"repository":policy["repository"],"base_branch":policy["base_branch"],"proof_contract":proof_contract});
+    if matches!(
+        request.operation.as_str(),
+        "app_deliver" | "app_delivery_status"
+    ) {
+        intent["delivery_contract"] = policy["installed_delivery"].clone();
+    }
     if let Some(row) = &rows[4] {
         let existing = agent_tools::body(row)?;
         if existing["intent"] != intent {
@@ -846,13 +869,10 @@ async fn admit(
             "This native action is outside project policy",
         ));
     }
-    if matches!(
+    let held = matches!(
         request.operation.as_str(),
-        "github_merge" | "github_dispatch"
-    ) && !policy["holds"].as_array().expect("holds").is_empty()
-    {
-        return Err(error("action_held", "A native release hold is active"));
-    }
+        "github_merge" | "github_dispatch" | "app_deliver"
+    ) && !policy["holds"].as_array().expect("holds").is_empty();
     let mut ids = rows[5]
         .as_ref()
         .map(agent_tools::body)
@@ -881,11 +901,23 @@ async fn admit(
         .map(agent_tools::body)
         .transpose()?
         .unwrap_or(Value::Null);
-    let action = json!({"id":request.request_id,"intent":intent,"status":"executing","effect_started":false,"effect_nonce":nonce,"policy_revision":policy["revision_id"],
+    let mut action = json!({"id":request.request_id,"intent":intent,"status":"executing","effect_started":false,"effect_nonce":nonce,"policy_revision":policy["revision_id"],
         "repository":policy["repository"],"base_branch":policy["base_branch"],
         "first_admitted_run":previous["first_admitted_run"].as_str().unwrap_or(&ctx.run_id),"admitted_run":ctx.run_id,
-        "attempt":previous["attempt"].as_u64().unwrap_or(0)+1,"last_blocked":previous["error"],
+        "attempt":previous["attempt"].as_u64().unwrap_or(0)+1,"last_blocked":previous["error"],"last_denial":previous["last_denial"],
         "created_at":previous["created_at"].as_str().map(str::to_string).unwrap_or_else(now_rfc3339),"updated_at":now_rfc3339(),"result":null});
+    if held {
+        let denial = json!({"request_id":request.request_id,"actor":ctx.agent_id,"run_id":ctx.run_id,
+            "policy_revision":policy["revision_id"],"effect_started":false,"denied_at":now_rfc3339(),
+            "error":{"code":"action_held","message":"A native release hold is active"}});
+        action["status"] = json!("blocked");
+        action["effect_nonce"] = Value::Null;
+        action["error"] = denial["error"].clone();
+        action["finished_at"] = denial["denied_at"].clone();
+        // Keep the last actual native denial after a later same-intent retry
+        // succeeds; changing heads or clearing a hold does not erase the fact.
+        action["last_denial"] = denial;
+    }
     let mut writes = vec![
         root_fence(&ctx.root_agent, rows[1].as_ref().expect("root")),
         agent_tools::doc_write(
@@ -915,6 +947,9 @@ async fn admit(
         &work_row.revision,
     ));
     db.write_list(writes).await?;
+    if held {
+        return Err(error("action_held", "A native release hold is active"));
+    }
     let action_row = agent_tools::doc(db, &ctx.root_agent, &action_slug)
         .await?
         .ok_or_else(|| error("action_receipt", "Admitted action receipt disappeared"))?;
@@ -957,7 +992,10 @@ pub async fn execute(
         Ok(v) => v,
         Err(result) => return Ok(result),
     };
-    let token = match if request.operation == "github_read" {
+    let token = match if matches!(
+        request.operation.as_str(),
+        "github_read" | "app_deliver" | "app_delivery_status"
+    ) {
         Ok(String::new())
     } else {
         credential(&admitted.policy).await
@@ -1127,6 +1165,8 @@ async fn perform(
         "github_merge" => merge(db, ctx, request, a, token).await,
         "github_action_status" => action_status(db, ctx, args, token, &request.request_id).await,
         "github_logs" => logs(db, ctx, request, args, &a.policy, token).await,
+        "app_deliver" => deliver_app(db, ctx, request, a).await,
+        "app_delivery_status" => delivery_status(db, ctx, request, a).await,
         _ => Err(error(
             "action_operation",
             "Unsupported native GitHub action",
@@ -1168,6 +1208,8 @@ pub fn handles(operation: &str) -> bool {
             | "github_merge"
             | "github_action_status"
             | "github_logs"
+            | "app_deliver"
+            | "app_delivery_status"
     )
 }
 
@@ -1182,6 +1224,8 @@ pub fn tool_guide() -> &'static str {
 - github_dispatch: {work_id,claim_generation,pr,proof_id,head_sha}. Requires a current independent full-read review before executing candidate code in a trusted proof workflow. Dispatches only a native-policy proof workflow, exact source input and fixed required inputs. Returns native correlated run ID. Repeat requests reuse existing dispatch rather than launching duplicate workflows.
 - github_action_status: {work_id,claim_generation,action_id}. Reads/reconciles a native receipt and its actual workflow result. This is the only accepted workflow proof source; an arbitrary URL or prose cannot substitute.
 - github_merge: {work_id,claim_generation,pr,head_sha}. Native executor re-reads current checks, GitHub review state/threads, independent exact-head full-discussion review receipt, required exact-source dispatched workflow successes, and owner holds. It merges conditionally on that exact head, never arms auto-merge or bypasses protection. Missing facts require yield/new inspection, not a claim of release.
+- app_deliver: {work_id,claim_generation,merge_action_id}. Requests the ordinary signed-channel upgrade only when owner policy allows it, then requires the installed signed source to match this feature's native merge receipt exactly. A concurrent channel publication can produce a mismatch, which blocks delivery. Uses the supported app sandbox launcher, verifies the app probe and owned current-version service, and preserves normal updater behavior. The model cannot supply an app, version, executable, URL or launch arguments. New publisher/grant consent is never automatic. A release hold blocks installation.
+- app_delivery_status: {work_id,claim_generation,action_id}. Freshly observes or reconciles an earlier app_deliver receipt against the installed signed source and owned live service. Unknown effects require reconciliation; never launch a replacement by changing request IDs. Root completion may require verified installed delivery as well as merge and candidate proof.
 Use stable request IDs for intended operations. completed replays return the native receipt; no-effect blocked actions may be retried with the same intent. An uncertain external effect must be reconciled, never blindly replayed. Never run authenticated gh/git/curl yourself or try to retrieve a token. Local source work remains available in your workspace."#
 }
 
@@ -1258,7 +1302,7 @@ pub async fn assert_root_completion(db: &LastDbClient, root: &str) -> Result<(),
             "Native admitted or uncertain actions remain; reconcile their actual outcomes",
         ));
     }
-    if policy["require_delivery"] == false {
+    if policy["require_delivery"] == false && policy["require_installed_delivery"] != true {
         return Ok(());
     }
     if !open_findings(&actions).is_empty() {
@@ -1284,6 +1328,300 @@ pub async fn assert_root_completion(db: &LastDbClient, root: &str) -> Result<(),
         release["result"]["head_sha"].as_str().unwrap_or(""),
         &token,
     )
+    .await
+    .map_err(|e| error("action_delivery_incomplete", e.message))?;
+    if policy["require_installed_delivery"] == true {
+        require_installed_delivery(db, root, &policy, &actions, release).await?;
+    }
+    Ok(())
+}
+
+fn delivery_arguments(args: &Value, field: &str) -> Result<String, LastDbError> {
+    let allowed = ["work_id", "claim_generation", field];
+    if !args
+        .as_object()
+        .is_some_and(|object| object.keys().all(|key| allowed.contains(&key.as_str())))
+    {
+        return Err(error(
+            "action_arguments",
+            "Delivery accepts only the current work claim and a native action ID",
+        ));
+    }
+    let id = text(args, field, 80)?;
+    agent_tools::identifier(&id, "native action ID")?;
+    Ok(id)
+}
+
+fn delivery_observation(value: &Value, request: &Value) -> Result<Value, LastDbError> {
+    let target = &request["target"];
+    let service = &value["service"];
+    let local = service["url"]
+        .as_str()
+        .and_then(|url| url.strip_prefix("http://127.0.0.1:"))
+        .and_then(|port| port.strip_suffix('/').unwrap_or(port).parse::<u16>().ok())
+        .is_some_and(|port| port > 0);
+    if value["delivered"] != true
+        || value["registry_verified"] != true
+        || value["probe_passed"] != true
+        || value["app_id"] != target["app_id"]
+        || value["repository"] != request["repository"]
+        || value["sha"] != request["merge_sha"]
+        || value["version"] != target["expected_version"]
+        || value["publisher"] != target["publisher_key"]
+        || service["health"] != true
+        || !service["pid"]
+            .as_u64()
+            .is_some_and(|pid| pid > 0 && pid <= u32::MAX as u64)
+        || !service["start_marker"]
+            .as_str()
+            .is_some_and(|v| !v.is_empty() && v.len() <= 128)
+        || !local
+    {
+        return Err(error("action_installed_delivery_unverified", "Native observation did not establish the exact signed source, app probe and owned live service"));
+    }
+    // Publish only a safe receipt projection. Native helper paths, journals and
+    // installer output are not model-controlled artifacts or tool output.
+    Ok(
+        json!({"delivered":true,"registry_verified":true,"probe_passed":true,
+        "app_id":value["app_id"],"repository":value["repository"],"sha":value["sha"],
+        "version":value["version"],"publisher":value["publisher"],"service":{
+            "pid":service["pid"],"start_marker":service["start_marker"],"url":service["url"],"health":true},
+        "observed_at":now_rfc3339(),"merge_action_id":request["merge_action_id"],
+        "delivery_action_id":request["action_id"],"delivery_contract_digest":digest(target)}),
+    )
+}
+
+async fn observe_delivery(request: &Value) -> Result<Value, LastDbError> {
+    crate::provider_host::app_delivery("observe", request)
+        .await
+        .map_err(|message| error("action_installed_delivery_unverified", message))
+}
+
+async fn deliver_app(
+    db: &LastDbClient,
+    ctx: &AgentContext,
+    request: &ToolRequest,
+    a: &mut Admission,
+) -> Result<Value, LastDbError> {
+    let merge_id = delivery_arguments(&request.arguments, "merge_action_id")?;
+    let target = &a.policy["installed_delivery"];
+    validate_installed_target(target)?;
+    let actions = all_actions(db, &ctx.root_agent).await?;
+    clean_action_history(&actions, &request.request_id)?;
+    let release = actions
+        .iter()
+        .rev()
+        .find(|action| {
+            action["status"] == "completed"
+                && action["intent"]["operation"] == "github_merge"
+                && action["result"]["merged"] == true
+                && action["result"]["executed_by_native"] == true
+                && action["result"]["repository"] == a.policy["repository"]
+        })
+        .ok_or_else(|| {
+            error(
+                "action_merge_required",
+                "Installed delivery requires this feature's completed native merge receipt",
+            )
+        })?;
+    if release["id"] != merge_id || !release["result"]["merge_sha"].as_str().is_some_and(sha) {
+        return Err(error("action_merge_required", "Installed delivery must consume the latest native merge receipt and its exact merge commit SHA"));
+    }
+    let prior = actions.iter().find(|action| {
+        action["id"] != request.request_id
+            && action["intent"]["operation"] == "app_deliver"
+            && action["intent"]["arguments"]["merge_action_id"] == merge_id
+            && action["intent"]["delivery_contract"] == *target
+            && action["status"] == "completed"
+    });
+    if let Some(prior) = prior {
+        a.action["delivery_request"] = prior["delivery_request"].clone();
+        let observed = observe_delivery(&a.action["delivery_request"]).await?;
+        return delivery_observation(&observed, &a.action["delivery_request"]);
+    }
+    let node_home = std::env::var_os("LASTDB_HOME")
+        .map(PathBuf::from)
+        .and_then(|path| path.canonicalize().ok())
+        .filter(|path| path.is_absolute() && path.is_dir())
+        .ok_or_else(|| {
+            error(
+                "action_delivery_scope",
+                "Installed delivery requires the native coordinator's canonical LASTDB_HOME",
+            )
+        })?;
+    let delivery_request = json!({"action_id":request.request_id,"root_agent":ctx.root_agent,"node_home":node_home,
+        "policy_revision":a.policy_revision,"target":target,"repository":a.policy["repository"],
+        "merge_action_id":merge_id,"merge_sha":release["result"]["merge_sha"]});
+    a.action["delivery_request"] = delivery_request.clone();
+    // Persist the exact native source and owner target before the host can
+    // install or launch. A dropped socket is reconciled through this request.
+    start_effect(db, ctx, a).await?;
+    let value = crate::provider_host::app_delivery("deliver", &delivery_request)
+        .await
+        .map_err(|message| error("action_installed_delivery_uncertain", message))?;
+    a.action["delivery_observation"] = safe_delivery_outcome(&value);
+    if delivery_no_effect(&value) {
+        a.action["effect_started"] = json!(false);
+        return Err(error("action_delivery_pending", "Native helper confirmed no install or launch was admitted; inspect the signed channel and retry the same intent when ready"));
+    }
+    delivery_observation(&value, &delivery_request)
+}
+
+fn delivery_no_effect(value: &Value) -> bool {
+    matches!(value["status"].as_str(), Some("not_started" | "blocked"))
+        && value["effect_started"] == false
+}
+
+fn safe_delivery_outcome(value: &Value) -> Value {
+    let mut outcome = json!({"delivered":value["delivered"] == true,"effect_started":value["effect_started"] == true});
+    for key in [
+        "status",
+        "reason",
+        "app_id",
+        "sha",
+        "version",
+        "publisher",
+        "observed_sha",
+    ] {
+        if let Some(text) = value[key].as_str().filter(|s| s.len() <= 256) {
+            outcome[key] = json!(text);
+        }
+    }
+    let mut installed = json!({});
+    for key in ["sha", "version", "publisher", "observed_at"] {
+        if let Some(text) = value["observed_install"][key]
+            .as_str()
+            .filter(|s| s.len() <= 256)
+        {
+            installed[key] = json!(text);
+        }
+    }
+    if let Some(source) = value["observed_install"]["source"]
+        .as_str()
+        .filter(|s| s.len() <= 256)
+    {
+        if crate::registry_catalog::parse_github_repo_from_source(source).is_some() {
+            installed["source"] = json!(source);
+        }
+    }
+    outcome["observed_install"] = installed;
+    outcome
+}
+
+async fn delivery_status(
+    db: &LastDbClient,
+    ctx: &AgentContext,
+    request: &ToolRequest,
+    a: &Admission,
+) -> Result<Value, LastDbError> {
+    let id = delivery_arguments(&request.arguments, "action_id")?;
+    if id == request.request_id {
+        return Err(error(
+            "action_arguments",
+            "Inspect an earlier delivery using a separate request ID",
+        ));
+    }
+    let (row, mut action) = read_action(db, &ctx.root_agent, &id).await?;
+    if action["intent"]["operation"] != "app_deliver"
+        || action["intent"]["delivery_contract"] != a.policy["installed_delivery"]
+    {
+        return Err(error(
+            "action_delivery_scope",
+            "Delivery receipt does not match the current native installed-delivery policy",
+        ));
+    }
+    let native_request = action["delivery_request"].clone();
+    let observed = if native_request.is_object() {
+        observe_delivery(&native_request).await?
+    } else if action["effect_started"] == false {
+        json!({"status":"not_started","effect_started":false})
+    } else {
+        return Err(error("action_installed_delivery_uncertain", "An admitted delivery lacks its native source request; owner reconciliation is required"));
+    };
+    action["delivery_observation"] = safe_delivery_outcome(&observed);
+    let completed_before = action["status"] == "completed" && action["result"]["delivered"] == true;
+    if delivery_no_effect(&observed) && !completed_before {
+        action["status"] = json!("blocked");
+        action["effect_started"] = json!(false);
+        action["ready"] = json!(false);
+        action["error"] = json!({"code":"action_delivery_no_effect","message":"Native helper confirmed no install or launch was admitted; same-intent retry is safe"});
+    } else {
+        match delivery_observation(&observed, &native_request) {
+            Ok(result) => {
+                action["result"] = result;
+                action["status"] = json!("completed");
+                action["ready"] = json!(true);
+                action["error"] = Value::Null;
+                action["finished_at"] = json!(now_rfc3339());
+            }
+            Err(error) => {
+                // Historical success stays a completed effect even if its
+                // service later becomes unhealthy. Missing helper state can
+                // never turn that known effect into permission to replay it.
+                if !completed_before {
+                    action["status"] = json!("uncertain");
+                }
+                action["ready"] = json!(false);
+                action["error"] = json!({"code":error.code,"message":error.message});
+            }
+        }
+    }
+    db.write_list(vec![agent_tools::doc_write(
+        &ctx.root_agent,
+        &slug("action", &id),
+        &action,
+        "native",
+        Some(&row),
+    )?])
+    .await?;
+    Ok(
+        json!({"id":id,"status":action["status"],"ready":action["ready"],"result":action["result"],"observation":action["delivery_observation"],"error":action["error"]}),
+    )
+}
+
+async fn require_installed_delivery(
+    db: &LastDbClient,
+    root: &str,
+    policy: &Value,
+    actions: &[Value],
+    release: &Value,
+) -> Result<(), LastDbError> {
+    let delivery = actions
+        .iter()
+        .rev()
+        .find(|action| {
+            action["status"] == "completed"
+                && action["intent"]["operation"] == "app_deliver"
+                && action["intent"]["delivery_contract"] == policy["installed_delivery"]
+                && action["result"]["merge_action_id"] == release["id"]
+                && action["result"]["sha"] == release["result"]["merge_sha"]
+        })
+        .ok_or_else(|| {
+            error(
+                "action_delivery_incomplete",
+                "The exact native merge lacks a completed installed-delivery receipt",
+            )
+        })?;
+    let observed = observe_delivery(&delivery["delivery_request"])
+        .await
+        .map_err(|e| error("action_delivery_incomplete", e.message))?;
+    let observation = delivery_observation(&observed, &delivery["delivery_request"])
+        .map_err(|e| error("action_delivery_incomplete", e.message))?;
+    let id = delivery["id"].as_str().ok_or_else(|| {
+        error(
+            "action_delivery_incomplete",
+            "Invalid native delivery receipt",
+        )
+    })?;
+    let (row, mut current) = read_action(db, root, id).await?;
+    current["last_completion_observation"] = observation;
+    db.write_list(vec![agent_tools::doc_write(
+        root,
+        &slug("action", id),
+        &current,
+        "native",
+        Some(&row),
+    )?])
     .await?;
     Ok(())
 }

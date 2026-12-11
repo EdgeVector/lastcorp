@@ -1236,24 +1236,27 @@ impl AgentRuntime {
 
     async fn claim_run(&self, agent: &str, run: &str) -> Result<(), LastDbError> {
         use lastdb_app_client::{Key, Write};
-        let row = self
-            .supervisor
-            .db
-            .read_keys(&[(SCHEMA_AGENT_DOC, agent, Some("runtime"))])
-            .await?
-            .into_iter()
-            .next()
-            .flatten()
-            .ok_or_else(|| error("agent_missing", "agent runtime record is missing"))?;
-        let mut record = row.record;
-        let mut body: Value = serde_json::from_str(
-            record
-                .get("body_markdown")
-                .and_then(Value::as_str)
-                .unwrap_or(""),
-        )
-        .map_err(|_| error("runtime_invalid", "agent runtime record is invalid"))?;
-        match body.get("status").and_then(Value::as_str) {
+        // Shared-root children may race on the same ownership fence. Only
+        // these no-effect conditional admissions are retried, never a provider.
+        for _ in 0..8 {
+            let row = self
+                .supervisor
+                .db
+                .read_keys(&[(SCHEMA_AGENT_DOC, agent, Some("runtime"))])
+                .await?
+                .into_iter()
+                .next()
+                .flatten()
+                .ok_or_else(|| error("agent_missing", "agent runtime record is missing"))?;
+            let mut record = row.record;
+            let mut body: Value = serde_json::from_str(
+                record
+                    .get("body_markdown")
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+            )
+            .map_err(|_| error("runtime_invalid", "agent runtime record is invalid"))?;
+            match body.get("status").and_then(Value::as_str) {
             Some("running" | "claiming" | "reconciliation_required") => return Err(error("run_already_active", "an active or interrupted run already owns this agent; inspect its process before recovery")),
             Some("waiting" | "ready") if body["current_run"].is_string() => {
                 let owned = self.owned_runs.lock().await.get(agent).cloned();
@@ -1265,41 +1268,55 @@ impl AgentRuntime {
             Some("ready") if body["current_run"].is_null() => {}
             _ => return Err(error("runtime_invalid", "Agent state cannot be claimed; inspect before recovery")),
         }
-        if body.get("stop_requested").and_then(Value::as_bool) == Some(true) {
-            return Err(error("agent_stopped", "agent has a pending stop"));
+            if body.get("stop_requested").and_then(Value::as_bool) == Some(true) {
+                return Err(error("agent_stopped", "agent has a pending stop"));
+            }
+            let spec: AgentSpec = serde_json::from_value(body["spec"].clone())
+                .map_err(|_| error("runtime_invalid", "Agent spec is invalid"))?;
+            if spec.agent_id != agent {
+                return Err(error("runtime_invalid", "Agent spec identity changed"));
+            }
+            let workspace =
+                crate::agent_intake::workspace_claim(&self.supervisor.db, &spec).await?;
+            body["status"] = json!("claiming");
+            body["current_run"] = json!(run);
+            body["coordinator"] = self.coordinator.clone();
+            body["process_exit_confirmed"] = json!(true);
+            body["owner_attention"] = Value::Null;
+            body["wait_kind"] = Value::Null;
+            body["wait_children"] = json!([]);
+            body["wake_at"] = Value::Null;
+            body["owner_action_id"] = Value::Null;
+            record["body_markdown"] = json!(body.to_string());
+            record["updated_at"] = json!(now_rfc3339());
+            match self
+                .supervisor
+                .db
+                .write_list(vec![
+                    workspace,
+                    Write::replace(
+                        SCHEMA_AGENT_DOC,
+                        Key::hash_range(agent, "runtime"),
+                        record,
+                        &row.revision,
+                    ),
+                ])
+                .await
+            {
+                Ok(_) => {}
+                Err(e) if e.is_conflict() => continue,
+                Err(e) => return Err(e.into()),
+            }
+            self.owned_runs
+                .lock()
+                .await
+                .insert(agent.to_string(), run.to_string());
+            return Ok(());
         }
-        body["status"] = json!("claiming");
-        body["current_run"] = json!(run);
-        body["coordinator"] = self.coordinator.clone();
-        body["process_exit_confirmed"] = json!(true);
-        body["owner_attention"] = Value::Null;
-        body["wait_kind"] = Value::Null;
-        body["wait_children"] = json!([]);
-        body["wake_at"] = Value::Null;
-        body["owner_action_id"] = Value::Null;
-        record["body_markdown"] = json!(body.to_string());
-        record["updated_at"] = json!(now_rfc3339());
-        self.supervisor
-            .db
-            .write_list(vec![Write::replace(
-                SCHEMA_AGENT_DOC,
-                Key::hash_range(agent, "runtime"),
-                record,
-                &row.revision,
-            )])
-            .await
-            .map_err(|e| {
-                if e.is_conflict() {
-                    error("runtime_claim_conflict", "another caller claimed the agent")
-                } else {
-                    e.into()
-                }
-            })?;
-        self.owned_runs
-            .lock()
-            .await
-            .insert(agent.to_string(), run.to_string());
-        Ok(())
+        Err(error(
+            "runtime_claim_conflict",
+            "Agent or workspace ownership changed during admission; inspect before retrying",
+        ))
     }
 
     async fn close(&self) {

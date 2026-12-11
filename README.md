@@ -53,9 +53,9 @@ turns. When a request matches an app workflow, LastCorp loads the relevant
 instructions from that installed release before calling the provider. The
 skills guide the reply under the session's existing tool permissions.
 
-## Capable agents (opt-in)
+## Capable agents
 
-New legacy acting turns are refused before provider accounting or workspace reset. Existing processes and passive PR observation remain active; future legacy model retries/repairs pause and retain their worktree for explicit managed adoption. Legacy project/intake producers still require migration to the common runner. Read-only legacy synthesis receives no app/GitHub bindings and only providers with a tool-less mode may run.
+New legacy acting turns are refused before provider accounting or workspace reset. Existing processes and passive PR observation remain active; future legacy model retries/repairs pause and retain their worktree for explicit managed adoption. New project/proposal and automatic work producers now enter the common intake. Missing owner policy blocks work explicitly; it never falls back to legacy execution. Read-only legacy synthesis receives no app/GitHub bindings and only providers with a tool-less mode may run.
 
 The owner supplies an immutable action policy with `agent run --policy-file <JSON>` or `agent policy`. It names the repository, base branch, allowed branch prefix, credential locator, required checks, allowed actions, trusted proof workflow contracts, holds and approved Git metadata directories. Knowledge access is separately scoped by its `knowledge` field. Agents can plan, delegate and request effects; they cannot widen the policy, read credentials or manufacture proof receipts. Policy changes and external-action admission share one native lock and root revision fence.
 
@@ -72,15 +72,14 @@ lastcorp agent run --agent delivery-lead --workspace /path/to/owned-worktree \
 lastcorp agent inspect delivery-lead
 ```
 
-To execute against a registered Shipyard project, select the project and opt into the same runner:
+To execute against a registered Shipyard project, configure its native intake template and submit the goal:
 
 ```bash
-lastcorp project launch main/example "Implement the agreed next step" \
-  --runtime --workspace /path/to/owned-worktree --agent project-delivery-lead
+lastcorp project launch main/example "Implement the agreed next step"
 lastcorp project show main/example
 ```
 
-Without `--runtime`, project launch/resume keeps the read-only conversation behavior described above. Runtime execution requires the installed Codex CLI and its existing authorization. Repository instructions still apply. A native provider host executes Codex tools under a separate deny-by-default filesystem profile and public-network proxy; the model shell receives only its scoped tool capability. The native coordinator retains app bindings and release credentials. Install the helper from the registry native binary using `provider-host install --data-dir <private-app-data>` outside the app sandbox; do not run a checkout binary or grant the model access to helper state. Helper rollover waits for active jobs and their native coordinators to finish, including between-turn waits.
+Project launch/resume now uses the common intake by default. Use ask/chat for read-only advice. Owner intake templates fix scope, an attested isolated workspace and native policy; each original WorkItem gets one deterministic root and an exclusive workspace lease. The intake server starts an independent coordinator through the supported app launcher. It does not embed the actor into its own process. A workspace is not automatically recycled for another root. Runtime execution requires the installed Codex CLI and its existing authorization. Repository instructions still apply. A native provider host executes Codex tools under a separate deny-by-default filesystem profile and public-network proxy; the model shell receives only its scoped tool capability. The native coordinator retains app bindings and release credentials. Install the helper from the registry native binary using `provider-host install --data-dir <private-app-data>` outside the app sandbox; do not run a checkout binary or grant the model access to helper state. Helper rollover waits for active jobs and their native coordinators to finish, including between-turn waits.
 
 During an active run, agents invoke `"$LASTCORP_TOOL_BIN" tool OP --request-id ID` with one JSON arguments object on stdin. The runtime supplies the caller identity over a private authenticated IPC connection. Stable request IDs make repeated mutations return their original receipt; reuse an ID only for the same operation and arguments. `inspect_agent` and `list_work` read current records. Work updates use the current `claim_generation` returned by creation or listing.
 
@@ -93,6 +92,10 @@ Codex's separate native delegation is disabled in this path so child execution u
 A root cannot complete while its team still owns unfinished work or pending owner actions. Mark each item done with an observed result and disposition, or keep the lead waiting for the remaining action. A final model reply or completed child alone is not work completion. If execution or turn allocation ends before the goal is achieved, inspect the saved state and use explicit owner recovery; do not start another team to hide the old records.
 
 ### Owner actions and recovery
+
+Owner `intake set-policy --scope <domain-or-project> --file <JSON> --request-id <id> --confirm-clean-owned-workspace` installs the native template. `intake inspect` reads it; `intake dispatch <original-work-id>` continues the same blocked work after configuration. Templates and workspace leases are native authority, separate from the agent's project brief and Brain findings. Historical retry paths require explicit ownership transfer and never reset an old WorkerRun.
+
+An owner can require installed delivery with `require_installed_delivery` and an `installed_delivery` target. Native `app_deliver` consumes the actual native merge receipt, optionally triggers the existing trusted signed-channel upgrade, verifies the exact installed source/publisher/version and probe, and starts an owned current app service on an allocated loopback port. `app_delivery_status` observes its durable result. New grants, installer failures, unknown process identity, source mismatches and failed health checks block success. A canonical channel can advance concurrently; the tool reports the observed result instead of claiming an atomic source pin. It preserves foreign servers and the updater's canonical index.
 
 An agent can call `request_owner` with `kind`, `request`, optional `work_id` and an optional `payload` object below 8 KiB, plus `summary`, `next_action` and `references`. This creates a durable pending action and returns its `action_id`, requesting `run_id` and `waiting: true`. End the native provider turn immediately so the same lead can wait for an authorized operator. Native activation, credentials and other operations reserved for the owner keep their existing authorization rules. The request does not grant those permissions to the model shell.
 

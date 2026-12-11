@@ -222,14 +222,11 @@ pub async fn run_dogfooder_guardian_cycle(
                     "updated_at": now,
                 });
 
-                let _ = sup
-                    .db
-                    .upsert_with(SCHEMA_WORK_ITEM, &item_id, None, |_| work_rec.clone())
-                    .await;
-                sup.workers
-                    .kick_off_background(sup.clone(), item_id.clone(), true)
-                    .await;
-                auto_fix_dispatched = Some(item_id);
+                if let Ok(value) = crate::agent_intake::create(&sup.db, work_rec, true).await {
+                    if value["intake"]["launch"]["started"] == true {
+                        auto_fix_dispatched = Some(item_id);
+                    }
+                }
             }
         }
     }
@@ -256,10 +253,7 @@ pub async fn run_dogfooder_guardian_cycle(
             .join("\n")
     };
     let fix_line = match &auto_fix_dispatched {
-        Some(wid) => format!(
-            "\n- **Auto-Fix Dispatched**: `{}` -> `LastCorpGuardian`",
-            wid
-        ),
+        Some(wid) => format!("\n- **Common-runner coordinator started**: `{}`", wid),
         None => String::new(),
     };
     let new_section = format!(

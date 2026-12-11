@@ -269,12 +269,16 @@ pub fn is_managed_work(value: &Value) -> bool {
 }
 
 pub fn is_managed_agent(value: &Value) -> bool {
-    value.get("current_workflow").and_then(Value::as_str) == Some(RUNTIME_WORKFLOW)
+    value.get("current_workflow").and_then(Value::as_str) == Some("native-intake")
+        || value.get("current_workflow").and_then(Value::as_str) == Some(RUNTIME_WORKFLOW)
         || value.get("tier").and_then(Value::as_str) == Some("runtime")
         || value
             .get("Capabilities")
             .and_then(Value::as_array)
-            .is_some_and(|v| v.iter().any(|s| s.as_str() == Some(RUNTIME_WORKFLOW)))
+            .is_some_and(|v| {
+                v.iter()
+                    .any(|s| matches!(s.as_str(), Some(RUNTIME_WORKFLOW | "native-intake")))
+            })
 }
 
 pub(crate) fn validate_spec(spec: &AgentSpec) -> Result<(), LastDbError> {
@@ -300,12 +304,19 @@ pub(crate) fn validate_spec(spec: &AgentSpec) -> Result<(), LastDbError> {
     Ok(())
 }
 
-fn agent_writes(spec: &AgentSpec, ancestors: &[String]) -> Result<Vec<Write>, LastDbError> {
+pub(crate) fn initial_runtime(spec: &AgentSpec, ancestors: &[String]) -> Value {
+    json!({"spec":spec,"status":"ready","summary":"","result":"",
+        "children":[],"work_ids":[],"owner_action_ids":[],"ancestors":ancestors,"turns_remaining":spec.max_turns,"turns_granted":spec.max_turns,
+        "turns_used":0,"budget_returned":false,"stop_requested":false,"updated_at":now_rfc3339()})
+}
+
+pub(crate) fn agent_writes(
+    spec: &AgentSpec,
+    ancestors: &[String],
+) -> Result<Vec<Write>, LastDbError> {
     validate_spec(spec)?;
     let now = now_rfc3339();
-    let runtime = json!({"spec":spec,"status":"ready","summary":"","result":"",
-        "children":[],"work_ids":[],"owner_action_ids":[],"ancestors":ancestors,"turns_remaining":spec.max_turns,"turns_granted":spec.max_turns,
-        "turns_used":0,"budget_returned":false,"stop_requested":false,"updated_at":now});
+    let runtime = initial_runtime(spec, ancestors);
     Ok(vec![
         Write::create(
             SCHEMA_AGENT_REGISTRY,
@@ -660,7 +671,9 @@ pub async fn create_agent(db: &LastDbClient, spec: &AgentSpec) -> Result<Value, 
             "Agent identity already exists with a different or incomplete spec",
         ));
     }
-    db.write_list(agent_writes(spec, &[])?).await?;
+    let mut writes = agent_writes(spec, &[])?;
+    writes.push(crate::agent_intake::workspace_claim(db, spec).await?);
+    db.write_list(writes).await?;
     read_runtime(db, &spec.agent_id).await
 }
 

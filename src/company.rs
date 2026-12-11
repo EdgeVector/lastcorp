@@ -1786,147 +1786,19 @@ impl CompanySupervisor {
     }
 
     pub async fn create_work_item(&self, req: NewWorkRequest) -> Result<Value, LastDbError> {
-        if req.work_kind == crate::agent_tools::WORK_KIND {
-            return Err(managed_runtime_error(&req.title));
-        }
         let now = now_rfc3339();
-        let slug_part: String = req
-            .title
-            .to_ascii_lowercase()
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-            .collect::<String>()
-            .split('-')
-            .filter(|s| !s.is_empty())
-            .take(4)
-            .collect::<Vec<_>>()
-            .join("-");
-        let short = &Uuid::new_v4().to_string()[..6];
-        let item_id = format!(
-            "wi-{}-{}",
-            if slug_part.is_empty() {
-                "task"
-            } else {
-                &slug_part
-            },
-            short
-        );
-
-        // Refuse work for a repo GitHub confirms is missing instead of queueing it for a worker
-        // to discover later. Unreachable/auth failures do not block creation.
-        if let Err(e) = crate::repo_preflight::preflight_repo(&req.domain).await {
-            if crate::repo_preflight::is_confirmed_missing(&e) {
-                return Err(LastDbError {
-                    status: 422,
-                    code: "repo_missing".to_string(),
-                    message: e,
-                    index: None,
-                    reason: Some("repo_missing".to_string()),
-                });
-            }
-        }
-
-        let all_states = self.db.read_all_in_schema(SCHEMA_AGENT_STATE).await?;
-        let owner = match req.owner_agent.filter(|s| !s.trim().is_empty()) {
-            Some(explicit) => explicit,
-            None => {
-                self.find_or_hire_guardian_for_domain(&req.domain, &all_states)
-                    .await?
-            }
-        };
-        if self.is_managed_agent(&owner).await? {
-            return Err(managed_runtime_error(&owner));
-        }
-        self.prune_missing_owned_repos(&owner).await;
-
+        let item_id = format!("wi-{}", &Uuid::new_v4().simple().to_string()[..24]);
         let record = json!({
-            "item_id": item_id,
-            "title": req.title,
+            "item_id": item_id, "title": req.title,
             "work_kind": if req.work_kind.is_empty() { "feature" } else { &req.work_kind },
-            "owner_agent": owner,
+            "owner_agent": req.owner_agent.unwrap_or_default(),
             "requested_by": if req.requested_by.is_empty() { "FOUNDER" } else { &req.requested_by },
-            "work_status": "cto_review",
-            "domain": req.domain,
-            "summary": req.summary,
-            "validation_signal": req.validation_signal,
-            "cto_verdict": "pending",
-            "cto_notes": "Submitted to CTO contract verification queue.",
-            "created_at": now,
-            "updated_at": now,
+            "domain": req.domain, "summary": req.summary,
+            "validation_signal": req.validation_signal, "created_at": now, "updated_at": now
         });
-
-        self.db
-            .create_record(SCHEMA_WORK_ITEM, &item_id, None, record.clone())
-            .await?;
-
-        self.log_ledger(
-            if req.requested_by.is_empty() {
-                "FOUNDER"
-            } else {
-                &req.requested_by
-            },
-            "WORK_CREATED",
-            &item_id,
-            "info",
-            &format!(
-                "Created '{}' in domain '{}' -> assigned {} (queued for CTO review)",
-                req.title, req.domain, owner
-            ),
-            record.clone(),
-        )
-        .await?;
-
-        // Fast deterministic pre-check gives instant feedback on hard contract violations (0 tokens).
-        let (det_ok, det_notes) = evaluate_cto_contracts(
-            &req.title,
-            &req.summary,
-            &req.validation_signal,
-            &req.domain,
-        );
-        if !det_ok {
-            let rej_now = now_rfc3339();
-            self.db
-                .upsert_with(SCHEMA_WORK_ITEM, &item_id, None, |cur| {
-                    let mut r = cur.map(|c| c.record.clone()).unwrap_or_else(|| json!({}));
-                    r["work_status"] = json!("rejected");
-                    r["cto_verdict"] = json!("rejected");
-                    r["cto_notes"] = json!(det_notes);
-                    r["updated_at"] = json!(rej_now);
-                    r
-                })
-                .await?;
-            let _ = self
-                .log_ledger(
-                    "CTO",
-                    "CONTRACT_REJECTED",
-                    &item_id,
-                    "rejected",
-                    &format!("Blocked '{}': {}", req.title, det_notes),
-                    json!({ "item_id": item_id, "reason": det_notes }),
-                )
-                .await;
-            let _ = self.compile_daily_digest("COO").await;
-            return Ok(self
-                .db
-                .read_one(SCHEMA_WORK_ITEM, &item_id, None)
-                .await?
-                .map(|r| r.record)
-                .unwrap_or(record));
-        }
-
-        // Launch the event-driven LLM pipeline (CEO Scope -> CTO Review -> Worktree Coding Worker -> PR/Signal)!
-        self.workers
-            .kick_off_background(self.clone(), item_id.clone(), req.auto_execute)
-            .await;
-
-        let updated = self
-            .db
-            .read_one(SCHEMA_WORK_ITEM, &item_id, None)
-            .await?
-            .map(|r| r.record)
-            .unwrap_or(record);
-
-        Ok(updated)
+        // The agent owns planning and delegation. There is no legacy CEO/CTO
+        // model gate, guardian hire, or coding worker before native intake.
+        crate::agent_intake::create(&self.db, record, req.auto_execute).await
     }
 
     pub async fn act_on_work_item(
@@ -1945,9 +1817,16 @@ impl CompanySupervisor {
             });
         };
         if crate::agent_tools::is_managed_work(&cur.record) {
-            return Err(managed_runtime_error(item_id));
+            return crate::agent_intake::act(&self.db, item_id, action, note.as_deref()).await;
         }
 
+        if matches!(
+            action,
+            "approve_hire" | "approve" | "resume" | "re_review" | "execute" | "dispatch_worker"
+        ) {
+            return Err(LastDbError { status: 409, code: "legacy_adoption_required".into(),
+                message: "Historical work is drain-only. Inspect its process, PR and retained worker record, then explicitly transfer its stopped ownership into the common runner. This action does not reset it.".into(), index: None, reason: None });
+        }
         let kind = cur
             .record
             .get("work_kind")
@@ -2677,8 +2556,8 @@ impl CompanySupervisor {
                         let wid = rec.get("item_id").and_then(|v| v.as_str()).unwrap_or("");
                         let wtitle = rec.get("title").and_then(|v| v.as_str()).unwrap_or("");
                         action_taken = Some(format!(
-                            "Initiated **{}** (`{}`) and dispatched **`LastCorpGuardian`** in an isolated worktree. Watch its live 5-stage progress in the **Work** tab!",
-                            wtitle, wid
+                            "Created **{}** (`{}`) through native intake: status `{}`, owner `{}`. Inspect its original WorkItem and native launch receipt for execution state.",
+                            wtitle, wid, rec["work_status"].as_str().unwrap_or("unknown"), rec["owner_agent"].as_str().unwrap_or("unknown")
                         ));
                     }
                     None => {
@@ -2694,55 +2573,7 @@ impl CompanySupervisor {
                     || lower.contains("failed")
                     || lower.contains("blocked"))
             {
-                let all_w = crate::work_index::open_items(&self.db).await?;
-                let mut requeued = Vec::new();
-                let now_iso = now_rfc3339();
-                for w in all_w {
-                    let iid = w
-                        .record
-                        .get("item_id")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let st = w
-                        .record
-                        .get("work_status")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    if iid.starts_with("pc-") && st == "needs_attention" {
-                        let _ = self
-                            .db
-                            .upsert_with(SCHEMA_WORK_ITEM, &iid, None, |cur| {
-                                let mut r =
-                                    cur.map(|c| c.record.clone()).unwrap_or_else(|| json!({}));
-                                r["work_status"] = json!("active");
-                                r["updated_at"] = json!(now_iso);
-                                r
-                            })
-                            .await;
-                        let _ = self
-                            .db
-                            .upsert_with(SCHEMA_WORKER_RUN, &iid, None, |cur| {
-                                let mut r =
-                                    cur.map(|c| c.record.clone()).unwrap_or_else(|| json!({}));
-                                r["exec_stage"] = json!("queued");
-                                r["last_error"] = json!("");
-                                r["updated_at"] = json!(now_iso);
-                                r
-                            })
-                            .await;
-                        requeued.push(iid);
-                    }
-                }
-                action_taken = Some(if requeued.is_empty() {
-                    "No `pc-*` papercut work items are currently in `needs_attention`.".to_string()
-                } else {
-                    format!(
-                        "Re-queued **{}** previously stalled papercut initiative(s) (`{}`) back to `active` so their Domain Guardians dispatch fresh isolated worktree workers.",
-                        requeued.len(),
-                        requeued.join("`, `")
-                    )
-                });
+                action_taken = Some("Use the original managed WorkItem's execute/resume controls. Historical legacy work requires explicit stopped ownership transfer; chat does not reset its worker or start another engine.".into());
             } else if lower.starts_with("feature:")
                 || lower.starts_with("propose:")
                 || lower.starts_with("deliver:")
@@ -2774,7 +2605,7 @@ impl CompanySupervisor {
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
                 let verdict = created
-                    .get("cto_verdict")
+                    .get("work_status")
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
                 let owner = created
@@ -2782,7 +2613,7 @@ impl CompanySupervisor {
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
                 action_taken = Some(format!(
-                    "Logged initiative **`{}`**, routed it through `CTO` contract verification (`verdict: {}`), and assigned **`{}`** to drive execution.",
+                    "Created original WorkItem **`{}`** through common-runner intake (status `{}`, owner `{}`). Native policy and the coordinator receipt determine whether execution can start.",
                     wi_id, verdict, owner
                 ));
             }

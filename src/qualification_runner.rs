@@ -1461,9 +1461,7 @@ pub async fn queue_original_symptom_qualifications(
             "created_at": now,
             "updated_at": now,
         });
-        if sup
-            .db
-            .create_record(SCHEMA_WORK_ITEM, &item_id, None, record)
+        if crate::agent_intake::create(&sup.db, record, true)
             .await
             .is_ok()
         {

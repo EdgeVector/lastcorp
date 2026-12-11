@@ -4,10 +4,7 @@ use crate::company::{comm_message, CompanySupervisor};
 use crate::lastdb::{LastDbError, StoredRecord};
 use crate::probes::{probe_project_register, ProjectRegisterItem};
 use crate::registry_catalog::declared_project_register_cli_command;
-use crate::schemas::{
-    SCHEMA_AGENT_DOC, SCHEMA_AGENT_REGISTRY, SCHEMA_AGENT_STATE, SCHEMA_COMM_MESSAGE,
-    SCHEMA_PROJECT_RUN,
-};
+use crate::schemas::{SCHEMA_AGENT_STATE, SCHEMA_COMM_MESSAGE, SCHEMA_PROJECT_RUN};
 use crate::time_util::{format_rfc3339_secs, now_epoch_secs, now_rfc3339, parse_rfc3339_secs};
 use lastdb_app_client::{Key, Write};
 use serde::{Deserialize, Serialize};
@@ -311,9 +308,8 @@ pub async fn list() -> Result<Value, LastDbError> {
     Ok(json!({ "projects": register.projects }))
 }
 
-/// Opt-in project execution uses the same capable runner as standalone agents.
-/// The existing project receipt remains a conversation/ownership record, not a
-/// claim that an observed user outcome has been delivered.
+/// All project execution enters native WorkItem intake. The server records the
+/// association, while the independently bound coordinator owns actual work.
 pub async fn run_runtime(
     sup: &CompanySupervisor,
     action: ProjectAction,
@@ -322,140 +318,119 @@ pub async fn run_runtime(
     workspace: &std::path::Path,
     agent_id: &str,
 ) -> Result<Value, LastDbError> {
+    if action != ProjectAction::Resume {
+        return Err(error(409, "native_intake_identity", "New project intake derives its root from the original WorkItem. Use project launch without historical --runtime/--agent flags, after registering the native workspace policy."));
+    }
+    let workspace = workspace
+        .canonicalize()
+        .map_err(|_| error(400, "workspace_missing", "Workspace is unavailable."))?;
+    run_intake(sup, action, input, brief, Some(&workspace), Some(agent_id)).await
+}
+
+async fn run_intake(
+    sup: &CompanySupervisor,
+    action: ProjectAction,
+    input: &str,
+    brief: &str,
+    workspace: Option<&std::path::Path>,
+    expected_agent: Option<&str>,
+) -> Result<Value, LastDbError> {
     if action == ProjectAction::Resolve {
         return Err(error(
             400,
             "invalid_project_action",
-            "The capable runner supports launch or resume.",
+            "Execution supports launch or resume.",
         ));
     }
     if std::env::var_os("LASTCORP_RUN_TOKEN").is_some() {
         return Err(error(
             403,
             "tool_required",
-            "Agents must use their scoped management tools.",
+            "Agents must use scoped work tools.",
         ));
     }
     let key = project_key(input)?;
     let brief = valid_text(brief, BRIEF_LIMIT, true)?;
-    let workspace = std::fs::canonicalize(workspace)
-        .map_err(|_| error(400, "workspace_missing", "Workspace does not exist."))?;
-    if !workspace.is_dir() {
-        return Err(error(
-            400,
-            "workspace_invalid",
-            "Workspace must be a directory.",
-        ));
-    }
-    crate::config_env::refuse_install_tree(&workspace, "agent runtime")
-        .map_err(|message| error(400, "workspace_invalid", message))?;
-    let project = load_project(&key).await?;
-    let goal = format!(
-        "Project: {}\nOutcome: {}\nRequest: {}",
-        project.entry.name, project.entry.north_star, brief
-    );
-    let spec = crate::agent_tools::AgentSpec {
-        agent_id: agent_id.to_string(),
-        parent_agent: None,
-        root_agent: agent_id.to_string(),
-        project: key.clone(),
-        goal: goal.clone(),
-        workspace: workspace.display().to_string(),
-        max_turns: 6,
-        wall_time_secs: 180,
-    };
-    crate::agent_tools::validate_spec(&spec)?;
-    let rows = sup
-        .db
-        .read_keys(&[
-            (SCHEMA_PROJECT_RUN, key.as_str(), None),
-            (
-                SCHEMA_AGENT_DOC,
-                agent_id,
-                Some(crate::agent_tools::RUNTIME_SLUG),
-            ),
-            (SCHEMA_AGENT_REGISTRY, agent_id, None),
-            (SCHEMA_AGENT_STATE, agent_id, None),
-        ])
-        .await?;
-    let existing = rows[0].as_ref();
-    let mut run = decode_run(existing)?;
+    let (project, mut rows) = tokio::try_join!(
+        load_project(&key),
+        sup.db
+            .read_keys(&[(SCHEMA_PROJECT_RUN, key.as_str(), None)])
+    )?;
+    let existing = rows.pop().flatten();
+    let mut run = decode_run(existing.as_ref())?;
     validate_eligibility(&project, &run, action, brief)?;
-    // Refuse incompatible identities before recording a running project. Agent
-    // creation still uses its conditional writes to arbitrate concurrent changes.
-    if rows[1..].iter().any(Option::is_some) {
-        let compatible = match (&rows[1], &rows[2], &rows[3]) {
-            (Some(runtime), Some(registry), Some(state)) => {
-                let value: Value =
-                    serde_json::from_str(runtime.record["body_markdown"].as_str().unwrap_or(""))
-                        .unwrap_or(Value::Null);
-                value.get("spec") == Some(&json!(spec))
-                    && crate::agent_tools::is_managed_agent(&registry.record)
-                    && crate::agent_tools::is_managed_agent(&state.record)
-            }
-            _ => false,
-        };
-        if !compatible {
-            return Err(error(
-                409,
-                "agent_exists",
-                "Agent identity already exists with a different or incomplete spec.",
-            ));
+    if let Some(expected) = expected_agent {
+        if run.agent_id != expected || run.route_id != "agent-runtime-intake" {
+            return Err(error(409, "native_intake_identity", "The requested --agent differs from the original native project owner; inspect the original WorkItem."));
+        }
+        let spec = crate::agent_tools::read_spec(&sup.db, expected).await?;
+        if workspace.is_none_or(|path| path != std::path::Path::new(&spec.workspace)) {
+            return Err(error(409, "native_intake_workspace", "The requested workspace differs from the original native project owner's workspace."));
         }
     }
-    run.run_id = Uuid::new_v4().to_string();
-    run.agent_id = agent_id.to_string();
-    run.state = "running".into();
-    run.lease_until = format_rfc3339_secs(now_epoch_secs() + 3_600);
-    run.route_id.clear();
-    run.updated_at = now_rfc3339();
-    let thread = project_thread(&key);
-    let revisions = sup
-        .db
-        .write_list(vec![
-            run_write(&key, existing.map(|r| r.revision.as_str()), &run),
-            message(
-                &thread,
-                &thread,
-                FOUNDER,
-                agent_id,
-                "chat",
-                "Start capable project agent",
-                &goal,
-            ),
-        ])
-        .await?;
-    let revision = revisions.first().ok_or_else(|| {
-        error(
-            502,
-            "missing_revision",
-            "Project claim returned no revision",
-        )
-    })?;
-    let result =
-        crate::agent_runtime::run_project(sup.clone(), &key, &goal, &workspace, agent_id).await;
-    run.state = if result.is_ok() { "handoff" } else { "failed" }.into();
+    if action == ProjectAction::Resume {
+        if run.route_id != "agent-runtime-intake" {
+            return Err(error(409, "legacy_project_owner", "This historical project session requires explicit ownership reconciliation. Intake does not infer process exit from a lease."));
+        }
+        if !brief.is_empty() && run.agent_id != "native-intake" {
+            let runtime = crate::agent_tools::read_runtime(&sup.db, &run.agent_id).await?;
+            crate::agent_owner::owner_message(
+                &sup.db,
+                &[
+                    "--agent".into(),
+                    run.agent_id.clone(),
+                    "--expected-run".into(),
+                    runtime["current_run"].as_str().unwrap_or("none").into(),
+                    "--request-id".into(),
+                    format!("project-{}", Uuid::new_v4().simple()),
+                    "--message".into(),
+                    brief.into(),
+                ],
+            )
+            .await?;
+        }
+        return crate::agent_intake::dispatch(&sup.db, &run.run_id).await;
+    }
+    let id = format!("wi-project-{}", &Uuid::new_v4().simple().to_string()[..24]);
+    let now = now_rfc3339();
+    let record = json!({"item_id":id,"title":format!("Project: {}", project.entry.name),"work_kind":"feature",
+        "owner_agent":"","requested_by":FOUNDER,"domain":key,
+        "summary":format!("Project outcome: {}\nRequest: {}\nReferences: {}", project.entry.north_star, brief, project.entry.links.join("\n")),
+        "validation_signal":"Deliver the requested user behavior with native exact-source release and product evidence.","created_at":now,"updated_at":now});
+    let work = crate::agent_intake::create_project(&sup.db, record, workspace).await?;
+    run.run_id = id.clone();
+    run.agent_id = work["owner_agent"]
+        .as_str()
+        .unwrap_or("native-intake")
+        .into();
+    run.state = if work["work_status"] == "waiting_on_founder" {
+        "blocked"
+    } else {
+        "agent_managed"
+    }
+    .into();
     run.lease_until.clear();
+    run.route_id = "agent-runtime-intake".into();
     run.updated_at = now_rfc3339();
-    let body = match &result {
-        Ok(value) => value.to_string(),
-        Err(e) => e.message.clone(),
-    };
     sup.db
         .write_list(vec![
-            run_write(&key, Some(revision), &run),
+            run_write(
+                &key,
+                existing.as_ref().map(|row| row.revision.as_str()),
+                &run,
+            ),
             message(
-                &thread,
-                &thread,
-                agent_id,
+                &project_thread(&key),
+                &project_thread(&key),
                 FOUNDER,
+                &run.agent_id,
                 "chat",
-                "Capable agent result",
-                &bounded(&body, 8_000),
+                "Project entered the common runner",
+                &format!("Original WorkItem: {id}\n{brief}"),
             ),
         ])
         .await?;
-    result
+    crate::agent_intake::dispatch(&sup.db, &id).await
 }
 
 async fn history(sup: &CompanySupervisor, thread: &str) -> Result<Vec<Value>, LastDbError> {
@@ -545,6 +520,9 @@ pub async fn run(
     key: &str,
     brief: &str,
 ) -> Result<Value, LastDbError> {
+    if action != ProjectAction::Resolve {
+        return run_intake(sup, action, key, brief, None, None).await;
+    }
     let key = project_key(key)?;
     let thread = project_thread(&key);
     let brief = valid_text(brief, BRIEF_LIMIT, true)?;
