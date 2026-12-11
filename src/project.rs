@@ -351,11 +351,8 @@ async fn run_intake(
     }
     let key = project_key(input)?;
     let brief = valid_text(brief, BRIEF_LIMIT, true)?;
-    let (project, mut rows) = tokio::try_join!(
-        load_project(&key),
-        sup.db
-            .read_keys(&[(SCHEMA_PROJECT_RUN, key.as_str(), None)])
-    )?;
+    let run_keys = [(SCHEMA_PROJECT_RUN, key.as_str(), None)];
+    let (project, mut rows) = tokio::try_join!(load_project(&key), sup.db.read_keys(&run_keys))?;
     let existing = rows.pop().flatten();
     let mut run = decode_run(existing.as_ref())?;
     validate_eligibility(&project, &run, action, brief)?;

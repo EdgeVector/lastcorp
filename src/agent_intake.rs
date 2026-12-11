@@ -202,7 +202,7 @@ fn owner_message(id: &str, title: &str, detail: &str) -> Write {
     );
     Write::create(
         SCHEMA_COMM_MESSAGE,
-        Key::hash_range("FOUNDER", range),
+        Key::hash_range("FOUNDER", &range),
         record,
     )
 }
@@ -506,7 +506,9 @@ async fn prepare_retry(
 ) -> Result<Value, LastDbError> {
     for _ in 0..4 {
         match prepare(db, record.clone(), workspace).await {
-            Err(e) if e.is_conflict() => continue,
+            // Match the SDK's Error::Conflict conversion exactly. Other 409
+            // refusals (workspace ownership, policy, scope) are not retries.
+            Err(e) if e.status == 409 && e.code == "conflict" => continue,
             result => return result,
         }
     }

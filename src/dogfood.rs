@@ -1,7 +1,7 @@
 use crate::autonomy::read_autonomy_state;
 use crate::company::CompanySupervisor;
 use crate::lastdb::LastDbError;
-use crate::schemas::{SCHEMA_AGENT_DOC, SCHEMA_WORK_ITEM};
+use crate::schemas::SCHEMA_AGENT_DOC;
 use crate::time_util::now_rfc3339;
 use serde_json::{json, Value};
 use std::path::PathBuf;

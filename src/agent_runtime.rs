@@ -1772,27 +1772,3 @@ pub async fn command(supervisor: CompanySupervisor, args: &[String]) -> Result<V
     runtime.close().await;
     result
 }
-
-pub async fn run_project(
-    supervisor: CompanySupervisor,
-    key: &str,
-    goal: &str,
-    workspace: &Path,
-    agent_id: &str,
-) -> Result<Value, LastDbError> {
-    command(
-        supervisor,
-        &[
-            "run".into(),
-            "--agent".into(),
-            agent_id.into(),
-            "--workspace".into(),
-            workspace.display().to_string(),
-            "--project".into(),
-            key.into(),
-            "--goal".into(),
-            goal.into(),
-        ],
-    )
-    .await
-}

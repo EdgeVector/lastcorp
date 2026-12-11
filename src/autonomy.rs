@@ -8,7 +8,7 @@ use crate::schemas::{
     SCHEMA_AGENT_DOC, SCHEMA_AGENT_STATE, SCHEMA_COMPANY_CONFIG, SCHEMA_WORKER_RUN,
     SCHEMA_WORK_ITEM,
 };
-use crate::time_util::{now_epoch_secs, now_rfc3339, parse_rfc3339_secs, today_ymd};
+use crate::time_util::{now_epoch_secs, now_rfc3339, today_ymd};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::time::Duration;

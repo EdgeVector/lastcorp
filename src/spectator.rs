@@ -7,7 +7,7 @@
 use crate::company::CompanySupervisor;
 use crate::lastdb::{LastDbError, StoredRecord};
 use crate::schemas::{SCHEMA_AGENT_DOC, SCHEMA_WORKER_RUN, SCHEMA_WORK_ITEM};
-use crate::time_util::{now_rfc3339, parse_rfc3339_secs};
+use crate::time_util::parse_rfc3339_secs;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};

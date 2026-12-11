@@ -2,9 +2,7 @@ use crate::autonomy::{read_autonomy_state, update_autonomy_state, AutonomyUpdate
 use crate::company::{CompanySupervisor, NewWorkRequest};
 use crate::lastdb::{LastDbClient, LastDbError, StoredRecord};
 use crate::probes::{probe_lastdb_apps, probe_lastdb_node, probe_papercuts};
-use crate::schemas::{
-    SCHEMA_ACTION_LEDGER, SCHEMA_AGENT_DOC, SCHEMA_AGENT_STATE, SCHEMA_WORKER_RUN, SCHEMA_WORK_ITEM,
-};
+use crate::schemas::{SCHEMA_ACTION_LEDGER, SCHEMA_AGENT_DOC, SCHEMA_AGENT_STATE};
 use crate::time_util::{now_epoch_secs, now_rfc3339};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};

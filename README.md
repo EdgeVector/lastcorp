@@ -4,7 +4,7 @@ Release compatibility and version sources: [VERSIONING.md](VERSIONING.md).
 
 Agent-first autonomous software company over [LastDB](https://github.com/EdgeVector/lastdb).
 
-LastCorp runs a team of persistent AI teammates (`CEO`, `CTO`, `COO`, and domain Guardians) backed by your local LastDB Unix socket (the app socket the launcher gives it), paired with a minimal Grok-style Agent-First web workspace.
+LastCorp runs persistent agents backed by LastDB. Agents plan, delegate, manage work and shared context, and request native delivery effects. The runtime supplies scope, durable ownership, budgets and evidence; it does not require a fixed leadership sequence. Existing leadership and Guardian views remain available for company observation and advice.
 
 ## Install from the LastDB App Registry
 
@@ -44,7 +44,7 @@ lastcorp project conflict main/example main/other-project "Both plans require di
 lastcorp project resolve main/example
 ```
 
-A project session runs the registered project lead, with the CEO handling projects that have no registered LastCorp lead. Each turn receives the current project outcome and recent conversation. These sessions use the existing read-only agent router. LastCorp stores the session receipt and conversation under the project key.
+A project launch creates an original WorkItem through its native policy template and starts that work's independent coordinator. Resume addresses the same original work and root. Each turn receives project context and current team state. Missing policy blocks explicitly; it does not route execution through the CEO. LastCorp retains the project receipt and conversation. Use ask/chat for read-only advice.
 
 A lead's conflict report and an operator's escalation both reach the CEO inbox and pause project sessions pending a decision. **Ask CEO to resolve** brings both project descriptions, when available, and the conflict into a CEO session. If the CEO needs a Founder decision, supply it in a new resolution turn. A completed CEO decision appears in the projects' conversation history.
 
