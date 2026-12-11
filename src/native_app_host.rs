@@ -511,14 +511,14 @@ fn registered_commands(status: &Value, request: &Value) -> Result<(), String> {
 }
 
 async fn process_identity(pid: u32) -> Result<String, String> {
-    crate::agent_owner::process_marker(pid)
+    crate::process_identity::process_marker(pid)
         .await
         .map_err(|_| "Owned process identity is unknown".to_string())?
         .ok_or_else(|| "Owned process exited before its receipt".into())
 }
 
 async fn same_process(pid: u32, expected: &str) -> Result<bool, String> {
-    Ok(crate::agent_owner::process_marker(pid)
+    Ok(crate::process_identity::process_marker(pid)
         .await
         .map_err(|_| "Owned process identity is unknown".to_string())?
         .as_deref()

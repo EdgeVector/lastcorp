@@ -385,7 +385,7 @@ impl ProviderOutcome {
         self.value["provider"] = json!({"pid":process,"start_marker":null,"process_group":process});
         self.value["state"] = json!("spawned");
         self.write()?;
-        let start = crate::agent_owner::process_marker(process)
+        let start = crate::process_identity::process_marker(process)
             .await
             .map_err(|_| {
                 "Provider birth identity is unknown; retain the child for owned cleanup"

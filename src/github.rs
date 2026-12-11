@@ -1,0 +1,710 @@
+//! GitHub, done natively for agents. An agent's shell has no GitHub credential: it commits in
+//! its desk and asks for a clone, a push, a pull request or a merge here. The token comes
+//! from the declared LastSecrets dependency and never reaches the agent.
+//!
+//! One rule for merging: GitHub must report the pull request mergeable with every required
+//! check green. A branch behind its base is updated, and the agent rests until CI reports.
+use crate::company::error;
+use crate::lastdb::LastDbError;
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::Command;
+
+const MAX_OUTPUT: usize = 2 * 1024 * 1024;
+/// The LastSecrets key that holds the GitHub token, unless `LASTCORP_GITHUB_SECRET` names another.
+const DEFAULT_SECRET: &str = "github-token";
+
+fn text(args: &Value, key: &str, max: usize) -> Result<String, LastDbError> {
+    let value = args[key].as_str().unwrap_or("").trim();
+    if value.is_empty() || value.len() > max {
+        return Err(error(
+            400,
+            "invalid_arguments",
+            format!("`{key}` needs 1-{max} bytes"),
+        ));
+    }
+    Ok(value.to_string())
+}
+
+pub fn repository(args: &Value) -> Result<String, LastDbError> {
+    let repo = text(args, "repo", 200)?;
+    let repo = repo
+        .trim_start_matches("https://github.com/")
+        .trim_end_matches(".git")
+        .to_string();
+    let valid = repo.split('/').count() == 2
+        && repo.split('/').all(|part| {
+            !part.is_empty()
+                && !part.starts_with('.')
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        });
+    if !valid {
+        return Err(error(400, "repo_invalid", "`repo` must be owner/name"));
+    }
+    Ok(repo)
+}
+
+fn number(args: &Value) -> Result<u64, LastDbError> {
+    args["number"].as_u64().filter(|n| *n > 0).ok_or_else(|| {
+        error(
+            400,
+            "number_invalid",
+            "`number` must be a pull request number",
+        )
+    })
+}
+
+fn binary(name: &str) -> Result<PathBuf, LastDbError> {
+    for root in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] {
+        let path = Path::new(root).join(name);
+        if path.is_file() {
+            return Ok(path);
+        }
+    }
+    Err(error(
+        503,
+        "program_missing",
+        format!("{name} is not installed"),
+    ))
+}
+
+fn empty_gh_config() -> PathBuf {
+    let dir = std::env::temp_dir().join("lastcorp-empty-gh-config");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+pub struct Output {
+    pub ok: bool,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+async fn run(
+    program: &Path,
+    args: &[String],
+    input: Option<Vec<u8>>,
+    token: Option<&str>,
+    dir: &Path,
+    timeout: u64,
+) -> Result<Output, LastDbError> {
+    let mut command = Command::new(program);
+    command
+        .env_clear()
+        .env(
+            "PATH",
+            "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+        )
+        .env("HOME", crate::config_env::home_dir())
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GH_HOST", "github.com")
+        .env("GH_CONFIG_DIR", empty_gh_config())
+        .env("GH_PROMPT_DISABLED", "1")
+        .env("GH_NO_UPDATE_NOTIFIER", "1")
+        .current_dir(dir)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    if let Some(token) = token {
+        command.env("GH_TOKEN", token);
+    }
+    let mut child = command.spawn().map_err(|e| {
+        error(
+            503,
+            "command_start",
+            format!("{} could not start: {e}", program.display()),
+        )
+    })?;
+    let mut stdin = child.stdin.take();
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let mut stderr = child.stderr.take().expect("piped stderr");
+    let feed = async move {
+        if let (Some(stdin), Some(bytes)) = (stdin.as_mut(), input) {
+            let _ = stdin.write_all(&bytes).await;
+        }
+        drop(stdin);
+    };
+    let read_out = async move {
+        let mut buf = Vec::new();
+        let _ = (&mut stdout)
+            .take(MAX_OUTPUT as u64)
+            .read_to_end(&mut buf)
+            .await;
+        buf
+    };
+    let read_err = async move {
+        let mut buf = Vec::new();
+        let _ = (&mut stderr).take(64 * 1024).read_to_end(&mut buf).await;
+        buf
+    };
+    let all = async {
+        let (_, out, err, status) = tokio::join!(feed, read_out, read_err, child.wait());
+        (out, err, status)
+    };
+    let (out, err, status) = tokio::time::timeout(Duration::from_secs(timeout), all)
+        .await
+        .map_err(|_| {
+            error(
+                504,
+                "command_timeout",
+                format!("{} took longer than {timeout}s", program.display()),
+            )
+        })?;
+    let ok = status.map(|s| s.success()).unwrap_or(false);
+    let redact = |bytes: Vec<u8>| {
+        let mut s = String::from_utf8_lossy(&bytes).to_string();
+        if let Some(token) = token {
+            s = s.replace(token, "<token>");
+        }
+        s
+    };
+    Ok(Output {
+        ok,
+        stdout: redact(out),
+        stderr: redact(err),
+    })
+}
+
+async fn token() -> Result<String, LastDbError> {
+    // Development and CI: a token in serve's own environment. The provider host starts model
+    // turns with its own environment, so agents never see this value.
+    if let Ok(token) = std::env::var("LASTCORP_GITHUB_TOKEN") {
+        let token = token.trim().to_string();
+        if !token.is_empty() && !token.contains('\n') {
+            return Ok(token);
+        }
+    }
+    let key = std::env::var("LASTCORP_GITHUB_SECRET").unwrap_or_else(|_| DEFAULT_SECRET.into());
+    let dep = crate::deps::installed_dependencies()?
+        .into_iter()
+        .find(|d| d.app_id == "lastsecrets")
+        .ok_or_else(|| {
+            error(
+                503,
+                "github_credential",
+                "The LastSecrets app is not installed",
+            )
+        })?;
+    let bytes = crate::deps::dependency_output(&dep, &["get".into(), key.clone()], None, 16 * 1024)
+        .await
+        .map_err(|_| {
+            error(
+                503,
+                "github_credential",
+                format!("LastSecrets has no `{key}`; store a GitHub token there"),
+            )
+        })?;
+    let token = String::from_utf8(bytes)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if token.is_empty() || token.contains('\n') {
+        return Err(error(
+            503,
+            "github_credential",
+            format!("LastSecrets `{key}` is empty"),
+        ));
+    }
+    Ok(token)
+}
+
+async fn gh(token: &str, args: &[&str], input: Option<Value>) -> Result<Output, LastDbError> {
+    let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+    run(
+        &binary("gh")?,
+        &args,
+        input.map(|v| serde_json::to_vec(&v).expect("json")),
+        Some(token),
+        &std::env::temp_dir(),
+        120,
+    )
+    .await
+}
+
+async fn gh_json(token: &str, args: &[&str], input: Option<Value>) -> Result<Value, LastDbError> {
+    let out = gh(token, args, input).await?;
+    if !out.ok {
+        return Err(error(
+            502,
+            "github_refused",
+            out.stderr.trim().chars().take(2000).collect::<String>(),
+        ));
+    }
+    if out.stdout.trim().is_empty() {
+        return Ok(Value::Null);
+    }
+    serde_json::from_str(&out.stdout)
+        .map_err(|_| error(502, "github_reply", "GitHub returned invalid JSON"))
+}
+
+async fn git(dir: &Path, args: &[String], token: Option<&str>) -> Result<Output, LastDbError> {
+    let mut safe: Vec<String> = [
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "credential.helper=",
+        "-c",
+        "protocol.ext.allow=never",
+        "-c",
+        "protocol.file.allow=always",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    if token.is_some() {
+        safe.push("-c".into());
+        safe.push(format!(
+            "credential.https://github.com.helper=!{} auth git-credential",
+            binary("gh")?.display()
+        ));
+    }
+    safe.extend_from_slice(args);
+    run(&binary("git")?, &safe, None, token, dir, 600).await
+}
+
+fn refused(what: &str, out: &Output) -> LastDbError {
+    let detail: String = out.stderr.trim().chars().take(2000).collect();
+    error(502, "github_refused", format!("{what} failed: {detail}"))
+}
+
+/// A path the agent named must be inside its desk.
+fn inside(desk: &Path, raw: &str) -> Result<PathBuf, LastDbError> {
+    let path = if Path::new(raw).is_absolute() {
+        PathBuf::from(raw)
+    } else {
+        desk.join(raw)
+    };
+    let path = path
+        .canonicalize()
+        .map_err(|_| error(400, "path_invalid", format!("{raw} does not exist")))?;
+    let desk = desk.canonicalize().unwrap_or_else(|_| desk.to_path_buf());
+    if !path.starts_with(&desk) {
+        return Err(error(
+            403,
+            "outside_desk",
+            "The path must be inside your desk",
+        ));
+    }
+    Ok(path)
+}
+
+fn branch_name(args: &Value) -> Result<String, LastDbError> {
+    let branch = text(args, "branch", 200)?;
+    let ok = !branch.starts_with('-')
+        && !branch.contains("..")
+        && !branch.contains('@')
+        && branch
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_/.".contains(&b));
+    if !ok {
+        return Err(error(400, "branch_invalid", "Use a plain branch name"));
+    }
+    Ok(branch)
+}
+
+async fn default_branch(token: &str, repo: &str) -> Result<String, LastDbError> {
+    let info = gh_json(token, &["api", &format!("repos/{repo}")], None).await?;
+    Ok(info["default_branch"]
+        .as_str()
+        .unwrap_or("main")
+        .to_string())
+}
+
+/// `github_clone {repo}`: a fresh clone in the agent's desk, ready to commit.
+pub async fn clone(desk: &Path, agent: &str, args: &Value) -> Result<Value, LastDbError> {
+    let repo = repository(args)?;
+    let token = token().await?;
+    let name = repo.split('/').nth(1).unwrap_or("repo").to_string();
+    let target = desk.join(&name);
+    if target.exists() {
+        let out = git(
+            &target,
+            &["fetch".into(), "--prune".into(), "origin".into()],
+            Some(&token),
+        )
+        .await?;
+        if !out.ok {
+            return Err(refused("git fetch", &out));
+        }
+        return Ok(json!({"path": target, "repo": repo, "already_cloned": true, "fetched": true}));
+    }
+    std::fs::create_dir_all(desk).map_err(|e| error(500, "desk", e.to_string()))?;
+    let url = format!("https://github.com/{repo}.git");
+    let out = git(
+        desk,
+        &["clone".into(), "--quiet".into(), url, name.clone()],
+        Some(&token),
+    )
+    .await?;
+    if !out.ok {
+        return Err(refused("git clone", &out));
+    }
+    for (k, v) in [
+        ("user.name", format!("LastCorp {agent}")),
+        ("user.email", format!("{agent}@lastcorp.local")),
+    ] {
+        let _ = git(&target, &["config".into(), k.into(), v], None).await?;
+    }
+    Ok(json!({"path": target, "repo": repo, "cloned": true,
+        "next": "Work and commit in this directory, then call github_push with this path and a new branch."}))
+}
+
+/// `github_push {path, branch}`: push the committed branch from a clone in the desk. The push
+/// runs from a fresh bare copy, so nothing in the desk's Git configuration sees the token.
+pub async fn push(desk: &Path, args: &Value) -> Result<Value, LastDbError> {
+    let path = inside(desk, &text(args, "path", 4096)?)?;
+    let branch = branch_name(args)?;
+    let token = token().await?;
+    let remote = git(
+        &path,
+        &["remote".into(), "get-url".into(), "origin".into()],
+        None,
+    )
+    .await?;
+    let url = remote.stdout.trim().to_string();
+    let repo = repository(&json!({"repo": url}))?;
+    let base = default_branch(&token, &repo).await?;
+    if branch == base {
+        return Err(error(
+            403,
+            "default_branch",
+            format!("Never push to {base}; push a branch and open a pull request"),
+        ));
+    }
+    let head = git(
+        &path,
+        &["rev-parse".into(), format!("refs/heads/{branch}")],
+        None,
+    )
+    .await?;
+    if !head.ok {
+        return Err(error(
+            400,
+            "branch_missing",
+            format!("No local branch {branch} in {}", path.display()),
+        ));
+    }
+    let head = head.stdout.trim().to_string();
+    let scratch =
+        std::env::temp_dir().join(format!("lastcorp-push-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&scratch).map_err(|e| error(500, "scratch", e.to_string()))?;
+    let result = async {
+        let init = git(
+            &scratch,
+            &["init".into(), "--quiet".into(), "--bare".into(), ".".into()],
+            None,
+        )
+        .await?;
+        if !init.ok {
+            return Err(refused("git init", &init));
+        }
+        let fetch = git(
+            &scratch,
+            &[
+                "fetch".into(),
+                "--quiet".into(),
+                "--no-tags".into(),
+                path.display().to_string(),
+                format!("refs/heads/{branch}:refs/heads/{branch}"),
+            ],
+            None,
+        )
+        .await?;
+        if !fetch.ok {
+            return Err(refused("git fetch from the desk", &fetch));
+        }
+        let force = args["force"].as_bool() == Some(true);
+        let mut cmd = vec!["push".into(), "--porcelain".into()];
+        if force {
+            cmd.push("--force-with-lease".into());
+        }
+        cmd.push(format!("https://github.com/{repo}.git"));
+        cmd.push(format!("refs/heads/{branch}:refs/heads/{branch}"));
+        let pushed = git(&scratch, &cmd, Some(&token)).await?;
+        if !pushed.ok {
+            return Err(refused("git push", &pushed));
+        }
+        Ok(json!({"repo": repo, "branch": branch, "head": head, "pushed": true}))
+    }
+    .await;
+    let _ = std::fs::remove_dir_all(&scratch);
+    result
+}
+
+/// `github_open_pr {repo, branch, title, body, base?, draft?}`.
+pub async fn open_pr(args: &Value) -> Result<Value, LastDbError> {
+    let repo = repository(args)?;
+    let branch = branch_name(args)?;
+    let title = text(args, "title", 300)?;
+    let body = args["body"].as_str().unwrap_or("").to_string();
+    let token = token().await?;
+    let base = match args["base"].as_str() {
+        Some(b) if !b.trim().is_empty() => b.trim().to_string(),
+        _ => default_branch(&token, &repo).await?,
+    };
+    // A pull request for this branch may already exist (a turn that opened it was
+    // interrupted before it wrote its note): return that one instead of a second.
+    let owner = repo.split('/').next().unwrap_or("");
+    let existing = gh_json(
+        &token,
+        &[
+            "api",
+            &format!("repos/{repo}/pulls?state=open&head={owner}:{branch}"),
+        ],
+        None,
+    )
+    .await?;
+    if let Some(pr) = existing.as_array().and_then(|list| list.first()) {
+        return Ok(
+            json!({"repo": repo, "number": pr["number"], "url": pr["html_url"],
+            "base": pr["base"]["ref"], "branch": branch, "already_open": true}),
+        );
+    }
+    let created = gh_json(
+        &token,
+        &[
+            "api",
+            "-X",
+            "POST",
+            &format!("repos/{repo}/pulls"),
+            "--input",
+            "-",
+        ],
+        Some(
+            json!({"title": title, "head": branch, "base": base, "body": body,
+            "draft": args["draft"].as_bool().unwrap_or(false)}),
+        ),
+    )
+    .await?;
+    Ok(
+        json!({"repo": repo, "number": created["number"], "url": created["html_url"], "base": base, "branch": branch}),
+    )
+}
+
+const PR_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){number url title state isDraft mergeable mergeStateStatus headRefName baseRefName headRefOid reviewDecision merged mergeCommit{oid} commits(last:1){nodes{commit{statusCheckRollup{state contexts(first:100){nodes{__typename ... on CheckRun{name status conclusion isRequired(pullRequestNumber:$number) detailsUrl} ... on StatusContext{context state isRequired(pullRequestNumber:$number) targetUrl}}}}}}} comments(last:10){nodes{author{login} body createdAt}} reviews(last:10){nodes{author{login} state body}}}}}";
+
+async fn pr_state(token: &str, repo: &str, number: u64) -> Result<Value, LastDbError> {
+    let (owner, name) = repo.split_once('/').expect("owner/name");
+    let data = gh_json(
+        token,
+        &["api", "graphql", "--input", "-"],
+        Some(json!({"query": PR_QUERY, "variables": {"owner": owner, "name": name, "number": number}})),
+    )
+    .await?;
+    let pr = data["data"]["repository"]["pullRequest"].clone();
+    if pr.is_null() {
+        return Err(error(
+            404,
+            "pr_not_found",
+            format!("{repo}#{number} does not exist"),
+        ));
+    }
+    Ok(pr)
+}
+
+/// Summarize the checks: required ones decide; the rest are listed.
+fn checks(pr: &Value) -> Value {
+    let nodes = pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"]["nodes"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let mut required = Vec::new();
+    let mut other = Vec::new();
+    for node in nodes {
+        let (name, state) = if node["__typename"] == "CheckRun" {
+            let state = if node["status"] != "COMPLETED" {
+                "pending".to_string()
+            } else {
+                node["conclusion"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+            };
+            (node["name"].as_str().unwrap_or("").to_string(), state)
+        } else {
+            (
+                node["context"].as_str().unwrap_or("").to_string(),
+                node["state"].as_str().unwrap_or("").to_ascii_lowercase(),
+            )
+        };
+        let entry = json!({"name": name, "state": state});
+        if node["isRequired"] == true {
+            required.push(entry);
+        } else {
+            other.push(entry);
+        }
+    }
+    let green = |s: &str| matches!(s, "success" | "neutral" | "skipped");
+    let failed = |s: &str| {
+        matches!(
+            s,
+            "failure" | "error" | "cancelled" | "timed_out" | "action_required" | "startup_failure"
+        )
+    };
+    let required_green = required
+        .iter()
+        .all(|c| green(c["state"].as_str().unwrap_or("")));
+    let required_failed: Vec<Value> = required
+        .iter()
+        .filter(|c| failed(c["state"].as_str().unwrap_or("")))
+        .cloned()
+        .collect();
+    json!({"required": required, "other": other, "required_green": required_green,
+        "required_failed": required_failed, "required_count": required.len()})
+}
+
+/// `github_pr {repo, number}`: state, mergeability, checks, latest reviews and comments.
+pub async fn pr(args: &Value) -> Result<Value, LastDbError> {
+    let repo = repository(args)?;
+    let number = number(args)?;
+    let token = token().await?;
+    let pr = pr_state(&token, &repo, number).await?;
+    Ok(
+        json!({"repo": repo, "number": number, "url": pr["url"], "title": pr["title"],
+        "state": pr["state"], "merged": pr["merged"], "draft": pr["isDraft"],
+        "mergeable": pr["mergeable"], "merge_state": pr["mergeStateStatus"],
+        "head": pr["headRefOid"], "branch": pr["headRefName"], "base": pr["baseRefName"],
+        "review_decision": pr["reviewDecision"], "checks": checks(&pr),
+        "comments": pr["comments"]["nodes"], "reviews": pr["reviews"]["nodes"]}),
+    )
+}
+
+/// `github_merge {repo, number}`: merge when mergeable and every required check is green.
+/// Behind its base: update the branch and come back after CI. Never merges otherwise.
+pub async fn merge(args: &Value) -> Result<Value, LastDbError> {
+    let repo = repository(args)?;
+    let number = number(args)?;
+    let token = token().await?;
+    let pr = pr_state(&token, &repo, number).await?;
+    if pr["merged"] == true {
+        return Ok(json!({"merged": true, "already": true, "commit": pr["mergeCommit"]["oid"]}));
+    }
+    if pr["state"] != "OPEN" {
+        return Ok(
+            json!({"merged": false, "reason": format!("The pull request is {}", pr["state"])}),
+        );
+    }
+    if pr["isDraft"] == true {
+        return Ok(
+            json!({"merged": false, "reason": "The pull request is a draft; mark it ready first"}),
+        );
+    }
+    let checks = checks(&pr);
+    if pr["mergeStateStatus"] == "BEHIND" {
+        let out = gh(
+            &token,
+            &[
+                "api",
+                "-X",
+                "PUT",
+                &format!("repos/{repo}/pulls/{number}/update-branch"),
+            ],
+            None,
+        )
+        .await?;
+        return Ok(json!({"merged": false, "updated_branch": out.ok,
+            "reason": "The branch was behind its base and was updated; CI runs again",
+            "next": "Set an alarm (for example `in 10m`) and rest, then try github_merge again"}));
+    }
+    if pr["mergeable"] == "CONFLICTING" {
+        return Ok(
+            json!({"merged": false, "reason": "The branch conflicts with its base; merge or rebase it in your desk and push again"}),
+        );
+    }
+    if checks["required_failed"]
+        .as_array()
+        .is_some_and(|f| !f.is_empty())
+    {
+        return Ok(json!({"merged": false, "reason": "Required checks failed", "checks": checks}));
+    }
+    if checks["required_green"] != true || pr["mergeable"] != "MERGEABLE" {
+        return Ok(
+            json!({"merged": false, "reason": "Required checks are still running or GitHub is still computing mergeability",
+            "checks": checks, "next": "Set an alarm and rest, then try again"}),
+        );
+    }
+    let head = pr["headRefOid"].as_str().unwrap_or("").to_string();
+    let merged = gh_json(
+        &token,
+        &[
+            "api",
+            "-X",
+            "PUT",
+            &format!("repos/{repo}/pulls/{number}/merge"),
+            "--input",
+            "-",
+        ],
+        Some(json!({"merge_method": args["method"].as_str().unwrap_or("squash"), "sha": head})),
+    )
+    .await;
+    match merged {
+        Ok(reply) if reply["merged"] == true => {
+            let branch = pr["headRefName"].as_str().unwrap_or("");
+            if !branch.is_empty() {
+                let _ = gh(
+                    &token,
+                    &[
+                        "api",
+                        "-X",
+                        "DELETE",
+                        &format!("repos/{repo}/git/refs/heads/{branch}"),
+                    ],
+                    None,
+                )
+                .await;
+            }
+            Ok(json!({"merged": true, "commit": reply["sha"], "repo": repo, "number": number}))
+        }
+        Ok(reply) => Ok(json!({"merged": false, "reason": reply["message"]})),
+        Err(e) => Ok(json!({"merged": false, "reason": e.message})),
+    }
+}
+
+/// `github_comment {repo, number, body}`.
+pub async fn comment(args: &Value) -> Result<Value, LastDbError> {
+    let repo = repository(args)?;
+    let number = number(args)?;
+    let body = text(args, "body", 60_000)?;
+    let token = token().await?;
+    let reply = gh_json(
+        &token,
+        &[
+            "api",
+            "-X",
+            "POST",
+            &format!("repos/{repo}/issues/{number}/comments"),
+            "--input",
+            "-",
+        ],
+        Some(json!({"body": body})),
+    )
+    .await?;
+    Ok(json!({"url": reply["html_url"]}))
+}
+
+/// `github_read {path}`: one GitHub REST GET, for example `repos/o/r/issues?state=open` or
+/// `repos/o/r/actions/runs/123/logs` is not JSON and is refused; use the jobs API.
+pub async fn read(args: &Value) -> Result<Value, LastDbError> {
+    let path = text(args, "path", 1000)?;
+    let path = path.trim_start_matches('/').to_string();
+    if path.starts_with("http") || path.contains("..") {
+        return Err(error(
+            400,
+            "path_invalid",
+            "Use an API path such as repos/owner/name/issues",
+        ));
+    }
+    let token = token().await?;
+    gh_json(&token, &["api", &path], None).await
+}

@@ -7,19 +7,16 @@
 //! every write, the conditional upsert, and the dashboard change counters.
 
 use lastdb_app_client::{
-    node_ops, node_status, retry_busy, retry_key_filling, Answer, Changes, Client, Error, Key,
-    Read, Record, Retry, Write, Written, READS_PER_REQUEST,
+    retry_busy, retry_key_filling, Answer, Changes, Client, Error, Key, Read, Record, Retry, Write,
+    Written, READS_PER_REQUEST,
 };
 use serde_json::{json, Value};
 use std::fmt;
-use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Clone, Debug)]
 pub struct LastDbClient {
     client: Client,
-    /// Dashboard change detection (counters only, no records), shared by every clone.
-    watch: Arc<crate::change_watch::ChangeWatch>,
 }
 
 #[derive(Debug, Clone)]
@@ -143,22 +140,6 @@ where
         .map_err(join_error)?
 }
 
-/// `lastdb status --json`, through the crate.
-pub async fn status_json(timeout: Duration) -> Result<Value, LastDbError> {
-    tokio::task::spawn_blocking(move || node_status(timeout))
-        .await
-        .map_err(join_error)?
-        .map_err(Into::into)
-}
-
-/// `lastdb ops --json`, through the crate.
-pub async fn ops_json(timeout: Duration) -> Result<Value, LastDbError> {
-    tokio::task::spawn_blocking(move || node_ops(timeout))
-        .await
-        .map_err(join_error)?
-        .map_err(Into::into)
-}
-
 impl LastDbClient {
     /// The crate finds the socket: `LASTDB_SOCKET_PATH` (the launcher gives the app socket), then
     /// `FOLDDB_SOCKET_PATH`, then the owner socket in the LastDB home. Nothing is checked until
@@ -167,13 +148,7 @@ impl LastDbClient {
         let socket = lastdb_app_client::socket_path().unwrap_or_default();
         Self {
             client: Client::at(&socket, "lastcorp"),
-            watch: Arc::new(crate::change_watch::ChangeWatch::new()),
         }
-    }
-
-    /// Dashboard change detection: page versions and the changes-list position.
-    pub fn change_watch(&self) -> &crate::change_watch::ChangeWatch {
-        &self.watch
     }
 
     pub fn socket_path(&self) -> String {
@@ -252,13 +227,7 @@ impl LastDbClient {
     ) -> Result<Vec<Option<StoredRecord>>, LastDbError> {
         let items = keys
             .iter()
-            .map(|(schema, hash, range)| {
-                crate::change_watch::note_dep(crate::change_watch::ReadDep::Hash(
-                    schema.to_string(),
-                    hash.to_string(),
-                ));
-                (schema.to_string(), key_of(hash, *range))
-            })
+            .map(|(schema, hash, range)| (schema.to_string(), key_of(hash, *range)))
             .collect();
         self.read_keyed(items).await
     }
@@ -294,7 +263,6 @@ impl LastDbClient {
     /// then batched reads by key. Costs about n/64 calls; prefer a key or range read when the
     /// caller needs only some records.
     pub async fn read_all_in_schema(&self, schema: &str) -> Result<Vec<StoredRecord>, LastDbError> {
-        crate::change_watch::note_dep(crate::change_watch::ReadDep::Schema(schema.to_string()));
         let keys = self.list_all_keys(schema).await?;
         let items = keys
             .iter()
@@ -337,22 +305,7 @@ impl LastDbClient {
         cursor: Option<&str>,
         limit: usize,
     ) -> Result<RangePage, LastDbError> {
-        crate::change_watch::note_range_dep(schema, hash, via);
         self.read_range_item(range_read(schema, Some(hash), prefix, via, cursor, limit))
-            .await
-    }
-
-    /// One bounded page through a field marked as sorted: every record in the field's order.
-    /// A sorted field takes no hash.
-    pub async fn read_sorted_page(
-        &self,
-        schema: &str,
-        via: &str,
-        cursor: Option<&str>,
-        limit: usize,
-    ) -> Result<RangePage, LastDbError> {
-        crate::change_watch::note_range_dep(schema, "", Some(via));
-        self.read_range_item(range_read(schema, None, None, Some(via), cursor, limit))
             .await
     }
 
@@ -379,17 +332,13 @@ impl LastDbClient {
         })
     }
 
-    /// One conditional write list (all or nothing). Every WorkItem create/replace gets its
-    /// `finished` and `finished_at` fields here (see `work_index.rs`), so no writer can leave
-    /// them out. The app sends no alternate key values: LastDB computes the entries of marked
+    /// One conditional write list (all or nothing). The app sends no alternate key values: LastDB computes the entries of marked
     /// fields. Returns the new revisions. A busy refusal is sent again by the crate.
     pub(crate) async fn write_list(&self, mutations: Vec<Write>) -> Result<Vec<String>, Error> {
         let written = blocking(&self.client, move |c| {
             retry_busy(Retry::default(), || c.write(&mutations, None))
         })
         .await;
-        // The next dashboard version answer polls past this write (see `change_watch.rs`).
-        self.watch.note_write();
         match written? {
             Written::Applied { revisions } => Ok(revisions),
             Written::Pending { .. } => Err(Error::Unexpected(
@@ -404,9 +353,8 @@ impl LastDbClient {
         schema: &str,
         hash: &str,
         range: Option<&str>,
-        mut record: Value,
+        record: Value,
     ) -> Result<String, LastDbError> {
-        crate::work_index::complete_work_fields(schema, &mut record);
         let m = Write::create(schema, key_of(hash, range), record);
         Ok(self
             .write_list(vec![m])
@@ -431,8 +379,7 @@ impl LastDbClient {
         for _attempt in 0..4 {
             let existing = self.read_one(schema, hash, range).await?;
             let new_record = build_record(existing.as_ref());
-            let mut to_write = new_record.clone();
-            crate::work_index::complete_work_fields(schema, &mut to_write);
+            let to_write = new_record.clone();
             let key = key_of(hash, range);
             let mutation = match &existing {
                 None => Write::create(schema, key, to_write),

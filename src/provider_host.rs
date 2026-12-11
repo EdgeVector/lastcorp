@@ -26,10 +26,6 @@ use uuid::Uuid;
 #[path = "native_app_host.rs"]
 mod native_app_host;
 
-pub fn validate_app_delivery_target(target: &Value) -> Result<(), String> {
-    native_app_host::validate_target(target)
-}
-
 // JSON escaping can expand the bounded 1.5 MiB prompt by up to six times.
 // Keep the encoded transport bound separate from the smaller payload limits.
 const WIRE_LIMIT: usize = 12 * 1024 * 1024;
@@ -606,7 +602,7 @@ async fn refresh_lifecycle(lifecycle: &Mutex<Lifecycle>, _state: &HostState) -> 
     };
     let mut observations = Vec::new();
     for record in records {
-        let observed = crate::agent_owner::process_marker(record.pid).await;
+        let observed = crate::process_identity::process_marker(record.pid).await;
         observations.push((record, observed));
     }
     let installed = stable.map(std::fs::metadata);
@@ -1132,7 +1128,7 @@ pub async fn invoke(
         timeout_ms,
         coordinator: Some(Coordinator {
             pid: std::process::id(),
-            start_marker: crate::agent_owner::process_marker(std::process::id())
+            start_marker: crate::process_identity::process_marker(std::process::id())
                 .await
                 .map_err(|_| {
                     failed(
@@ -1232,7 +1228,7 @@ async fn native_call(operation: &str, payload: Value) -> Result<Value, String> {
             .map_err(|_| "Native host is unavailable")?;
     peer(&stream)?;
     let pid = std::process::id();
-    let marker = crate::agent_owner::process_marker(pid)
+    let marker = crate::process_identity::process_marker(pid)
         .await
         .map_err(|_| "Native client identity is unknown")?
         .ok_or("Native client exited")?;
@@ -1268,23 +1264,6 @@ async fn native_call(operation: &str, payload: Value) -> Result<Value, String> {
         "native_error" => Err(response.text),
         _ => Err("Native effect outcome is unknown; observe its durable receipt".into()),
     }
-}
-
-/// Trusted broker only. Native effects finish and journal their result even if
-/// this client disconnects; a model never supplies target policy or app argv.
-pub async fn app_delivery(operation: &str, request: &Value) -> Result<Value, String> {
-    if !matches!(operation, "deliver" | "observe") {
-        return Err("Unsupported native app operation".into());
-    }
-    native_call(
-        "app_delivery",
-        json!({"operation":operation,"request":request}),
-    )
-    .await
-}
-
-pub async fn start_coordinator(request: &Value) -> Result<Value, String> {
-    native_call("start_coordinator", request.clone()).await
 }
 
 /// Native owner/client point read. Absence is unknown, never proof of no start.
@@ -1422,7 +1401,7 @@ async fn connection(
             .map_err(|_| "Cannot identify native effect peer")?
             .pid()
             .is_some_and(|pid| pid as u32 != coordinator.pid)
-            || crate::agent_owner::process_marker(coordinator.pid)
+            || crate::process_identity::process_marker(coordinator.pid)
                 .await
                 .map_err(|_| "Native effect client identity is unknown")?
                 .as_deref()
@@ -1563,7 +1542,7 @@ async fn connection(
         )
         .await;
     }
-    if !matches!(crate::agent_owner::process_marker(coordinator.pid).await, Ok(Some(marker)) if marker == coordinator.start_marker)
+    if !matches!(crate::process_identity::process_marker(coordinator.pid).await, Ok(Some(marker)) if marker == coordinator.start_marker)
     {
         return reject_provider(
             &mut stream,

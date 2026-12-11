@@ -1,0 +1,416 @@
+//! The tools an agent has. There are no permissions between agents: any agent may spawn,
+//! message, inspect and stop the agents under it, and message anyone.
+use crate::company::{self, error, Alarm, Watch, LEFT, RESTING, WORKING};
+use crate::lastdb::LastDbError;
+use crate::shifts::Runtime;
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+pub const GUIDE: &str = "\
+- whoami {} : your own record.
+- agents {} : everyone in the company.
+- inspect {id} : one agent, with its notes and latest mail.
+- spawn {name, instructions, desk?} : start a new agent under you. desk: \"own\" (default, a new empty directory) or \"mine\" (share your desk). It starts working at once.
+- send {to, subject?, body} : mail to an agent id, \"parent\" or \"owner\". Mail wakes or interrupts the recipient.
+- mail {limit?} : your latest mail, read and unread.
+- note {text} : write a note for your future turns. notes {limit?} : read them.
+- alarm {when, what} : wake yourself later. when: \"in 10m\", \"every 1h\", \"9am\", \"every day 9am\" or an RFC 3339 time.
+- alarm_cancel {id} : cancel one alarm.
+- watch {schema, hash?, what} : wake when records of a LastDB schema change, for example papercuts/Papercut.
+- unwatch {id} : stop one watch.
+- rest {until?} : end your shift until mail arrives (or until the time, written like an alarm).
+- leave {result} : your job is done; your parent gets the result. Agents under you move to your parent.
+- stop {id} : stop an agent under you, and everyone under it.
+- charter {} : read the company charter.
+- app {app, args} : run an installed app's command line, for example {\"app\":\"brain\",\"args\":[\"ask\",\"...\"]}.
+- github_clone {repo} : clone owner/name into your desk (or fetch it again).
+- github_push {path, branch, force?} : push a committed branch from a clone in your desk.
+- github_open_pr {repo, branch, title, body, base?, draft?} : open a pull request (returns the open one if it exists).
+- github_pr {repo, number} : state, mergeability, required checks, reviews, comments.
+- github_merge {repo, number, method?} : merge when GitHub says mergeable and required checks are green; a branch behind its base is updated instead.
+- github_comment {repo, number, body} : comment on a pull request or issue.
+- github_read {path} : one GitHub API read, for example repos/owner/name/issues?state=open.
+";
+
+fn text(args: &Value, key: &str, max: usize) -> Result<String, LastDbError> {
+    let value = args[key].as_str().unwrap_or("").trim();
+    if value.is_empty() || value.len() > max {
+        return Err(error(
+            400,
+            "invalid_arguments",
+            format!("`{key}` needs 1-{max} bytes"),
+        ));
+    }
+    Ok(value.to_string())
+}
+
+fn optional(args: &Value, key: &str, max: usize) -> Result<Option<String>, LastDbError> {
+    match args[key].as_str().map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(v) if v.len() <= max => Ok(Some(v.to_string())),
+        Some(_) => Err(error(
+            400,
+            "invalid_arguments",
+            format!("`{key}` is longer than {max} bytes"),
+        )),
+    }
+}
+
+fn limit(args: &Value, default: usize, max: usize) -> usize {
+    args["limit"]
+        .as_u64()
+        .map(|n| n as usize)
+        .unwrap_or(default)
+        .clamp(1, max)
+}
+
+fn short_id(prefix: &str) -> String {
+    format!(
+        "{prefix}-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..6]
+    )
+}
+
+pub async fn handle(
+    rt: &Arc<Runtime>,
+    me: &str,
+    op: &str,
+    args: &Value,
+) -> Result<Value, LastDbError> {
+    let db = &rt.db;
+    let (agent, _) = company::read_agent(db, me)
+        .await?
+        .ok_or_else(|| error(404, "agent_not_found", "Your agent record is gone"))?;
+    let desk = PathBuf::from(&agent.desk);
+    match op {
+        "whoami" => Ok(agent.view()),
+        "agents" => {
+            let active = rt.active().await;
+            let list: Vec<Value> = company::list_agents(db)
+                .await?
+                .iter()
+                .map(|a| {
+                    let summary: String = a.summary.chars().take(300).collect();
+                    json!({"id": a.id, "name": a.name, "parent": a.parent, "state": a.state,
+                        "in_turn": active.contains(&a.id), "summary": summary, "result": a.result})
+                })
+                .collect();
+            Ok(json!({"agents": list}))
+        }
+        "inspect" => {
+            let id = text(args, "id", 64)?;
+            let (other, _) = company::read_agent(db, &id)
+                .await?
+                .ok_or_else(|| error(404, "agent_not_found", format!("No agent {id}")))?;
+            let notes = company::recent_notes(db, &id, 15).await?;
+            let mail = company::recent_mail(db, &id, 10).await?;
+            Ok(json!({"agent": other.view(), "notes": notes, "mail": mail}))
+        }
+        "spawn" => {
+            let name = text(args, "name", 80)?;
+            let instructions = text(args, "instructions", 20_000)?;
+            let id = company::new_agent_id(&name);
+            let child_desk = match args["desk"].as_str().unwrap_or("own") {
+                "mine" | "share" | "parent" => desk.clone(),
+                _ => {
+                    let d = company::desks_root().join(&id);
+                    std::fs::create_dir_all(&d).map_err(|e| error(500, "desk", e.to_string()))?;
+                    d
+                }
+            };
+            let child = company::new_agent(
+                &id,
+                &name,
+                Some(me),
+                &instructions,
+                &child_desk.display().to_string(),
+            );
+            company::write_agent(db, &child, None).await?;
+            company::send(
+                db,
+                me,
+                &id,
+                "hired",
+                &format!("You were started by {}", agent.name),
+                &instructions,
+            )
+            .await?;
+            rt.nudge(Some(&id));
+            Ok(json!({"id": id, "name": name, "desk": child_desk, "state": WORKING}))
+        }
+        "send" => {
+            let to = text(args, "to", 64)?;
+            let to = match to.as_str() {
+                "parent" => agent
+                    .parent
+                    .clone()
+                    .unwrap_or_else(|| company::OWNER.into()),
+                other => other.to_string(),
+            };
+            if to != company::OWNER {
+                let (target, _) = company::read_agent(db, &to)
+                    .await?
+                    .ok_or_else(|| error(404, "agent_not_found", format!("No agent {to}")))?;
+                if target.state == LEFT {
+                    return Err(error(
+                        409,
+                        "agent_left",
+                        format!("{to} has left the company"),
+                    ));
+                }
+            }
+            if to == me {
+                return Err(error(
+                    400,
+                    "send_to_self",
+                    "Write a note instead of mail to yourself",
+                ));
+            }
+            let body = text(args, "body", 60_000)?;
+            let subject =
+                optional(args, "subject", 300)?.unwrap_or_else(|| body.chars().take(80).collect());
+            let id = company::send(db, me, &to, "message", &subject, &body).await?;
+            rt.nudge(Some(&to));
+            Ok(json!({"sent": id, "to": to}))
+        }
+        "mail" => Ok(json!({"mail": company::recent_mail(db, me, limit(args, 20, 100)).await?})),
+        "note" => {
+            company::add_note(db, me, &text(args, "text", 20_000)?).await?;
+            Ok(json!({"noted": true}))
+        }
+        "notes" => Ok(json!({"notes": company::recent_notes(db, me, limit(args, 25, 200)).await?})),
+        "alarm" => {
+            let when = text(args, "when", 100)?;
+            let what = text(args, "what", 1000)?;
+            let (next_at, every_secs) = company::parse_when(&when)?;
+            let alarm = Alarm {
+                id: short_id("alarm"),
+                what,
+                next_at,
+                every_secs,
+                when,
+            };
+            let set = alarm.clone();
+            company::update_agent(db, me, |a| {
+                if a.alarms.len() >= 50 {
+                    return Err(error(
+                        409,
+                        "too_many_alarms",
+                        "Cancel an alarm first (50 at most)",
+                    ));
+                }
+                a.alarms.push(set.clone());
+                Ok(())
+            })
+            .await?;
+            Ok(json!({"alarm": alarm, "next": company::when_label(next_at)}))
+        }
+        "alarm_cancel" => {
+            let id = text(args, "id", 64)?;
+            company::update_agent(db, me, |a| {
+                a.alarms.retain(|al| al.id != id);
+                Ok(())
+            })
+            .await?;
+            Ok(json!({"cancelled": id}))
+        }
+        "watch" => {
+            let schema = text(args, "schema", 200)?;
+            if schema.starts_with("lastcorp/") {
+                return Err(error(
+                    400,
+                    "watch_own_schema",
+                    "Watch other apps' data; for the company use mail",
+                ));
+            }
+            // Ask the change list for this schema now, so a schema this app cannot read fails here.
+            db.changes(0, Some(&[schema.as_str()]), 1)
+                .await
+                .map_err(|e| {
+                    error(
+                        403,
+                        "watch_refused",
+                        format!("LastDB refused changes for {schema}: {}", e.message),
+                    )
+                })?;
+            let watch = Watch {
+                id: short_id("watch"),
+                schema,
+                hash: optional(args, "hash", 500)?,
+                what: text(args, "what", 1000)?,
+            };
+            let set = watch.clone();
+            company::update_agent(db, me, |a| {
+                if a.watches.len() >= 20 {
+                    return Err(error(
+                        409,
+                        "too_many_watches",
+                        "Remove a watch first (20 at most)",
+                    ));
+                }
+                a.watches.push(set.clone());
+                Ok(())
+            })
+            .await?;
+            Ok(json!({"watch": watch}))
+        }
+        "unwatch" => {
+            let id = text(args, "id", 64)?;
+            company::update_agent(db, me, |a| {
+                a.watches.retain(|w| w.id != id);
+                Ok(())
+            })
+            .await?;
+            Ok(json!({"removed": id}))
+        }
+        "rest" => {
+            let until = match optional(args, "until", 100)? {
+                Some(when) => Some(company::parse_when(&when)?.0),
+                None => None,
+            };
+            company::update_agent(db, me, |a| {
+                a.state = RESTING.into();
+                if let Some(at) = until {
+                    a.alarms.retain(|al| al.id != "rest");
+                    a.alarms.push(Alarm {
+                        id: "rest".into(),
+                        what: "Your rest is over".into(),
+                        next_at: at,
+                        every_secs: None,
+                        when: company::when_label(at),
+                    });
+                }
+                Ok(())
+            })
+            .await?;
+            Ok(
+                json!({"state": RESTING, "until": until.map(company::when_label),
+                "next": "End your turn now. Mail or an alarm starts your next turn."}),
+            )
+        }
+        "leave" => {
+            let result = text(args, "result", 20_000)?;
+            if agent.parent.is_none() {
+                return Err(error(409, "first_agent_stays", "You are the first agent: the owner talks to you, so you never leave. Report to the owner and rest instead."));
+            }
+            rt.left_itself(me).await;
+            let parent = agent.parent.clone();
+            let kept = result.clone();
+            company::update_agent(db, me, |a| {
+                a.state = LEFT.into();
+                a.result = Some(kept.clone());
+                a.alarms.clear();
+                a.watches.clear();
+                Ok(())
+            })
+            .await?;
+            for child in company::list_agents(db)
+                .await?
+                .into_iter()
+                .filter(|a| a.parent.as_deref() == Some(me) && a.state != LEFT)
+            {
+                let new_parent = parent.clone();
+                let _ = company::update_agent(db, &child.id, |a| {
+                    a.parent = new_parent.clone();
+                    Ok(())
+                })
+                .await;
+            }
+            let to = parent.unwrap_or_else(|| company::OWNER.into());
+            company::send(
+                db,
+                me,
+                &to,
+                "result",
+                &format!("{} finished", agent.name),
+                &result,
+            )
+            .await?;
+            rt.nudge(Some(&to));
+            Ok(json!({"state": LEFT, "next": "End your turn now."}))
+        }
+        "stop" => {
+            let id = text(args, "id", 64)?;
+            let agents = company::list_agents(db).await?;
+            let mut cursor = agents
+                .iter()
+                .find(|a| a.id == id)
+                .and_then(|a| a.parent.clone());
+            let mut under_me = false;
+            while let Some(p) = cursor {
+                if p == me {
+                    under_me = true;
+                    break;
+                }
+                cursor = agents
+                    .iter()
+                    .find(|a| a.id == p)
+                    .and_then(|a| a.parent.clone());
+            }
+            if !under_me {
+                return Err(error(
+                    403,
+                    "not_yours",
+                    "You can stop only agents under you; ask their parent",
+                ));
+            }
+            Ok(json!({"stopped": rt.stop(&id, me).await?}))
+        }
+        "charter" => Ok(json!({"charter": company::read_charter(db).await?.map(|(t, _)| t)})),
+        "app" => app(args).await,
+        "github_clone" => crate::github::clone(&desk, me, args).await,
+        "github_push" => crate::github::push(&desk, args).await,
+        "github_open_pr" => crate::github::open_pr(args).await,
+        "github_pr" => crate::github::pr(args).await,
+        "github_merge" => crate::github::merge(args).await,
+        "github_comment" => crate::github::comment(args).await,
+        "github_read" => crate::github::read(args).await,
+        _ => Err(error(
+            404,
+            "unknown_tool",
+            format!("No tool `{op}`. Tools:\n{GUIDE}"),
+        )),
+    }
+}
+
+async fn app(args: &Value) -> Result<Value, LastDbError> {
+    let id = text(args, "app", 64)?;
+    if id == "lastsecrets" {
+        return Err(error(
+            403,
+            "secrets",
+            "Agents do not read secrets; the GitHub tools use the token for you",
+        ));
+    }
+    let argv: Vec<String> = args["args"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    if argv.len() > 40 || argv.iter().any(|a| a.len() > 20_000) {
+        return Err(error(
+            400,
+            "invalid_arguments",
+            "`args` is a list of at most 40 strings",
+        ));
+    }
+    let dep = crate::deps::installed_dependencies()?
+        .into_iter()
+        .find(|d| d.app_id == id)
+        .ok_or_else(|| {
+            error(
+                404,
+                "app_missing",
+                format!("No installed app `{id}` for this company"),
+            )
+        })?;
+    let input = args["stdin"].as_str().map(|s| s.as_bytes().to_vec());
+    let out = crate::deps::run_dependency(&dep, &argv, input.as_deref(), 200 * 1024).await?;
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let parsed = serde_json::from_str::<Value>(&stdout).unwrap_or(Value::String(stdout));
+    Ok(json!({"success": out.success, "output": parsed}))
+}

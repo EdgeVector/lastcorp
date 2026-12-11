@@ -10,14 +10,6 @@ pub enum AgentRole {
 }
 
 impl AgentRole {
-    pub fn for_parent(parent: Option<&str>) -> Self {
-        if parent.is_none() {
-            Self::Orchestrator
-        } else {
-            Self::Worker
-        }
-    }
-
     pub fn is_orchestrator(self) -> bool {
         self == Self::Orchestrator
     }
