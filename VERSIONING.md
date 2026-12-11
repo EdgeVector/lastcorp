@@ -50,6 +50,8 @@ Version 0.5.38 distinguishes transient CLI backoff from provider quota and check
 
 Version 0.5.39 handles `--help` and `-h` for commands before creating a LastDB client or bootstrapping the company. This prevents mutating command help, including `lastcorp hire --help`, from treating help as an operand. The `--` delimiter and values supplied to text options remain literal operands or payloads. The release changes no schema, key layout, stored data format, SDK, runtime dependency, access grant or engine version.
 
+Version 0.5.40 corrects bounds and payload handling in command-help detection and adds native owner feedback through the managed agent's existing inbox. The owner command requires the current run and an idempotent request ID, records sender identity and leaves process ownership, budgets and action approvals unchanged. Managed legacy chat remains disabled. Agents must read owner feedback and PR comments/reviews before merging; a green check does not settle an unresolved review. No schema, key, dependency, access grant or engine change is required. Version0.5.39's accepted-main qualification was stopped after a blocking review finding; it was not used as installed delivery proof.
+
 ## Version sources and release evidence
 
 `lastdb-app.json` and `Cargo.toml`'s package version produce the release. Runtime version output derives from `CARGO_PKG_VERSION`. `Cargo.lock` repeats the root version as generated resolution metadata; it is updated with the package rather than defining an independent release. Dependencies and internal data-format versions are independently versioned.
