@@ -96,7 +96,7 @@ fn root_identity(value: &Value, id: &str) -> Result<(), LastDbError> {
 }
 
 #[cfg(target_os = "macos")]
-async fn process_marker(pid: u32) -> Result<Option<String>, LastDbError> {
+pub(crate) async fn process_marker(pid: u32) -> Result<Option<String>, LastDbError> {
     let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
     let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
     // SAFETY: the native API receives a correctly sized/aligned output buffer.
@@ -155,7 +155,7 @@ fn process_file(path: &str, maximum: usize) -> Result<String, std::io::Error> {
 }
 
 #[cfg(target_os = "linux")]
-async fn process_marker(pid: u32) -> Result<Option<String>, LastDbError> {
+pub(crate) async fn process_marker(pid: u32) -> Result<Option<String>, LastDbError> {
     let path = format!("/proc/{pid}/stat");
     let stat = match process_file(&path, 8192) {
         Ok(stat) => stat,
@@ -217,7 +217,7 @@ async fn process_marker(pid: u32) -> Result<Option<String>, LastDbError> {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-async fn process_marker(_pid: u32) -> Result<Option<String>, LastDbError> {
+pub(crate) async fn process_marker(_pid: u32) -> Result<Option<String>, LastDbError> {
     Err(error(
         "coordinator_identity_unknown",
         "Native process identity is unsupported on this platform",
@@ -466,6 +466,16 @@ pub async fn owner_message(db: &LastDbClient, args: &[String]) -> Result<Value, 
     let request = required(args, "--request-id", 80)?;
     identifier(&request, "request_id")?;
     let message = required(args, "--message", 8192)?;
+    let hold_id = flag(args, "--hold-id");
+    if let Some(hold_id) = &hold_id {
+        identifier(hold_id, "hold_id")?;
+    }
+    // Blocking feedback and its inbox message commit together. Plain messages
+    // remain context; only an acknowledged native hold fences release actions.
+    let action_guard = hold_id
+        .as_ref()
+        .map(|_| crate::agent_actions::management_lock(db, &id))
+        .transpose()?;
     let subject = flag(args, "--subject").unwrap_or_else(|| "Owner feedback".into());
     let subject = subject.trim().to_string();
     if subject.is_empty() || subject.len() > 256 {
@@ -487,8 +497,11 @@ pub async fn owner_message(db: &LastDbClient, args: &[String]) -> Result<Value, 
             "Message and rendered references must fit within 8192 bytes",
         ));
     }
-    let intent = json!({"operation":"message","root_agent":id,"expected_run":expected,
+    let mut intent = json!({"operation":"message","root_agent":id,"expected_run":expected,
         "subject":subject,"message":text,"references":refs});
+    if let Some(hold_id) = &hold_id {
+        intent["hold_id"] = json!(hold_id);
+    }
     bounded_intent(&intent)?;
     let receipt_slug = format!("runtime-owner-op-{request}");
     for _ in 0..4 {
@@ -520,21 +533,30 @@ pub async fn owner_message(db: &LastDbClient, args: &[String]) -> Result<Value, 
             "",
         );
         let reply = json!({"root_agent":id,"expected_run":expected,"request_id":request,
-            "message_id":message_id,"status":"queued","delivery":"next_turn_inbox"});
+            "message_id":message_id,"status":"queued","delivery":"next_turn_inbox",
+            "hold_id":hold_id,"release_blocked":hold_id.is_some()});
         let audit =
             json!({"intent":intent,"reply":reply,"created_at":now_rfc3339(),"updated_by":"owner"});
-        let writes = vec![
+        let mut writes = vec![
             fence_root(&id, root_row),
             Write::create(SCHEMA_COMM_MESSAGE, Key::hash_range(&id, &range), message),
             doc_write(&id, &receipt_slug, &audit, "owner", None)?,
         ];
+        if let (Some(hold_id), Some(guard)) = (&hold_id, &action_guard) {
+            writes.push(
+                crate::agent_actions::blocking_message_write(
+                    db,
+                    &id,
+                    hold_id,
+                    &subject,
+                    json!({"message_id":message_id,"request_id":request}),
+                    guard,
+                )
+                .await?,
+            );
+        }
         match db.write_list(writes).await {
-            Ok(_) => {
-                // A running managed lead may otherwise issue a GitHub merge between
-                // this durable feedback write and its next inbox read.
-                crate::agent_runtime::interrupt_for_owner_feedback(&id);
-                return Ok(reply);
-            }
+            Ok(_) => return Ok(reply),
             Err(e) if e.is_conflict() => continue,
             Err(e) => return Err(e.into()),
         }

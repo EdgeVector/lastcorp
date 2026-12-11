@@ -1,6 +1,6 @@
 {
   "app_id": "lastcorp",
-  "version": "0.5.40",
+  "version": "0.5.41",
   "skills": {
     "lastcorp-inspect-company": {
       "path": "skills/lastcorp-inspect-company/SKILL.md",
@@ -54,6 +54,8 @@
   },
   "audience": "public",
   "dependencies": {
+    "brain": "^1.0.6",
+    "lastsecrets": "^1.0.2",
     "papercuts": "^0.4.1",
     "shipyard": "^0.1.2"
   },
@@ -87,7 +89,8 @@
       "lastcorp/ProjectRun"
     ],
     "extensions": [
-      "changes"
+      "changes",
+      "app_bind"
     ]
   },
   "schemas": [
