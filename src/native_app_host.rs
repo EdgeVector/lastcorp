@@ -925,6 +925,19 @@ pub async fn start_coordinator(data: &Path, request: &Value) -> Result<Value, St
             json!({"started":false,"status":"uncertain_or_ended","root_agent":owner,"work_id":request["work_id"]}),
         );
     }
+    // The launcher resolves SELF through registry current. An old intake may
+    // still be serving briefly after a publication: leave its prepared root
+    // untouched rather than start newer code against the draining old host.
+    // Existing matching receipts above remain observable and reusable.
+    let identity = super::process_identity()?;
+    if !std::fs::metadata(super::installed_binary()).is_ok_and(|installed| {
+        installed.dev() == identity.device && installed.ino() == identity.inode
+    }) {
+        return Ok(
+            json!({"started":false,"status":"upgrade_pending","effect_started":false,
+            "root_agent":owner,"work_id":work_id}),
+        );
+    }
     capacity(&directory)?;
     let args = vec![
         "agent".into(),

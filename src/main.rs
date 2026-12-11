@@ -28,6 +28,7 @@ mod pr_shepherd;
 mod probes;
 mod project;
 mod provider_host;
+mod provider_outcome;
 mod qualification_runner;
 mod read_gate;
 mod registry_catalog;
@@ -57,6 +58,7 @@ use std::net::SocketAddr;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    provider_host::initialize_process_identity().map_err(std::io::Error::other)?;
     let args: Vec<String> = env::args().skip(1).collect();
     let subcmd = args.first().map(|s| s.as_str()).unwrap_or("serve");
 
@@ -1277,7 +1279,7 @@ fn command_option_takes_value(command: &str, nested: Option<&str>, option: &str)
                 | "--legacy-stop-evidence"
         ),
         "intake" => matches!(option, "--scope" | "--file" | "--request-id"),
-        "provider-host" => option == "--data-dir",
+        "provider-host" => matches!(option, "--data-dir" | "--run"),
         "router" => match nested.unwrap_or_default() {
             "run" => matches!(option, "--tier"),
             _ => false,
@@ -1299,9 +1301,8 @@ fn command_option_takes_value(command: &str, nested: Option<&str>, option: &str)
 ///    rolls over to the upgraded binary.
 fn spawn_serve_rollover_watchdog(socket_path: String, pid_file: String) {
     let supervised = env::var("LAST_CORP_SUPERVISED").ok().as_deref() == Some("1");
-    let boot_exe_source = std::env::current_exe()
+    let boot_exe_source = provider_host::startup_executable()
         .ok()
-        .and_then(|p| std::fs::canonicalize(p).ok())
         .and_then(|p| p.parent().and_then(|d| d.parent()).map(|s| s.to_path_buf()));
     let current_link = {
         let apps_root = env::var("LASTDB_APPS_ROOT")
@@ -1392,7 +1393,7 @@ fn print_command_help(command: &str) {
         "ask" | "chat" => println!("usage: lastcorp ask <AGENT_ID> \"<MESSAGE>\" [--llm]"),
         "project" => println!("usage: lastcorp project list | show <project> | launch <project> [brief] | resume <project> [brief] | conflict <project> <other> <detail> | resolve <project> [brief]"),
         "agent" => println!("usage: lastcorp agent run|manage --agent <id> --workspace <isolated-path> [--project <yard/slug>] [--goal <goal>] [--policy-file <JSON>] [--max-turns 6] [--timeout-secs 180]\n       lastcorp agent inspect|actions <id>\n       lastcorp agent message --agent <id> --expected-run <run> --request-id <id> --message <feedback> [--hold-id <blocking-hold>]\n       lastcorp agent policy --agent <root> --expected-run <run|none> --request-id <id> --file <JSON>\n       lastcorp agent hold|clear-hold --agent <root> --expected-run <run|none> --request-id <id> --hold-id <id> --reason <reason>\n       lastcorp agent run --agent <id> --workspace <path> --work <legacy-id> --expected-work-revision <revision> [--expected-worker-revision <revision|absent>] --confirm-legacy-stopped --legacy-stop-evidence <evidence>\n       lastcorp agent pause --agent <root> --expected-run <run> --expected-coordinator <id> --request-id <id> --reason <evidence>\n       lastcorp agent resume|reconcile|resolve <owner-options>\nMessages provide context; only native holds block external release actions."),
-        "provider-host" => println!("usage: lastcorp provider-host install|serve --data-dir <private-app-data>\n       lastcorp provider-host status\nInstall from the native registry binary outside the app sandbox. The helper executes isolated Codex turns and never initializes LastDB or release credentials."),
+        "provider-host" => println!("usage: lastcorp provider-host install|serve --data-dir <private-app-data>\n       lastcorp provider-host status\n       lastcorp provider-host outcome --run <native-run-id> [--data-dir <private-app-data>]\nInstall from the native registry binary outside the app sandbox. The helper executes isolated Codex turns and never initializes LastDB or release credentials."),
         _ => print_help(),
     }
 }
