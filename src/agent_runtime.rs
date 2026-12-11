@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -47,6 +48,7 @@ struct ActiveTurn {
     context: AgentContext,
     cancel: watch::Sender<bool>,
     reason: Arc<Mutex<Option<ToolEffect>>>,
+    management_used: Arc<AtomicBool>,
     expires: std::time::Instant,
 }
 
@@ -55,6 +57,12 @@ enum ProviderAttempt {
     Unreserved,
     UnstartedReservation,
     Started,
+}
+
+#[derive(Clone, Copy)]
+enum TurnAttentionKind {
+    ProviderAvailability,
+    OrchestrationToolsUnused,
 }
 
 pub struct AgentRuntime {
@@ -181,14 +189,20 @@ impl AgentRuntime {
     }
 
     async fn dispatch(self: &Arc<Self>, wire: WireRequest) -> Value {
-        let turn = self.tokens.lock().await.get(&wire.token).cloned();
-        let Some(turn) = turn else {
-            return json!({"ok":false,"error":"run capability is missing, expired, or revoked"});
+        let turn = {
+            let mut tokens = self.tokens.lock().await;
+            let Some(turn) = tokens.get(&wire.token) else {
+                return json!({"ok":false,"error":"run capability is missing, expired, or revoked"});
+            };
+            if std::time::Instant::now() >= turn.expires {
+                tokens.remove(&wire.token);
+                return json!({"ok":false,"error":"run capability has expired"});
+            }
+            // Synchronize admission with the provider's token removal. No
+            // authenticated call can be cloned without its turn observing use.
+            turn.management_used.store(true, Ordering::Release);
+            turn.clone()
         };
-        if std::time::Instant::now() >= turn.expires {
-            self.tokens.lock().await.remove(&wire.token);
-            return json!({"ok":false,"error":"run capability has expired"});
-        }
         match agent_tools::execute(&self.supervisor.db, &turn.context, wire.request).await {
             Ok(reply) => {
                 if let Some(effect) = reply.effect {
@@ -601,12 +615,14 @@ impl AgentRuntime {
             let guides = crate::app_skills::context(&skill_scope).await;
             let (cancel, receiver) = watch::channel(false);
             let reason = Arc::new(Mutex::new(None));
+            let management_used = Arc::new(AtomicBool::new(false));
             self.tokens.lock().await.insert(
                 token.clone(),
                 ActiveTurn {
                     context: context.clone(),
                     cancel: cancel.clone(),
                     reason: reason.clone(),
+                    management_used: management_used.clone(),
                     expires: std::time::Instant::now()
                         + Duration::from_secs(spec.wall_time_secs + 60),
                 },
@@ -667,7 +683,7 @@ impl AgentRuntime {
                 let _ = cancel.send(true);
             }
             let role_instructions = if execution_role.is_orchestrator() {
-                "You are an employee orchestrator. Plan, spawn and manage worker subagents, manage shared context and Brain, and coordinate independent review and native release. Delegate every hands-on implementation, file edit, command, commit and bundle to workers; do not do their source work. Use the native LastCorp manage MCP tool with {request_id,operation,arguments}. For NEW features, give a worker ownership of a child implementation/delivery work item through native PR, review, proofs and merge; keep your original work and verify team installed delivery before closing it. Existing PR claims remain intact; any new source must come from a worker producer. Workers can spawn further children, including independent reviewers. Allocate enough turns for the full pipeline and retain your own continuation. You have read-only workspace/Git access and no generic command executor."
+                "You are an employee orchestrator. Plan, spawn and manage worker subagents, manage shared context and Brain, and coordinate independent review and native release. Delegate every hands-on implementation, file edit, command, commit and bundle to workers; do not do their source work. Use the native LastCorp manage MCP tool with {request_id,operation,arguments}. You may use Codex's tool-routing host/functions.exec solely to invoke this scoped manage MCP tool; that routing host grants no OS shell or filesystem-write authority. For NEW features, give a worker ownership of a child implementation/delivery work item through native PR, review, proofs and merge; keep your original work and verify team installed delivery before closing it. Existing PR claims remain intact; any new source must come from a worker producer. Workers can spawn further children, including independent reviewers. Allocate enough turns for the full pipeline and retain your own continuation. You have read-only workspace/Git access and no generic command executor."
             } else {
                 "You are a working subagent. Implement your assigned work using shell/files and native management tools. You may spawn further subagents, manage scoped work and shared context, and obtain a distinct independent review. Keep your claim through native PR/proofs/merge when assigned end-to-end delivery. Use the executable in LASTCORP_TOOL_BIN, never another installed version: printf '%s' '<JSON arguments>' | \"$LASTCORP_TOOL_BIN\" tool <operation> --request-id <stable-id>."
             };
@@ -935,6 +951,15 @@ impl AgentRuntime {
                 && (work["all_terminal"].as_bool() != Some(true)
                     || owner_actions["pending_count"].as_u64().unwrap_or(0) > 0)
             {
+                if execution_role.is_orchestrator() && !management_used.load(Ordering::Acquire) {
+                    if self
+                        .park_unused_orchestration_tools(agent_id, &run_id)
+                        .await?
+                    {
+                        continue;
+                    }
+                    return Ok(());
+                }
                 self.park_continuation(agent_id, &run_id, "The previous reply ended but team work or owner requests remain unresolved; inspect the current snapshot and finish or explicitly disposition them", false).await?;
                 continue;
             }
@@ -951,6 +976,16 @@ impl AgentRuntime {
                             | "action_in_flight"
                     ) =>
                 {
+                    if execution_role.is_orchestrator() && !management_used.load(Ordering::Acquire)
+                    {
+                        if self
+                            .park_unused_orchestration_tools(agent_id, &run_id)
+                            .await?
+                        {
+                            continue;
+                        }
+                        return Ok(());
+                    }
                     self.park_continuation(agent_id, &run_id, &e.message, false)
                         .await?;
                 }
@@ -968,6 +1003,43 @@ impl AgentRuntime {
         admission: &OperationalReadiness,
         attempt: ProviderAttempt,
     ) -> Result<bool, LastDbError> {
+        self.park_turn(
+            agent,
+            run,
+            admission,
+            attempt,
+            TurnAttentionKind::ProviderAvailability,
+        )
+        .await
+    }
+
+    async fn park_unused_orchestration_tools(
+        self: &Arc<Self>,
+        agent: &str,
+        run: &str,
+    ) -> Result<bool, LastDbError> {
+        self.park_turn(
+            agent,
+            run,
+            &OperationalReadiness::Unavailable {
+                reason: "Unfinished work, owner requests or delivery remain, but this employee turn made no authenticated scoped management call. Restore or inspect its native management capability before owner resume.".into(),
+            },
+            ProviderAttempt::Started,
+            TurnAttentionKind::OrchestrationToolsUnused,
+        )
+        .await
+    }
+
+    /// Park a confirmed-ended turn without changing provider health. Native
+    /// terminal, stop and committed checkpoint state wins every CAS attempt.
+    async fn park_turn(
+        self: &Arc<Self>,
+        agent: &str,
+        run: &str,
+        admission: &OperationalReadiness,
+        attempt: ProviderAttempt,
+        attention: TurnAttentionKind,
+    ) -> Result<bool, LastDbError> {
         use lastdb_app_client::{Key, Write};
         let refund = matches!(attempt, ProviderAttempt::UnstartedReservation);
         let started = matches!(attempt, ProviderAttempt::Started);
@@ -984,10 +1056,19 @@ impl AgentRuntime {
                 ))
             }
         };
-        let summary: String = format!("Provider availability deferred: {reason}")
-            .chars()
-            .take(512)
-            .collect();
+        let (attention_code, attention_domain, prefix) = match attention {
+            TurnAttentionKind::ProviderAvailability => (
+                "operational_provider_unavailable",
+                "provider",
+                "Provider availability deferred",
+            ),
+            TurnAttentionKind::OrchestrationToolsUnused => (
+                "orchestration_tools_unused",
+                "orchestration",
+                "Employee orchestration requires attention",
+            ),
+        };
+        let summary: String = format!("{prefix}: {reason}").chars().take(512).collect();
         for _ in 0..4 {
             let rows = self
                 .supervisor
@@ -1010,7 +1091,7 @@ impl AgentRuntime {
             {
                 return Err(error(
                     "runtime_claim_conflict",
-                    "Provider wait no longer owns this confirmed-ended attempt",
+                    "Turn wait no longer owns this confirmed-ended attempt",
                 ));
             }
             // A previously admitted tool can finish while the provider exits.
@@ -1029,7 +1110,7 @@ impl AgentRuntime {
             if body["budget_returned"] == true {
                 return Err(error(
                     "runtime_invalid",
-                    "A returned allocation cannot enter a provider wait",
+                    "A returned allocation cannot enter a turn wait",
                 ));
             }
             if started
@@ -1084,7 +1165,7 @@ impl AgentRuntime {
             body["wake_at"] = json!(wake);
             body["wait_children"] = json!([]);
             body["owner_attention"] = if wake.is_none() {
-                json!({"code":"operational_provider_unavailable","message":summary,"run_id":run,"at":now_rfc3339()})
+                json!({"code":attention_code,"domain":attention_domain,"message":summary,"run_id":run,"at":now_rfc3339()})
             } else {
                 Value::Null
             };
@@ -1094,12 +1175,15 @@ impl AgentRuntime {
                 {
                     return Err(error(
                         "runtime_invalid",
-                        "A started provider wait requires its confirmed native outcome",
+                        "A started turn wait requires its confirmed native outcome",
                     ));
                 }
                 body["last_outcome"]["provider_started"] = json!(true);
                 body["last_outcome"]["unused_turn_refunded"] = json!(false);
                 body["last_outcome"]["provider_wake_at"] = json!(wake);
+                if matches!(attention, TurnAttentionKind::OrchestrationToolsUnused) {
+                    body["last_outcome"]["management_used"] = json!(false);
+                }
             } else {
                 body["last_outcome"] = json!({"run_id":run,"outcome":"operational_provider_unavailable","provider_started":false,
                     "process_exit_confirmed":true,"unused_turn_refunded":refund,"summary":summary,"at":now_rfc3339()});
@@ -1108,7 +1192,7 @@ impl AgentRuntime {
             if !agent_tools::is_managed_agent(&state_row.record) {
                 return Err(error(
                     "runtime_invalid",
-                    "Provider wait state is not runtime-managed",
+                    "Turn wait state is not runtime-managed",
                 ));
             }
             let mut state = state_row.record.clone();
@@ -1903,6 +1987,7 @@ pub async fn command(supervisor: CompanySupervisor, args: &[String]) -> Result<V
                     },
                     cancel,
                     reason: Arc::new(Mutex::new(None)),
+                    management_used: Arc::new(AtomicBool::new(false)),
                     expires: std::time::Instant::now() + Duration::from_secs(600),
                 },
             );

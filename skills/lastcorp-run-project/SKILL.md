@@ -5,7 +5,7 @@ description: "Employees orchestrate worker subagents through the common runner a
 
 # Run project
 
-Employees are orchestrators. A native team root plans, delegates, manages shared context and Brain, and coordinates review and release through the LastCorp `manage` MCP tool. It has no generic command executor and no workspace or Git write authority. Worker subagents implement changes using shell/files and can spawn further workers. Native parent relationships determine roles; model instructions cannot change them. A visible editing tool does not grant write permission.
+Employees are orchestrators. A native team root plans, delegates, manages shared context and Brain, and coordinates review and release through the LastCorp `manage` MCP tool. Codex tool routing is allowed for MCP, with no OS command or workspace/Git write authority. Worker subagents implement changes using shell/files and can spawn further workers. Native parent relationships determine roles; model instructions cannot change them. A visible editing tool does not grant write permission.
 
 1. Resolve the exact project using `lastcorp project list` and `project show`, or the authorized repository/domain. Use ask/chat for read-only advice. Unknown projects, missing policy and historical conversations do not authorize replacement teams.
 

@@ -4364,7 +4364,6 @@ async fn invoke_tracked_operational_codex(
             "unified_exec",
             "code_mode",
             "code_mode_buffered_exec",
-            "code_mode_host",
             "code_mode_only",
             "view_image",
             "image_generation",
@@ -4374,6 +4373,9 @@ async fn invoke_tracked_operational_codex(
         ] {
             cmd.arg("--disable").arg(feature);
         }
+        // MCP calls use Codex's tool-routing host. This grants no registered
+        // shell handler or filesystem write permission to the orchestrator.
+        cmd.args(["--enable", "code_mode_host"]);
         let tool = crate::provider_host::scoped_mcp_executable(extra_env)
             .map_err(|message| OperationalFailure::runtime("provider_bridge_tool", message))?;
         let tool = serde_json::to_string(&tool.to_string_lossy()).map_err(|_| {
