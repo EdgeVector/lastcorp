@@ -48,6 +48,8 @@ Version 0.5.37 reads coordinator birth identity through native process APIs inst
 
 Version 0.5.38 distinguishes transient CLI backoff from provider quota and checks operational admission before reserving a provider turn. Known cooldowns keep the same agent waiting without consuming a turn or provider slot; unbounded unavailability requires owner attention. A definitive refusal before launch releases only that unspent reservation, while actual started failures retain their execution history and ownership safeguards. It changes no schema, key, dependency, access grant or engine version.
 
+Version 0.5.39 handles `--help` and `-h` for commands before creating a LastDB client or bootstrapping the company. This prevents mutating command help, including `lastcorp hire --help`, from treating help as an operand. The `--` delimiter and values supplied to text options remain literal operands or payloads. The release changes no schema, key layout, stored data format, SDK, runtime dependency, access grant or engine version.
+
 ## Version sources and release evidence
 
 `lastdb-app.json` and `Cargo.toml`'s package version produce the release. Runtime version output derives from `CARGO_PKG_VERSION`. `Cargo.lock` repeats the root version as generated resolution metadata; it is updated with the package rather than defining an independent release. Dependencies and internal data-format versions are independently versioned.
