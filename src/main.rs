@@ -10,6 +10,7 @@ mod provider_outcome;
 mod registry_catalog;
 mod router;
 mod schemas;
+mod secretary;
 mod shifts;
 mod time_util;
 mod tools;

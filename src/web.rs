@@ -76,6 +76,7 @@ async fn agent_view(State(rt): App, Path(id): Path<String>) -> Response {
         let mut v = agent.view();
         v["in_turn"] = json!(rt.active().await.contains(&id));
         v["held"] = json!(rt.held().await.get(&id).copied().unwrap_or(0));
+        v["secretary_log"] = json!(rt.decisions(&id).await);
         Ok::<_, LastDbError>(json!({"agent": v, "notes": notes, "mail": mail}))
     }
     .await;

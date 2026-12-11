@@ -77,6 +77,12 @@ pub struct Runtime {
     slots: Arc<Semaphore>,
     own_cursor: Mutex<Option<u64>>,
     watch_cursor: Mutex<Option<u64>>,
+    /// The secretary's verdict on each unread message it has sorted, by message id.
+    verdicts: Mutex<HashMap<String, crate::secretary::Decision>>,
+    /// Messages the secretary model is reading now.
+    asking: Mutex<HashSet<String>>,
+    /// The secretary's recent decisions for each agent, newest last.
+    decisions: Mutex<HashMap<String, std::collections::VecDeque<crate::secretary::Decision>>>,
 }
 
 fn env_number(name: &str, default: u64) -> u64 {
@@ -122,6 +128,9 @@ impl Runtime {
             slots: Arc::new(Semaphore::new(env_number("LASTCORP_MAX_ACTIVE", 4) as usize)),
             own_cursor: Mutex::new(None),
             watch_cursor: Mutex::new(None),
+            verdicts: Mutex::new(HashMap::new()),
+            asking: Mutex::new(HashSet::new()),
+            decisions: Mutex::new(HashMap::new()),
         });
         company::ensure_ceo(&runtime.db).await?;
         let listen = runtime.clone();
@@ -172,6 +181,110 @@ impl Runtime {
             .filter(|(_, t)| t.held > 0)
             .map(|(id, t)| (id.clone(), t.held))
             .collect()
+    }
+
+    /// The secretary's recent decisions for one agent, newest first.
+    pub async fn decisions(&self, id: &str) -> Vec<crate::secretary::Decision> {
+        self.decisions
+            .lock()
+            .await
+            .get(id)
+            .map(|d| d.iter().rev().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    async fn decide(&self, d: crate::secretary::Decision) {
+        let mut log = self.decisions.lock().await;
+        let list = log.entry(d.inbox.clone()).or_default();
+        list.push_back(d.clone());
+        while list.len() > 30 {
+            list.pop_front();
+        }
+        drop(log);
+        self.verdicts.lock().await.insert(d.msg_id.clone(), d);
+    }
+
+    /// One fast-model call sorts this held mail into interrupt, high, normal or low.
+    async fn ask_secretary(self: Arc<Self>, agent: Agent, mail: Vec<company::Mail>) {
+        use crate::secretary;
+        let prompt = secretary::prompt(&agent, &mail);
+        let (_tx, rx) = watch::channel(false);
+        let desk = PathBuf::from(&agent.desk)
+            .canonicalize()
+            .unwrap_or_else(|_| PathBuf::from(&agent.desk));
+        // The provider host needs the whole bridge. The run token is one the runtime never
+        // issued, so every tool call is refused: the secretary only reads and answers.
+        let env = vec![
+            (
+                "LASTCORP_CONTROL_SOCKET".to_string(),
+                self.socket.display().to_string(),
+            ),
+            (
+                "LASTCORP_RUN_TOKEN".to_string(),
+                format!("secretary-{}", uuid::Uuid::new_v4().simple()),
+            ),
+            (
+                "LASTCORP_RUN_ID".to_string(),
+                uuid::Uuid::new_v4().to_string(),
+            ),
+            ("LASTCORP_GIT_DIRS_JSON".to_string(), "[]".to_string()),
+            ("LASTCORP_TOOL_BIN".to_string(), self.tool_bin.clone()),
+        ];
+        let started = Instant::now();
+        let reply = self
+            .router
+            .dispatch_operational(
+                &format!("{}/secretary", agent.id),
+                AgentRole::Worker,
+                &prompt,
+                &desk.display().to_string(),
+                &env,
+                rx,
+                120_000,
+                "fast",
+            )
+            .await;
+        let ms = started.elapsed().as_millis();
+        let (parsed, failure) = match &reply {
+            Ok(r) if r.outcome == "ok" => (secretary::parse(&r.reply, &mail), None),
+            Ok(r) => (Vec::new(), Some(r.outcome.clone())),
+            Err(e) => (
+                Vec::new(),
+                Some(format!(
+                    "{}: {}",
+                    e.code,
+                    e.message.chars().take(120).collect::<String>()
+                )),
+            ),
+        };
+        let mut interrupt = false;
+        for m in &mail {
+            let d = match parsed.iter().find(|(id, _, _)| id == &m.id) {
+                Some((_, verdict, why)) => {
+                    secretary::Decision::new(m, verdict, &format!("{why} ({ms} ms)"), "model")
+                }
+                None => secretary::Decision::new(
+                    m,
+                    "normal",
+                    &format!(
+                        "the model gave no answer ({}); it waits",
+                        failure.as_deref().unwrap_or("unreadable reply")
+                    ),
+                    "fallback",
+                ),
+            };
+            interrupt |= d.verdict == secretary::INTERRUPT;
+            self.decide(d).await;
+        }
+        let mut asking = self.asking.lock().await;
+        for m in &mail {
+            asking.remove(&m.id);
+        }
+        drop(asking);
+        if interrupt {
+            self.dirty.lock().await.insert(agent.id.clone());
+            self.wake.notify_one();
+        }
     }
 
     async fn run(self: Arc<Self>) {
@@ -241,9 +354,42 @@ impl Runtime {
                             .iter()
                             .filter(|m| !turn.batch.contains(&m.id))
                             .collect();
-                        if new.iter().any(|m| agent.secretary.interrupts(&agent, m)) {
-                            interrupt = true;
-                        } else if !new.is_empty() {
+                        // Rules first; then the secretary model's verdicts; mail it has not
+                        // read yet goes to it in one call and waits meanwhile.
+                        let mut unsorted = Vec::new();
+                        {
+                            let verdicts = self.verdicts.lock().await;
+                            let mut asking = self.asking.lock().await;
+                            for m in &new {
+                                if let Some(d) = verdicts.get(&m.id) {
+                                    interrupt |= d.verdict == crate::secretary::INTERRUPT;
+                                } else if let Some(why) = crate::secretary::rule(&agent, m) {
+                                    interrupt = true;
+                                    unsorted.push(((*m).clone(), Some(why)));
+                                } else if asking.insert(m.id.clone()) {
+                                    unsorted.push(((*m).clone(), None));
+                                }
+                            }
+                        }
+                        let mut ask = Vec::new();
+                        for (m, why) in unsorted {
+                            match why {
+                                Some(why) => {
+                                    self.decide(crate::secretary::Decision::new(
+                                        &m,
+                                        crate::secretary::INTERRUPT,
+                                        why,
+                                        "rule",
+                                    ))
+                                    .await
+                                }
+                                None => ask.push(m),
+                            }
+                        }
+                        if !ask.is_empty() {
+                            tokio::spawn(self.clone().ask_secretary(agent.clone(), ask));
+                        }
+                        if !interrupt && !new.is_empty() {
                             turn.held = new.len();
                             turn.held_since.get_or_insert(now_epoch_secs());
                         } else {
@@ -545,6 +691,7 @@ impl Runtime {
                 &env,
                 rx,
                 timeout_ms,
+                "normal",
             )
             .await;
         let secs = started.elapsed().as_secs();
@@ -585,6 +732,10 @@ impl Runtime {
                     .unwrap_or_default();
                 let delivered: Vec<company::Mail> = unread.iter().cloned().chain(seen).collect();
                 company::mark_read(&self.db, &delivered).await?;
+                let mut verdicts = self.verdicts.lock().await;
+                for m in &delivered {
+                    verdicts.remove(&m.id);
+                }
                 let summary: String = reply.reply.trim().chars().take(2000).collect();
                 let agent = company::update_agent(&self.db, id, |a| {
                     a.usage.turns += 1;
@@ -736,10 +887,27 @@ impl Runtime {
         for n in &notes {
             note_text.push_str(&format!("[{}] {}\n", n.at, n.text));
         }
+        // The secretary's queue order: interrupt, high, normal, low; then oldest first.
+        let verdicts = self.verdicts.lock().await.clone();
+        let mut sorted: Vec<&Mail> = unread.iter().collect();
+        sorted.sort_by_key(|m| {
+            (
+                verdicts
+                    .get(&m.id)
+                    .map(|d| crate::secretary::rank(&d.verdict))
+                    .unwrap_or(2),
+                m.sent_at.clone(),
+            )
+        });
         let mut mail = String::new();
-        for m in unread {
+        for m in sorted {
+            let tag = match verdicts.get(&m.id) {
+                Some(d) => format!(" [secretary: {}, {}]", d.verdict, d.why),
+                None if !m.priority.is_empty() => format!(" [sender priority: {}]", m.priority),
+                None => String::new(),
+            };
             mail.push_str(&format!(
-                "--- {} from `{}` ({}) at {}: {}\n{}\n",
+                "--- {} from `{}` ({}) at {}{tag}: {}\n{}\n",
                 m.id, m.from, m.kind, m.sent_at, m.subject, m.body
             ));
         }
@@ -760,7 +928,7 @@ Your desk, where you work, is the current directory.\n\n\
 # How you work\n\
 You live in turns. A turn starts when you have new mail (from the owner, an agent, your alarm or data you watch) or when you are still working. \
 Nothing carries over between turns except your notes, your mail and your desk, so write a note of what you did and what comes next before you end a turn. \
-Your secretary sorts new mail. Mail from the owner, your boss (your parent), an alarm or a watch interrupts your turn at once. Mail from other agents (reports, results) waits until your turn ends, at most 5 minutes, and then arrives together; use the `secretary` tool to let particular agents interrupt you. You never need an alarm to wait for an agent: its mail wakes you. When you end a turn: call `rest` if you are waiting for something (mail or an alarm), `leave` if your job is done for good, or nothing if you want to go on working right away.{first}\n\n\
+Your secretary sorts new mail that arrives while you work. Mail from the owner, your boss (your parent), an alarm or a watch interrupts your turn at once. Your secretary, a fast model, reads other mail: it interrupts you only for what changes your current work, and queues the rest as high, normal or low until your turn ends (at most 5 minutes); queued mail then arrives together, highest first, tagged with the secretary's verdict. Tell your secretary what matters to you with the `secretary` tool. When you send mail, mark it urgent only when it should stop the recipient's work. You never need an alarm to wait for an agent: its mail wakes you. When you end a turn: call `rest` if you are waiting for something (mail or an alarm), `leave` if your job is done for good, or nothing if you want to go on working right away.{first}\n\n\
 When you start agents, organize them the way your instructions or the owner ask: tell each one who it works with and whom to send its work to (agents can mail each other by id), and stop them when the work is over. \
 When you report a file, give its full path.\n\n\
 Call company tools from the shell. Arguments are JSON on stdin; the reply is JSON:\n\

@@ -96,6 +96,9 @@ pub struct Secretary {
     /// The longest a turn may run with mail waiting before the secretary interrupts it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_hold_secs: Option<u64>,
+    /// The agent's own words to its secretary: what is worth an interrupt, what can wait.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub instructions: String,
 }
 
 /// Held mail never waits longer than this unless the agent says otherwise.
@@ -105,6 +108,7 @@ pub const SETTLE_SECS: u64 = 3;
 
 impl Secretary {
     /// True when this mail should interrupt `agent`'s running turn now.
+    /// True when a fixed rule makes this mail interrupt (no model needed).
     pub fn interrupts(&self, agent: &Agent, mail: &Mail) -> bool {
         mail.from == OWNER
             || matches!(mail.kind.as_str(), "alarm" | "watch")
@@ -437,6 +441,9 @@ pub struct Mail {
     pub body: String,
     pub unread: bool,
     pub sent_at: String,
+    /// The sender's priority: `urgent`, `normal` (empty) or `low`. A hint for the secretary.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub priority: String,
     #[serde(skip)]
     pub range: String,
     #[serde(skip)]
@@ -457,6 +464,12 @@ fn mail_from(row: StoredRecord) -> Mail {
         body: s("body"),
         unread: r["msg_status"] == "unread",
         sent_at: s("sent_at"),
+        // The retired WorkItem link field carries the sender's priority (`priority:urgent`),
+        // so messages keep their schema.
+        priority: s("related_work_id")
+            .strip_prefix("priority:")
+            .unwrap_or("")
+            .to_string(),
         range: row.key.range.clone().unwrap_or_default(),
         revision: row.revision.clone(),
         record: row.record,
@@ -472,6 +485,19 @@ pub async fn send(
     subject: &str,
     body: &str,
 ) -> Result<String, LastDbError> {
+    send_with_priority(db, from, to, kind, subject, body, "").await
+}
+
+/// `priority` is `urgent`, `low` or empty (normal).
+pub async fn send_with_priority(
+    db: &LastDbClient,
+    from: &str,
+    to: &str,
+    kind: &str,
+    subject: &str,
+    body: &str,
+    priority: &str,
+) -> Result<String, LastDbError> {
     let epoch = now_epoch_ms();
     let short = Uuid::new_v4().simple().to_string();
     let id = format!("m-{}", &short[..16]);
@@ -479,7 +505,9 @@ pub async fn send(
     let record = json!({
         "msg_id": id, "thread_id": format!("inbox/{to}"), "inbox_id": to, "sender_id": from,
         "recipient_id": to, "msg_kind": kind, "subject": subject, "body": body,
-        "msg_status": "unread", "related_work_id": "", "created_at": now_rfc3339(),
+        "msg_status": "unread",
+        "related_work_id": if priority.is_empty() { String::new() } else { format!("priority:{priority}") },
+        "created_at": now_rfc3339(),
         "sent_at": format_rfc3339_millis(epoch),
     });
     db.write_list(vec![Write::create(

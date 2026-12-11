@@ -1849,7 +1849,8 @@ async fn serve(data: PathBuf) -> Result<Value, String> {
     let accepting = Arc::new(Mutex::new(true));
     let lifecycle = Arc::new(Mutex::new(Lifecycle::load(&directory)?));
     let active = Arc::new(AtomicUsize::new(0));
-    let jobs = Arc::new(Semaphore::new(4));
+    // Four agent turns plus room for their secretaries' short calls.
+    let jobs = Arc::new(Semaphore::new(6));
     let native_jobs = Arc::new(Semaphore::new(2));
     let owned_receipts = Arc::new(AtomicUsize::new(0));
     let connections = Arc::new(Semaphore::new(16));

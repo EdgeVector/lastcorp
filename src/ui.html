@@ -117,7 +117,7 @@ function renderTree() {
 }
 function mailCards(mail) {
   if (!mail.length) return `<div class="row">No mail.</div>`;
-  return mail.map((m) => `<div class="card${m.unread ? " unread" : ""}"><div class="head">${esc(m.sent_at)} · from <b>${esc(m.from)}</b> · ${esc(m.kind)}${m.unread ? " · unread" : ""}</div><div><b>${esc(m.subject)}</b></div><pre>${prose(m.body)}</pre></div>`).join("");
+  return mail.map((m) => `<div class="card${m.unread ? " unread" : ""}"><div class="head">${esc(m.sent_at)} · from <b>${esc(m.from)}</b> · ${esc(m.kind)}${m.priority ? " · " + esc(m.priority) : ""}${m.unread ? " · unread" : ""}</div><div><b>${esc(m.subject)}</b></div><pre>${prose(m.body)}</pre></div>`).join("");
 }
 async function renderAgent(id) {
   const d = await api(`/api/agents/${encodeURIComponent(id)}`);
@@ -138,7 +138,7 @@ async function renderAgent(id) {
     <h3>Latest summary</h3><div class="card"><pre>${prose(a.summary || "—")}</pre></div>
     <div class="cols">
       <div><h3>Mail</h3>${mailCards(d.mail)}</div>
-      <div><h3>Secretary</h3><div class="card"><div class="head">interrupts now</div>you, ${esc(a.parent || "—")} (boss), alarms, watches${(a.secretary?.interrupt_from || []).map((x) => ", " + esc(x)).join("")}<div class="head" style="margin-top:8px">holds the rest until the turn ends, at most</div>${Math.round((a.secretary?.max_hold_secs || 300) / 60)} min</div><h3>Alarms and watches</h3>${alarms || `<div class="row">None.</div>`}<h3>Notes (newest first)</h3>${notes}</div>
+      <div><h3>Secretary</h3><div class="card"><div class="head">interrupts now</div>you, ${esc(a.parent || "—")} (boss), alarms, watches${(a.secretary?.interrupt_from || []).map((x) => ", " + esc(x)).join("")}<div class="head" style="margin-top:8px">holds the rest until the turn ends, at most</div>${Math.round((a.secretary?.max_hold_secs || 300) / 60)} min<div class="head" style="margin-top:8px">instructions</div>${a.secretary?.instructions ? prose(a.secretary.instructions) : "None: the secretary uses its judgement."}${(a.secretary_log || []).length ? `<div class="head" style="margin-top:8px">recent decisions</div>` + a.secretary_log.slice(0, 12).map((x) => `<div class="row"><b>${esc(x.verdict)}</b><span>· ${esc(x.from)}: ${esc(x.subject)}</span><span class="muted">· ${esc(x.why)} (${esc(x.by)})</span></div>`).join("") : ""}</div><h3>Alarms and watches</h3>${alarms || `<div class="row">None.</div>`}<h3>Notes (newest first)</h3>${notes}</div>
     </div>
     <h3>Instructions</h3><div class="card"><pre>${prose(a.instructions)}</pre></div>
     <div class="row">desk ${esc(a.desk)}</div>`;

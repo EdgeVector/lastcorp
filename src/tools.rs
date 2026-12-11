@@ -13,7 +13,7 @@ pub const GUIDE: &str = "\
 - agents {} : everyone in the company.
 - inspect {id} : one agent, with its notes and latest mail.
 - spawn {name, instructions, desk?} : start a new agent under you. desk: \"own\" (default, a new empty directory) or \"mine\" (share your desk). It starts working at once.
-- send {to, subject?, body} : mail to an agent id, \"parent\" or \"owner\". Mail wakes or interrupts the recipient.
+- send {to, subject?, body, priority?} : mail to an agent id, \"parent\" or \"owner\". priority is urgent, normal (default) or low: a hint to the recipient's secretary, which decides whether the mail interrupts. Mail always wakes a resting recipient.
 - mail {limit?} : your latest mail, read and unread.
 - note {text} : write a note for your future turns. notes {limit?} : read them.
 - alarm {when, what} : wake yourself later. when: \"in 10m\", \"every 1h\", \"9am\", \"every day 9am\" or an RFC 3339 time.
@@ -21,7 +21,7 @@ pub const GUIDE: &str = "\
 - watch {schema, hash?, what} : wake when records of a LastDB schema change, for example papercuts/Papercut.
 - unwatch {id} : stop one watch.
 - rest {until?} : end your shift until mail arrives (or until the time, written like an alarm).
-- secretary {interrupt_from?, max_hold?} : your secretary's rules. Mail from the owner, your boss, alarms and watches always interrupts; interrupt_from lists other agent ids whose mail should too; max_hold (for example \"2m\", at most \"1h\") is how long other mail may wait while you work (default 5m). No arguments: read the rules.
+- secretary {instructions?, interrupt_from?, max_hold?} : configure your secretary. Mail from the owner, your boss, alarms and watches always interrupts. Other mail is read by your secretary, a fast model, which interrupts you or queues the mail as high, normal or low by your instructions (plain words, for example \"interrupt me for build failures; progress reports can wait\"). interrupt_from lists agent ids whose mail always interrupts; max_hold (for example \"2m\", at most \"1h\") is how long queued mail may wait while you work (default 5m). No arguments: read the settings and recent decisions.
 - leave {result} : your job is done for good; your parent gets the result, which is your report: do not also send a separate message. Agents under you move to your parent. If more work may still come to you (review fixes, questions, a next round), send your result and rest instead; whoever started you can stop you when it is over.
 - stop {id} : stop an agent under you, and everyone under it.
 - charter {} : read the company charter.
@@ -172,7 +172,14 @@ pub async fn handle(
             let body = text(args, "body", 60_000)?;
             let subject =
                 optional(args, "subject", 300)?.unwrap_or_else(|| body.chars().take(80).collect());
-            let id = company::send(db, me, &to, "message", &subject, &body).await?;
+            let priority = match optional(args, "priority", 10)?.as_deref() {
+                None | Some("normal") => "",
+                Some("urgent") => "urgent",
+                Some("low") => "low",
+                Some(_) => return Err(error(400, "bad_args", "priority is urgent, normal or low")),
+            };
+            let id = company::send_with_priority(db, me, &to, "message", &subject, &body, priority)
+                .await?;
             rt.nudge(Some(&to));
             Ok(json!({"sent": id, "to": to}))
         }
@@ -297,8 +304,13 @@ pub async fn handle(
                     Some(at.saturating_sub(now_epoch_secs()).clamp(30, 3600))
                 }
             };
-            let agent = if interrupt_from.is_some() || max_hold.is_some() {
+            let instructions = optional(args, "instructions", 2000)?;
+            let agent = if interrupt_from.is_some() || max_hold.is_some() || instructions.is_some()
+            {
                 company::update_agent(db, me, |a| {
+                    if let Some(text) = &instructions {
+                        a.secretary.instructions = text.trim().to_string();
+                    }
                     if let Some(list) = &interrupt_from {
                         a.secretary.interrupt_from = list.clone();
                     }
@@ -315,6 +327,8 @@ pub async fn handle(
                 "always_interrupt": "the owner, your boss, alarms and watches",
                 "interrupt_from": agent.secretary.interrupt_from,
                 "max_hold_secs": agent.secretary.max_hold(),
+                "instructions": agent.secretary.instructions,
+                "recent_decisions": rt.decisions(me).await.into_iter().take(10).collect::<Vec<_>>(),
             }))
         }
         "rest" => {

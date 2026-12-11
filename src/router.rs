@@ -880,6 +880,7 @@ impl AgentRouter {
         extra_env: &[(String, String)],
         cancel: tokio::sync::watch::Receiver<bool>,
         timeout_ms: u64,
+        tier: &str,
     ) -> Result<RouteResult, LastDbError> {
         let (provider, readiness) =
             self.operational_provider_admission()
@@ -903,7 +904,7 @@ impl AgentRouter {
             }
             .refusal()
         })?;
-        let model = effective_model("codex", "normal", &provider).await;
+        let model = effective_model("codex", tier, &provider).await;
         let started = Instant::now();
         let result = invoke_operational_codex(
             execution_role,
