@@ -31,7 +31,8 @@
   .dot.working { background:var(--lime); box-shadow:0 0 0 1px var(--ink); }
   .dot.turn { background:var(--teal); box-shadow:0 0 0 3px #28dfc540; }
   .dot.left { background:transparent; box-shadow:inset 0 0 0 1px #b7bcb4; }
-  .children { margin-left:18px; border-left:1px solid var(--line); padding-left:4px; }
+  .node { flex-wrap:wrap; }
+  .node .boss { flex-basis:100%; padding-left:16px; font-size:11px; color:var(--muted); }
   #detail { padding:26px 34px; overflow:auto; }
   h2 { font-size:clamp(30px,3.2vw,44px); font-weight:600; letter-spacing:-.06em; line-height:1.05; margin:0 0 8px; }
   h3 { display:flex; align-items:center; gap:10px; font:12px/1.5 monospace; letter-spacing:1px; text-transform:uppercase; color:var(--ink); margin:28px 0 10px; }
@@ -93,23 +94,39 @@ function dotClass(a) {
   if (a.in_turn) return "turn";
   return a.state;
 }
+// The workers an employee is responsible for: agents it started that are not employees,
+// and the workers those started in turn.
+function workersOf(id) {
+  const out = [];
+  const walk = (parent) => {
+    for (const a of company.agents) {
+      if (a.parent === parent && !a.employee) { out.push(a); walk(a.id); }
+    }
+  };
+  walk(id);
+  return out;
+}
 function renderTree() {
-  const byParent = {};
-  for (const a of company.agents) (byParent[a.parent || ""] ||= []).push(a);
+  // One flat list of employees, whoever hired them, oldest first so the CEO leads.
+  // Workers (agents started for one job) appear on their employee's page instead.
+  const names = Object.fromEntries(company.agents.map((a) => [a.id, a.name]));
   const showLeft = document.getElementById("showLeft");
   const includeLeft = showLeft ? showLeft.checked : false;
-  function branch(parent) {
-    const kids = (byParent[parent] || []).filter((a) => includeLeft || a.state !== "left");
-    if (!kids.length) return "";
-    return kids.map((a) => {
-      const sel = view.kind === "agent" && view.id === a.id ? " sel" : "";
-      const state = (a.in_turn ? "in a turn" : a.state) + (a.held ? ` · ${a.held} held` : "");
-      return `<div class="node${sel}" data-id="${esc(a.id)}"><span class="dot ${dotClass(a)}"></span><span class="name">${esc(a.name)}</span><span class="state">${esc(state)}</span></div>` +
-        `<div class="children">${branch(a.id)}</div>`;
-    }).join("");
+  function list() {
+    return company.agents
+      .filter((a) => a.employee && (includeLeft || a.state !== "left"))
+      .slice()
+      .sort((x, y) => String(x.created_at).localeCompare(String(y.created_at)))
+      .map((a) => {
+        const sel = view.kind === "agent" && view.id === a.id ? " sel" : "";
+        const busy = workersOf(a.id).filter((w) => w.state !== "left").length;
+        const state = (a.in_turn ? "in a turn" : a.state) + (a.held ? ` · ${a.held} held` : "") + (busy ? ` · ${busy} worker${busy > 1 ? "s" : ""}` : "");
+        const boss = a.parent ? `<span class="boss">reports to ${esc(names[a.parent] || a.parent)}</span>` : "";
+        return `<div class="node${sel}" data-id="${esc(a.id)}"><span class="dot ${dotClass(a)}"></span><span class="name">${esc(a.name)}</span><span class="state">${esc(state)}</span>${boss}</div>`;
+      }).join("");
   }
-  const left = company.agents.filter((a) => a.state === "left").length;
-  document.getElementById("tree").innerHTML = branch("") +
+  const left = company.agents.filter((a) => a.employee && a.state === "left").length;
+  document.getElementById("tree").innerHTML = list() +
     (left ? `<label class="row" style="margin:12px 8px"><input type="checkbox" id="showLeft" style="width:auto" ${includeLeft ? "checked" : ""}> show ${left} that left</label>` : "");
   for (const n of document.querySelectorAll(".node")) n.onclick = () => { view = { kind: "agent", id: n.dataset.id }; render(); };
   const cb = document.getElementById("showLeft");
@@ -119,6 +136,13 @@ function mailCards(mail) {
   if (!mail.length) return `<div class="row">No mail.</div>`;
   return mail.map((m) => `<div class="card${m.unread ? " unread" : ""}"><div class="head">${esc(m.sent_at)} · from <b>${esc(m.from)}</b> · ${esc(m.kind)}${m.priority ? " · " + esc(m.priority) : ""}${m.unread ? " · unread" : ""}</div><div><b>${esc(m.subject)}</b></div><pre>${prose(m.body)}</pre></div>`).join("");
 }
+function workerRows(id) {
+  const all = workersOf(id);
+  const now = all.filter((w) => w.state !== "left");
+  const done = all.length - now.length;
+  const row = (w) => `<div class="node worker" data-id="${esc(w.id)}"><span class="dot ${dotClass(w)}"></span><span class="name">${esc(w.name)}</span><span class="state">${esc(w.in_turn ? "in a turn" : w.state)}</span></div>`;
+  return (now.map(row).join("") || `<div class="row">None working now.</div>`) + (done ? `<div class="row muted">${done} finished</div>` : "");
+}
 async function renderAgent(id) {
   const d = await api(`/api/agents/${encodeURIComponent(id)}`);
   const a = d.agent;
@@ -127,7 +151,7 @@ async function renderAgent(id) {
   const notes = d.notes.slice().reverse().map((n) => `<div class="card"><div class="head">${esc(n.at)}</div><pre>${prose(n.text)}</pre></div>`).join("") || `<div class="row">No notes yet.</div>`;
   document.getElementById("detail").innerHTML = `
     <h2>${esc(a.name)}</h2>
-    <div class="row"><span>${esc(a.id)}</span><span>· ${a.in_turn ? "in a turn" : esc(a.state)}</span>${a.held ? `<span>· secretary holds ${a.held} until this turn ends</span>` : ""}<span>· parent ${esc(a.parent || "owner")}</span>
+    <div class="row"><span>${esc(a.id)}</span><span>· ${a.in_turn ? "in a turn" : esc(a.state)}</span>${a.held ? `<span>· secretary holds ${a.held} until this turn ends</span>` : ""}<span>· ${a.employee ? "employee" : "worker"}</span><span>· reports to ${esc(a.parent ? ((company.agents.find((x) => x.id === a.parent) || {}).name || a.parent) : "you")}</span>
       <span>· ${a.usage.turns} turns, ${a.usage.interrupts} interrupts</span></div>
     ${a.last_error ? `<p class="err">${esc(a.last_error)}</p>` : ""}
     ${a.result ? `<div class="card"><div class="head">result</div><pre>${prose(a.result)}</pre></div>` : ""}
@@ -138,11 +162,12 @@ async function renderAgent(id) {
     <h3>Latest summary</h3><div class="card"><pre>${prose(a.summary || "—")}</pre></div>
     <div class="cols">
       <div><h3>Mail</h3>${mailCards(d.mail)}</div>
-      <div><h3>Secretary</h3><div class="card"><div class="head">interrupts now</div>you, ${esc(a.parent || "—")} (boss), alarms, watches${(a.secretary?.interrupt_from || []).map((x) => ", " + esc(x)).join("")}<div class="head" style="margin-top:8px">holds the rest until the turn ends, at most</div>${Math.round((a.secretary?.max_hold_secs || 300) / 60)} min<div class="head" style="margin-top:8px">instructions</div>${a.secretary?.instructions ? prose(a.secretary.instructions) : "None: the secretary uses its judgement."}${(a.secretary_log || []).length ? `<div class="head" style="margin-top:8px">recent decisions</div>` + a.secretary_log.slice(0, 12).map((x) => `<div class="row"><b>${esc(x.verdict)}</b><span>· ${esc(x.from)}: ${esc(x.subject)}</span><span class="muted">· ${esc(x.why)} (${esc(x.by)})</span></div>`).join("") : ""}</div><h3>Alarms and watches</h3>${alarms || `<div class="row">None.</div>`}<h3>Notes (newest first)</h3>${notes}</div>
+      <div><h3>Workers</h3>${workerRows(a.id)}<h3>Secretary</h3><div class="card"><div class="head">interrupts now</div>you, ${esc(a.parent || "—")} (boss), alarms, watches${(a.secretary?.interrupt_from || []).map((x) => ", " + esc(x)).join("")}<div class="head" style="margin-top:8px">holds the rest until the turn ends, at most</div>${Math.round((a.secretary?.max_hold_secs || 300) / 60)} min<div class="head" style="margin-top:8px">instructions</div>${a.secretary?.instructions ? prose(a.secretary.instructions) : "None: the secretary uses its judgement."}${(a.secretary_log || []).length ? `<div class="head" style="margin-top:8px">recent decisions</div>` + a.secretary_log.slice(0, 12).map((x) => `<div class="row"><b>${esc(x.verdict)}</b><span>· ${esc(x.from)}: ${esc(x.subject)}</span><span class="muted">· ${esc(x.why)} (${esc(x.by)})</span></div>`).join("") : ""}</div><h3>Alarms and watches</h3>${alarms || `<div class="row">None.</div>`}<h3>Notes (newest first)</h3>${notes}</div>
     </div>
     <h3>Instructions</h3><div class="card"><pre>${prose(a.instructions)}</pre></div>
     <div class="row">desk ${esc(a.desk)}</div>`;
   keepDraft(document.getElementById("msg"), "msg:" + id);
+  for (const n of document.querySelectorAll("#detail .node.worker")) n.onclick = () => { view = { kind: "agent", id: n.dataset.id }; render(); };
   document.getElementById("sendBtn").onclick = async () => {
     const body = document.getElementById("msg").value.trim();
     if (!body) return;

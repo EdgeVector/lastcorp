@@ -151,17 +151,26 @@ pub struct Agent {
     pub last_error: Option<String>,
     #[serde(default)]
     pub secretary: Secretary,
+    /// A permanent member of the company (the CEO, a CTO, a team lead), listed on the owner's
+    /// page. Other agents are workers started for one job.
+    #[serde(default)]
+    pub employee: bool,
     pub created_at: String,
     pub updated_at: String,
 }
 
 impl Agent {
+    /// The first agent, which nobody started, is always an employee.
+    pub fn is_employee(&self) -> bool {
+        self.employee || self.parent.is_none()
+    }
+
     pub fn view(&self) -> Value {
         json!({
             "id": self.id, "name": self.name, "parent": self.parent, "state": self.state,
             "instructions": self.instructions, "desk": self.desk, "alarms": self.alarms,
             "watches": self.watches, "result": self.result, "usage": self.usage,
-            "summary": self.summary, "last_error": self.last_error, "secretary": self.secretary,
+            "summary": self.summary, "last_error": self.last_error, "secretary": self.secretary, "employee": self.is_employee(),
             "created_at": self.created_at, "updated_at": self.updated_at,
         })
     }
@@ -321,6 +330,7 @@ pub fn new_agent(
         summary: String::new(),
         last_error: None,
         secretary: Secretary::default(),
+        employee: parent.is_none(),
         created_at: now.clone(),
         updated_at: now,
     }

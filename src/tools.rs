@@ -12,7 +12,7 @@ pub const GUIDE: &str = "\
 - whoami {} : your own record.
 - agents {} : everyone in the company.
 - inspect {id} : one agent, with its notes and latest mail.
-- spawn {name, instructions, desk?} : start a new agent under you. desk: \"own\" (default, a new empty directory) or \"mine\" (share your desk). It starts working at once.
+- spawn {name, instructions, desk?, employee?} : start a new agent under you; it starts working at once. employee: true hires a permanent employee (a CTO, a team lead, anyone who owns an area for good): the owner sees it in the company, and it rests between jobs instead of leaving. Default false starts a worker for one job, which leaves when the job is done. desk: \"own\" (default, a new empty directory) or \"mine\" (share your desk).
 - send {to, subject?, body, priority?} : mail to an agent id, \"parent\" or \"owner\". priority is urgent, normal (default) or low: a hint to the recipient's secretary, which decides whether the mail interrupts. Mail always wakes a resting recipient.
 - mail {limit?} : your latest mail, read and unread.
 - note {text} : write a note for your future turns. notes {limit?} : read them.
@@ -121,13 +121,14 @@ pub async fn handle(
                     d
                 }
             };
-            let child = company::new_agent(
+            let mut child = company::new_agent(
                 &id,
                 &name,
                 Some(me),
                 &instructions,
                 &child_desk.display().to_string(),
             );
+            child.employee = args["employee"].as_bool().unwrap_or(false);
             company::write_agent(db, &child, None).await?;
             company::send(
                 db,
@@ -139,7 +140,9 @@ pub async fn handle(
             )
             .await?;
             rt.nudge(Some(&id));
-            Ok(json!({"id": id, "name": name, "desk": child_desk, "state": WORKING}))
+            Ok(
+                json!({"id": id, "name": name, "desk": child_desk, "state": WORKING, "employee": child.employee}),
+            )
         }
         "send" => {
             let to = text(args, "to", 64)?;
