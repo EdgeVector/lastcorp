@@ -311,9 +311,9 @@ dependencies = [
 
 [[package]]
 name = "lastdb_app_client"
-version = "0.26.0"
+version = "0.29.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "88003aad7e58d19be2a35575ff68d64a97664d7089c6386bc4996441acf7a77d"
+checksum = "3a833534445e8ccbebfaa2275fd85489e2b80ce72f2b324b53169dbb5d8a7b15"
 dependencies = [
  "serde",
  "serde_json",
