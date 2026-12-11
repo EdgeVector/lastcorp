@@ -61,3 +61,5 @@ Version 0.5.43 adds optional `fast_model_mode`, `normal_model_mode` and `hard_mo
 The canonical vendored checker runs in the existing source gate. Retain the real native signed Papercuts dependency installation, candidate prepare/probe, keyed work-item operations and reopen path, binary/package checks, accepted-main release asset and asset-install verification. Review actual CI results and owned cleanup before publication. Source alignment alone does not prove those operations or establish 1.0 readiness.
 
 0.5.44 separates running provider identity from the registry bootstrap path and adds durable native run outcomes. No dependency, external app scope or schema change is introduced beyond 0.5.43.
+
+0.5.46 automatically carries the full immutable root assignment and its content digest to every agent turn. Delegated tasks and mutable plans remain separate. App-owned Codex workers explicitly disable connected app/plugin tools; authenticated release effects use native controls. No dependency or schema change is introduced.

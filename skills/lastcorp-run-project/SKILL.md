@@ -38,3 +38,5 @@ description: "Launch authorized work through the common LastCorp runner, configu
 Owner maintenance can request `agent pause` for an exact waiting root/run/coordinator after provider exit and terminal descendants. Observe its natural stop and coordinator exit before upgrade/resume. The request preserves work and budget; it does not claim exit or stop an active turn. Resume the same root through native owner recovery.
 
 `agent manage` records native management operations without a model. CI context paging, inbox acknowledgement and reconciliation captures do not prove provider isolation, Brain publication or feature delivery. Qualify each outcome on its actual authorized path.
+
+Delegates get the full original assignment. Apply owner amendments; keep tasks and mutable plans separate.

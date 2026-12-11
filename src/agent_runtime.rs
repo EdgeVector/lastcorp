@@ -553,6 +553,37 @@ impl AgentRuntime {
                 max_turns: spec.max_turns,
                 wall_time_secs: spec.wall_time_secs,
             };
+            // The delegated goal can be abbreviated by its manager. Read the
+            // immutable accepted assignment from native team state before any
+            // capability or provider-turn reservation exists.
+            let mut work = agent_tools::work_snapshot(&self.supervisor.db, agent_id).await?;
+            let root_assignment = work
+                .as_object_mut()
+                .and_then(|value| value.remove("root_assignment"))
+                .ok_or_else(|| error("invalid_runtime_record", "Original assignment is missing"))?;
+            if root_assignment["root_agent"] != spec.root_agent
+                || root_assignment["project"] != spec.project
+                || root_assignment["workspace"] != spec.workspace
+            {
+                return Err(error(
+                    "invalid_runtime_record",
+                    "Original assignment belongs to a different agent scope",
+                ));
+            }
+            let original_goal = root_assignment["goal"].as_str().ok_or_else(|| {
+                error(
+                    "invalid_runtime_record",
+                    "Original assignment has no full goal",
+                )
+            })?;
+            let assignment_identity = json!({
+                "root_agent":root_assignment["root_agent"],
+                "project":root_assignment["project"],
+                "workspace":root_assignment["workspace"],
+                "content_digest":root_assignment["content_digest"],
+            });
+            let skill_scope = format!("{original_goal}\n{}", spec.goal);
+            let guides = crate::app_skills::context(&skill_scope).await;
             let (cancel, receiver) = watch::channel(false);
             let reason = Arc::new(Mutex::new(None));
             self.tokens.lock().await.insert(
@@ -591,8 +622,6 @@ impl AgentRuntime {
             .result;
             let action_policy =
                 crate::agent_actions::snapshot(&self.supervisor.db, &spec.root_agent).await?;
-            let guides = crate::app_skills::context(&spec.goal).await;
-            let work = agent_tools::work_snapshot(&self.supervisor.db, agent_id).await?;
             let owner_actions =
                 agent_tools::owner_actions_snapshot(&self.supervisor.db, agent_id).await?;
             // Admission and context preparation do not consume a provider turn.
@@ -627,11 +656,12 @@ impl AgentRuntime {
                 "deadline_at": format_rfc3339_secs(now_epoch_secs() + spec.wall_time_secs.clamp(15, 600)),
                 "wall_time_secs": spec.wall_time_secs, "turns_remaining": launch_state["turns_remaining"],
                 "last_outcome": launch_state["last_outcome"], "resume_reason": launch_state["resume_reason"],
+                "original_assignment": assignment_identity,
                 "work": work, "owner_actions": owner_actions, "project_context":project_context, "action_policy":action_policy,
             });
             let prompt = format!(
-                "You are a working LastCorp agent. Act on your assignment using shell/files and the management tools.\nAssignment: {}\nAgent: {}\nProject: {}\nWorkspace: {}\nCheckpoint: {}\nChild results: {}\n{}\nUse the executable in LASTCORP_TOOL_BIN, never another installed version: printf '%s' '<JSON arguments>' | \"$LASTCORP_TOOL_BIN\" tool <operation> --request-id <stable-id>. Do not print or inspect run credentials. Keep request IDs stable on retries. Children share your existing scope and turn budget. To await a child, call wait with a working summary and child IDs. If its reply says waiting=true, immediately end this provider turn with a brief final reply; do not poll or perform more work. The runner releases your slot after you exit and resumes you with child results. When resumed, use those results to continue. Do not claim a working outcome from a PR alone. Follow repository/user instructions; tests are retired. Use isolated owned workspaces and existing merge gates. You may commit, open PRs, and manage your assignment when authorized. Do not alter host automations or primary data. Browser control is not integrated; use authorized knowledge tools for shared Brain context.\n{}",
-                spec.goal, spec.agent_id, spec.project, spec.workspace, json!({"checkpoint":checkpoint,"inbox":inbox,"turn":turn_context}), json!(child_results), agent_tools::tool_guide(), guides
+                "You are a working LastCorp agent. Act on your assignment using shell/files and the management tools.\nOriginal assignment and acceptance (immutable native root goal):\n{}\n\nDelegated assignment for this agent:\n{}\nThe original assignment provides the acceptance baseline. Apply explicit owner amendments from native messages and current policy. Your delegated assignment scopes your work; mutable project context is a working plan. Native policy controls permissions.\nAgent: {}\nProject: {}\nWorkspace: {}\nCheckpoint: {}\nChild results: {}\n{}\nUse the executable in LASTCORP_TOOL_BIN, never another installed version: printf '%s' '<JSON arguments>' | \"$LASTCORP_TOOL_BIN\" tool <operation> --request-id <stable-id>. Do not print or inspect run credentials. Keep request IDs stable on retries. Children share your existing scope and turn budget. To await a child, call wait with a working summary and child IDs. If its reply says waiting=true, immediately end this provider turn with a brief final reply; do not poll or perform more work. The runner releases your slot after you exit and resumes you with child results. When resumed, use those results to continue. Do not claim a working outcome from a PR alone. Follow repository/user instructions; tests are retired. Use isolated owned workspaces and existing merge gates. You may commit, open PRs, and manage your assignment when authorized. Do not alter host automations or primary data. Browser control is not integrated; use authorized knowledge tools for shared Brain context.\n{}",
+                original_goal, spec.goal, spec.agent_id, spec.project, spec.workspace, json!({"checkpoint":checkpoint,"inbox":inbox,"turn":turn_context}), json!(child_results), agent_tools::tool_guide(), guides
             );
             let prompt = format!("{prompt}\nThe turn deadline is absolute. External CI/release/owner waits can outlive a turn: save concrete progress and references, call yield with a suitable resume_after_secs, then finish your reply. Do not spend the turn in a watch command. Request owner actions through request_owner; a file is an artifact, not an owner-control channel. On a confirmed timeout you continue as the SAME agent with remaining budget: reconcile real Git/work/PR/action state before acting again, and never blindly repeat an external effect. Before a root finishes, close every unfinished item from the current work snapshot using observed evidence or an explicit disposition. Prose alone does not complete owned work.\n");
             let prompt = format!("{prompt}\nUse native github_* tools for authenticated GitHub actions; your shell has no release credentials. Native policy and source-bound evidence control release eligibility. Owner holds are authoritative state in action_policy, separate from chat feedback. Read the entire relevant inbox using read_inbox pages and explicitly ack_inbox the exact messages you consumed. Use full scoped work/action/context readers when previews are truncated. Authorized Brain operations are knowledge_* tools; publish scoped findings and let children retrieve them. Read current PR comments/reviews before recording an independent review. A passed check, completed assignment, shipped artifact and verified original defect are distinct claims.\n");
@@ -659,7 +689,8 @@ impl AgentRuntime {
                     self.tool_bin.display().to_string(),
                 ),
             ];
-            self.run_record(agent_id, &run_id, "running", "").await?;
+            self.run_record(agent_id, &run_id, "running", "", Some(&root_assignment))
+                .await?;
             self.turn_outcome(agent_id, &run_id, "running", false, "Provider turn started")
                 .await?;
             let result = self
@@ -764,7 +795,7 @@ impl AgentRuntime {
                         error.message
                     ),
                 };
-                self.run_record(agent_id, &run_id, "waiting", &summary)
+                self.run_record(agent_id, &run_id, "waiting", &summary, None)
                     .await?;
                 agent_tools::set_status(
                     &self.supervisor.db,
@@ -801,7 +832,7 @@ impl AgentRuntime {
                     "Owned provider process stopped",
                 )
                 .await?;
-                self.run_record(agent_id, &run_id, "stopped", "Stopped by owner")
+                self.run_record(agent_id, &run_id, "stopped", "Stopped by owner", None)
                     .await?;
                 return Ok(());
             }
@@ -816,7 +847,7 @@ impl AgentRuntime {
                 end -= 1;
             }
             let summary = route.reply[..end].to_string();
-            self.run_record(agent_id, &run_id, "completed", &summary)
+            self.run_record(agent_id, &run_id, "completed", &summary, None)
                 .await?;
             let children: Vec<String> = state
                 .get("children")
@@ -1057,7 +1088,7 @@ impl AgentRuntime {
             state["process_exit_confirmed"] = json!(confirmed);
             state["last_outcome"] = json!({"run_id":run,"outcome":outcome,"process_exit_confirmed":confirmed,"summary":summary,"at":now_rfc3339()});
         }).await?;
-        self.run_record(agent, run, outcome, &summary).await
+        self.run_record(agent, run, outcome, &summary, None).await
     }
 
     async fn park_continuation(
@@ -1238,12 +1269,22 @@ impl AgentRuntime {
         run: &str,
         status: &str,
         summary: &str,
+        assignment: Option<&Value>,
     ) -> Result<(), LastDbError> {
         let slug = format!("runtime-run-{run}");
         let now = now_rfc3339();
+        // Retain the identity/digest used by the actual prompt, not its text.
+        let assignment_metadata = assignment.map(|value| {
+            json!({
+                "root_agent":value["root_agent"],"project":value["project"],
+                "workspace":value["workspace"],"content_digest":value["content_digest"],
+                "goal_bytes":value["goal"].as_str().map(str::len),
+            })
+        });
         self.supervisor.db.upsert_with(SCHEMA_AGENT_DOC, agent, Some(&slug), |previous| {
             let mut body = previous.and_then(|r| r.record.get("body_markdown")).and_then(Value::as_str).and_then(|s| serde_json::from_str::<Value>(s).ok()).unwrap_or_else(|| json!({"run_id":run,"agent_id":agent,"started_at":now}));
             body["status"] = json!(status); body["summary"] = json!(summary); body["updated_at"] = json!(now);
+            if let Some(assignment) = &assignment_metadata { body["original_assignment"] = assignment.clone(); }
             json!({"owner_id":agent,"doc_slug":slug,"title":"Agent runtime turn","doc_kind":"runtime","body_markdown":body.to_string(),"updated_by_agent":agent,"updated_at":now})
         }).await?;
         Ok(())
