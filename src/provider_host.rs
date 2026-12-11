@@ -615,10 +615,10 @@ async fn refresh_lifecycle(lifecycle: &Mutex<Lifecycle>, _state: &HostState) -> 
         .map_err(|_| "Provider lifecycle lock failed".to_string())?;
     let mut changed = false;
     for (record, observed) in observations {
-        if !value
+        if value
             .coordinators
             .get(&record.pid)
-            .is_some_and(|current| current.start_marker == record.start_marker)
+            .is_none_or(|current| current.start_marker != record.start_marker)
         {
             continue;
         }
@@ -1553,7 +1553,7 @@ async fn connection(
     let coordinator = request.coordinator.as_ref().unwrap();
     let peer_matches = stream
         .peer_cred()
-        .is_ok_and(|peer| !peer.pid().is_some_and(|pid| pid as u32 != coordinator.pid));
+        .is_ok_and(|peer| peer.pid().is_none_or(|pid| pid as u32 == coordinator.pid));
     if !peer_matches {
         return reject_provider(
             &mut stream,

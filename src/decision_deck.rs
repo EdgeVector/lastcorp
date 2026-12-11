@@ -7,14 +7,11 @@
 use crate::company::CompanySupervisor;
 use crate::lastdb::{LastDbError, StoredRecord};
 use crate::probes::ProjectRegisterItem;
-use crate::schemas::{
-    SCHEMA_ACTION_LEDGER, SCHEMA_AGENT_STATE, SCHEMA_WORKER_RUN, SCHEMA_WORK_ITEM,
-};
-use crate::time_util::{now_epoch_secs, now_rfc3339, parse_rfc3339_secs};
+use crate::schemas::{SCHEMA_ACTION_LEDGER, SCHEMA_AGENT_STATE};
+use crate::time_util::{now_epoch_secs, parse_rfc3339_secs};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
 use std::time::Duration;
 
 const MAX_DECISION_CARDS: usize = 25;
@@ -59,54 +56,6 @@ fn truncate_clean(raw: &str, max_chars: usize) -> String {
     format!("{}…", kept.trim_end())
 }
 
-fn resolve_pr_url(domain: &str, run: Option<&Value>) -> String {
-    let raw_url = run.map(|r| str_field(r, "pr_url").trim()).unwrap_or("");
-    if raw_url.starts_with("https://github.com/") {
-        return raw_url.to_string();
-    }
-    let pr_num = run.map(|r| str_field(r, "pr_number").trim()).unwrap_or("");
-    if !pr_num.is_empty() {
-        return crate::registry_catalog::parse_github_repo_from_source(domain)
-            .map(|repo| format!("https://github.com/{}/pull/{}", repo, pr_num))
-            .unwrap_or_default();
-    }
-    String::new()
-}
-
-fn extract_repo_and_pr_number(domain: &str, run: Option<&Value>) -> (String, String) {
-    let mut pr_num = run
-        .map(|r| str_field(r, "pr_number").trim().to_string())
-        .unwrap_or_default();
-    let raw_url = run.map(|r| str_field(r, "pr_url").trim()).unwrap_or("");
-    let mut gh_repo =
-        crate::registry_catalog::parse_github_repo_from_source(domain).unwrap_or_default();
-
-    if let Some(rest) = raw_url.strip_prefix("https://github.com/") {
-        let parts: Vec<&str> = rest.split('/').collect();
-        if parts.len() >= 4 && parts[2] == "pull" {
-            if gh_repo.is_empty() {
-                let candidate = format!("{}/{}", parts[0], parts[1]);
-                if let Some(parsed) =
-                    crate::registry_catalog::parse_github_repo_from_source(&candidate)
-                {
-                    gh_repo = parsed;
-                }
-            }
-            if pr_num.is_empty() {
-                let digits: String = parts[3]
-                    .chars()
-                    .take_while(|c| c.is_ascii_digit())
-                    .collect();
-                if !digits.is_empty() {
-                    pr_num = digits;
-                }
-            }
-        }
-    }
-
-    (gh_repo, pr_num)
-}
-
 fn next_project_status(status: &str) -> Option<&'static str> {
     match status.trim().to_ascii_lowercase().as_str() {
         "brainstorm" => Some("spike"),
@@ -118,11 +67,7 @@ fn next_project_status(status: &str) -> Option<&'static str> {
     }
 }
 
-fn project_has_open_blocker(
-    project: &ProjectRegisterItem,
-    open_items: &[StoredRecord],
-    runs_by_id: &HashMap<String, StoredRecord>,
-) -> bool {
+fn project_has_open_blocker(project: &ProjectRegisterItem, open_items: &[StoredRecord]) -> bool {
     let slug_lower = project.slug.trim().to_ascii_lowercase();
     if slug_lower.is_empty() {
         return false;
@@ -146,15 +91,11 @@ fn project_has_open_blocker(
         let status = str_field(w, "work_status").trim();
         let kind = str_field(w, "work_kind").trim();
         let iid = crate::work_index::item_id(item);
-        let has_run_err = runs_by_id
-            .get(iid)
-            .is_some_and(|r| !str_field(&r.record, "last_error").trim().is_empty());
         let is_blocker_status = matches!(
             status,
             "waiting_on_founder" | "needs_attention" | "agent_paused"
         ) || kind == "papercut_fix"
-            || iid.starts_with("pc-")
-            || has_run_err;
+            || iid.starts_with("pc-");
         if !is_blocker_status {
             continue;
         }
@@ -182,66 +123,9 @@ fn project_has_open_blocker(
     false
 }
 
-fn summarize_blocker_reason(work: &Value, run: Option<&Value>) -> String {
-    if let Some(r) = run {
-        let err = str_field(r, "last_error").trim();
-        if !err.is_empty() {
-            return truncate_clean(err, 220);
-        }
-    }
-    let notes = str_field(work, "cto_notes").trim();
-    if !notes.is_empty() {
-        return truncate_clean(notes, 220);
-    }
-    if let Some(r) = run {
-        let sig = str_field(r, "signal_output").trim();
-        if !sig.is_empty() {
-            return truncate_clean(sig, 220);
-        }
-    }
-    let st = str_field(work, "work_status").trim();
-    match st {
-        "waiting_on_founder" => {
-            "Waiting on Founder credentials, policy sign-off, or gate decision".to_string()
-        }
-        "needs_attention" => {
-            "Execution flagged needs_attention and requires Founder triage".to_string()
-        }
-        "agent_paused" => "Autonomous worker paused after bounded retry attempts".to_string(),
-        other => format!("Paused in status `{}`", other),
-    }
-}
-
-fn summarize_pr_decision_reason(work: &Value, run: Option<&Value>) -> (u8, String) {
-    if let Some(r) = run {
-        let err = str_field(r, "last_error").trim();
-        if !err.is_empty() {
-            return (3, truncate_clean(err, 220));
-        }
-        let sig = str_field(r, "signal_output").trim();
-        if !sig.is_empty() {
-            let lower = sig.to_ascii_lowercase();
-            let urgent = lower.contains("conflict")
-                || lower.contains("failed")
-                || lower.contains("blocked")
-                || lower.contains("changes_requested");
-            return (if urgent { 3 } else { 4 }, truncate_clean(sig, 220));
-        }
-    }
-    let notes = str_field(work, "cto_notes").trim();
-    if !notes.is_empty() {
-        return (4, truncate_clean(notes, 220));
-    }
-    (
-        4,
-        "Open PR watching CI checks and merge readiness".to_string(),
-    )
-}
-
 fn build_highlight_reel(
     shipped_report: &Value,
     done_items: &[StoredRecord],
-    done_runs: &HashMap<String, StoredRecord>,
     now_secs: u64,
 ) -> Value {
     let deliveries_last_24h = shipped_report
@@ -312,8 +196,6 @@ fn build_highlight_reel(
                 continue;
             }
             let domain = str_field(w, "domain");
-            let run_val = done_runs.get(iid).map(|r| &r.record);
-            let url = resolve_pr_url(domain, run_val);
             let delivered_at = str_field(w, "finished_at");
             let delivered_at = if delivered_at.is_empty() {
                 str_field(w, "updated_at")
@@ -324,7 +206,7 @@ fn build_highlight_reel(
                 "title": title,
                 "owner_agent": str_field(w, "owner_agent"),
                 "domain": domain,
-                "url": url,
+                "url": "",
                 "delivered_at": delivered_at,
             }));
         }
@@ -353,127 +235,22 @@ fn build_highlight_reel(
 }
 
 /// Builds the Founder "Morning Coffee" 30-Second Decision Deck:
-/// up to 25 urgency-ranked actionable cards across work blockers, open PR decisions,
-/// and ready-to-promote projects, paired with a 24-hour shipped highlight reel.
+/// up to 25 ready-to-promote project cards, paired with a 24-hour shipped highlight reel.
 pub async fn build_decision_deck(sup: &CompanySupervisor) -> Result<Value, LastDbError> {
-    let (open_res, done_res, agents_res, project_reg, shipped_res) = tokio::join!(
+    let (open_res, done_res, project_reg, shipped_res) = tokio::join!(
         crate::work_index::open_items(&sup.db),
         crate::work_index::done_items(&sup.db, Some(DONE_ITEMS_DECK_LIMIT)),
-        sup.db.read_all_in_schema(SCHEMA_AGENT_STATE),
         crate::probes::probe_project_register(),
         crate::shipped::collect_shipped_report(&sup.db),
     );
 
     let open_items = open_res?;
     let done_items = done_res?;
-    let agent_records = agents_res?;
     let shipped_report = shipped_res.unwrap_or_else(|_| json!({}));
 
-    let mut agent_health_by_id: HashMap<String, String> = HashMap::new();
-    for rec in &agent_records {
-        let aid = str_field(&rec.record, "agent_id").trim();
-        let id = if aid.is_empty() {
-            rec.key.hash.as_str()
-        } else {
-            aid
-        };
-        agent_health_by_id.insert(
-            id.to_string(),
-            str_field(&rec.record, "health_signal").to_string(),
-        );
-    }
-
-    let mut run_lookup_ids: Vec<&str> = open_items.iter().map(crate::work_index::item_id).collect();
-    for d in done_items.iter().take(HIGHLIGHT_REEL_LIMIT * 2) {
-        run_lookup_ids.push(crate::work_index::item_id(d));
-    }
-    let runs_by_id = crate::work_index::worker_runs_for(&sup.db, &run_lookup_ids).await?;
     let now_secs = now_epoch_secs();
 
     let mut ranked_cards: Vec<(u8, u64, String, Value)> = Vec::new();
-
-    for stored in &open_items {
-        let w = &stored.record;
-        let item_id = crate::work_index::item_id(stored);
-        if item_id.is_empty() {
-            continue;
-        }
-        let status = str_field(w, "work_status").trim();
-        let owner_raw = str_field(w, "owner_agent").trim();
-        let agent_id = if owner_raw.is_empty() {
-            "CEO"
-        } else {
-            owner_raw
-        };
-        let title = str_field(w, "title").trim();
-        let domain = str_field(w, "domain").trim();
-        let run = runs_by_id.get(item_id).map(|r| &r.record);
-        let pr_url = resolve_pr_url(domain, run);
-        let updated_str = run
-            .map(|r| str_field(r, "updated_at"))
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| str_field(w, "updated_at"));
-        let ts_secs = parse_any_rfc3339_secs(updated_str)
-            .or_else(|| parse_any_rfc3339_secs(str_field(w, "created_at")))
-            .unwrap_or(now_secs);
-        let age_secs = now_secs.saturating_sub(ts_secs);
-        let agent_degraded = agent_health_by_id
-            .get(agent_id)
-            .is_some_and(|h| h == "degraded");
-
-        match status {
-            "waiting_on_founder" | "needs_attention" | "agent_paused" => {
-                let base_rank: u8 = match status {
-                    "waiting_on_founder" => 0,
-                    "needs_attention" => 1,
-                    _ => {
-                        if agent_degraded {
-                            1
-                        } else {
-                            2
-                        }
-                    }
-                };
-                let why_stuck = summarize_blocker_reason(w, run);
-                let card_id = format!("work:{}", item_id);
-                let card = json!({
-                    "card_id": card_id,
-                    "kind": "work_blocker",
-                    "target_id": item_id,
-                    "agent_id": agent_id,
-                    "title": title,
-                    "why_stuck": why_stuck,
-                    "recommended_action": "Retry worker (Y), Redirect with guidance (R), or Dismiss (N)",
-                    "domain": domain,
-                    "pr_url": pr_url,
-                    "age_secs": age_secs,
-                    "target_status": "",
-                    "work_status": status,
-                });
-                ranked_cards.push((base_rank, age_secs, card_id, card));
-            }
-            "pr_open" => {
-                let (rank, why_stuck) = summarize_pr_decision_reason(w, run);
-                let card_id = format!("pr:{}", item_id);
-                let card = json!({
-                    "card_id": card_id,
-                    "kind": "pr_decision",
-                    "target_id": item_id,
-                    "agent_id": agent_id,
-                    "title": title,
-                    "why_stuck": why_stuck,
-                    "recommended_action": "Wake PR Shepherd / Merge (M), Retry/Rebase (Y), or Dismiss (N)",
-                    "domain": domain,
-                    "pr_url": pr_url,
-                    "age_secs": age_secs,
-                    "target_status": "",
-                    "work_status": status,
-                });
-                ranked_cards.push((rank, age_secs, card_id, card));
-            }
-            _ => {}
-        }
-    }
 
     if project_reg.available {
         for p in &project_reg.projects {
@@ -486,7 +263,7 @@ pub async fn build_decision_deck(sup: &CompanySupervisor) -> Result<Value, LastD
             let Some(next_status) = next_project_status(&status_lc) else {
                 continue;
             };
-            if project_has_open_blocker(p, &open_items, &runs_by_id) {
+            if project_has_open_blocker(p, &open_items) {
                 continue;
             }
             let agent_id = if p.owner.trim().is_empty() {
@@ -529,7 +306,7 @@ pub async fn build_decision_deck(sup: &CompanySupervisor) -> Result<Value, LastD
     ranked_cards.truncate(MAX_DECISION_CARDS);
     let cards: Vec<Value> = ranked_cards.into_iter().map(|(_, _, _, c)| c).collect();
 
-    let highlight_reel = build_highlight_reel(&shipped_report, &done_items, &runs_by_id, now_secs);
+    let highlight_reel = build_highlight_reel(&shipped_report, &done_items, now_secs);
 
     Ok(json!({
         "total_pending": cards.len(),
@@ -549,73 +326,15 @@ fn bad_request(msg: impl Into<String>) -> LastDbError {
     }
 }
 
-fn not_found(msg: impl Into<String>) -> LastDbError {
-    LastDbError {
-        status: 404,
-        code: "not_found".to_string(),
-        message: msg.into(),
-        index: None,
-        reason: None,
-    }
-}
-
-async fn read_work_and_run_batched(
-    sup: &CompanySupervisor,
-    item_id: &str,
-) -> Result<(Option<StoredRecord>, Option<StoredRecord>), LastDbError> {
-    let keys = [
-        (SCHEMA_WORK_ITEM, item_id, None),
-        (SCHEMA_WORKER_RUN, item_id, None),
-    ];
-    let mut rows = sup.db.read_keys(&keys).await?.into_iter();
-    let work = rows.next().flatten();
-    let run = rows.next().flatten();
-    Ok((work, run))
-}
-
-async fn cleanup_worktree_dir_if_safe(wt_raw: &str) -> bool {
-    let wt = wt_raw.trim();
-    let wt_path = Path::new(wt);
-    if wt.is_empty()
-        || wt == "cross-repo-audit"
-        || wt.contains("..")
-        || !crate::config_env::is_managed_worktree_path(wt_path)
-    {
-        return false;
-    }
-    if crate::config_env::refuse_install_tree(wt_path, "decision deck dismiss cleanup").is_err() {
-        return false;
-    }
-    if !wt_path.is_dir() {
-        return false;
-    }
-    tokio::fs::remove_dir_all(wt_path).await.is_ok()
-}
-
-fn spawn_autonomy_wake(sup: &CompanySupervisor, owner_agent: &str) {
-    let bg_sup = sup.clone();
-    let bg_owner = owner_agent.trim().to_string();
-    tokio::spawn(async move {
-        if !bg_owner.is_empty() {
-            bg_sup.wake_agent(&bg_owner).await;
-        } else {
-            bg_sup.wake_agent("CEO").await;
-        }
-        let _ = crate::autonomy::run_manual_autonomy_pass(&bg_sup).await;
-    });
-}
-
-/// Executes a single-keystroke Founder Decision Deck action (`approve`, `reject`, `redirect`,
-/// or `merge`) on a `work:<id>`, `pr:<id>`, or `project:<slug>` card.
+/// Executes a single-keystroke Founder Decision Deck action (`approve`, `reject`, or
+/// `redirect`) on a `project:<slug>` card.
 pub async fn act_on_decision_card(
     sup: &CompanySupervisor,
     req: DecisionActReq,
 ) -> Result<Value, LastDbError> {
     let card_id = req.card_id.trim().to_string();
     let Some((prefix, raw_target)) = card_id.split_once(':') else {
-        return Err(bad_request(
-            "card_id must be shaped as work:<id>, pr:<id>, or project:<slug>",
-        ));
+        return Err(bad_request("card_id must be shaped as project:<slug>"));
     };
     let target = raw_target.trim();
     if target.is_empty() {
@@ -623,10 +342,9 @@ pub async fn act_on_decision_card(
     }
 
     let action_norm = match req.action.trim().to_ascii_lowercase().as_str() {
-        "approve" | "y" | "yes" | "retry" => "approve",
+        "approve" | "y" | "yes" => "approve",
         "reject" | "n" | "no" | "dismiss" => "reject",
         "redirect" | "r" => "redirect",
-        "merge" | "m" => "merge",
         other => {
             return Err(bad_request(format!(
                 "unsupported decision deck action `{}`",
@@ -637,341 +355,6 @@ pub async fn act_on_decision_card(
     let note = req.note.as_deref().map(str::trim).unwrap_or("").to_string();
 
     match prefix {
-        "work" | "pr" => {
-            let (work_opt, run_opt) = read_work_and_run_batched(sup, target).await?;
-            let Some(work_rec) = work_opt else {
-                return Err(not_found(format!("work item {} not found", target)));
-            };
-            if crate::agent_tools::is_managed_work(&work_rec.record) {
-                return Err(bad_request("managed work uses agent runtime controls"));
-            }
-            let owner_agent = str_field(&work_rec.record, "owner_agent")
-                .trim()
-                .to_string();
-            let wake_target = if owner_agent.is_empty() {
-                "CEO".to_string()
-            } else {
-                owner_agent.clone()
-            };
-            let prev_status = str_field(&work_rec.record, "work_status").to_string();
-            let prev_summary = str_field(&work_rec.record, "summary").to_string();
-            let work_title = str_field(&work_rec.record, "title").to_string();
-            let domain = str_field(&work_rec.record, "domain").to_string();
-            let now = now_rfc3339();
-
-            match action_norm {
-                "approve" => {
-                    sup.db
-                        .upsert_with(SCHEMA_WORK_ITEM, target, None, |existing| {
-                            let mut r = existing
-                                .map(|e| e.record.clone())
-                                .unwrap_or_else(|| json!({ "item_id": target }));
-                            if !note.is_empty() {
-                                let cur_sum = str_field(&r, "summary").trim().to_string();
-                                r["summary"] = json!(if cur_sum.is_empty() {
-                                    format!("Founder Guidance: {}", note)
-                                } else {
-                                    format!("{}\n\nFounder Guidance: {}", cur_sum, note)
-                                });
-                            }
-                            r["work_status"] = json!("active");
-                            r["finished"] = json!(false);
-                            r["finished_at"] = Value::Null;
-                            r["updated_at"] = json!(now);
-                            r
-                        })
-                        .await?;
-
-                    if run_opt.is_some() {
-                        sup.db
-                            .upsert_with(SCHEMA_WORKER_RUN, target, None, |existing| {
-                                let mut r = existing
-                                    .map(|e| e.record.clone())
-                                    .unwrap_or_else(|| json!({ "item_id": target }));
-                                r["exec_stage"] = json!("queued");
-                                r["last_error"] = json!("");
-                                r["updated_at"] = json!(now);
-                                r
-                            })
-                            .await?;
-                    }
-
-                    let summary = format!(
-                        "Re-queued `{}` for {} from Founder Decision Deck",
-                        target, wake_target
-                    );
-                    sup.log_ledger(
-                        "FOUNDER",
-                        "WORK_RETRY_TRIGGERED",
-                        target,
-                        "approved",
-                        &summary,
-                        json!({
-                            "card_id": card_id,
-                            "item_id": target,
-                            "owner_agent": owner_agent,
-                            "previous_status": prev_status,
-                            "note": note,
-                        }),
-                    )
-                    .await?;
-
-                    sup.wake_agent(&wake_target).await;
-                    spawn_autonomy_wake(sup, &wake_target);
-
-                    Ok(json!({
-                        "ok": true,
-                        "card_id": req.card_id,
-                        "action": req.action,
-                        "summary": summary,
-                    }))
-                }
-                "redirect" => {
-                    let redirect_note = if note.is_empty() {
-                        "Re-evaluate approach and retry with fresh operational proof".to_string()
-                    } else {
-                        note.clone()
-                    };
-
-                    sup.db
-                        .upsert_with(SCHEMA_WORK_ITEM, target, None, |existing| {
-                            let mut r = existing
-                                .map(|e| e.record.clone())
-                                .unwrap_or_else(|| json!({ "item_id": target }));
-                            let cur_sum = str_field(&r, "summary").trim().to_string();
-                            r["summary"] = json!(if cur_sum.is_empty() {
-                                format!("Founder Redirect Note: {}", redirect_note)
-                            } else {
-                                format!("{}\n\nFounder Redirect Note: {}", cur_sum, redirect_note)
-                            });
-                            r["work_status"] = json!("active");
-                            r["finished"] = json!(false);
-                            r["finished_at"] = Value::Null;
-                            r["updated_at"] = json!(now);
-                            r
-                        })
-                        .await?;
-
-                    if run_opt.is_some() {
-                        sup.db
-                            .upsert_with(SCHEMA_WORKER_RUN, target, None, |existing| {
-                                let mut r = existing
-                                    .map(|e| e.record.clone())
-                                    .unwrap_or_else(|| json!({ "item_id": target }));
-                                r["exec_stage"] = json!("queued");
-                                r["last_error"] = json!("");
-                                r["updated_at"] = json!(now);
-                                r
-                            })
-                            .await?;
-                    }
-
-                    let subject = format!(
-                        "Founder Redirect on {}: {}",
-                        target,
-                        truncate_clean(&work_title, 72)
-                    );
-                    let body = format!(
-                        "Founder Redirect Note for `{}`:\n\n{}",
-                        target, redirect_note
-                    );
-                    sup.post_message(
-                        &wake_target,
-                        &format!("work-{}", target),
-                        "FOUNDER",
-                        &wake_target,
-                        "directive",
-                        &subject,
-                        &body,
-                        "unread",
-                        target,
-                    )
-                    .await?;
-
-                    let summary = format!(
-                        "Redirected `{}` to {} with Founder guidance and re-queued worker",
-                        target, wake_target
-                    );
-                    sup.log_ledger(
-                        "FOUNDER",
-                        "DECISION_DECK_REDIRECTED",
-                        target,
-                        "approved",
-                        &summary,
-                        json!({
-                            "card_id": card_id,
-                            "item_id": target,
-                            "owner_agent": wake_target,
-                            "note": redirect_note,
-                        }),
-                    )
-                    .await?;
-
-                    sup.wake_agent(&wake_target).await;
-                    spawn_autonomy_wake(sup, &wake_target);
-
-                    Ok(json!({
-                        "ok": true,
-                        "card_id": req.card_id,
-                        "action": req.action,
-                        "summary": summary,
-                    }))
-                }
-                "reject" => {
-                    crate::human_gates::close_dismissed_work_item_papercut(
-                        sup,
-                        target,
-                        &prev_summary,
-                    )
-                    .await;
-
-                    let wt_removed = match run_opt
-                        .as_ref()
-                        .and_then(|r| r.record.get("worktree_path"))
-                        .and_then(Value::as_str)
-                    {
-                        Some(wt) => cleanup_worktree_dir_if_safe(wt).await,
-                        None => false,
-                    };
-
-                    let dismiss_note = if note.is_empty() {
-                        "Dismissed from Founder Decision Deck".to_string()
-                    } else {
-                        format!("Founder Decision Deck Dismiss: {}", note)
-                    };
-
-                    sup.db
-                        .upsert_with(SCHEMA_WORK_ITEM, target, None, |existing| {
-                            let mut r = existing
-                                .map(|e| e.record.clone())
-                                .unwrap_or_else(|| json!({ "item_id": target }));
-                            r["work_status"] = json!("rejected");
-                            r["finished"] = json!(true);
-                            r["finished_at"] = json!(now);
-                            r["updated_at"] = json!(now);
-                            let prev_notes = str_field(&r, "cto_notes").trim().to_string();
-                            r["cto_notes"] = json!(if prev_notes.is_empty() {
-                                dismiss_note.clone()
-                            } else {
-                                format!("{} · {}", prev_notes, dismiss_note)
-                            });
-                            r
-                        })
-                        .await?;
-
-                    if run_opt.is_some() {
-                        sup.db
-                            .upsert_with(SCHEMA_WORKER_RUN, target, None, |existing| {
-                                let mut r = existing
-                                    .map(|e| e.record.clone())
-                                    .unwrap_or_else(|| json!({ "item_id": target }));
-                                r["exec_stage"] = json!("cancelled");
-                                r["worktree_path"] = json!("");
-                                r["updated_at"] = json!(now);
-                                r
-                            })
-                            .await?;
-                    }
-
-                    let summary = format!("Dismissed work item `{}` from Decision Deck", target);
-                    sup.log_ledger(
-                        "FOUNDER",
-                        "WORK_DISMISSED",
-                        target,
-                        "rejected",
-                        &summary,
-                        json!({
-                            "card_id": card_id,
-                            "item_id": target,
-                            "previous_status": prev_status,
-                            "note": note,
-                            "worktree_removed": wt_removed,
-                        }),
-                    )
-                    .await?;
-
-                    Ok(json!({
-                        "ok": true,
-                        "card_id": req.card_id,
-                        "action": req.action,
-                        "summary": summary,
-                    }))
-                }
-                "merge" => {
-                    sup.wake_agent(&wake_target).await;
-                    let (gh_repo, pr_num) =
-                        extract_repo_and_pr_number(&domain, run_opt.as_ref().map(|r| &r.record));
-
-                    let summary = if !gh_repo.is_empty() && !pr_num.is_empty() {
-                        let armed = crate::pr_shepherd::arm_pr_automerge(
-                            sup,
-                            &wake_target,
-                            target,
-                            &gh_repo,
-                            &pr_num,
-                        )
-                        .await;
-                        if armed {
-                            format!(
-                                "Armed GitHub auto-merge (--auto --squash) on `{}#{}` and woke {}",
-                                gh_repo, pr_num, wake_target
-                            )
-                        } else {
-                            let msg = format!(
-                                "Triggered PR Shepherd merge check on `{}#{}` and woke {}",
-                                gh_repo, pr_num, wake_target
-                            );
-                            let _ = sup
-                                .log_ledger(
-                                    "FOUNDER",
-                                    "DECISION_DECK_MERGE_TRIGGERED",
-                                    target,
-                                    "info",
-                                    &msg,
-                                    json!({
-                                        "card_id": card_id,
-                                        "item_id": target,
-                                        "repo": gh_repo,
-                                        "pr_number": pr_num,
-                                        "owner_agent": wake_target,
-                                    }),
-                                )
-                                .await;
-                            msg
-                        }
-                    } else {
-                        let msg = format!(
-                            "Woke {} to evaluate merge readiness for `{}`",
-                            wake_target, target
-                        );
-                        sup.log_ledger(
-                            "FOUNDER",
-                            "DECISION_DECK_MERGE_TRIGGERED",
-                            target,
-                            "info",
-                            &msg,
-                            json!({
-                                "card_id": card_id,
-                                "item_id": target,
-                                "owner_agent": wake_target,
-                            }),
-                        )
-                        .await?;
-                        msg
-                    };
-
-                    spawn_autonomy_wake(sup, &wake_target);
-
-                    Ok(json!({
-                        "ok": true,
-                        "card_id": req.card_id,
-                        "action": req.action,
-                        "summary": summary,
-                    }))
-                }
-                _ => Err(bad_request("unsupported action for work/pr card")),
-            }
-        }
         "project" => {
             let reg = crate::probes::probe_project_register().await;
             let found = reg.projects.iter().find(|p| p.slug == target);
@@ -1168,49 +551,8 @@ pub async fn act_on_decision_card(
     }
 }
 
-fn compact_diff_stat(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    let last_line = trimmed
-        .lines()
-        .rev()
-        .map(str::trim)
-        .find(|l| !l.is_empty())
-        .unwrap_or(trimmed);
-
-    if last_line.contains("changed")
-        && (last_line.contains("insertion") || last_line.contains("deletion"))
-    {
-        let mut files: Option<u64> = None;
-        let mut add: u64 = 0;
-        let mut del: u64 = 0;
-        for part in last_line.split(',') {
-            let p = part.trim();
-            let num = p
-                .split_whitespace()
-                .next()
-                .and_then(|n| n.parse::<u64>().ok());
-            if p.contains("file") {
-                files = num;
-            } else if p.contains("insertion") || p.contains("(+) ") || p.ends_with("(+)") {
-                add = num.unwrap_or(0);
-            } else if p.contains("deletion") || p.ends_with("(-)") {
-                del = num.unwrap_or(0);
-            }
-        }
-        return match files {
-            Some(f) => format!("+{} / -{} ({}f)", add, del, f),
-            None => format!("+{} / -{}", add, del),
-        };
-    }
-
-    truncate_clean(last_line, 48)
-}
-
-fn item_floor_priority(status: &str, is_running: bool) -> u8 {
-    if status == "executing" || is_running {
+fn item_floor_priority(status: &str) -> u8 {
+    if status == "executing" {
         0
     } else if matches!(status, "waiting_on_founder" | "needs_attention") {
         1
@@ -1280,16 +622,6 @@ pub async fn build_company_floor(sup: &CompanySupervisor) -> Result<Value, LastD
     let open_items = open_res?;
     let ledger_records = ledger_res?;
 
-    let open_ids: Vec<&str> = open_items.iter().map(crate::work_index::item_id).collect();
-    let runs_by_id = crate::work_index::worker_runs_for(&sup.db, &open_ids).await?;
-
-    let mut running_ids: HashSet<String> = HashSet::new();
-    for iid in &open_ids {
-        if sup.workers.is_running(iid).await {
-            running_ids.insert((*iid).to_string());
-        }
-    }
-
     let mut known_participants: HashSet<String> = HashSet::from([
         "FOUNDER".to_string(),
         "CEO".to_string(),
@@ -1356,30 +688,19 @@ pub async fn build_company_floor(sup: &CompanySupervisor) -> Result<Value, LastD
             })
             .unwrap_or(0);
 
-        let agent_running_direct = sup.workers.is_running(agent_id).await;
         let owned = items_by_owner.get(agent_id).map_or(&[][..], Vec::as_slice);
 
         let primary_item = owned.iter().copied().min_by(|x, y| {
-            let x_id = crate::work_index::item_id(x);
-            let y_id = crate::work_index::item_id(y);
-            let x_pri = item_floor_priority(
-                str_field(&x.record, "work_status"),
-                running_ids.contains(x_id),
-            );
-            let y_pri = item_floor_priority(
-                str_field(&y.record, "work_status"),
-                running_ids.contains(y_id),
-            );
+            let x_pri = item_floor_priority(str_field(&x.record, "work_status"));
+            let y_pri = item_floor_priority(str_field(&y.record, "work_status"));
             let x_ts = parse_any_rfc3339_secs(str_field(&x.record, "updated_at")).unwrap_or(0);
             let y_ts = parse_any_rfc3339_secs(str_field(&y.record, "updated_at")).unwrap_or(0);
             x_pri.cmp(&y_pri).then_with(|| y_ts.cmp(&x_ts))
         });
 
-        let owns_coding = agent_running_direct
-            || owned.iter().any(|w| {
-                let iid = crate::work_index::item_id(w);
-                str_field(&w.record, "work_status") == "executing" || running_ids.contains(iid)
-            });
+        let owns_coding = owned
+            .iter()
+            .any(|w| str_field(&w.record, "work_status") == "executing");
         let owns_pr_open = owned
             .iter()
             .any(|w| str_field(&w.record, "work_status") == "pr_open");
@@ -1414,45 +735,29 @@ pub async fn build_company_floor(sup: &CompanySupervisor) -> Result<Value, LastD
             "monitoring"
         };
 
-        let (work_item_id, live_target, diff_stat, pr_url, ref_updated_at) =
-            if let Some(w_rec) = primary_item {
-                let iid = crate::work_index::item_id(w_rec);
-                let w = &w_rec.record;
-                let dom = str_field(w, "domain").trim();
-                let w_title = str_field(w, "title").trim();
-                let target_label = if !dom.is_empty() && !w_title.is_empty() {
-                    format!("{}: {}", dom, truncate_clean(w_title, 72))
-                } else if !w_title.is_empty() {
-                    truncate_clean(w_title, 84)
-                } else if !current_focus.is_empty() {
-                    truncate_clean(current_focus, 84)
-                } else {
-                    truncate_clean(str_field(a, "last_signal_summary"), 84)
-                };
-                let run = runs_by_id.get(iid).map(|r| &r.record);
-                let dstat = run
-                    .map(|r| compact_diff_stat(str_field(r, "diff_stat")))
-                    .unwrap_or_default();
-                let purl = resolve_pr_url(dom, run);
-                let upd = run
-                    .map(|r| str_field(r, "updated_at"))
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| str_field(w, "updated_at"));
-                (iid.to_string(), target_label, dstat, purl, upd)
+        let (work_item_id, live_target, ref_updated_at) = if let Some(w_rec) = primary_item {
+            let iid = crate::work_index::item_id(w_rec);
+            let w = &w_rec.record;
+            let dom = str_field(w, "domain").trim();
+            let w_title = str_field(w, "title").trim();
+            let target_label = if !dom.is_empty() && !w_title.is_empty() {
+                format!("{}: {}", dom, truncate_clean(w_title, 72))
+            } else if !w_title.is_empty() {
+                truncate_clean(w_title, 84)
+            } else if !current_focus.is_empty() {
+                truncate_clean(current_focus, 84)
             } else {
-                let fallback_focus = if !current_focus.is_empty() {
-                    truncate_clean(current_focus, 84)
-                } else {
-                    truncate_clean(str_field(a, "last_signal_summary"), 84)
-                };
-                (
-                    String::new(),
-                    fallback_focus,
-                    String::new(),
-                    String::new(),
-                    last_heartbeat_at,
-                )
+                truncate_clean(str_field(a, "last_signal_summary"), 84)
             };
+            (iid.to_string(), target_label, str_field(w, "updated_at"))
+        } else {
+            let fallback_focus = if !current_focus.is_empty() {
+                truncate_clean(current_focus, 84)
+            } else {
+                truncate_clean(str_field(a, "last_signal_summary"), 84)
+            };
+            (String::new(), fallback_focus, last_heartbeat_at)
+        };
 
         let elapsed_secs = parse_any_rfc3339_secs(ref_updated_at)
             .or_else(|| parse_any_rfc3339_secs(last_heartbeat_at))
@@ -1467,8 +772,6 @@ pub async fn build_company_floor(sup: &CompanySupervisor) -> Result<Value, LastD
             "activity_state": activity_state,
             "live_target": live_target,
             "work_item_id": work_item_id,
-            "diff_stat": diff_stat,
-            "pr_url": pr_url,
             "elapsed_secs": elapsed_secs,
             "cycle_count": cycle_count,
             "last_heartbeat_at": last_heartbeat_at,

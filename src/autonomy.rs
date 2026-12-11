@@ -5,8 +5,7 @@ use crate::probes::{
     probe_open_p2_papercuts, probe_papercut_detail, probe_papercuts, RepoPrItem,
 };
 use crate::schemas::{
-    SCHEMA_AGENT_DOC, SCHEMA_AGENT_STATE, SCHEMA_COMPANY_CONFIG, SCHEMA_WORKER_RUN,
-    SCHEMA_WORK_ITEM,
+    SCHEMA_AGENT_DOC, SCHEMA_AGENT_STATE, SCHEMA_COMPANY_CONFIG, SCHEMA_WORK_ITEM,
 };
 use crate::time_util::{now_epoch_secs, now_rfc3339, today_ymd};
 use serde::{Deserialize, Serialize};
@@ -762,7 +761,6 @@ pub async fn run_guardian_autonomous_pr_review(
                     guardian_id,
                     repo,
                     pr,
-                    &snap,
                     &reply,
                     &route_tag,
                 )
@@ -814,14 +812,6 @@ fn guardian_for_papercut(
     states: Option<&[crate::lastdb::StoredRecord]>,
 ) -> String {
     crate::registry_catalog::resolve_guardian_from_states(repo, component, states)
-}
-
-pub fn extract_papercut_slug(
-    summary: &str,
-    item_id: &str,
-    triaged_papercuts: &[String],
-) -> Option<String> {
-    crate::worker::extract_canonical_papercut_slug("", summary, "", item_id, triaged_papercuts)
 }
 
 /// Marker line stored in a papercut WorkItem summary: hash of the evidence the item was last
@@ -947,223 +937,11 @@ pub fn with_evidence_key(summary: &str, key: &str) -> String {
     kept.join("\n")
 }
 
-/// Status written when a papercut WorkItem is retired because its repo or component is paused.
-/// `completed` is finished (`work_index::is_finished`). `retired` is not, so the item would
-/// stay on the open index and be rewritten on every reconciliation.
-const RETIRED_PAPERCUT_WORK_STATUS: &str = "completed";
-
-/// Worker-run note for a retired papercut, matching `retire_work_items_by_pattern`.
-fn papercut_retirement_evidence(actor: &str, reason: &str) -> String {
-    format!("[retired by {}] {}", actor, reason)
-}
-
-/// Reconciles open/stalled `pc-*` `WorkItem`s against the live `papercut` app so items whose
-/// underlying defect was already fixed, verified, duplicated, or marked wontfix upstream
-/// automatically transition to `completed` instead of stalling in `needs_attention`.
-pub async fn reconcile_papercut_work_items(sup: &CompanySupervisor) -> Vec<String> {
-    let mut resolved_ids =
-        crate::human_gates::reconcile_human_gates_and_recovered_workflows(sup, false).await;
-    let (_, upstream_resolved_ids) =
-        crate::worker::reconcile_orphaned_and_upstream_resolved_work_with_report(sup).await;
-    for id in upstream_resolved_ids {
-        if !resolved_ids.contains(&id) {
-            resolved_ids.push(id);
-        }
-    }
-    let Ok(open_items) = crate::work_index::open_items(&sup.db).await else {
-        return resolved_ids;
-    };
-    let st = read_autonomy_state(&sup.db).await;
-
-    for wi in open_items {
-        if crate::agent_tools::is_managed_work(&wi.record) {
-            continue;
-        }
-        let item_id = wi
-            .record
-            .get("item_id")
-            .and_then(Value::as_str)
-            .unwrap_or(&wi.key.hash)
-            .to_string();
-        if !item_id.starts_with("pc-") {
-            continue;
-        }
-        let status = wi
-            .record
-            .get("work_status")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        if status == "executing" || sup.workers.is_running(&item_id).await {
-            continue;
-        }
-        let title = wi.record.get("title").and_then(Value::as_str).unwrap_or("");
-        let summary = wi
-            .record
-            .get("summary")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let signal = wi
-            .record
-            .get("validation_signal")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let Some(slug) = crate::worker::extract_canonical_papercut_slug(
-            title,
-            summary,
-            signal,
-            &item_id,
-            &st.triaged_papercuts,
-        ) else {
-            continue;
-        };
-        let Some(detail) = probe_papercut_detail(&slug).await else {
-            continue;
-        };
-        let wi_domain = wi
-            .record
-            .get("domain")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        if status != "pr_open"
-            && (crate::failure_intake::is_retired_or_paused_repo_or_component(
-                wi_domain,
-                &detail.component,
-            ) || crate::failure_intake::is_retired_or_paused_repo_or_component(
-                &detail.repo,
-                &detail.component,
-            ))
-        {
-            let now = now_rfc3339();
-            let owner = wi
-                .record
-                .get("owner_agent")
-                .and_then(Value::as_str)
-                .unwrap_or("AppEcosystemGuardian");
-            let reason = "repo or component is retired or paused";
-            let evidence = papercut_retirement_evidence(owner, reason);
-            let _ = sup
-                .db
-                .upsert_with(SCHEMA_WORK_ITEM, &item_id, None, |cur| {
-                    let mut r = cur.map(|c| c.record.clone()).unwrap_or_else(|| json!({}));
-                    r["work_status"] = json!(RETIRED_PAPERCUT_WORK_STATUS);
-                    r["updated_at"] = json!(now);
-                    r
-                })
-                .await;
-            let _ = sup
-                .db
-                .upsert_with(SCHEMA_WORKER_RUN, &item_id, None, |cur| {
-                    let mut r = cur
-                        .map(|c| c.record.clone())
-                        .unwrap_or_else(|| json!({ "item_id": item_id }));
-                    r["exec_stage"] = json!("verified");
-                    r["last_error"] = json!("");
-                    r["signal_output"] = json!(papercut_retirement_evidence(owner, reason));
-                    r["updated_at"] = json!(now);
-                    r
-                })
-                .await;
-            let _ = sup
-                .log_ledger(
-                    owner,
-                    "WORK_RETIRED_LOW_ROI",
-                    &item_id,
-                    "ok",
-                    &evidence,
-                    json!({
-                        "item_id": item_id,
-                        "papercut_slug": slug,
-                        "reason": reason,
-                    }),
-                )
-                .await;
-            resolved_ids.push(item_id);
-            continue;
-        }
-        let pc_state = detail.state.trim().to_ascii_lowercase();
-        if status == "pr_open"
-            || !matches!(
-                pc_state.as_str(),
-                "fixed" | "verified" | "duplicate" | "wontfix" | "retired"
-            )
-        {
-            continue;
-        }
-
-        let now = now_rfc3339();
-        let owner = wi
-            .record
-            .get("owner_agent")
-            .and_then(Value::as_str)
-            .unwrap_or("AppEcosystemGuardian")
-            .to_string();
-        let credit = if !detail.fixed_by.is_empty() {
-            format!(" · fixed_by `{}`", detail.fixed_by)
-        } else if !detail.verified_by.is_empty() {
-            format!(" · verified_by `{}`", detail.verified_by)
-        } else {
-            String::new()
-        };
-        let note = format!(
-            "Reconciled with `papercut`: `{}` is already `{}`{}",
-            slug, pc_state, credit
-        );
-
-        let _ = sup
-            .db
-            .upsert_with(SCHEMA_WORK_ITEM, &item_id, None, |cur| {
-                let mut r = cur.map(|c| c.record.clone()).unwrap_or_else(|| json!({}));
-                r["work_status"] = json!("completed");
-                r["updated_at"] = json!(now);
-                r
-            })
-            .await;
-
-        let _ = sup
-            .db
-            .upsert_with(SCHEMA_WORKER_RUN, &item_id, None, |cur| {
-                let mut r = cur
-                    .map(|c| c.record.clone())
-                    .unwrap_or_else(|| json!({ "item_id": item_id }));
-                r["exec_stage"] = json!("verified");
-                r["last_error"] = json!("");
-                r["signal_output"] = json!(note);
-                r["updated_at"] = json!(now);
-                r
-            })
-            .await;
-
-        let _ = sup
-            .log_ledger(
-                &owner,
-                "PAPERCUT_RECONCILED_COMPLETE",
-                &item_id,
-                "approved",
-                &note,
-                json!({
-                    "item_id": item_id,
-                    "papercut_slug": slug,
-                    "papercut_state": pc_state,
-                    "fixed_by": detail.fixed_by,
-                }),
-            )
-            .await;
-
-        resolved_ids.push(item_id);
-    }
-
-    // Completed WorkerRun claims are retained as source evidence only. An old
-    // "already fixed upstream" string cannot close a current open/reopened
-    // papercut: it has no authority over that record's newer sightings/revision.
-
-    resolved_ids
-}
-
 /// Guardian & CEO Self-Sufficiency Guard:
 /// Detects when timer-driven `recursive_self_improve` is running without any open `lastcorp`
-/// papercut or dogfood issue (or has accumulated >= 2 unshipped `rsi-*` items), automatically
-/// turns `recursive_self_improve=false`, and retires orphaned synthetic `rsi-*` items so
-/// autonomous LLM capacity stays focused on real product defects and open PRs.
+/// papercut or dogfood issue (or has accumulated >= 2 unshipped `rsi-*` items) and automatically
+/// turns `recursive_self_improve=false`, so autonomous LLM capacity stays focused on real
+/// product defects and open PRs.
 pub async fn evaluate_guardian_self_sufficiency(
     sup: &CompanySupervisor,
     actor_id: &str,
@@ -1232,22 +1010,6 @@ pub async fn evaluate_guardian_self_sufficiency(
         );
     }
 
-    if !open_rsi_ids.is_empty() {
-        let retired = retire_work_items_by_pattern(
-            sup,
-            "rsi-*",
-            "Auto-retired by Guardian self-sufficiency guard: low-ROI synthetic self-improve backlog; signal-driven mode active",
-            actor_id,
-        )
-        .await;
-        if !retired.is_empty() {
-            actions.push(format!(
-                "retired {} synthetic `rsi-*` item(s)",
-                retired.len()
-            ));
-        }
-    }
-
     if actions.is_empty() {
         return None;
     }
@@ -1264,93 +1026,11 @@ pub async fn evaluate_guardian_self_sufficiency(
                 "actor": actor_id,
                 "open_lastcorp_papercuts": open_lastcorp_pcs,
                 "dogfood_healthy": dogfood_healthy,
-                "retired_rsi_count": open_rsi_ids.len(),
+                "open_rsi_count": open_rsi_ids.len(),
             }),
         )
         .await;
     Some(summary)
-}
-
-/// Retires open WorkItems matching an exact `item_id` or `<prefix>*` wildcard (skipping `pr_open`
-/// items that already have an open GitHub PR).
-pub async fn retire_work_items_by_pattern(
-    sup: &CompanySupervisor,
-    pattern: &str,
-    reason: &str,
-    actor: &str,
-) -> Vec<String> {
-    let Ok(open) = crate::work_index::open_items(&sup.db).await else {
-        return Vec::new();
-    };
-    let pat = pattern.trim();
-    let prefix = pat.strip_suffix('*');
-    let now_iso = now_rfc3339();
-    let mut retired = Vec::new();
-
-    for w in open {
-        if crate::agent_tools::is_managed_work(&w.record) {
-            continue;
-        }
-        let iid = crate::work_index::item_id(&w).to_string();
-        let status = w
-            .record
-            .get("work_status")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        if status == "pr_open" || sup.workers.is_running(&iid).await {
-            continue;
-        }
-        let matches = match prefix {
-            Some(pfx) => iid.starts_with(pfx),
-            None => iid == pat,
-        };
-        if !matches {
-            continue;
-        }
-
-        let _ = sup
-            .db
-            .upsert_with(SCHEMA_WORK_ITEM, &iid, None, |cur| {
-                let mut r = cur.map(|c| c.record.clone()).unwrap_or_else(|| json!({}));
-                r["work_status"] = json!("completed");
-                r["updated_at"] = json!(now_iso);
-                r
-            })
-            .await;
-        let _ = sup
-            .db
-            .upsert_with(SCHEMA_WORKER_RUN, &iid, None, |cur| {
-                let mut r = cur
-                    .map(|c| c.record.clone())
-                    .unwrap_or_else(|| json!({ "item_id": iid }));
-                r["exec_stage"] = json!("verified");
-                r["last_error"] = json!("");
-                r["signal_output"] = json!(format!("[retired by {}] {}", actor, reason));
-                r["updated_at"] = json!(now_iso);
-                r
-            })
-            .await;
-        retired.push(iid);
-    }
-
-    if !retired.is_empty() {
-        let _ = sup
-            .log_ledger(
-                actor,
-                "WORK_RETIRED_LOW_ROI",
-                pat,
-                "ok",
-                &format!(
-                    "Retired {} low-ROI/obsolete work item(s) (`{}`): {}",
-                    retired.len(),
-                    pat,
-                    reason
-                ),
-                json!({ "pattern": pat, "count": retired.len(), "reason": reason }),
-            )
-            .await;
-    }
-    retired
 }
 
 /// Pure, zero-read summary of Subsystem ROI & Per-Guardian Effectiveness so both CEO and Domain
@@ -1400,7 +1080,7 @@ pub fn summarize_subsystem_effectiveness(
     )];
     if aut_state.recursive_self_improve || rsi_open > 0 {
         lines.push(format!(
-            "- ⚠️ Self-Improve ROI Check: `recursive_self_improve={}` with `{}` open `rsi-*` item(s). Timer-driven self-improvement should stay `false` unless an actual `lastcorp` defect/papercut is open; use `[[TUNE_AUTONOMY: recursive_self_improve=false | reason=...]]` and `[[RETIRE_WORK: id=rsi-* | reason=...]]` if noisy.",
+            "- ⚠️ Self-Improve ROI Check: `recursive_self_improve={}` with `{}` open `rsi-*` item(s). Timer-driven self-improvement should stay `false` unless an actual `lastcorp` defect/papercut is open; use `[[TUNE_AUTONOMY: recursive_self_improve=false | reason=...]]` if noisy.",
             aut_state.recursive_self_improve, rsi_open
         ));
     }
@@ -1477,8 +1157,8 @@ async fn load_papercut_intake_candidates(
 }
 
 /// Autonomous P0/P1 Papercut Intake: pulls 1 untriaged open P0/P1 papercut per cycle within the daily LLM cap,
-/// routes it to the accountable Domain Guardian, runs CEO LLM Scope + CTO Contract Gate (and optionally dispatches
-/// the worktree coding worker when `auto_dispatch_workers` is enabled).
+/// routes it to the accountable Domain Guardian and creates it through managed intake (starting it
+/// when `auto_dispatch_workers` is enabled).
 ///
 /// `cycle_probe` is the papercuts probe the calling Guardian cycle already ran; `None` probes
 /// (through the in-process cache).
@@ -1486,7 +1166,6 @@ pub async fn run_autonomous_papercut_intake(
     sup: &CompanySupervisor,
     cycle_probe: Option<&crate::probes::PapercutSignal>,
 ) -> Option<String> {
-    let _ = reconcile_papercut_work_items(sup).await;
     let credit_mode = read_credit_mode(&sup.db).await;
     if credit_mode == "lean" {
         return None;
@@ -1689,8 +1368,7 @@ pub async fn run_autonomous_papercut_intake(
         let can_dispatch_now = if deferred_upstream.is_some() {
             false
         } else {
-            crate::incident_cluster::can_dispatch_domain_now(sup, &target_repo, &open_work, &title)
-                .await
+            crate::incident_cluster::can_dispatch_domain_now(&target_repo, &open_work, &title)
         };
 
         let Ok(Some(run_worker)) = try_claim_papercut_slot(
@@ -1779,9 +1457,8 @@ pub async fn run_autonomous_papercut_intake(
     None
 }
 
-/// Run one immediate bounded autonomous pass (reconcile closed papercuts + 1 P0/P1 papercut intake + up to 1 unreviewed PR review).
+/// Run one immediate bounded autonomous pass (1 P0/P1 papercut intake + up to 1 unreviewed PR review).
 pub async fn run_manual_autonomy_pass(sup: &CompanySupervisor) -> Result<Value, LastDbError> {
-    let reconciled = reconcile_papercut_work_items(sup).await;
     let papercut_action = run_autonomous_papercut_intake(sup, None).await;
 
     let mut pr_action: Option<String> = None;
@@ -1832,53 +1509,10 @@ pub async fn run_manual_autonomy_pass(sup: &CompanySupervisor) -> Result<Value, 
 
     let updated = read_autonomy_state(&sup.db).await;
     Ok(json!({
-        "reconciled_items": reconciled,
         "papercut_action": papercut_action,
         "pr_review_action": pr_action,
         "autonomy": updated,
     }))
-}
-
-/// Historical queue rows are drain-only. New producers dispatch their native
-/// intake root directly; a periodic guardian must never reset a legacy worker
-/// or start the former CEO/CTO/coding pipeline.
-pub async fn run_autonomous_approved_work_dispatcher(
-    _sup: &CompanySupervisor,
-    _guardian_id: &str,
-) -> Option<String> {
-    None
-}
-
-pub async fn record_self_improve_ship(db: &LastDbClient, commit_sha: &str, title: &str) {
-    let now = now_rfc3339();
-    let now_s = now_epoch_secs();
-    let _ = db
-        .upsert_with(
-            SCHEMA_AGENT_DOC,
-            AUTONOMY_OWNER,
-            Some(AUTONOMY_SLUG),
-            |existing| {
-                let mut st = parse_autonomy_doc(
-                    existing.and_then(|e| e.record.get("body_markdown").and_then(|v| v.as_str())),
-                );
-                st.self_improve_ships += 1;
-                st.last_self_improve_epoch = now_s;
-                st.last_self_improve_at = now.clone();
-                st.last_shipped_commit = commit_sha.to_string();
-                st.last_shipped_title = title.to_string();
-                let body = serde_json::to_string_pretty(&st).unwrap_or_else(|_| "{}".to_string());
-                json!({
-                    "owner_id": AUTONOMY_OWNER,
-                    "doc_slug": AUTONOMY_SLUG,
-                    "title": "Autonomous Guardian Budget & Guardrails",
-                    "doc_kind": "config",
-                    "body_markdown": body,
-                    "updated_by_agent": "LastCorpGuardian",
-                    "updated_at": now,
-                })
-            },
-        )
-        .await;
 }
 
 pub async fn current_repo_head_commit() -> String {
@@ -1977,7 +1611,6 @@ pub async fn run_ceo_recursive_self_improvement(
     // Single-flight check: never run two self-modifications on `last-corp-rust` concurrently!
     // Open items decide the single-flight check; the newest finished items add prior titles
     // for the ideation prompt.
-    let _ = crate::worker::reconcile_orphaned_and_upstream_resolved_work(sup).await;
     let open_work = crate::work_index::open_items(&sup.db).await?;
     let mut prior_self_titles: Vec<String> = Vec::new();
     for w in &open_work {
@@ -1989,11 +1622,6 @@ pub async fn run_ceo_recursive_self_improvement(
         if !is_last_corp_domain(dom) {
             continue;
         }
-        let wid = w
-            .record
-            .get("item_id")
-            .and_then(|v| v.as_str())
-            .unwrap_or(&w.key.hash);
         let status = w
             .record
             .get("work_status")
@@ -2002,9 +1630,10 @@ pub async fn run_ceo_recursive_self_improvement(
         let title = w.record.get("title").and_then(|v| v.as_str()).unwrap_or("");
         prior_self_titles.push(format!("- [{}] {}", status, title));
 
-        if matches!(status, "proposed" | "cto_review" | "executing" | "pr_open")
-            || sup.workers.is_running(wid).await
-        {
+        if matches!(
+            status,
+            "proposed" | "cto_review" | "executing" | "pr_open" | "agent_managed"
+        ) {
             return Ok(None);
         }
     }
@@ -2125,17 +1754,17 @@ pub async fn run_ceo_recursive_self_improvement(
          ARCHITECTURE SUMMARY OF `last-corp-rust`:\n\
          - `src/ui.html`: Minimal Grokbot-style Agent-First workspace (~1,200 lines). Left `.sidebar` lists teammates (avatar + name + 3-word live status ONLY); `#stage-agent` shows Conversation, Work, and Docs & Inbox; `#diagnostics-backdrop` (`⌘D`) tucks away Router, ActionLedger, Contracts, and Dogfooder.\n\
          - `src/web.rs`: Axum REST routes (`/`, `/api/overview`, `/api/shipped`, `/api/changes`, `/api/agents/*`, `/api/work/*`, `/api/router/*`, `/api/autonomy/*`).\n\
-         - `src/company.rs`, `src/autonomy.rs`, `src/router.rs`, `src/worker.rs`, `src/probes.rs`, `src/main.rs`.\n\n\
+         - `src/company.rs`, `src/autonomy.rs`, `src/router.rs`, `src/probes.rs`, `src/main.rs`.\n\n\
          RECENT GIT COMMITS (DO NOT REPEAT THESE):\n{}\n\n\
          PRIOR `last-corp` WORK ITEMS (DO NOT DUPLICATE):\n{}\n\n\
          FOUNDER GOALS (`CEO/goals` & `LastCorpGuardian/goals`):\n{}\n{}\n\n\
          LATEST HEADLESS DOGFOODER UX LOG (`LastCorpDogfooder/dogfood-log`):\n{}\n\n\
          STRICT CONSTRAINTS:\n\
-         1. NO TESTS (`cargo test`, `#[test]`, `tests/` are strictly forbidden; Stage 4 verifies via `node --check` on `src/ui.html` + `cargo build`).\n\
-         2. LOCKED MINIMAL GROKBOT UI SURFACE: Founder locked the Agent-First UI against feature bloat! NEVER add new buttons, pills, chips, filter bars, matrices, or banners into `.sidebar`, `.teammate-btn`, `.agent-header`, `#stage-agent`, `#stage-shipped`, or `#stage-digest`, and keep `src/ui.html` under 3,800 lines total. Focus improvements on backend Rust intelligence (`src/company.rs`, `src/probes.rs`, `src/worker.rs`, `src/shipped.rs`, `src/main.rs`), or strictly inside `#diagnostics-backdrop` if surfacing operator plumbing.\n\
+         1. NO TESTS (`cargo test`, `#[test]`, `tests/` are strictly forbidden; CI verifies via `node --check` on `src/ui.html` + `cargo build`).\n\
+         2. LOCKED MINIMAL GROKBOT UI SURFACE: Founder locked the Agent-First UI against feature bloat! NEVER add new buttons, pills, chips, filter bars, matrices, or banners into `.sidebar`, `.teammate-btn`, `.agent-header`, `#stage-agent`, `#stage-shipped`, or `#stage-digest`, and keep `src/ui.html` under 3,800 lines total. Focus improvements on backend Rust intelligence (`src/company.rs`, `src/probes.rs`, `src/shipped.rs`, `src/main.rs`), or strictly inside `#diagnostics-backdrop` if surfacing operator plumbing.\n\
          3. Keep the scope crisp (~20-90 lines changed) so the coding worker completes cleanly in one pass with zero regressions.\n\
          4. Do NOT modify `src/schemas.rs` field lists on existing LastDB schemas.\n\
-         5. LASTDB READS: last-corp keeps no copy of LastDB records and memoizes no LastDB reads (LastDB's warm set is the only cache). Read by key (`read_one`, `read_keys` for several keys in one call) or by range (`read_range`/`read_range_page`, `read_range_pages` for several pages in one call) and filter the result on the client. Never re-read a whole schema per request, poll or loop iteration when a key or range read would do, never read one record per call in a loop, and never add per-tab LastDB polling (the UI learns about changes only from `/api/changes` page versions). WorkItems: read them only through `crate::work_index` (`open_items`, `owner_open_items` for one owner, `done_items` with a limit, newest first; `all_items` only for a page that lists every item) or by key, and WorkerRuns by key with `work_index::worker_runs_for` for the items you hold; never read the whole WorkItem or WorkerRun schema. Do not edit `src/lastdb.rs`, `src/change_watch.rs`, `src/read_gate.rs` or `src/work_index.rs`, and do not raise `lastdb-read-allowlist.txt`. Stage 4 rejects a change that breaks this.\n\
+         5. LASTDB READS: last-corp keeps no copy of LastDB records and memoizes no LastDB reads (LastDB's warm set is the only cache). Read by key (`read_one`, `read_keys` for several keys in one call) or by range (`read_range`/`read_range_page`, `read_range_pages` for several pages in one call) and filter the result on the client. Never re-read a whole schema per request, poll or loop iteration when a key or range read would do, never read one record per call in a loop, and never add per-tab LastDB polling (the UI learns about changes only from `/api/changes` page versions). WorkItems: read them only through `crate::work_index` (`open_items`, `owner_open_items` for one owner, `done_items` with a limit, newest first; `all_items` only for a page that lists every item) or by key; never read the whole WorkItem schema. Do not edit `src/lastdb.rs`, `src/change_watch.rs` or `src/work_index.rs`.\n\
          6. Respond in EXACTLY these 4 labeled lines (no markdown fences):\n\
          FOCUS: <ui_ux or capability>\n\
          TITLE: <imperative title under 70 chars>\n\

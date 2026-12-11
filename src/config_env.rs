@@ -119,25 +119,6 @@ pub fn worktree_root() -> PathBuf {
     PathBuf::from(format!("{}/.local/state/lastcorp/worktrees", home_dir()))
 }
 
-/// Returns `true` if `path` lies inside our configured worktree root or is a valid isolated git
-/// worktree directory (linked `.git` file under a `worktrees/` parent) outside any install tree.
-pub fn is_managed_worktree_path(path: &Path) -> bool {
-    let raw = path.to_string_lossy();
-    if raw.is_empty() || raw.contains("..") || install_tree_containing(path).is_some() {
-        return false;
-    }
-    let wt_dir = resolved_path(&worktree_root());
-    let candidate = resolved_path(path);
-    if candidate.starts_with(&wt_dir) && candidate != wt_dir {
-        return true;
-    }
-    path.parent()
-        .and_then(|p| p.file_name())
-        .and_then(|n| n.to_str())
-        == Some("worktrees")
-        && path.join(".git").is_file()
-}
-
 /// Resolve `path` even when it does not exist yet: canonicalize the nearest existing ancestor
 /// and append the rest, so `/var` vs `/private/var` and symlinks cannot hide an install path.
 fn resolved_path(path: &Path) -> PathBuf {

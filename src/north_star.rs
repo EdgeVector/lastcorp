@@ -6,7 +6,7 @@ use crate::lastdb::{LastDbClient, LastDbError, StoredRecord};
 use crate::probes::{
     probe_open_p2_papercuts, probe_papercut_detail, probe_papercuts, PapercutDetail, PapercutSignal,
 };
-use crate::schemas::{SCHEMA_AGENT_DOC, SCHEMA_WORK_ITEM};
+use crate::schemas::SCHEMA_AGENT_DOC;
 use crate::time_util::{now_epoch_secs, now_rfc3339};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -14,7 +14,6 @@ use std::collections::HashMap;
 use std::process::Stdio;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use uuid::Uuid;
 
 pub const NORTH_STARS_OWNER: &str = "CEO";
 pub const NORTH_STARS_DOC_SLUG: &str = "north-stars";
@@ -314,34 +313,18 @@ fn is_unfinished_status(st: &str) -> bool {
     )
 }
 
-async fn count_global_executing(sup: &CompanySupervisor, open_work: &[StoredRecord]) -> usize {
-    let mut count = 0usize;
-    for w in open_work {
-        let wid = crate::work_index::item_id(w);
-        let st = str_field(&w.record, "work_status");
-        if st == "executing" || sup.workers.is_running(wid).await {
-            count += 1;
-        }
-    }
-    count
+fn count_global_executing(open_work: &[StoredRecord]) -> usize {
+    open_work
+        .iter()
+        .filter(|w| str_field(&w.record, "work_status") == "executing")
+        .count()
 }
 
-async fn owner_has_unfinished_work(
-    sup: &CompanySupervisor,
-    owner: &str,
-    open_work: &[StoredRecord],
-) -> bool {
-    for w in open_work {
-        if !str_field(&w.record, "owner_agent").eq_ignore_ascii_case(owner) {
-            continue;
-        }
-        let wid = crate::work_index::item_id(w);
-        let st = str_field(&w.record, "work_status");
-        if is_unfinished_status(st) || sup.workers.is_running(wid).await {
-            return true;
-        }
-    }
-    false
+fn owner_has_unfinished_work(owner: &str, open_work: &[StoredRecord]) -> bool {
+    open_work.iter().any(|w| {
+        str_field(&w.record, "owner_agent").eq_ignore_ascii_case(owner)
+            && is_unfinished_status(str_field(&w.record, "work_status"))
+    })
 }
 
 fn work_item_matches_goal(w: &StoredRecord, goal: &NorthStarGoal, all_goal_ids: &[&str]) -> bool {
@@ -384,8 +367,7 @@ fn work_item_matches_goal(w: &StoredRecord, goal: &NorthStarGoal, all_goal_ids: 
     false
 }
 
-async fn goal_has_unfinished_slice(
-    sup: &CompanySupervisor,
+fn goal_has_unfinished_slice(
     goal: &NorthStarGoal,
     open_work: &[StoredRecord],
     all_goal_ids: &[&str],
@@ -402,7 +384,7 @@ async fn goal_has_unfinished_slice(
                 st,
                 "agent_paused" | "needs_attention" | "waiting_on_founder"
             );
-        if is_unfinished_status(st) || paused_last_slice || sup.workers.is_running(wid).await {
+        if is_unfinished_status(st) || paused_last_slice {
             return true;
         }
     }
@@ -659,7 +641,7 @@ async fn try_dispatch_p2_papercut(
     open_work: &[StoredRecord],
 ) -> Result<Option<Value>, LastDbError> {
     let cand_title = format!("[P2] {}", detail.title.trim());
-    if !can_dispatch_domain_now(sup, repo, open_work, &cand_title).await {
+    if !can_dispatch_domain_now(repo, open_work, &cand_title) {
         return Ok(None);
     }
     let summary = format!(
@@ -775,7 +757,7 @@ async fn try_dispatch_first_p2_for_goal(
             Some(o) => o.to_string(),
             None => {
                 let target_owner = guardian_for_domain(&repo, agent_states);
-                if owner_has_unfinished_work(sup, &target_owner, open_work).await {
+                if owner_has_unfinished_work(&target_owner, open_work) {
                     continue;
                 }
                 target_owner
@@ -790,160 +772,6 @@ async fn try_dispatch_first_p2_for_goal(
         }
     }
     Ok(None)
-}
-
-fn parse_ceo_proposal(reply: &str) -> (String, String, String) {
-    let (mut title, mut signal, mut scope, mut in_scope) =
-        (String::new(), String::new(), Vec::new(), false);
-    for raw in reply.lines() {
-        let line = raw.trim().trim_start_matches('-').trim();
-        if let Some(rest) = line.strip_prefix("TITLE:") {
-            title = rest.trim().trim_matches('`').trim_matches('"').to_string();
-            in_scope = false;
-        } else if let Some(rest) = line.strip_prefix("SIGNAL:") {
-            signal = rest.trim().to_string();
-            in_scope = false;
-        } else if let Some(rest) = line.strip_prefix("SCOPE:") {
-            scope.push(rest.trim().to_string());
-            in_scope = true;
-        } else if in_scope && !line.is_empty() {
-            scope.push(line.to_string());
-        }
-    }
-    (title, signal, scope.join(" ").trim().to_string())
-}
-
-fn slug_fragment(text: &str) -> String {
-    let clean: String = text
-        .to_ascii_lowercase()
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .collect::<String>()
-        .split('-')
-        .filter(|s| !s.is_empty())
-        .take(4)
-        .collect::<Vec<_>>()
-        .join("-");
-    if clean.is_empty() {
-        "slice".to_string()
-    } else {
-        clean
-    }
-}
-
-async fn dispatch_goal_ideation_slice(
-    sup: &CompanySupervisor,
-    goal: &NorthStarGoal,
-    repo: &str,
-    owner: &str,
-    open_work: &[StoredRecord],
-    done_work: &[StoredRecord],
-) -> Result<Result<Value, String>, LastDbError> {
-    let recent: Vec<String> = open_work
-        .iter()
-        .chain(done_work.iter())
-        .filter(|w| str_field(&w.record, "domain").eq_ignore_ascii_case(repo))
-        .take(12)
-        .filter_map(|w| {
-            let t = str_field(&w.record, "title");
-            (!t.is_empty()).then(|| format!("- [{}] {}", str_field(&w.record, "work_status"), t))
-        })
-        .collect();
-
-    let prompt = format!(
-        "You are the CEO of LastCorp advancing a North Star goal.\n\
-         Propose ONE surgical, contract-compliant PR slice for `{}`.\n\
-         GOAL (`{}`): {}\nMETRIC: {}\nOWNER: {}\nRECENT WORK ON `{}`:\n{}\n\
-         RULES: Strictly NO TESTS (test suites and coverage gates are forbidden); no retired LastDB routes (`/api/query`, `/api/list`, `record_keys.alternates`); no hardcoded home paths or personal names; keep scope to one clean PR.\n\
-         Reply in EXACTLY 3 lines (no fences):\nTITLE: <under 72 chars>\nSIGNAL: <live command, endpoint, or ci-required check>\nSCOPE: <2-3 sentences naming concrete files>",
-        repo,
-        goal.id,
-        goal.title,
-        goal.target_metric,
-        owner,
-        repo,
-        if recent.is_empty() {
-            "- None yet".to_string()
-        } else {
-            recent.join("\n")
-        }
-    );
-    let route_res = match sup.router.dispatch("CEO", "normal", &prompt, 60_000).await {
-        Ok(r) => r,
-        Err(e) => return Ok(Err(format!("ceo_dispatch_failed: {}", e))),
-    };
-    let (title, mut signal, raw_summary) = parse_ceo_proposal(&route_res.reply);
-    if title.is_empty() || raw_summary.is_empty() {
-        return Ok(Err("invalid_ceo_proposal".to_string()));
-    }
-    if signal.len() < 8 {
-        signal = format!(
-            "GitHub Actions ci-required green on PR in `{}` + live operational verification",
-            repo
-        );
-    }
-    let summary = format!("{}\n\nNorth Star: `{}`", raw_summary, goal.id);
-    let (det_ok, det_notes) = evaluate_cto_contracts(&title, &summary, &signal, repo);
-    if !det_ok {
-        return Ok(Err(format!("cto_contract_rejected: {}", det_notes)));
-    }
-
-    let item_id = format!(
-        "ns-{}-{}",
-        slug_fragment(&title),
-        &Uuid::new_v4().to_string()[..6]
-    );
-    let now = now_rfc3339();
-    let route_tag = format!(
-        "{}/{}",
-        route_res.selected_provider, route_res.selected_model
-    );
-    sup.db
-        .create_record(
-            SCHEMA_WORK_ITEM,
-            &item_id,
-            None,
-            json!({
-                "item_id": item_id,
-                "title": title,
-                "work_kind": "feature",
-                "owner_agent": owner,
-                "requested_by": "CEO",
-                "work_status": "cto_review",
-                "domain": repo,
-                "summary": summary,
-                "validation_signal": signal,
-                "cto_verdict": "pending",
-                "cto_notes": format!("North Star `{}` slice proposed by CEO via `{}`", goal.id, route_tag),
-                "created_at": now,
-                "updated_at": now,
-            }),
-        )
-        .await?;
-    let res = record_slice_dispatch(
-        sup,
-        &goal.id,
-        &item_id,
-        &format!("Dispatched {} (`{}`) via {}", item_id, title, route_tag),
-        &format!(
-            "North Star `{}` dispatched `{}` ({}) -> `{}` in `{}`",
-            goal.id, item_id, title, owner, repo
-        ),
-        json!({
-            "mode": "goal_slice",
-            "goal_id": goal.id,
-            "item_id": item_id,
-            "title": title,
-            "domain": repo,
-            "owner_agent": owner,
-            "route": route_tag,
-        }),
-    )
-    .await;
-    sup.workers
-        .kick_off_background(sup.clone(), item_id, true)
-        .await;
-    Ok(Ok(res))
 }
 
 pub async fn run_proactive_north_star_driver(
@@ -971,7 +799,7 @@ pub async fn run_proactive_north_star_driver(
         .unwrap_or_default();
     sync_north_star_shipped_counts(&sup.db, &mut goals, &done_work).await;
 
-    let executing_count = count_global_executing(sup, &open_work).await;
+    let executing_count = count_global_executing(&open_work);
     if !force_now && executing_count >= MAX_GLOBAL_EXECUTING_ITEMS {
         return Ok(json!({
             "dispatched": false,
@@ -1015,12 +843,12 @@ pub async fn run_proactive_north_star_driver(
             skip_reasons.push(json!({"goal_id": goal.id, "reason": "per_goal_cooldown"}));
             continue;
         }
-        if goal_has_unfinished_slice(sup, &goal, &open_work, &goal_id_refs).await {
+        if goal_has_unfinished_slice(&goal, &open_work, &goal_id_refs) {
             skip_reasons.push(json!({"goal_id": goal.id, "reason": "goal_slice_in_flight"}));
             continue;
         }
         let owner = effective_goal_owner(&goal, agent_states.as_deref());
-        if owner_has_unfinished_work(sup, &owner, &open_work).await {
+        if owner_has_unfinished_work(&owner, &open_work) {
             skip_reasons.push(
                 json!({"goal_id": goal.id, "owner_agent": owner, "reason": "owner_has_unfinished_work"}),
             );
@@ -1034,7 +862,7 @@ pub async fn run_proactive_north_star_driver(
                 );
                 continue;
             }
-            if !can_dispatch_domain_now(sup, &repo, &open_work, &goal.title).await {
+            if !can_dispatch_domain_now(&repo, &open_work, &goal.title) {
                 skip_reasons.push(
                     json!({"goal_id": goal.id, "domain": repo, "reason": "domain_dispatch_capped"}),
                 );
@@ -1062,14 +890,9 @@ pub async fn run_proactive_north_star_driver(
                 return Ok(res);
             }
 
-            match dispatch_goal_ideation_slice(sup, &goal, &repo, &owner, &open_work, &done_work)
-                .await?
-            {
-                Ok(res) => return Ok(res),
-                Err(why) => {
-                    skip_reasons.push(json!({"goal_id": goal.id, "domain": repo, "reason": why}));
-                }
-            }
+            skip_reasons.push(
+                json!({"goal_id": goal.id, "domain": repo, "reason": "no_unblocked_p2_candidate"}),
+            );
         } else if goal.target_domain.trim().contains('*')
             || goal.id == "ns-p2-reliability-burn-down"
         {

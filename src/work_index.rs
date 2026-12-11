@@ -14,17 +14,12 @@
 //! record is written again.
 //!
 //! A read through a key that is still filling is sent again by the crate (`lastdb.rs`).
-//!
-//! WorkerRun records are read by key, batched, for the items a caller holds.
-//!
-//! This file, `lastdb.rs` and `read_gate.rs` are the only places that may read the whole
-//! WorkItem or WorkerRun schema; the Stage 4 read gate enforces that.
 
 use crate::lastdb::{LastDbClient, LastDbError, StoredRecord};
-use crate::schemas::{SCHEMA_WORKER_RUN, SCHEMA_WORK_ITEM};
+use crate::schemas::SCHEMA_WORK_ITEM;
 use crate::time_util::{format_rfc3339_secs, parse_rfc3339_secs};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 /// The marked field whose value `false` holds the open items.
 const FINISHED: &str = "finished";
@@ -167,32 +162,6 @@ pub async fn all_items(db: &LastDbClient) -> Result<Vec<StoredRecord>, LastDbErr
             .filter(|w| seen.insert(w.key.hash.clone())),
     );
     Ok(out)
-}
-
-/// WorkerRun records for the given item ids, by key in one batched read, keyed by item id.
-pub async fn worker_runs_for(
-    db: &LastDbClient,
-    item_ids: &[&str],
-) -> Result<HashMap<String, StoredRecord>, LastDbError> {
-    let mut seen = HashSet::new();
-    let ids: Vec<&str> = item_ids
-        .iter()
-        .copied()
-        .filter(|id| !id.is_empty() && seen.insert(*id))
-        .collect();
-    if ids.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let keys: Vec<(&str, &str, Option<&str>)> = ids
-        .iter()
-        .map(|id| (SCHEMA_WORKER_RUN, *id, None))
-        .collect();
-    let runs = db.read_keys(&keys).await?;
-    Ok(ids
-        .into_iter()
-        .zip(runs)
-        .filter_map(|(id, run)| run.map(|r| (id.to_string(), r)))
-        .collect())
 }
 
 /// The item id of a WorkItem record (its `item_id` field, else its primary key).

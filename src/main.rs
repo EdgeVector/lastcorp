@@ -13,44 +13,36 @@ mod autonomy;
 mod change_watch;
 mod company;
 mod config_env;
-mod cross_repo_audit;
 mod decision_deck;
 mod dogfood;
 mod ecosystem_dogfood;
 mod failure_intake;
 mod github_budget;
-mod human_gates;
 mod incident_cluster;
 mod kpi_targets;
 mod lastdb;
 mod launch_pipeline;
 mod north_star;
 mod papercut_groomer;
-mod pr_shepherd;
 mod probes;
 mod project;
 mod provider_host;
 mod provider_outcome;
 mod qualification_runner;
-mod read_gate;
 mod registry_catalog;
 mod repo_preflight;
-mod reroute;
 mod review_actions;
 mod rollout_chains;
 mod router;
 mod schedules;
 mod schemas;
+mod shell;
 mod shipped;
-mod spectator;
 mod time_util;
 mod tool_mcp;
-mod verify_and_map;
 mod war_room;
 mod web;
 mod work_index;
-mod work_ownership;
-mod worker;
 
 use company::{default_guardian_spec_for_domain, CompanySupervisor, NewWorkRequest};
 use lastdb::LastDbClient;
@@ -174,7 +166,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 db.socket_path()
             );
             sup.bootstrap().await?;
-            worker::recover_interrupted_worktree_coding_runs(&db).await;
             sup.start_all_loops().await?;
             // Start agents added or renamed from the CLI while serve runs; retired loops stop
             // themselves when their registry record is gone.
@@ -814,24 +805,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .await?;
                     println!("{}", serde_json::to_string_pretty(&st)?);
                 }
-                "reconcile" => {
-                    let mut resolved =
-                        human_gates::reconcile_human_gates_and_recovered_workflows(&sup, true)
-                            .await;
-                    let more = autonomy::reconcile_papercut_work_items(&sup).await;
-                    for id in more {
-                        if !resolved.contains(&id) {
-                            resolved.push(id);
-                        }
-                    }
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&serde_json::json!({
-                            "reconciled_count": resolved.len(),
-                            "reconciled_items": resolved,
-                        }))?
-                    );
-                }
                 "groom" => {
                     let report = papercut_groomer::run_papercut_backlog_groomer(&sup, true).await;
                     println!("{}", serde_json::to_string_pretty(&report)?);
@@ -855,7 +828,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 _ => {
-                    eprintln!("unknown autonomy subcommand '{}'. Use status|cap|reset|enable|disable|auto-dispatch|reconcile|groom|upgrade-apps|tick|self-improve", action);
+                    eprintln!("unknown autonomy subcommand '{}'. Use status|cap|reset|enable|disable|auto-dispatch|groom|upgrade-apps|tick|self-improve", action);
                     std::process::exit(2);
                 }
             }
@@ -1293,9 +1266,6 @@ fn command_option_takes_value(command: &str, nested: Option<&str>, option: &str)
                 | "--file"
                 | "--policy-file"
                 | "--hold-id"
-                | "--expected-work-revision"
-                | "--expected-worker-revision"
-                | "--legacy-stop-evidence"
                 | "--from"
                 | "--to"
                 | "--title"
@@ -1322,8 +1292,7 @@ fn command_option_takes_value(command: &str, nested: Option<&str>, option: &str)
 ///    bound socket path disappears (`ENOENT`). Exiting cleanly lets `launchd` (`KeepAlive=true`)
 ///    respawn `lastcorp serve` through the `lastdb` app launcher onto the fresh socket.
 /// 2. Under `LAST_CORP_SUPERVISED=1`, if `lastdb app upgrade` promotes a newer `current/source`
-///    release on disk and no coding worker is active in-process, exit cleanly so `launchd`
-///    rolls over to the upgraded binary.
+///    release on disk, exit cleanly so `launchd` rolls over to the upgraded binary.
 fn spawn_serve_rollover_watchdog(socket_path: String, pid_file: String) {
     let supervised = env::var("LAST_CORP_SUPERVISED").ok().as_deref() == Some("1");
     let boot_exe_source = provider_host::startup_executable()
@@ -1358,7 +1327,7 @@ fn spawn_serve_rollover_watchdog(socket_path: String, pid_file: String) {
                 missing_socket_ticks = 0;
             }
 
-            if supervised && !worker::any_worker_active_in_process() {
+            if supervised {
                 if let (Some(boot_src), Ok(cur_src)) =
                     (&boot_exe_source, std::fs::canonicalize(&current_link))
                 {
@@ -1366,7 +1335,7 @@ fn spawn_serve_rollover_watchdog(socket_path: String, pid_file: String) {
                         upgraded_binary_ticks = upgraded_binary_ticks.saturating_add(1);
                         if upgraded_binary_ticks >= 3 {
                             eprintln!(
-                                "lastcorp serve: installed current release moved to '{}'; exiting while idle for clean supervisor upgrade.",
+                                "lastcorp serve: installed current release moved to '{}'; exiting for clean supervisor upgrade.",
                                 cur_src.display()
                             );
                             let _ = std::fs::remove_file(&pid_file);
@@ -1414,10 +1383,10 @@ fn print_command_help(command: &str) {
         "hire" => println!("usage: lastcorp hire --domain <REPO_OR_DOMAIN> [--id <AGENT_ID>] [--title <TITLE>]"),
         "propose" => println!("usage: lastcorp propose --title \"...\" --domain \"owner/repo\" --signal \"...\" [--summary \"...\"]"),
         "intake" => println!("usage: lastcorp intake set-policy --scope <DOMAIN_OR_PROJECT> --file <JSON> --request-id <ID> --confirm-clean-owned-workspace\n       lastcorp intake inspect --scope <DOMAIN_OR_PROJECT>\n       lastcorp intake dispatch <ORIGINAL_WORK_ID>\nTemplates contain schema_version, project, approved_parent, workspace, max_turns, wall_time_secs, concurrency and action_policy. A workspace is reserved for one root and is never automatically reset or recycled."),
-        "execute" => println!("usage: lastcorp execute <ORIGINAL_WORK_ID> (common-runner owner; historical legacy work needs explicit transfer)"),
+        "execute" => println!("usage: lastcorp execute <ORIGINAL_WORK_ID> (common-runner owner; historical legacy work is read-only)"),
         "ask" | "chat" => println!("usage: lastcorp ask <AGENT_ID> \"<MESSAGE>\" [--llm]"),
         "project" => println!("usage: lastcorp project list | show <project> | launch <project> [brief] | resume <project> [brief] | conflict <project> <other> <detail> | resolve <project> [brief]"),
-        "agent" => println!("usage: lastcorp agent run|manage --agent <id> --workspace <isolated-path> [--project <yard/slug>] [--goal <goal>] [--policy-file <JSON>] [--max-turns 6] [--timeout-secs 180]\n       lastcorp agent inspect|actions <id>\n       lastcorp agent message --agent <id> --expected-run <run> --request-id <id> --message <feedback> [--hold-id <blocking-hold>]\n       lastcorp agent policy --agent <root> --expected-run <run|none> --request-id <id> --file <JSON>\n       lastcorp agent hold|clear-hold --agent <root> --expected-run <run|none> --request-id <id> --hold-id <id> --reason <reason>\n       lastcorp agent run --agent <id> --workspace <path> --work <legacy-id> --expected-work-revision <revision> [--expected-worker-revision <revision|absent>] --confirm-legacy-stopped --legacy-stop-evidence <evidence>\n       lastcorp agent pause --agent <root> --expected-run <run> --expected-coordinator <id> --request-id <id> --reason <evidence>\n       lastcorp agent resume|reconcile|resolve <owner-options>\n       lastcorp agent rename --from <old-id> --to <new-id> [--title <title>] [--mission <text>] [--replace <old=new>]... [--keep <id-prefix>]...\n       lastcorp agent rename-repo --from <owner/old> --to <owner/new>\nMessages provide context; only native holds block external release actions."),
+        "agent" => println!("usage: lastcorp agent run|manage --agent <id> --workspace <isolated-path> [--project <yard/slug>] [--goal <goal>] [--policy-file <JSON>] [--max-turns 6] [--timeout-secs 180]\n       lastcorp agent inspect|actions <id>\n       lastcorp agent message --agent <id> --expected-run <run> --request-id <id> --message <feedback> [--hold-id <blocking-hold>]\n       lastcorp agent policy --agent <root> --expected-run <run|none> --request-id <id> --file <JSON>\n       lastcorp agent hold|clear-hold --agent <root> --expected-run <run|none> --request-id <id> --hold-id <id> --reason <reason>\n       lastcorp agent pause --agent <root> --expected-run <run> --expected-coordinator <id> --request-id <id> --reason <evidence>\n       lastcorp agent resume|reconcile|resolve <owner-options>\n       lastcorp agent rename --from <old-id> --to <new-id> [--title <title>] [--mission <text>] [--replace <old=new>]... [--keep <id-prefix>]...\n       lastcorp agent rename-repo --from <owner/old> --to <owner/new>\nMessages provide context; only native holds block external release actions."),
         "provider-host" => println!("usage: lastcorp provider-host install|serve --data-dir <private-app-data>\n       lastcorp provider-host status\n       lastcorp provider-host outcome --run <native-run-id> [--data-dir <private-app-data>]\nInstall from the native registry binary outside the app sandbox. The helper executes isolated Codex turns and never initializes LastDB or release credentials."),
         "tool-mcp" => println!("usage: lastcorp tool-mcp\nRun the scoped management MCP adapter over stdio. Requires an active native run capability; no database bootstrap or owner credentials."),
         _ => print_help(),
@@ -1443,7 +1412,7 @@ fn print_help() {
            lastcorp tool-mcp                      Run-scoped management MCP over stdio\n\
            lastcorp ask <AGENT_ID> \"<MSG>\"       Talk directly to any teammate (--llm for CLI model)\n\
            lastcorp hire --domain <OWNER/REPO>   Register & spawn a new Domain Teammate\n\
-           lastcorp propose --title ...          Submit a task through CEO -> CTO gate\n\
+           lastcorp propose --title ...          Submit a task to managed intake\n\
            lastcorp digest [--compile]           Print or compile today's COO Daily Briefing\n\
            lastcorp ledger [--actor <ID>]        Query immutable ActionLedger newest-first\n\
            lastcorp router status                Show LLM harnesses, credit status & sequence\n\
@@ -1458,7 +1427,7 @@ fn print_help() {
            lastcorp alerts [list|run]            Inspect or probe live production surface matrix\n\
            lastcorp eco-dogfood [list|run]       Inspect or run clean-room multi-user ecosystem journeys\n\
            lastcorp github-quota                 Show live GitHub REST vs GraphQL rate limits & ETag savings\n\
-           lastcorp autonomy [status|enable|tick|reconcile|upgrade-apps] Inspect or tune autonomy guardrails"
+           lastcorp autonomy [status|enable|tick|upgrade-apps]           Inspect or tune autonomy guardrails"
     );
 }
 

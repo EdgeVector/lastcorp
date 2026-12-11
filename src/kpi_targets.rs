@@ -1,9 +1,9 @@
 use crate::company::CompanySupervisor;
+use crate::company::WORK_ATTENTION_STALE_AFTER_SECS;
 use crate::lastdb::{LastDbClient, LastDbError, StoredRecord};
 use crate::probes::{probe_lastdb_apps, probe_papercuts, AppsSignal, PapercutSignal};
 use crate::schemas::SCHEMA_AGENT_DOC;
 use crate::time_util::{now_epoch_secs, now_rfc3339, parse_rfc3339_secs};
-use crate::worker::WORK_STALE_AFTER_SECS;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -124,7 +124,7 @@ pub fn evaluate_kpi_scorecard(
             .or_else(|| w.record.get("created_at").and_then(Value::as_str));
         let is_aging = activity_at
             .and_then(parse_rfc3339_secs)
-            .is_some_and(|ts| now_secs.saturating_sub(ts) >= WORK_STALE_AFTER_SECS);
+            .is_some_and(|ts| now_secs.saturating_sub(ts) >= WORK_ATTENTION_STALE_AFTER_SECS);
         if status == "needs_attention"
             || status == "waiting_on_founder"
             || (status != "agent_paused" && is_aging)

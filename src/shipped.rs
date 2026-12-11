@@ -108,15 +108,6 @@ fn str_field<'a>(v: &'a Value, key: &str) -> &'a str {
     v.get(key).and_then(Value::as_str).unwrap_or("")
 }
 
-fn short_sha(sha: &str) -> String {
-    let trimmed = sha.trim();
-    if trimmed.len() > 7 {
-        trimmed[..7].to_string()
-    } else {
-        trimmed.to_string()
-    }
-}
-
 fn normalize_upgrade_title(raw: &str) -> String {
     let s = raw.trim();
     let s = s.strip_prefix("feat: ").unwrap_or(s);
@@ -149,7 +140,7 @@ fn non_merged_completion(signal: &str) -> bool {
 }
 
 pub async fn collect_shipped_report(db: &LastDbClient) -> Result<Value, LastDbError> {
-    // Open WorkItems plus the newest finished ones (`finished_at`), and their WorkerRuns by key.
+    // Open WorkItems plus the newest finished ones (`finished_at`).
     let (open_res, done_res, ledger_records, autonomy, commits) = tokio::join!(
         crate::work_index::open_items(db),
         crate::work_index::done_items(db, Some(SHIPPED_DONE_LIMIT)),
@@ -162,16 +153,6 @@ pub async fn collect_shipped_report(db: &LastDbClient) -> Result<Value, LastDbEr
 
     let mut work_records = open_res?;
     work_records.extend(done_res?);
-    let work_ids: Vec<&str> = work_records
-        .iter()
-        .map(crate::work_index::item_id)
-        .collect();
-    let runs_by_id: HashMap<String, Value> = crate::work_index::worker_runs_for(db, &work_ids)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .map(|(id, r)| (id, r.record))
-        .collect();
     let now_secs = now_epoch_secs();
 
     let mut deliveries: Vec<Value> = Vec::new();
@@ -195,124 +176,35 @@ pub async fn collect_shipped_report(db: &LastDbClient) -> Result<Value, LastDbEr
         let title = str_field(w, "title");
         let owner = str_field(w, "owner_agent");
         let is_papercut_origin = item_id.starts_with("pc-");
-        let run = runs_by_id.get(item_id);
-
-        let pr_url = run.map(|r| str_field(r, "pr_url")).unwrap_or("");
-        let pr_number = run.map(|r| str_field(r, "pr_number")).unwrap_or("");
-        let run_sha = run.map(|r| str_field(r, "commit_sha").trim()).unwrap_or("");
-        let worker_route = run.map(|r| str_field(r, "worker_route")).unwrap_or("");
-        let cto_route = run.map(|r| str_field(r, "cto_route")).unwrap_or("");
-        let ceo_route = run.map(|r| str_field(r, "ceo_route")).unwrap_or("");
-        let diff_stat = run.map(|r| str_field(r, "diff_stat")).unwrap_or("");
-        let signal_output = run
-            .map(|r| str_field(r, "signal_output"))
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| str_field(w, "validation_signal"));
-        let worker_summary = run
-            .map(|r| str_field(r, "worker_summary"))
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| str_field(w, "summary"));
-        let updated_at = run
-            .map(|r| str_field(r, "updated_at"))
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| str_field(w, "updated_at"));
-
-        let primary_route = if !worker_route.is_empty() {
-            worker_route
-        } else if !cto_route.is_empty() {
-            cto_route
-        } else {
-            ceo_route
-        };
-        let mut route_legs = Vec::new();
-        if !ceo_route.is_empty() {
-            route_legs.push(format!("CEO: {}", ceo_route));
-        }
-        if !cto_route.is_empty() {
-            route_legs.push(format!("CTO: {}", cto_route));
-        }
-        if !worker_route.is_empty() {
-            route_legs.push(format!("Worker: {}", worker_route));
-        }
-        let pipeline_routes = route_legs.join(" · ");
+        let signal_output = str_field(w, "validation_signal");
+        let details = str_field(w, "summary");
+        let updated_at = str_field(w, "updated_at");
 
         let is_last_corp =
             crate::registry_catalog::is_self_domain(domain) || owner == "LastCorpGuardian";
-
-        let has_github_pr = pr_url.starts_with("https://github.com/") || !pr_number.is_empty();
         let closed_without_merge =
             work_status == "completed" && non_merged_completion(signal_output);
-        if !is_last_corp
-            && has_github_pr
-            && (work_status == "pr_open" || (work_status == "completed" && !closed_without_merge))
-        {
-            let is_merged = work_status == "completed";
-            let kind = if is_merged {
-                "external_pr_merged"
-            } else {
-                "external_pr_open"
-            };
-            let badge = if is_merged { "PR MERGED" } else { "PR OPEN" };
-            let resolved_pr_url = if pr_url.starts_with("https://github.com/") {
-                pr_url.to_string()
-            } else {
-                format!("https://github.com/{}/pull/{}", domain, pr_number)
-            };
-            let ts_epoch = parse_rfc3339_secs(updated_at).unwrap_or(0);
-            deliveries.push(json!({
-                "id": item_id,
-                "work_item_id": item_id,
-                "kind": kind,
-                "category": "external_pr",
-                "is_papercut": is_papercut_origin,
-                "is_delivery": is_delivery_badge(badge),
-                "badge": badge,
-                "verdict": if is_merged { "merged" } else { "open" },
-                "timestamp": updated_at,
-                "timestamp_epoch": ts_epoch,
-                "actor": if owner.is_empty() { "DomainGuardian" } else { owner },
-                "domain": domain,
-                "title": title,
-                "commit_sha": short_sha(run_sha),
-                "pr_url": resolved_pr_url,
-                "pr_number": pr_number,
-                "route": primary_route,
-                "pipeline_routes": pipeline_routes,
-                "signal": signal_output,
-                "diff_stat": diff_stat,
-                "details": worker_summary,
-            }));
-            continue;
-        }
 
         if is_last_corp && work_status == "completed" && !closed_without_merge {
             let rsi_n = extract_rsi_num(title);
             let norm_title = normalize_upgrade_title(title);
             let git_match = commits.iter().find(|c| {
-                (!run_sha.is_empty()
-                    && (c.full_sha.starts_with(run_sha) || run_sha.starts_with(&c.short_sha)))
-                    || (rsi_n.is_some() && c.rsi_num == rsi_n)
+                (rsi_n.is_some() && c.rsi_num == rsi_n)
                     || normalize_upgrade_title(&c.subject) == norm_title
             });
 
-            if !run_sha.is_empty() || git_match.is_some() {
-                if let Some(gm) = git_match {
-                    matched_full_shas.insert(gm.full_sha.clone());
-                    if let Some(n) = gm.rsi_num {
-                        matched_rsi_nums.insert(n);
-                    }
+            if let Some(gm) = git_match {
+                matched_full_shas.insert(gm.full_sha.clone());
+                if let Some(n) = gm.rsi_num {
+                    matched_rsi_nums.insert(n);
                 }
                 if let Some(n) = rsi_n {
                     matched_rsi_nums.insert(n);
                 }
                 matched_upgrade_titles.insert(norm_title);
 
-                let final_sha = if !run_sha.is_empty() {
-                    short_sha(run_sha)
-                } else {
-                    git_match.map(|c| c.short_sha.clone()).unwrap_or_default()
-                };
-                let (ts, ts_epoch) = if let Some(gm) = git_match.filter(|c| c.committed_epoch > 0) {
+                let final_sha = gm.short_sha.clone();
+                let (ts, ts_epoch) = if gm.committed_epoch > 0 {
                     (gm.committed_at.as_str(), gm.committed_epoch)
                 } else {
                     (updated_at, parse_rfc3339_secs(updated_at).unwrap_or(0))
@@ -335,11 +227,11 @@ pub async fn collect_shipped_report(db: &LastDbClient) -> Result<Value, LastDbEr
                     "commit_sha": final_sha,
                     "pr_url": "",
                     "pr_number": "",
-                    "route": primary_route,
-                    "pipeline_routes": pipeline_routes,
+                    "route": "",
+                    "pipeline_routes": "",
                     "signal": signal_output,
-                    "diff_stat": diff_stat,
-                    "details": worker_summary,
+                    "diff_stat": "",
+                    "details": details,
                 }));
                 continue;
             }
@@ -368,13 +260,13 @@ pub async fn collect_shipped_report(db: &LastDbClient) -> Result<Value, LastDbEr
                 "actor": if owner.is_empty() { "AppEcosystemGuardian" } else { owner },
                 "domain": domain,
                 "title": title,
-                "commit_sha": short_sha(run_sha),
+                "commit_sha": "",
                 "pr_url": "",
                 "pr_number": "",
-                "route": primary_route,
-                "pipeline_routes": pipeline_routes,
+                "route": "",
+                "pipeline_routes": "",
                 "signal": signal_output,
-                "diff_stat": diff_stat,
+                "diff_stat": "",
                 "details": str_field(w, "cto_notes"),
             }));
         }

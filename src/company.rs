@@ -9,7 +9,6 @@ use crate::time_util::{
     format_rfc3339_millis, inv_ts_range_key, now_epoch_ms, now_epoch_secs, now_rfc3339,
     parse_rfc3339_secs, today_ymd,
 };
-use crate::worker::WorkerCoordinator;
 use lastdb_app_client::{Key, Write};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -100,7 +99,6 @@ pub type ActiveChatMap =
 pub struct CompanySupervisor {
     pub db: LastDbClient,
     pub router: AgentRouter,
-    pub workers: WorkerCoordinator,
     pub agents: Arc<RwLock<HashMap<String, AgentControl>>>,
     pub active_chats: ActiveChatMap,
 }
@@ -174,11 +172,9 @@ pub(crate) fn comm_message(
 impl CompanySupervisor {
     pub fn new(db: LastDbClient) -> Self {
         let router = AgentRouter::new(db.clone());
-        let workers = WorkerCoordinator::new();
         Self {
             db,
             router,
-            workers,
             agents: Arc::new(RwLock::new(HashMap::new())),
             active_chats: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         }
@@ -232,15 +228,6 @@ impl CompanySupervisor {
         }
     }
 
-    /// Read one Guardian's active WorkItems from the owner-open index. This
-    /// does not retain a copy: LastDB remains the only cache for WorkItems.
-    pub async fn active_work_for_guardian(
-        &self,
-        guardian_id: &str,
-    ) -> Result<Vec<StoredRecord>, LastDbError> {
-        crate::work_index::owner_open_items(&self.db, guardian_id).await
-    }
-
     pub async fn bootstrap(&self) -> Result<(), LastDbError> {
         self.seed_company_config().await?;
         crate::autonomy::ensure_autonomy_state(&self.db).await?;
@@ -275,7 +262,7 @@ impl CompanySupervisor {
             (
                 "contract-app-api-v1",
                 "LastDB App API v1 Data Access Contract",
-                "## Scope\nApplies to every app and agent reading or writing LastDB.\n\n## Rules\n1. All record access uses `POST /v1/read` and `POST /v1/write` (plus `/v1/x/changes` and `/v1/x/databases`).\n2. Retired `/api/query`, `/api/list`, file-byte upload, `GET /api/changes`, and `/v1/x/alternate-keys` paths are forbidden.\n3. Alternate keys must mark declared schema fields (`field_keys` with `alternate_key` or `sorted`); LastDB computes the entries from record fields. Named `record_keys.alternates` and app-sent `alternates` on `/v1/write` are retired (`NAMED_KEYS_REMOVED`).\n4. Collect keys first (`keys_only` or `range`) and batch up to 64 reads per request; never loop single-record HTTP calls.\n5. Every write is conditional (`create`, `replace` with `revision`, `delete` with `revision`). Resolve `409 conflict` by reading the current revision.\n6. Inside `lastcorp`, keep no copy of LastDB records and memoize no LastDB reads: LastDB's warm set is the only cache. Read by key or by range in batches (`read_keys`, `read_range_pages`), never re-read a whole schema per request, poll or loop iteration when a key or range read would do, never read one record per call in a loop, and never poll LastDB per browser tab (the dashboard uses `/api/changes` page versions). WorkItems: read them only through `crate::work_index` (`open_items`, `owner_open_items` for one owner, `done_items` with a limit, newest first; `all_items` only for a page that lists every item) or by key, and WorkerRuns by key with `work_index::worker_runs_for` for the items you hold; never read the whole WorkItem or WorkerRun schema. Stage 4 rejects a change that breaks this rule.",
+                "## Scope\nApplies to every app and agent reading or writing LastDB.\n\n## Rules\n1. All record access uses `POST /v1/read` and `POST /v1/write` (plus `/v1/x/changes` and `/v1/x/databases`).\n2. Retired `/api/query`, `/api/list`, file-byte upload, `GET /api/changes`, and `/v1/x/alternate-keys` paths are forbidden.\n3. Alternate keys must mark declared schema fields (`field_keys` with `alternate_key` or `sorted`); LastDB computes the entries from record fields. Named `record_keys.alternates` and app-sent `alternates` on `/v1/write` are retired (`NAMED_KEYS_REMOVED`).\n4. Collect keys first (`keys_only` or `range`) and batch up to 64 reads per request; never loop single-record HTTP calls.\n5. Every write is conditional (`create`, `replace` with `revision`, `delete` with `revision`). Resolve `409 conflict` by reading the current revision.\n6. Inside `lastcorp`, keep no copy of LastDB records and memoize no LastDB reads: LastDB's warm set is the only cache. Read by key or by range in batches (`read_keys`, `read_range_pages`), never re-read a whole schema per request, poll or loop iteration when a key or range read would do, never read one record per call in a loop, and never poll LastDB per browser tab (the dashboard uses `/api/changes` page versions). WorkItems: read them only through `crate::work_index` (`open_items`, `owner_open_items` for one owner, `done_items` with a limit, newest first; `all_items` only for a page that lists every item) or by key; never read the whole WorkItem schema.",
             ),
             (
                 "contract-proof-by-signal",
@@ -440,7 +427,7 @@ impl CompanySupervisor {
                 ],
                 mission: "Execute bounded backend capability improvements and dogfood repairs on LastCorp while keeping the Agent-First UI minimal.".to_string(),
                 cadence_seconds: 65,
-                runbook_markdown: "## LastCorpGuardian Runbook\n1. Execute CTO-approved work items in isolated worktrees.\n2. Keep `src/ui.html` minimal and verify every change via Stage 4 gates.".to_string(),
+                runbook_markdown: "## LastCorpGuardian Runbook\n1. Drive last-corp work through managed agents.\n2. Keep `src/ui.html` minimal and verify every change through CI.".to_string(),
             },
             HireSpec {
                 agent_id: "LastCorpDogfooder".to_string(),
@@ -1030,23 +1017,8 @@ impl CompanySupervisor {
     }
 
     async fn run_ceo_cycle(&self, explicit_wake: bool) -> Result<Value, LastDbError> {
-        let _ = crate::autonomy::reconcile_papercut_work_items(self).await;
         let _ = crate::autonomy::evaluate_guardian_self_sufficiency(self, "CEO").await;
         let all_agents = self.db.read_all_in_schema(SCHEMA_AGENT_STATE).await?;
-        let mut owned_repos_all: Vec<String> = Vec::new();
-        for a in &all_agents {
-            if let Some(raw) = a.record.get("owned_repos_json").and_then(|v| v.as_str()) {
-                if let Ok(list) = serde_json::from_str::<Vec<String>>(raw) {
-                    owned_repos_all.extend(list);
-                }
-            }
-        }
-
-        // The CEO routes and counts unfinished items only.
-        let work_items = crate::work_index::open_items(&self.db).await?;
-        let mut routed_count = 0usize;
-        let mut active_count = 0usize;
-        let mut waiting_founder = 0usize;
 
         let config = self
             .db
@@ -1058,132 +1030,16 @@ impl CompanySupervisor {
             .map(|s| s == "true")
             .unwrap_or(false);
 
-        for item in &work_items {
-            if crate::agent_tools::is_managed_work(&item.record) {
-                continue;
-            }
-            let status = item
-                .record
-                .get("work_status")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let kind = item
-                .record
-                .get("work_kind")
-                .and_then(|v| v.as_str())
-                .unwrap_or("feature");
-            let item_id = item
-                .record
-                .get("item_id")
-                .and_then(|v| v.as_str())
-                .unwrap_or(&item.key.hash)
-                .to_string();
-            if self.workers.is_running(&item_id).await {
-                continue;
-            }
-
-            match status {
-                "active" | "cto_review" => active_count += 1,
-                "waiting_on_founder" => waiting_founder += 1,
-                _ => {}
-            }
-
-            if status == "proposed" && kind != "hiring_proposal" {
-                let domain = item
-                    .record
-                    .get("domain")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("lastdb-core")
-                    .to_string();
-                let title = item
-                    .record
-                    .get("title")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("Untitled")
-                    .to_string();
-
-                let assigned_guardian = self
-                    .find_or_hire_guardian_for_domain(&domain, &all_agents)
-                    .await?;
-                let now = now_rfc3339();
-                self.db
-                    .upsert_with(SCHEMA_WORK_ITEM, &item_id, None, |cur| {
-                        let mut rec = cur.map(|c| c.record.clone()).unwrap_or_else(|| json!({}));
-                        rec["owner_agent"] = json!(assigned_guardian);
-                        rec["work_status"] = json!("cto_review");
-                        rec["updated_at"] = json!(now);
-                        rec
-                    })
-                    .await?;
-
-                let _ = self
-                    .post_message(
-                        "CTO",
-                        &format!("work--{}", item_id),
-                        "CEO",
-                        "CTO",
-                        "proposal",
-                        &format!("Contract Review Needed: {}", title),
-                        &format!(
-                            "Assigned `{}` to `{}`. Verify against GLOBAL contracts before execution starts.",
-                            item_id, assigned_guardian
-                        ),
-                        "unread",
-                        &item_id,
-                    )
-                    .await;
-
-                let _ = self
-                    .log_ledger(
-                        "CEO",
-                        "WORK_ROUTED_TO_CTO",
-                        &item_id,
-                        "info",
-                        &format!(
-                            "Routed '{}' ({}) -> CTO contract gate (owner: {})",
-                            title, domain, assigned_guardian
-                        ),
-                        json!({ "item_id": item_id, "owner_agent": assigned_guardian, "domain": domain }),
-                    )
-                    .await;
-
-                self.wake_agent("CTO").await;
-                routed_count += 1;
-                active_count += 1;
-            }
-        }
-
-        let _ = (owned_repos_all, auto_hire);
-
-        let focus = format!(
-            "Coordinating {} agents · {} active initiatives · {} awaiting Founder",
-            all_agents.len(),
-            active_count,
-            waiting_founder
-        );
-        let summary = format!(
-            "Roster: {} agents active; {} work items in flight ({} newly routed to CTO), {} decision(s) waiting on Founder",
-            all_agents.len(),
-            active_count,
-            routed_count,
-            waiting_founder
-        );
-        let health = if waiting_founder > 0 {
-            "attention"
-        } else {
-            "healthy"
-        };
+        let focus = format!("Coordinating {} agents", all_agents.len());
+        let summary = format!("Roster: {} agents active", all_agents.len());
         let memory = format!(
-            "## CEO Executive Memory ({})\n- **Active Roster**: {} agents registered in `LastCorporation/AgentRegistry`\n- **In-Flight Initiatives**: {}\n- **Newly Routed to CTO**: {}\n- **Waiting on Founder**: {}\n- **Auto-Hire Mode**: `{}`",
+            "## CEO Executive Memory ({})\n- **Active Roster**: {} agents registered in `LastCorporation/AgentRegistry`\n- **Auto-Hire Mode**: `{}`",
             now_rfc3339(),
             all_agents.len(),
-            active_count,
-            routed_count,
-            waiting_founder,
             auto_hire
         );
 
-        self.bump_agent_state("CEO", &focus, health, &summary, &memory, explicit_wake)
+        self.bump_agent_state("CEO", &focus, "healthy", &summary, &memory, explicit_wake)
             .await?;
 
         // Drive continuous Recursive Self-Improvement of `last-corp` via `LastCorpGuardian`!
@@ -1195,194 +1051,8 @@ impl CompanySupervisor {
         Ok(json!({ "agent": "CEO", "summary": summary }))
     }
 
-    async fn find_or_hire_guardian_for_domain(
-        &self,
-        domain: &str,
-        existing_states: &[StoredRecord],
-    ) -> Result<String, LastDbError> {
-        let lower = domain.to_ascii_lowercase();
-        if lower.contains("website") || lower.contains("blog") || lower.contains("docs") {
-            return Ok("WebsiteGuardian".to_string());
-        }
-        if lower.contains("browser") || lower.contains("app") || lower.contains("papercut") {
-            return Ok("AppEcosystemGuardian".to_string());
-        }
-        if lower.contains("lastdb") || lower.contains("core") || lower.contains("socket") {
-            return Ok("LastDBGuardian".to_string());
-        }
-
-        for st in existing_states {
-            if crate::agent_tools::is_managed_agent(&st.record) {
-                continue;
-            }
-            let aid = st
-                .record
-                .get("agent_id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let repos = st
-                .record
-                .get("owned_repos_json")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            if aid != "CEO"
-                && aid != "CTO"
-                && aid != "COO"
-                && (aid.to_ascii_lowercase().contains(&lower)
-                    || repos.to_ascii_lowercase().contains(&lower))
-            {
-                return Ok(aid.to_string());
-            }
-        }
-
-        // Autonomous Guardian creation by CEO when a new workflow domain has no owner!
-        let spec = default_guardian_spec_for_domain(domain);
-        let new_id = spec.agent_id.clone();
-        self.hire_agent(spec, "CEO").await?;
-        Ok(new_id)
-    }
-
     async fn run_cto_cycle(&self, explicit_wake: bool) -> Result<Value, LastDbError> {
         let node = probe_lastdb_node().await;
-        // Only `cto_review` items are reviewed: open items are enough.
-        let work_items = crate::work_index::open_items(&self.db).await?;
-
-        let mut approved = 0usize;
-        let mut rejected = 0usize;
-
-        for item in &work_items {
-            if crate::agent_tools::is_managed_work(&item.record) {
-                continue;
-            }
-            let status = item
-                .record
-                .get("work_status")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            if status != "cto_review" {
-                continue;
-            }
-            let item_id = item
-                .record
-                .get("item_id")
-                .and_then(|v| v.as_str())
-                .unwrap_or(&item.key.hash)
-                .to_string();
-            if self.workers.is_running(&item_id).await {
-                continue;
-            }
-            let title = item
-                .record
-                .get("title")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let summary = item
-                .record
-                .get("summary")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let signal = item
-                .record
-                .get("validation_signal")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let domain = item
-                .record
-                .get("domain")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let owner_agent = item
-                .record
-                .get("owner_agent")
-                .and_then(|v| v.as_str())
-                .unwrap_or("LastDBGuardian")
-                .to_string();
-
-            let (verdict_ok, notes) = evaluate_cto_contracts(title, summary, signal, domain);
-            let now = now_rfc3339();
-
-            if verdict_ok {
-                approved += 1;
-                self.db
-                    .upsert_with(SCHEMA_WORK_ITEM, &item_id, None, |cur| {
-                        let mut rec = cur.map(|c| c.record.clone()).unwrap_or_else(|| json!({}));
-                        rec["work_status"] = json!("active");
-                        rec["cto_verdict"] = json!("approved");
-                        rec["cto_notes"] = json!(notes);
-                        rec["updated_at"] = json!(now);
-                        rec
-                    })
-                    .await?;
-
-                let _ = self
-                    .post_message(
-                        &owner_agent,
-                        &format!("work--{}", item_id),
-                        "CTO",
-                        &owner_agent,
-                        "contract_verdict",
-                        &format!("APPROVED: {}", title),
-                        &notes,
-                        "unread",
-                        &item_id,
-                    )
-                    .await;
-
-                let _ = self
-                    .log_ledger(
-                        "CTO",
-                        "CONTRACT_APPROVED",
-                        &item_id,
-                        "approved",
-                        &format!(
-                            "Approved '{}' for execution by {} ({})",
-                            title, owner_agent, notes
-                        ),
-                        json!({ "item_id": item_id, "owner_agent": owner_agent, "notes": notes }),
-                    )
-                    .await;
-
-                self.wake_agent(&owner_agent).await;
-            } else {
-                rejected += 1;
-                self.db
-                    .upsert_with(SCHEMA_WORK_ITEM, &item_id, None, |cur| {
-                        let mut rec = cur.map(|c| c.record.clone()).unwrap_or_else(|| json!({}));
-                        rec["work_status"] = json!("rejected");
-                        rec["cto_verdict"] = json!("rejected");
-                        rec["cto_notes"] = json!(notes);
-                        rec["updated_at"] = json!(now);
-                        rec
-                    })
-                    .await?;
-
-                let _ = self
-                    .post_message(
-                        "CEO",
-                        &format!("work--{}", item_id),
-                        "CTO",
-                        "CEO",
-                        "contract_verdict",
-                        &format!("REJECTED: {}", title),
-                        &notes,
-                        "unread",
-                        &item_id,
-                    )
-                    .await;
-
-                let _ = self
-                    .log_ledger(
-                        "CTO",
-                        "CONTRACT_REJECTED",
-                        &item_id,
-                        "rejected",
-                        &format!("Blocked '{}': {}", title, notes),
-                        json!({ "item_id": item_id, "reason": notes }),
-                    )
-                    .await;
-            }
-        }
-
         let health = if !node.retired_route_hits.is_empty() {
             "attention"
         } else {
@@ -1394,11 +1064,9 @@ impl CompanySupervisor {
             node.retired_route_hits.len()
         );
         let summary = format!(
-            "4 GLOBAL contracts active · build {} · retired-route hits: {} · gate this pass: +{} approved / -{} rejected",
+            "4 GLOBAL contracts active · build {} · retired-route hits: {}",
             node.build,
-            node.retired_route_hits.len(),
-            approved,
-            rejected
+            node.retired_route_hits.len()
         );
 
         let retired_md = if node.retired_route_hits.is_empty() {
@@ -1412,15 +1080,13 @@ impl CompanySupervisor {
         };
 
         let memory = format!(
-            "## CTO Architectural Audit ({})\n- **Primary Node Build**: `{}` (`{}`)\n- **Completed Requests Audited**: `{}` (refused: `{}`, slowest: `{:.1}ms`)\n- **Contract Reviews This Pass**: `{}` approved, `{}` rejected\n\n### Retired Route Watch\n{}\n\n### Top Socket Callers\n{}",
+            "## CTO Architectural Audit ({})\n- **Primary Node Build**: `{}` (`{}`)\n- **Completed Requests Audited**: `{}` (refused: `{}`, slowest: `{:.1}ms`)\n\n### Retired Route Watch\n{}\n\n### Top Socket Callers\n{}",
             now_rfc3339(),
             node.build,
             node.databases,
             node.total_requests,
             node.refused_requests,
             node.slowest_ms,
-            approved,
-            rejected,
             retired_md,
             if node.top_callers.is_empty() {
                 "- Telemetry warming up".to_string()
@@ -1436,9 +1102,7 @@ impl CompanySupervisor {
         self.bump_agent_state("CTO", &focus, health, &summary, &memory, explicit_wake)
             .await?;
 
-        Ok(
-            json!({ "agent": "CTO", "summary": summary, "approved": approved, "rejected": rejected }),
-        )
+        Ok(json!({ "agent": "CTO", "summary": summary }))
     }
 
     async fn run_coo_cycle(&self, explicit_wake: bool) -> Result<Value, LastDbError> {
@@ -1486,40 +1150,12 @@ impl CompanySupervisor {
         let Some(state_rec) = self.db.read_one(SCHEMA_AGENT_STATE, agent_id, None).await? else {
             return Ok(json!({ "agent": agent_id, "skipped": true }));
         };
-        // This Guardian's open items (owner prefix under `finished` = false), one read
-        // per cycle, shared with the PR watcher. The watcher only moves pr_open items to
-        // completed, so the "active" list below is the same.
-        let all_work = self.active_work_for_guardian(agent_id).await?;
-        crate::worker::poll_open_worker_prs(self, agent_id, &all_work).await;
-
         let repos: Vec<String> = state_rec
             .record
             .get("owned_repos_json")
             .and_then(|v| v.as_str())
             .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
             .unwrap_or_default();
-
-        let my_active_work: Vec<String> = all_work
-            .iter()
-            .filter(|w| {
-                w.record.get("owner_agent").and_then(|v| v.as_str()) == Some(agent_id)
-                    && w.record.get("work_status").and_then(|v| v.as_str()) == Some("active")
-            })
-            .map(|w| {
-                format!(
-                    "- `{}`: {} (signal: `{}`)",
-                    w.record
-                        .get("item_id")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or(""),
-                    w.record.get("title").and_then(|v| v.as_str()).unwrap_or(""),
-                    w.record
-                        .get("validation_signal")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                )
-            })
-            .collect();
 
         let mut repo_sections = Vec::new();
         let mut repo_pr_pairs: Vec<(String, Vec<RepoPrItem>)> = Vec::new();
@@ -1571,8 +1207,6 @@ impl CompanySupervisor {
         }
         let _ =
             crate::failure_intake::run_proactive_ci_failure_intake(self, agent_id, &repos).await;
-        // When `auto_dispatch_workers` is ON, Guardians also autonomously execute approved work items in their domain!
-        let _ = crate::autonomy::run_autonomous_approved_work_dispatcher(self, agent_id).await;
 
         let (health, focus, summary, extra_md) = match agent_id {
             "LastDBGuardian" => {
@@ -1702,57 +1336,35 @@ impl CompanySupervisor {
                         })
                         .unwrap_or_else(|| "cross-repo".to_string());
                     let f = format!(
-                        "Owning {} charter · {} active loop(s) · {} active work item(s)",
-                        domain_label,
-                        enabled_loops,
-                        my_active_work.len()
+                        "Owning {} charter · {} active loop(s)",
+                        domain_label, enabled_loops
                     );
-                    let s = format!(
-                        "Owning {} charter · {} active loop(s) · {} active work item(s)",
-                        domain_label,
-                        enabled_loops,
-                        my_active_work.len()
-                    );
+                    let s = f.clone();
                     let extra = format!(
-                        "### Charter & Loop Posture\n- **Domain**: `{}`\n- **Active Recurring Loops**: `{}`\n- **Active Work Items**: `{}`",
-                        domain_label,
-                        enabled_loops,
-                        my_active_work.len()
+                        "### Charter & Loop Posture\n- **Domain**: `{}`\n- **Active Recurring Loops**: `{}`",
+                        domain_label, enabled_loops
                     );
                     (h, f, s, extra)
                 } else {
                     let repo_label = repos.join(", ");
                     let f = format!(
-                        "Monitoring {} ({} open PRs, {} active work items, {} active loop(s))",
-                        repo_label,
-                        total_prs,
-                        my_active_work.len(),
-                        enabled_loops
+                        "Monitoring {} ({} open PRs, {} active loop(s))",
+                        repo_label, total_prs, enabled_loops
                     );
                     let s = format!(
-                        "Checked {}: {} open PR(s), {} active contract-approved work item(s), {} active loop(s)",
-                        repo_label,
-                        total_prs,
-                        my_active_work.len(),
-                        enabled_loops
+                        "Checked {}: {} open PR(s), {} active loop(s)",
+                        repo_label, total_prs, enabled_loops
                     );
                     (h, f, s, String::new())
                 }
             }
         };
 
-        let work_md = if my_active_work.is_empty() {
-            "- No active work items currently assigned.".to_string()
-        } else {
-            my_active_work.join("\n")
-        };
-
         let memory = format!(
-            "## {} Live Working Memory ({})\n{}\n\n### Assigned Work Items\n{}\n\n### Repository Pull Requests\n{}",
+            "## {} Live Working Memory ({})\n{}\n\n### Repository Pull Requests\n{}",
             agent_id,
             now_rfc3339(),
             extra_md,
-            work_md,
             if repo_sections.is_empty() {
                 "- No external GitHub repositories configured.".to_string()
             } else {
@@ -1837,215 +1449,14 @@ impl CompanySupervisor {
             return crate::agent_intake::act(&self.db, item_id, action, note.as_deref()).await;
         }
 
-        if matches!(
-            action,
-            "approve_hire" | "approve" | "resume" | "re_review" | "execute" | "dispatch_worker"
-        ) {
-            return Err(LastDbError { status: 409, code: "legacy_adoption_required".into(),
-                message: "Historical work is drain-only. Inspect its process, PR and retained worker record, then explicitly transfer its stopped ownership into the common runner. This action does not reset it.".into(), index: None, reason: None });
-        }
-        let kind = cur
-            .record
-            .get("work_kind")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let domain = cur
-            .record
-            .get("domain")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let title = cur
-            .record
-            .get("title")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let summary = cur
-            .record
-            .get("summary")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let prev_status = cur
-            .record
-            .get("work_status")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let now = now_rfc3339();
-
-        match action {
-            "approve_hire" | "approve" | "resume" => {
-                let mut spawned_agent = None;
-                if kind == "hiring_proposal" {
-                    let spec = default_guardian_spec_for_domain(&domain);
-                    spawned_agent = Some(spec.agent_id.clone());
-                    self.hire_agent(spec, "FOUNDER").await?;
-                }
-                let run_immediately = kind != "hiring_proposal"
-                    && (action == "resume"
-                        || matches!(
-                            prev_status.as_str(),
-                            "waiting_on_founder" | "agent_paused" | "needs_attention"
-                        ));
-                let (stored, _) = self
-                    .db
-                    .upsert_with(SCHEMA_WORK_ITEM, item_id, None, |existing| {
-                        let mut r = existing
-                            .map(|e| e.record.clone())
-                            .unwrap_or_else(|| json!({}));
-                        r["work_status"] = json!(if kind == "hiring_proposal" {
-                            "completed"
-                        } else if run_immediately {
-                            "executing"
-                        } else {
-                            "active"
-                        });
-                        if let Some(sa) = &spawned_agent {
-                            r["owner_agent"] = json!(sa);
-                        }
-                        r["updated_at"] = json!(now);
-                        r
-                    })
-                    .await?;
-
-                if run_immediately {
-                    let _ = self
-                        .db
-                        .upsert_with(SCHEMA_WORKER_RUN, item_id, None, |existing| {
-                            let mut r = existing
-                                .map(|e| e.record.clone())
-                                .unwrap_or_else(|| json!({ "item_id": item_id }));
-                            r["exec_stage"] = json!("queued");
-                            r["last_error"] = json!("");
-                            r["signal_output"] = json!("");
-                            r["updated_at"] = json!(now);
-                            r
-                        })
-                        .await;
-                    self.workers
-                        .kick_off_background(self.clone(), item_id.to_string(), true)
-                        .await;
-                }
-
-                self.log_ledger(
-                    "FOUNDER",
-                    "FOUNDER_APPROVED",
-                    item_id,
-                    "approved",
-                    &format!("Founder approved '{}'", title),
-                    json!({ "item_id": item_id, "spawned_agent": spawned_agent, "resumed": run_immediately }),
-                )
-                .await?;
-                let _ = self.compile_daily_digest("COO").await;
-                Ok(stored.record)
-            }
-            "complete" => {
-                let proof = note.unwrap_or_else(|| "Verified by live signal".to_string());
-                let (stored, _) = self
-                    .db
-                    .upsert_with(SCHEMA_WORK_ITEM, item_id, None, |existing| {
-                        let mut r = existing
-                            .map(|e| e.record.clone())
-                            .unwrap_or_else(|| json!({}));
-                        r["work_status"] = json!("completed");
-                        r["cto_notes"] = json!(format!(
-                            "{} · Completed proof: {}",
-                            r.get("cto_notes").and_then(|v| v.as_str()).unwrap_or(""),
-                            proof
-                        ));
-                        r["updated_at"] = json!(now);
-                        r
-                    })
-                    .await?;
-                self.log_ledger(
-                    "FOUNDER",
-                    "WORK_COMPLETED",
-                    item_id,
-                    "ok",
-                    &format!("Marked '{}' completed (proof: {})", title, proof),
-                    json!({ "item_id": item_id, "proof": proof }),
-                )
-                .await?;
-                Ok(stored.record)
-            }
-            "re_review" => {
-                self.db
-                    .upsert_with(SCHEMA_WORK_ITEM, item_id, None, |existing| {
-                        let mut r = existing
-                            .map(|e| e.record.clone())
-                            .unwrap_or_else(|| json!({}));
-                        if let Some(ref new_sig) = note {
-                            if !new_sig.trim().is_empty() {
-                                r["validation_signal"] = json!(new_sig.trim());
-                            }
-                        }
-                        r["work_status"] = json!("cto_review");
-                        r["cto_verdict"] = json!("pending");
-                        r["updated_at"] = json!(now);
-                        r
-                    })
-                    .await?;
-                let _ = crate::worker::drive_work_item_pipeline(self, item_id, false).await;
-                let refreshed = self
-                    .db
-                    .read_one(SCHEMA_WORK_ITEM, item_id, None)
-                    .await?
-                    .map(|r| r.record)
-                    .unwrap_or_else(|| json!({}));
-                Ok(refreshed)
-            }
-            "execute" | "dispatch_worker" => {
-                let (stored, _) = self
-                    .db
-                    .upsert_with(SCHEMA_WORK_ITEM, item_id, None, |existing| {
-                        let mut r = existing
-                            .map(|e| e.record.clone())
-                            .unwrap_or_else(|| json!({}));
-                        r["work_status"] = json!("executing");
-                        r["updated_at"] = json!(now);
-                        r
-                    })
-                    .await?;
-                self.workers
-                    .kick_off_background(self.clone(), item_id.to_string(), true)
-                    .await;
-                Ok(stored.record)
-            }
-            "dismiss" | "reject" | "ignore" => {
-                crate::human_gates::close_dismissed_work_item_papercut(self, item_id, &summary)
-                    .await;
-                let (stored, _) = self
-                    .db
-                    .upsert_with(SCHEMA_WORK_ITEM, item_id, None, |existing| {
-                        let mut r = existing
-                            .map(|e| e.record.clone())
-                            .unwrap_or_else(|| json!({}));
-                        r["work_status"] = json!("rejected");
-                        r["updated_at"] = json!(now);
-                        r
-                    })
-                    .await?;
-                self.log_ledger(
-                    "FOUNDER",
-                    "WORK_DISMISSED",
-                    item_id,
-                    "info",
-                    &format!("Founder dismissed '{}'", title),
-                    json!({ "item_id": item_id }),
-                )
-                .await?;
-                Ok(stored.record)
-            }
-            _ => Err(LastDbError {
-                status: 400,
-                code: "invalid_action".to_string(),
-                message: format!("unknown work action: {}", action),
-                index: None,
-                reason: None,
-            }),
-        }
+        Err(LastDbError {
+            status: 409,
+            code: "legacy_work_retired".into(),
+            message: "The legacy work pipeline is retired; this historical WorkItem is read-only"
+                .into(),
+            index: None,
+            reason: None,
+        })
     }
 
     pub async fn upsert_doc(
@@ -2988,15 +2399,7 @@ impl CompanySupervisor {
         let peer_actions = peer_actions_res.unwrap_or_default();
 
         let peer_open_items = peer_open_items_res.unwrap_or_default();
-        let held_item_ids: Vec<&str> = peer_open_items
-            .iter()
-            .map(crate::work_index::item_id)
-            .collect();
-        let held_runs = crate::work_index::worker_runs_for(&self.db, &held_item_ids)
-            .await
-            .unwrap_or_default();
-        let held_work_summary =
-            held_work_risk_summary(&peer_open_items, &held_runs, now_epoch_ms() / 1000);
+        let held_work_summary = held_work_risk_summary(&peer_open_items, now_epoch_ms() / 1000);
 
         let peer_prompt = format!(
             "You are `{}` in The Last Corporation. Your colleague `{}` is consulting you live on behalf of the Founder.\n\
@@ -3112,14 +2515,6 @@ impl CompanySupervisor {
         let all_states = all_states_res.unwrap_or_default();
         let all_work = all_work_res.unwrap_or_default();
         let global_docs = global_docs_res.unwrap_or_default();
-        let work_ids: Vec<&str> = all_work.iter().map(crate::work_index::item_id).collect();
-        let runs_map: HashMap<String, Value> =
-            crate::work_index::worker_runs_for(&self.db, &work_ids)
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .map(|(id, r)| (id, r.record))
-                .collect();
 
         // Collect concrete repos for live GitHub open PR lookup (batched, GraphQL-cached).
         let mut target_repos: Vec<String> = Vec::new();
@@ -3255,7 +2650,6 @@ impl CompanySupervisor {
 
         // 2. Active / Queued / Paused / Open-PR WorkItems with exact stage duration & errors
         let mut open_prs = Vec::new();
-        let mut seen_pr_urls: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut active_or_queued = Vec::new();
         let mut paused_or_waiting = Vec::new();
         let mut recent_rejected = Vec::new();
@@ -3288,30 +2682,8 @@ impl CompanySupervisor {
                 continue;
             }
 
-            let empty_run = json!({});
-            let run = runs_map.get(iid).unwrap_or(&empty_run);
-            let pr_url = run.get("pr_url").and_then(Value::as_str).unwrap_or("");
-            let last_err = run
-                .get("last_error")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim();
-            let sig_out = run
-                .get("signal_output")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let worker_summary = run
-                .get("worker_summary")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-
-            let effective_status = if raw_status == "needs_attention" {
-                crate::human_gates::classify_work_failure(last_err).0
-            } else {
-                raw_status
-            };
-
-            let stage_dur = crate::worker::current_stage_duration(w, run, now_secs);
+            let effective_status = raw_status;
+            let stage_dur = current_stage_duration(w, now_secs);
             let stage_name = stage_dur
                 .get("stage")
                 .and_then(Value::as_str)
@@ -3330,35 +2702,12 @@ impl CompanySupervisor {
             } else {
                 ""
             };
-            let detail_excerpt = if !worker_summary.is_empty() {
-                truncate_str(&worker_summary.replace('\n', " "), 200)
-            } else {
-                truncate_str(&cto_notes.replace('\n', " "), 180)
-            };
+            let detail_excerpt = truncate_str(&cto_notes.replace('\n', " "), 180);
 
             match effective_status {
                 "completed" => {}
-                "pr_open" => {
-                    if !pr_url.is_empty() {
-                        seen_pr_urls.insert(pr_url.to_string());
-                    }
-                    open_prs.push(format!(
-                        "- [PR OPEN] `{}` | Repo: `{}` | Owner: `{}` | Stage: `{}` ({}){} | PR: {} | Signal: {} | Title: {}",
-                        iid,
-                        domain,
-                        owner,
-                        stage_name,
-                        age_str,
-                        aging_tag,
-                        if pr_url.is_empty() { "pending URL" } else { pr_url },
-                        truncate_str(sig_out, 120),
-                        truncate_str(title, 100)
-                    ));
-                }
                 "agent_paused" | "waiting_on_founder" | "needs_attention" => {
-                    let err_txt = if !last_err.is_empty() {
-                        truncate_str(&last_err.replace('\n', " "), 220)
-                    } else if !cto_notes.is_empty() {
+                    let err_txt = if !cto_notes.is_empty() {
                         truncate_str(&cto_notes.replace('\n', " "), 180)
                     } else {
                         "none recorded".to_string()
@@ -3378,11 +2727,7 @@ impl CompanySupervisor {
                 }
                 "rejected" => {
                     if recent_rejected.len() < 5 {
-                        let reason = if !last_err.is_empty() {
-                            last_err
-                        } else {
-                            cto_notes
-                        };
+                        let reason = cto_notes;
                         recent_rejected.push(format!(
                             "- [REJECTED] `{}` | Repo: `{}` | Owner: `{}` | Title: {} | Reason: {}",
                             iid,
@@ -3394,16 +2739,8 @@ impl CompanySupervisor {
                     }
                 }
                 _ => {
-                    let err_note = if !last_err.is_empty() {
-                        format!(
-                            " | LastError: {}",
-                            truncate_str(&last_err.replace('\n', " "), 140)
-                        )
-                    } else {
-                        String::new()
-                    };
                     active_or_queued.push(format!(
-                        "- [{}] `{}` | Repo: `{}` | Owner: `{}` | Stage: `{}` ({}){}{} | Title: {} | Note: {}",
+                        "- [{}] `{}` | Repo: `{}` | Owner: `{}` | Stage: `{}` ({}){} | Title: {} | Note: {}",
                         effective_status.to_ascii_uppercase(),
                         iid,
                         domain,
@@ -3411,7 +2748,6 @@ impl CompanySupervisor {
                         stage_name,
                         age_str,
                         aging_tag,
-                        err_note,
                         truncate_str(title, 100),
                         detail_excerpt
                     ));
@@ -3423,9 +2759,6 @@ impl CompanySupervisor {
         for (repo, prs) in &live_repo_prs {
             for pr in prs {
                 let url = format!("https://github.com/{}/pull/{}", repo, pr.number);
-                if seen_pr_urls.contains(&url) {
-                    continue;
-                }
                 let review_lbl = if pr.review_decision.is_empty() {
                     "REVIEW_PENDING"
                 } else {
@@ -4655,6 +3988,35 @@ pub fn guardian_attention_score(
 /// read-time presentation rule; it does not add a persisted WorkItem field.
 pub const WORK_ATTENTION_STALE_AFTER_SECS: u64 = 7 * 24 * 60 * 60;
 
+/// Derive the current status age of a WorkItem from its own timestamps without
+/// adding a persisted field. `updated_at` is bumped on every status transition;
+/// a never-updated item falls back to `created_at`.
+pub fn current_stage_duration(work_item: &Value, now_secs: u64) -> Value {
+    let stage = work_item
+        .get("work_status")
+        .and_then(Value::as_str)
+        .unwrap_or("untracked");
+    let started_at = work_item
+        .get("updated_at")
+        .and_then(Value::as_str)
+        .filter(|timestamp| !timestamp.is_empty())
+        .or_else(|| work_item.get("created_at").and_then(Value::as_str));
+    let duration_secs = started_at
+        .and_then(parse_rfc3339_secs)
+        .map(|started_secs| now_secs.saturating_sub(started_secs));
+    let overdue = work_item_is_active(work_item)
+        && duration_secs.is_some_and(|age| age >= WORK_ATTENTION_STALE_AFTER_SECS);
+
+    json!({
+        "stage": stage,
+        "started_at": started_at,
+        "duration_secs": duration_secs,
+        "aging_threshold_secs": WORK_ATTENTION_STALE_AFTER_SECS,
+        "is_aging": overdue,
+        "overdue": overdue,
+    })
+}
+
 /// Whether a WorkItem belongs in the Work queue's active-status filter.
 /// This is presentation-only and uses the record the caller already loaded.
 pub fn work_item_is_active(work_item: &Value) -> bool {
@@ -4685,11 +4047,7 @@ pub fn work_item_needs_attention(work_item: &Value) -> bool {
 
 /// Return compact, presentation-only reasons a currently active WorkItem needs
 /// attention. Both values come from records the caller already read (no extra read).
-pub fn work_attention_reasons(
-    work_item: &Value,
-    worker_run: &Value,
-    now_secs: u64,
-) -> Vec<&'static str> {
+pub fn work_attention_reasons(work_item: &Value, now_secs: u64) -> Vec<&'static str> {
     let status = work_item
         .get("work_status")
         .and_then(Value::as_str)
@@ -4709,9 +4067,7 @@ pub fn work_attention_reasons(
 
     let activity_at = work_item
         .get("updated_at")
-        .or_else(|| worker_run.get("updated_at"))
         .or_else(|| work_item.get("created_at"))
-        .or_else(|| worker_run.get("created_at"))
         .and_then(Value::as_str);
     let stale = activity_at
         .and_then(parse_rfc3339_secs)
@@ -4738,23 +4094,14 @@ pub fn work_attention_reasons(
 
 /// Bounded (at most 5 lines) summary of WorkItems a peer currently holds
 /// (`owner_agent` == the peer) that are blocked or stale, for live CEO/CTO
-/// peer-consultation context. Built only from already-read WorkItem/WorkerRun
-/// state — no extra reads.
-fn held_work_risk_summary(
-    held_items: &[StoredRecord],
-    runs_by_item_id: &HashMap<String, StoredRecord>,
-    now_secs: u64,
-) -> String {
+/// peer-consultation context. Built only from already-read WorkItem state — no
+/// extra reads.
+fn held_work_risk_summary(held_items: &[StoredRecord], now_secs: u64) -> String {
     let lines: Vec<String> = held_items
         .iter()
         .filter_map(|w| {
             let record = &w.record;
             let item_id = crate::work_index::item_id(w);
-            let empty_run = json!({});
-            let worker_run = runs_by_item_id
-                .get(item_id)
-                .map(|r| &r.record)
-                .unwrap_or(&empty_run);
             let status = record
                 .get("work_status")
                 .and_then(Value::as_str)
@@ -4764,16 +4111,9 @@ fn held_work_risk_summary(
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .trim();
-            let worker_error = worker_run
-                .get("last_error")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim();
             let blocker_reason = match status {
-                "needs_attention" if !worker_error.is_empty() => Some(worker_error),
                 "needs_attention" if !cto_notes.is_empty() => Some(cto_notes),
                 "rejected" if !cto_notes.is_empty() => Some(cto_notes),
-                "rejected" if !worker_error.is_empty() => Some(worker_error),
                 "waiting_on_founder" => {
                     Some("Founder approval is required before this work can proceed.")
                 }
@@ -4783,7 +4123,7 @@ fn held_work_risk_summary(
             if let Some(reason) = blocker_reason {
                 tagged["blocker_reason"] = json!(reason);
             }
-            let reasons = work_attention_reasons(&tagged, worker_run, now_secs);
+            let reasons = work_attention_reasons(&tagged, now_secs);
             if !reasons.contains(&"blocked") && !reasons.contains(&"stale") {
                 return None;
             }

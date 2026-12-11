@@ -55,13 +55,13 @@ skills guide the reply under the session's existing tool permissions.
 
 ## Capable agents
 
-New legacy acting turns are refused before provider accounting or workspace reset. Existing processes and passive PR observation remain active; future legacy model retries/repairs pause and retain their worktree for explicit managed adoption. New project/proposal and automatic work producers now enter the common intake. Missing owner policy blocks work explicitly; it never falls back to legacy execution. Read-only legacy synthesis receives no app/GitHub bindings and only providers with a tool-less mode may run.
+Version 0.6.0 removed the retired legacy work pipeline: the CEO/CTO review gates, the worktree coding worker, the PR shepherd, re-routing, worktree spectator, two-approach bake-off, legacy papercut reconciliation and the `WorkerRun` schema. Project, proposal and automatic work producers enter the common intake. Missing owner policy blocks work explicitly. Read-only model synthesis receives no app/GitHub bindings and only providers with a tool-less mode may run. Finished legacy WorkItems remain readable as history; they accept no actions.
 
 The owner supplies an immutable action policy with `agent run --policy-file <JSON>` or `agent policy`. It names the repository, base branch, allowed branch prefix, credential locator, required checks, allowed actions, trusted proof workflow contracts, holds and approved Git metadata directories. Knowledge access is separately scoped by its `knowledge` field. Agents can plan, delegate and request effects; they cannot widen the policy, read credentials or manufacture proof receipts. Policy changes and external-action admission share one native lock and root revision fence.
 
 Native `github_*` tools push exact commits from a fresh credentialed mirror, open ready PRs, read complete reviews/diffs, record independent review findings, dispatch exact-source proof workflows, read correlated results/logs and merge conditionally on the approved head. Findings survive new heads and PRs until an independent full-read review resolves them. An ambiguous external result stays uncertain until reconciled; retrying a stable request ID never blindly repeats it. A successful merge is a release receipt; installed behavior still needs its actual product observation.
 
-Work carries a `completion_scope`: assignment, implementation, review, feature qualification, original symptom verification or delivery. Labels do not turn qualification into defect repair. Existing work can be adopted under its original ID only with exact record revisions, stopped-execution evidence and an atomic ownership transfer; legacy writers reject managed ownership. Active old executions are not stolen or restarted.
+Work carries a `completion_scope`: assignment, implementation, review, feature qualification, original symptom verification or delivery. Labels do not turn qualification into defect repair.
 
 Employees orchestrate through native management tools: they plan, spawn worker subagents, manage shared context and Brain, and coordinate review and delivery. Employee roots have read-only workspace/Git access and no generic command executor. Worker subagents implement changes with scoped shell/files and can spawn further workers. Native parent relationships determine these roles; a model cannot promote its own authority. Both roles retain the same work, budget, policy and receipt controls. Start with a new agent ID and an isolated worktree you own:
 
@@ -93,7 +93,7 @@ A root cannot complete while its team still owns unfinished work or pending owne
 
 ### Owner actions and recovery
 
-Owner `intake set-policy --scope <domain-or-project> --file <JSON> --request-id <id> --confirm-clean-owned-workspace` installs the native template. `intake inspect` reads it; `intake dispatch <original-work-id>` continues the same blocked work after configuration. Templates and workspace leases are native authority, separate from the agent's project brief and Brain findings. Historical retry paths require explicit ownership transfer and never reset an old WorkerRun.
+Owner `intake set-policy --scope <domain-or-project> --file <JSON> --request-id <id> --confirm-clean-owned-workspace` installs the native template. `intake inspect` reads it; `intake dispatch <original-work-id>` continues the same blocked work after configuration. Templates and workspace leases are native authority, separate from the agent's project brief and Brain findings.
 
 An owner can require installed delivery with `require_installed_delivery` and an `installed_delivery` target. Native `app_deliver` consumes the actual native merge receipt, optionally triggers the existing trusted signed-channel upgrade, verifies the exact installed source/publisher/version and probe, and starts an owned current app service on an allocated loopback port. `app_delivery_status` observes its durable result. New grants, installer failures, unknown process identity, source mismatches and failed health checks block success. A canonical channel can advance concurrently; the tool reports the observed result instead of claiming an atomic source pin. It preserves foreign servers and the updater's canonical index.
 
@@ -141,7 +141,7 @@ Use the current generation from work inspection and supply the real evidence ref
 
 `lastcorp agent manage --agent ID --workspace /path/to/owned-worktree` opens a management-only session. It reads newline-delimited JSON requests with `request_id`, `operation` and `arguments`, sends them through the same authenticated transport and returns their replies. It does not invoke Codex, and spawning through this command creates a ready child without executing it. CI captures native management creation, retries, reads, checkpoints, a stop of a ready child and owner reconciliation of the actual created work. That capture establishes the operations it records; same-actor deadline recovery, real delegation, owner-action wake-up and delivered product outcomes require their actual observed execution paths.
 
-Runtime agent/work metadata uses the existing `AgentDoc` schema; the registry schemas are unchanged. Runtime agents remain paused for legacy company loops, and legacy workers, schedulers and reconciliation leave managed work to the new runner. Once managed records have been created, do not roll back below **0.5.34**, whose isolation guards protect those records.
+Runtime agent/work metadata uses the existing `AgentDoc` schema; the registry schemas are unchanged. Runtime agents remain paused for legacy company loops. Once managed records have been created, do not roll back below **0.5.34**, whose isolation guards protect those records.
 
 ## Choosing models
 
@@ -159,7 +159,7 @@ Codex records written before 0.5.13 hold `gpt-5.6-luna`, `gpt-5.6-terra` and `gp
 
 ## Interrupted work
 
-Ordinary commands such as `status`, `agents` and `inspect` do not requeue executing work. Legacy server startup has a separate `worktree_coding` recovery path that returns those legacy records to `active`/`queued`; other executing stages are left for their existing reconciliation. Managed records are excluded from that path and use the explicit runtime continuation and owner controls above. A saved stage or a service restart alone is not evidence that every old process has stopped.
+Ordinary commands such as `status`, `agents` and `inspect` do not requeue executing work. Managed records use the explicit runtime continuation and owner controls above. A saved stage or a service restart alone is not evidence that every old process has stopped.
 
 ## Papercut qualification
 

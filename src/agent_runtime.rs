@@ -1917,32 +1917,6 @@ pub async fn command(supervisor: CompanySupervisor, args: &[String]) -> Result<V
     let listener_task = runtime.listen(listener);
     let result = async {
         agent_tools::create_agent(&runtime.supervisor.db, &spec).await?;
-        if let Some(work_id) = flag(args, "--work") {
-            let work_revision = flag(args, "--expected-work-revision").ok_or_else(|| {
-                error(
-                    "usage",
-                    "--expected-work-revision is required for legacy import",
-                )
-            })?;
-            let worker_revision =
-                flag(args, "--expected-worker-revision").unwrap_or_else(|| "absent".into());
-            let evidence = flag(args, "--legacy-stop-evidence").ok_or_else(|| {
-                error(
-                    "usage",
-                    "--legacy-stop-evidence must identify actual stopped execution/remote state",
-                )
-            })?;
-            agent_tools::adopt_legacy_work(
-                &runtime.supervisor.db,
-                &id,
-                &work_id,
-                &work_revision,
-                &worker_revision,
-                args.iter().any(|v| v == "--confirm-legacy-stopped"),
-                &evidence,
-            )
-            .await?;
-        }
         if let Some(path) = flag(args, "--policy-file") {
             let bytes = std::fs::read(path)
                 .map_err(|_| error("policy_file", "Cannot read native policy file"))?;

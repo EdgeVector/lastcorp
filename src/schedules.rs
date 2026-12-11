@@ -62,10 +62,6 @@ pub enum AgentDirective {
         daily_llm_cap: Option<u32>,
         reason: String,
     },
-    RetireWork {
-        pattern: String,
-        reason: String,
-    },
     ClosePapercut {
         slug: String,
         fixed_by: String,
@@ -491,22 +487,20 @@ pub fn directive_prompt_instructions(agent_id: &str, existing_loops: &[SelfWakeu
     };
 
     let exec_controls = if agent_id == "CEO" || agent_id == "COO" || agent_id == "CTO" {
-        "\n4. TEAMMATE HIRING, DELEGATED LOOPS, AUTONOMY & WORK ADVANCEMENT DIRECTIVES (use whenever the Founder asks to create/spin up a responsible Guardian, delegate recurring ownership to a teammate, tune subsystems, retire synthetic backlog, close verified papercuts, or dispatch work):\n\
+        "\n4. TEAMMATE HIRING, DELEGATED LOOPS, AUTONOMY & WORK ADVANCEMENT DIRECTIVES (use whenever the Founder asks to create/spin up a responsible Guardian, delegate recurring ownership to a teammate, tune subsystems, close verified papercuts, or dispatch work):\n\
            - Hire a new permanent Guardian/teammate when the Founder asks to create/spin up someone responsible for an ongoing area (e.g. observability/error reporting, release hygiene, security): `[[HIRE_AGENT: id=<NameGuardian> | title=<Role Title> | domain=<domain> | repos=<comma-separated owner/repo list or empty> | mission=<active-systems-only charter> | loop_id=<slug> | every=<duration e.g. 6h> | prompt=<recurring wakeup instructions for the new Guardian>]]`\n\
            - Assign or update a recurring schedule on ANOTHER existing teammate (e.g. `AppEcosystemGuardian`, `LastDBGuardian`) so that teammate wakes up and owns it continuously: `[[ASSIGN_LOOP: agent=<TargetAgentId> | id=<slug> | every=<duration> | prompt=<recurring instructions for that teammate>]]`\n\
            - Create & route a governed WorkItem (CRITICAL: `signal=` MUST name an exact runnable CLI command, HTTP endpoint, or `gh run list` check — NEVER prose rationale! For cross-repo audits/inventories across active systems, pass `kind=audit` and `domain=<org>/*`; for single-repo PR changes, pass `kind=feature` or `kind=bugfix` and a concrete `domain=<owner>/<repo>`; NEVER include retired or inactive apps/repos): `[[DISPATCH_WORK: kind=<feature|bugfix|audit> | domain=<owner/repo or org/*> | owner=<Guardian> | title=<title> | signal=<exact CLI/HTTP/CI proof command> | summary=<engineering scope>]]`\n\
            - Surgically tune subsystems (e.g. turn off noisy `recursive_self_improve` while keeping external work & PR reviews live): `[[TUNE_AUTONOMY: recursive_self_improve=false | auto_dispatch_workers=true | auto_triage_papercuts=true | auto_review_prs=true | reason=<why>]]`\n\
            - Enable or pause global autonomous execution: `[[SET_AUTONOMY: enabled=true]]` (or `enabled=false`)\n\
-           - Retire low-ROI or obsolete WorkItems (exact id or `<prefix>*` like `rsi-*`): `[[RETIRE_WORK: id=rsi-* | reason=<why>]]`\n\
            - Record a fresh source fix as fixed (not original-symptom verified): `[[CLOSE_PAPERCUT: slug=<papercut-slug> | fixed_by=<owner/repo #PR or commit> | evidence=<concrete proof>]]`\n\
            - Request original-symptom qualification (advisory only, never closes a record): `[[VERIFY_PAPERCUT: slug=<papercut-slug> | verified_by=<original command/environment/exact source> | evidence=<actual result or pending reason>]]`. CI green is only a prerequisite. Qualification requires the original app command/environment/exact source and actual result; an authorized operator performs native papercut closure explicitly.\n\
            - Update a tracked project's owner or North Star in the project status register: `[[PROJECT_EDIT: slug=<project-slug> | owner=<GuardianOrOwner> | north_star=<optional 1-sentence outcome>]]`\n\
            - Advance or update a tracked project's status in the project status register (requires a concrete reason/evidence): `[[PROJECT_STATUS: slug=<project-slug> | status=<brainstorm|spike|building|alpha|beta|public> | reason=<what is true now and concrete proof>]]`\n\
-           - Re-queue stalled `needs_attention` work items (reconciles closed papercuts first): `[[RETRY_WORK: id=all_stalled]]` or `[[RETRY_WORK: id=<item_id>]]`"
+           - Re-queue stalled `needs_attention` work items : `[[RETRY_WORK: id=all_stalled]]` or `[[RETRY_WORK: id=<item_id>]]`"
     } else {
         "\n4. GUARDIAN SELF-SUFFICIENCY & WORK DIRECTIVES (use when you detect low-ROI work in your domain, verify an upstream papercut fix, or need to advance work):\n\
            - Tune subsystem guardrails (e.g. `LastCorpGuardian` pausing `recursive_self_improve=false` when no live `lastcorp` defect exists): `[[TUNE_AUTONOMY: recursive_self_improve=false | reason=<why>]]`\n\
-           - Retire obsolete or low-ROI items in your domain: `[[RETIRE_WORK: id=<item_id_or_prefix*> | reason=<why>]]`\n\
            - Record a fresh source fix as fixed (not original-symptom verified): `[[CLOSE_PAPERCUT: slug=<papercut-slug> | fixed_by=<owner/repo #PR or commit> | evidence=<concrete proof>]]`\n\
            - Request original-symptom qualification (advisory only, never closes a record): `[[VERIFY_PAPERCUT: slug=<papercut-slug> | verified_by=<original command/environment/exact source> | evidence=<actual result or pending reason>]]`. CI green is only a prerequisite. Qualification requires the original app command/environment/exact source and actual result; an authorized operator performs native papercut closure explicitly.\n\
            - Re-queue a stalled `needs_attention` item you own: `[[RETRY_WORK: id=<item_id>]]`\n\
@@ -941,23 +935,6 @@ pub fn parse_agent_directives(reply: &str) -> (String, Vec<AgentDirective>) {
                 });
                 continue;
             }
-        } else if let Some(rest) = trimmed.strip_prefix("[[RETIRE_WORK:") {
-            if let Some(inner) = rest.strip_suffix("]]") {
-                let kv = parse_kv_fields(inner);
-                let pattern = kv
-                    .get("id")
-                    .or_else(|| kv.get("pattern"))
-                    .cloned()
-                    .unwrap_or_else(|| inner.trim().to_string());
-                let reason = kv
-                    .get("reason")
-                    .cloned()
-                    .unwrap_or_else(|| "Retired low-ROI or superseded work".to_string());
-                if !pattern.is_empty() {
-                    directives.push(AgentDirective::RetireWork { pattern, reason });
-                    continue;
-                }
-            }
         } else if let Some(rest) = trimmed.strip_prefix("[[CLOSE_PAPERCUT:") {
             if let Some(inner) = rest.strip_suffix("]]") {
                 let kv = parse_kv_fields(inner);
@@ -1369,18 +1346,6 @@ pub async fn execute_agent_directives(
                     receipts.push(msg);
                 }
             }
-            AgentDirective::RetireWork { pattern, reason } => {
-                let retired =
-                    crate::autonomy::retire_work_items_by_pattern(sup, pattern, reason, agent_id)
-                        .await;
-                if !retired.is_empty() {
-                    receipts.push(format!(
-                        "retired {} work item(s) matching `{}`",
-                        retired.len(),
-                        pattern
-                    ));
-                }
-            }
             AgentDirective::ClosePapercut {
                 slug,
                 fixed_by,
@@ -1401,7 +1366,6 @@ pub async fn execute_agent_directives(
                     {
                         if out.status.success() {
                             crate::probes::invalidate_papercut_probe_cache();
-                            let _ = crate::autonomy::reconcile_papercut_work_items(sup).await;
                             let _ = sup
                                 .log_ledger(
                                     agent_id,
@@ -1530,14 +1494,7 @@ pub async fn execute_agent_directives(
                 }
             }
             AgentDirective::RetryWork { target } => {
-                let reconciled = crate::autonomy::reconcile_papercut_work_items(sup).await;
                 let requeued = requeue_stalled_work(sup, target).await;
-                if !reconciled.is_empty() {
-                    receipts.push(format!(
-                        "reconciled {} already-fixed item(s)",
-                        reconciled.len()
-                    ));
-                }
                 if !requeued.is_empty() {
                     receipts.push(format!("re-queued `{}`", requeued.join("`, `")));
                 }
@@ -1767,8 +1724,7 @@ async fn requeue_stalled_work(sup: &CompanySupervisor, target: &str) -> Vec<Stri
         "all" | "all_stalled" | "stalled" | "failed" | "*"
     );
     let mut tasks = tokio::task::JoinSet::new();
-    // Bounded existing-owner requests only. Historical WorkerRun records are
-    // never cleared, queued, or used to start the retired pipeline.
+    // Bounded existing-owner requests for managed work only.
     for work in open
         .into_iter()
         .filter(|w| crate::agent_tools::is_managed_work(&w.record))
@@ -1833,10 +1789,7 @@ pub async fn run_due_self_wakeups(
         return Vec::new();
     }
 
-    // Ensure papercut reconciliation & Guardian self-sufficiency checks run before evaluating KPIs!
-    if agent_id == "CEO" || agent_id == "COO" || agent_id == "AppEcosystemGuardian" {
-        let _ = crate::autonomy::reconcile_papercut_work_items(sup).await;
-    }
+    // Ensure Guardian self-sufficiency checks run before evaluating KPIs!
     if agent_id == "CEO" || agent_id == "COO" || agent_id == "LastCorpGuardian" {
         let _ = crate::autonomy::evaluate_guardian_self_sufficiency(sup, agent_id).await;
     }
@@ -1947,11 +1900,6 @@ async fn execute_single_self_wakeup(
     );
 
     let open_items = open_work_res.unwrap_or_default();
-    let item_ids: Vec<&str> = open_items.iter().map(crate::work_index::item_id).collect();
-    let runs_map = crate::work_index::worker_runs_for(&sup.db, &item_ids)
-        .await
-        .unwrap_or_default();
-
     let mut work_lines = Vec::new();
     for w in open_items.iter().take(20) {
         let iid = crate::work_index::item_id(w);
@@ -1967,38 +1915,9 @@ async fn execute_single_self_wakeup(
             .unwrap_or("");
         let dom = w.record.get("domain").and_then(Value::as_str).unwrap_or("");
         let title = w.record.get("title").and_then(Value::as_str).unwrap_or("");
-        let run = runs_map.get(iid);
-        let stage = run
-            .and_then(|r| r.record.get("exec_stage"))
-            .and_then(Value::as_str)
-            .unwrap_or("untracked");
-        let pr_url = run
-            .and_then(|r| r.record.get("pr_url"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let err = run
-            .and_then(|r| r.record.get("last_error"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
         work_lines.push(format!(
-            "- `{}` [status=`{}` · stage=`{}` · owner=`{}` · repo=`{}`{}{}] {}{}",
-            iid,
-            st,
-            stage,
-            owner,
-            dom,
-            if pr_url.is_empty() {
-                String::new()
-            } else {
-                format!(" · pr={}", pr_url)
-            },
-            "",
-            title,
-            if err.is_empty() {
-                String::new()
-            } else {
-                format!(" (last_error: {})", truncate_chars(err, 140))
-            }
+            "- `{}` [status=`{}` · owner=`{}` · repo=`{}`] {}",
+            iid, st, owner, dom, title
         ));
     }
 
@@ -2078,7 +1997,7 @@ async fn execute_single_self_wakeup(
                 `[[NOTIFY_FOUNDER: <concise 1-3 sentence executive update>]]`\n\n\
              INSTRUCTIONS FOR THIS WAKEUP:\n\
              1. Evaluate your self-authored prompt AND the Subsystem Effectiveness Scorecard above against your longitudinal journal.\n\
-             2. SELF-REGULATE: If any subsystem (such as `recursive_self_improve` or a bloated `rsi-*` queue) is consuming calls without real product KPI progress, immediately tune it (`[[TUNE_AUTONOMY: ...]]`) and retire noisy items (`[[RETIRE_WORK: ...]]`). A green main run or an old upstream-fix claim does not qualify the original symptom. Record exact original command/environment/source/result for explicit native qualification; do not reclose a newer or reopened papercut.\n\
+             2. SELF-REGULATE: If any subsystem (such as `recursive_self_improve` or a bloated `rsi-*` queue) is consuming calls without real product KPI progress, immediately tune it (`[[TUNE_AUTONOMY: ...]]`) . A green main run or an old upstream-fix claim does not qualify the original symptom. Record exact original command/environment/source/result for explicit native qualification; do not reclose a newer or reopened papercut.\n\
              3. If you want to evolve your `self_prompt` with updated KPI baselines/targets or adjust your cadence for the next wakeup, emit `[[SELF_LOOP: id={} | every={} | prompt=<updated self-authored prompt with latest KPI baseline>]]`.\n\
              4. Write a concise, factual wakeup report (3–8 lines) for `{}/loop-journal`.",
             agent_id,

@@ -428,15 +428,6 @@ impl LastDbClient {
     where
         F: FnMut(Option<&StoredRecord>) -> Value,
     {
-        if range.is_none()
-            && matches!(
-                schema,
-                crate::schemas::SCHEMA_WORK_ITEM | crate::schemas::SCHEMA_WORKER_RUN
-            )
-        {
-            return crate::work_ownership::legacy_upsert_with(self, schema, hash, build_record)
-                .await;
-        }
         for _attempt in 0..4 {
             let existing = self.read_one(schema, hash, range).await?;
             let new_record = build_record(existing.as_ref());

@@ -114,10 +114,9 @@ pub async fn preflight_repo(domain: &str) -> Result<(), String> {
     }
 
     let endpoint = format!("repos/{slug}");
-    let verdict = match crate::worker::run_shell_cmd(
+    let verdict = match crate::shell::run_shell_cmd(
         "gh",
         &["api", &endpoint, "--silent"],
-        None,
         false,
         GH_TIMEOUT_MS,
     )
@@ -129,12 +128,6 @@ pub async fn preflight_repo(domain: &str) -> Result<(), String> {
     };
     cache_put(&key, &verdict);
     verdict
-}
-
-/// True when `err` came from `preflight_repo` (any of the three precise failure kinds).
-pub fn is_preflight_failure(err: &str) -> bool {
-    let e = err.trim_start();
-    e.starts_with(ERR_MISSING) || e.starts_with(ERR_UNREACHABLE) || e.starts_with(ERR_AUTH)
 }
 
 /// True only for a confirmed 404. Pruning must use this, never mere unreachability/auth errors.

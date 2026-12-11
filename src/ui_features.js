@@ -50,22 +50,13 @@
       arcs: [],
     },
     arena: {
-      tab: 'scorecards', // 'scorecards' | 'bakeoff' | 'chaos'
+      tab: 'scorecards', // 'scorecards' | 'chaos'
       scorecards: {
         loaded: false,
         loading: false,
         fetchedAt: 0,
         items: [],
         summary: {},
-      },
-      bakeoff: {
-        loaded: false,
-        loading: false,
-        starting: false,
-        pickingId: '',
-        formOpen: true,
-        items: [],
-        pollTimer: null,
       },
       chaos: {
         loaded: false,
@@ -76,18 +67,6 @@
         probes: [],
         summary: null,
       },
-    },
-    spectator: {
-      open: false,
-      loadingList: false,
-      loadingDetail: false,
-      nudging: false,
-      fetchedListAt: 0,
-      sessions: [],
-      activeItemId: '',
-      selectedFile: '',
-      detail: null,
-      pollTimer: null,
     },
     readiness: {
       loaded: false,
@@ -161,24 +140,7 @@
   // Derive pending decisions & live coding state directly from already-loaded overview
   // so sidebar badges stay accurate with zero extra background polling.
   function countOverviewPendingDecisions() {
-    if (feat.deck.loaded) return feat.deck.cards.length;
-    const items = appUi().overview?.work_items || [];
-    let count = 0;
-    for (const w of items) {
-      if (w.finished || ['completed', 'rejected'].includes(w.work_status)) continue;
-      const run = w.worker_run || {};
-      const sig = `${run.signal_output || ''} ${run.last_error || ''}`;
-      if (
-        w.work_status === 'waiting_on_founder' ||
-        w.approval_needed ||
-        ['agent_paused', 'needs_attention'].includes(w.work_status) ||
-        run.exec_stage === 'failed' ||
-        (w.work_status === 'pr_open' && (sig.includes('REVIEW_REQUIRED') || sig.includes('mergeStateStatus=BLOCKED')))
-      ) {
-        count += 1;
-      }
-    }
-    return count;
+    return feat.deck.loaded ? feat.deck.cards.length : 0;
   }
 
   function countOverviewActiveCoders() {
@@ -192,7 +154,7 @@
   }
 
   // ============================================================================
-  // 1. DOM Mounting: Sidebar Studio Nav + 4 Stage Views + Spectator Drawer + Strip
+  // 1. DOM Mounting: Sidebar Studio Nav + 4 Stage Views + Strip
   // ============================================================================
   function mountStudioShell() {
     // 1A. Extend .sidebar-footer right above #nav-projects
@@ -263,7 +225,7 @@
                   <h1 class="stage-title">☕ Morning Coffee Decision Deck</h1>
                   <span class="stage-role">30-Second Founder Unblock Flow</span>
                 </div>
-                <div class="stage-subtitle">Clear blockers with 1-key decisions — Y approve · N dismiss · R redirect · M merge PR</div>
+                <div class="stage-subtitle">Clear blockers with 1-key decisions — Y approve · N reject · R redirect</div>
               </div>
             </div>
             <div class="stage-header-right">
@@ -340,11 +302,10 @@
                   <h1 class="stage-title">🏢 Live Company Floor</h1>
                   <span class="stage-role">Ambient Studio Pulse &amp; Inter-Agent Arcs</span>
                 </div>
-                <div class="stage-subtitle">Click any Guardian station to jump in or watch live worktree coding over their shoulder</div>
+                <div class="stage-subtitle">Click any Guardian station to jump into their workspace</div>
               </div>
             </div>
             <div class="stage-header-right">
-              <button type="button" class="quiet-btn success" id="lc-floor-watch-btn" onclick="window.lcOpenSpectator()" hidden>👁 Watch Live Coding</button>
               <button type="button" class="quiet-btn" onclick="window.lcRefreshFloor()">Refresh Pulse</button>
               <button type="button" class="quiet-btn" onclick="switchStage('agent')">← Back to Agent</button>
             </div>
@@ -367,15 +328,14 @@
               <div class="stage-title-wrap">
                 <div class="stage-title-row">
                   <h1 class="stage-title">⚔️ Arena &amp; Scorecards</h1>
-                  <span class="stage-role">Career Leaderboard, 2-Worktree Bake-Offs &amp; Chaos Sprints</span>
+                  <span class="stage-role">Career Leaderboard &amp; Chaos Sprints</span>
                 </div>
-                <div class="stage-subtitle" id="lc-arena-subtitle">Track Guardian engineering streaks, race two strategies head-to-head, or stress-probe live targets</div>
+                <div class="stage-subtitle" id="lc-arena-subtitle">Track Guardian engineering streaks or stress-probe live targets</div>
               </div>
             </div>
             <div class="stage-header-right">
               <div class="seg-tabs" role="tablist" aria-label="Arena Subtabs">
                 <button type="button" class="seg-tab active" data-arena-tab="scorecards" onclick="window.lcSwitchArenaTab('scorecards')">🏆 Guardian Scorecards</button>
-                <button type="button" class="seg-tab" data-arena-tab="bakeoff" onclick="window.lcSwitchArenaTab('bakeoff')">⚔️ Two-Approach Bake-Off</button>
                 <button type="button" class="seg-tab" data-arena-tab="chaos" onclick="window.lcSwitchArenaTab('chaos')">💥 Break My App</button>
               </div>
               <button type="button" class="quiet-btn" onclick="switchStage('agent')">← Back</button>
@@ -387,51 +347,6 @@
         `;
         mainStage.appendChild(sec);
       }
-    }
-
-    // 1E. Mount Contextual Enhancement E: Over-the-Shoulder Live Worktree Spectator Drawer
-    if (!document.getElementById('spectator-backdrop')) {
-      const backdrop = document.createElement('div');
-      backdrop.className = 'drawer-backdrop lc-spectator-backdrop';
-      backdrop.id = 'spectator-backdrop';
-      backdrop.hidden = true;
-      backdrop.addEventListener('click', (e) => {
-        if (e.target === backdrop) closeSpectator();
-      });
-      backdrop.innerHTML = `
-        <aside class="lc-spectator-drawer" id="spectator-drawer" role="dialog" aria-label="Live Worktree Spectator" onclick="event.stopPropagation()">
-          <header class="diag-header">
-            <div style="min-width:0;flex:1;">
-              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-                <span class="lc-live-coding-dot is-live"></span>
-                <span style="font-size:15px;font-weight:700;" id="lc-spec-title">Over-the-Shoulder Live Spectator</span>
-                <span class="pill blue" id="lc-spec-stage-pill">live</span>
-              </div>
-              <div style="font-size:12px;color:var(--text-secondary);margin-top:2px;" id="lc-spec-subtitle">Inspecting active worktree file tree &amp; git diff hunks (auto-refreshes every 5s while open)</div>
-            </div>
-            <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
-              <select class="form-select" id="lc-spec-session-picker" style="width:auto;max-width:240px;padding:5px 9px;font-size:12px;" onchange="window.lcSelectSpectatorSession(this.value)"></select>
-              <button type="button" class="quiet-btn" onclick="window.lcRefreshSpectatorNow()">Refresh</button>
-              <button type="button" class="quiet-btn" onclick="window.lcCloseSpectator()">Close Esc</button>
-            </div>
-          </header>
-          <div class="lc-spectator-body">
-            <div class="lc-spectator-files thin-scroll" id="lc-spec-files"></div>
-            <div class="lc-spectator-diff-pane thin-scroll" id="lc-spec-diff"></div>
-          </div>
-          <form class="lc-spectator-nudge-bar" onsubmit="window.lcSubmitSpectatorNudge(event, false)">
-            <input
-              type="text"
-              id="lc-spec-nudge-input"
-              class="lc-spectator-nudge-input"
-              placeholder="Mid-run course-correction nudge (e.g. 'Reuse existing helper in time_util.rs, avoid adding dependency')…"
-            />
-            <button type="submit" class="quiet-btn primary" id="lc-spec-nudge-btn">Send Nudge</button>
-            <button type="button" class="quiet-btn" id="lc-spec-restart-btn" onclick="window.lcSubmitSpectatorNudge(event, true)" title="Inject guidance and restart worker turn cleanly">Nudge &amp; Restart</button>
-          </form>
-        </aside>
-      `;
-      document.body.appendChild(backdrop);
     }
   }
 
@@ -449,7 +364,6 @@
         const el = document.getElementById(`stage-${s}`);
         if (el) el.hidden = mode !== s;
       }
-      syncBakeoffPollTimer();
     };
 
     const origRenderSidebar = window.renderSidebar;
@@ -520,40 +434,17 @@
       if (tab === 'work' || tab === 'docs') {
         ensureScorecardsCached();
       }
-      if (tab === 'work') {
-        ensureSpectatorSessionsCached();
-      }
-    };
-
-    const origRenderAgentWorkPanel = window.renderAgentWorkPanel;
-    window.renderAgentWorkPanel = function () {
-      if (typeof origRenderAgentWorkPanel === 'function') {
-        origRenderAgentWorkPanel();
-      }
-      injectWorkPanelSpectatorButtons();
-    };
-
-    const origCloseModals = window.closeModals;
-    window.closeModals = function () {
-      if (typeof origCloseModals === 'function') {
-        origCloseModals();
-      }
-      if (feat.spectator.open) {
-        closeSpectator();
-      }
     };
 
     const origGetCmdKEntries = window.getCmdKEntries;
     window.getCmdKEntries = function () {
       const base = typeof origGetCmdKEntries === 'function' ? origGetCmdKEntries() : [];
       const studioEntries = [
-        { label: '☕ Morning Coffee Decision Deck', sub: '30-second keyboard unblock flow (Y / N / R / M)', run: () => window.switchStage('deck') },
+        { label: '☕ Morning Coffee Decision Deck', sub: '30-second keyboard unblock flow (Y / N / R)', run: () => window.switchStage('deck') },
         { label: '🎙️ All-Hands War Room', sub: 'Multi-agent executive & Guardian roundtable debate', run: () => window.switchStage('war-room') },
         { label: '🏢 Live Company Floor', sub: 'Studio pulse map & collaboration arcs', run: () => window.switchStage('floor') },
-        { label: '🏆 Guardian Scorecards', sub: 'Streaks, XP ranks, First-Try Green % & awards', run: () => { feat.arena.tab = 'scorecards'; window.switchStage('arena'); } },
-        { label: '⚔️ Two-Approach Bake-Off', sub: 'Race two worktree strategies head-to-head', run: () => { feat.arena.tab = 'bakeoff'; window.switchStage('arena'); } },
+        { label: '🏆 Guardian Scorecards', sub: 'Streaks, XP ranks & awards', run: () => { feat.arena.tab = 'scorecards'; window.switchStage('arena'); } },
         { label: '💥 Break My App (Chaos Dogfood)', sub: 'Adversarial live probe sprint', run: () => { feat.arena.tab = 'chaos'; window.switchStage('arena'); } },
-        { label: '👁 Live Worktree Spectator', sub: 'Watch in-flight git diffs & send mid-run nudges', run: () => openSpectator('') },
       ];
       return [...studioEntries, ...base];
     };
@@ -573,13 +464,9 @@
       title: c.title || c.headline || c.item_id || 'Pending Decision',
       agent_id: c.agent_id || c.owner_agent || c.actor || 'CEO',
       domain: c.domain || c.repo || c.project || '',
-      why_stuck: c.why_stuck || c.blocker_reason || c.reason || c.last_error || c.summary || 'Waiting on Founder confirmation before proceeding.',
-      recommended_action: c.recommended_action || c.recommendation || c.founder_action || c.suggested_action || 'Approve to unblock execution, or Redirect with a 1-line note.',
+      why_stuck: c.why_stuck || c.blocker_reason || c.reason || c.summary || 'Waiting on Founder confirmation before proceeding.',
+      recommended_action: c.recommended_action || c.recommendation || c.suggested_action || 'Approve to unblock execution, or Redirect with a 1-line note.',
       age_label: c.age_label || c.age || (c.age_secs !== undefined ? fmtSecs(c.age_secs) : fmtRelTime(c.updated_at || c.created_at || '')),
-      pr_url: c.pr_url || '',
-      pr_number: c.pr_number || '',
-      diff_stat: c.diff_stat || '',
-      has_worktree: Boolean(c.has_worktree || c.worktree_path || c.work_status === 'executing'),
     }));
 
     const reelObj = data?.highlight_reel_24h || data?.highlights_24h || data?.highlight_reel || {};
@@ -712,7 +599,6 @@
     const card = cards[idx];
     const meta = agentMeta(card.agent_id);
     const pct = Math.round(((idx + 1) / cards.length) * 100);
-    const hasPr = Boolean(card.pr_url || card.pr_number);
 
     slot.innerHTML = `
       <div class="lc-deck-topbar">
@@ -738,7 +624,6 @@
           </div>
           <div style="display:flex;align-items:center;gap:8px;">
             ${card.age_label ? `<span style="font-size:12px;color:var(--text-muted);">⏱ ${escHtml(card.age_label)}</span>` : ''}
-            ${card.pr_url ? `<a class="pill blue" href="${escHtml(card.pr_url)}" target="_blank" rel="noopener">${card.pr_number ? `PR #${escHtml(card.pr_number)} ↗` : 'Open PR ↗'}</a>` : ''}
           </div>
         </div>
 
@@ -753,8 +638,6 @@
           <div class="lc-deck-box-label">Recommended Action</div>
           <div class="lc-deck-box-body">${escHtml(card.recommended_action)}</div>
         </div>
-
-        ${card.diff_stat ? `<div class="mono-box" style="max-height:90px;">${escHtml(card.diff_stat)}</div>` : ''}
 
         ${feat.deck.redirectOpen ? `
           <form class="lc-deck-redirect-bar" onsubmit="window.lcSubmitDeckRedirect(event)">
@@ -775,25 +658,16 @@
         <div class="lc-deck-actions">
           <button type="button" class="quiet-btn success" ${feat.deck.acting ? 'disabled' : ''} onclick="window.lcActDeck('approve')">
             <span class="lc-kbd">Y</span>
-            <span>Approve / Retry</span>
+            <span>Approve</span>
           </button>
           <button type="button" class="quiet-btn danger" ${feat.deck.acting ? 'disabled' : ''} onclick="window.lcActDeck('reject')">
             <span class="lc-kbd">N</span>
-            <span>Dismiss / Skip</span>
+            <span>Reject</span>
           </button>
           <button type="button" class="quiet-btn" ${feat.deck.acting ? 'disabled' : ''} onclick="window.lcToggleDeckRedirect(true)">
             <span class="lc-kbd">R</span>
             <span>Redirect…</span>
           </button>
-          ${hasPr ? `
-            <button type="button" class="quiet-btn primary" ${feat.deck.acting ? 'disabled' : ''} onclick="window.lcActDeck('merge')">
-              <span class="lc-kbd">M</span>
-              <span>Merge / Wake PR Shepherd</span>
-            </button>
-          ` : ''}
-          ${card.has_worktree ? `
-            <button type="button" class="lc-watch-live-btn" onclick="window.lcOpenSpectator('${escHtml(card.item_id)}')">👁 Watch Live</button>
-          ` : ''}
         </div>
       </article>
     `;
@@ -830,7 +704,7 @@
       if (!resp.ok) {
         toast(payload?.error?.message || `Decision action failed (${resp.status})`);
       } else {
-        const labelMap = { approve: 'Approved', reject: 'Dismissed', redirect: 'Redirected', merge: 'Woke PR Shepherd' };
+        const labelMap = { approve: 'Approved', reject: 'Rejected', redirect: 'Redirected' };
         toast(`${labelMap[action] || 'Updated'}: ${card.title}`);
         feat.deck.redirectOpen = false;
         feat.deck.redirectText = '';
@@ -1285,20 +1159,11 @@
 
     const stations = rawStations.map(st => {
       const status = normalizeFloorStatus(st.status || st.floor_status || st.posture);
-      const add = st.lines_added ?? st.additions ?? null;
-      const del = st.lines_deleted ?? st.deletions ?? null;
       return {
         agent_id: st.agent_id || st.id || 'Agent',
         status,
         task_title: st.current_task || st.task_title || st.headline || st.activity || st.last_signal_summary || 'Monitoring domain signals & contracts',
-        item_id: st.item_id || st.active_item_id || st.work_item_id || '',
         domain: st.domain || st.repo || '',
-        lines_added: add,
-        lines_deleted: del,
-        diff_stat: st.diff_stat || '',
-        has_worktree: Boolean(st.has_worktree || st.spectator_available || st.worktree_path || status === 'coding'),
-        pr_url: st.pr_url || '',
-        pr_number: st.pr_number || '',
         updated_at: st.updated_at || st.last_heartbeat || '',
       };
     });
@@ -1398,12 +1263,6 @@
 
   function renderFloorStage() {
     const slot = document.getElementById('lc-floor-body');
-    const watchHeaderBtn = document.getElementById('lc-floor-watch-btn');
-    if (watchHeaderBtn) {
-      const n = feat.floor.activeCoders;
-      watchHeaderBtn.hidden = !(n > 0);
-      if (n > 0) watchHeaderBtn.textContent = `👁 Watch Live Coding (${n})`;
-    }
     if (!slot) return;
 
     if (feat.floor.loading && !feat.floor.loaded) {
@@ -1416,7 +1275,7 @@
 
     const statusBadgeFor = (st) => {
       if (st.status === 'coding') return { cls: 'green', text: '● CODING LIVE' };
-      if (st.status === 'watching_ci') return { cls: 'blue', text: st.pr_number ? `PR #${st.pr_number} IN CI` : 'WATCHING CI' };
+      if (st.status === 'watching_ci') return { cls: 'blue', text: 'WATCHING CI' };
       if (st.status === 'needs_founder') return { cls: 'amber', text: '✋ NEEDS YOU' };
       if (st.status === 'paused') return { cls: 'neutral', text: 'PAUSED' };
       return { cls: 'neutral', text: 'MONITORING' };
@@ -1429,7 +1288,7 @@
             <div class="stat-label">Active Coders</div>
             <div class="stat-value" style="color:${feat.floor.activeCoders > 0 ? 'var(--success)' : 'var(--text)'};">${feat.floor.activeCoders}</div>
           </div>
-          ${feat.floor.activeCoders > 0 ? `<button type="button" class="lc-watch-live-btn" onclick="window.lcOpenSpectator()">👁 Watch</button>` : `<span class="lc-live-coding-dot"></span>`}
+          <span class="lc-live-coding-dot"></span>
         </div>
         <div class="lc-pulse-metric">
           <div>
@@ -1486,7 +1345,6 @@
         ${stations.map(st => {
           const m = agentMeta(st.agent_id);
           const badge = statusBadgeFor(st);
-          const hasDiffNums = st.lines_added !== null || st.lines_deleted !== null;
           const avatarState = st.status === 'coding' || st.status === 'watching_ci'
             ? 'working'
             : (st.status === 'needs_founder' ? 'attention' : (st.status === 'paused' ? 'paused' : 'calm'));
@@ -1495,7 +1353,7 @@
             : `<div class="avatar"><span>${escHtml(m.badge)}</span></div>`;
 
           return `
-            <article class="lc-station-card status-${escHtml(st.status)}" onclick="window.lcClickStation('${escHtml(st.agent_id)}', '${escHtml(st.status)}', '${escHtml(st.item_id)}')">
+            <article class="lc-station-card status-${escHtml(st.status)}" onclick="window.lcClickStation('${escHtml(st.agent_id)}')">
               <div class="lc-station-top">
                 <div class="lc-station-ident">
                   ${avHtml}
@@ -1512,21 +1370,9 @@
               <div class="lc-station-foot" onclick="event.stopPropagation()">
                 <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
                   ${st.domain ? `<span class="pill neutral" style="font-size:11px;">${escHtml(st.domain)}</span>` : ''}
-                  ${hasDiffNums ? `
-                    <span class="lc-diff-stat-pill">
-                      <span class="lc-diff-add">+${escHtml(st.lines_added ?? 0)}</span>
-                      <span>/</span>
-                      <span class="lc-diff-del">-${escHtml(st.lines_deleted ?? 0)}</span>
-                    </span>
-                  ` : (st.diff_stat ? `<span class="lc-diff-stat-pill">${escHtml(st.diff_stat)}</span>` : '')}
                 </div>
                 <div style="display:flex;align-items:center;gap:6px;">
-                  ${st.pr_url ? `<a class="mini-btn" href="${escHtml(st.pr_url)}" target="_blank" rel="noopener">PR ↗</a>` : ''}
-                  ${(st.status === 'coding' || st.has_worktree) ? `
-                    <button type="button" class="lc-watch-live-btn" onclick="window.lcOpenSpectator('${escHtml(st.item_id)}')">👁 Watch Live</button>
-                  ` : `
-                    <button type="button" class="mini-btn" onclick="selectAgent('${escHtml(st.agent_id)}')">Open →</button>
-                  `}
+                  <button type="button" class="mini-btn" onclick="selectAgent('${escHtml(st.agent_id)}')">Open →</button>
                 </div>
               </div>
             </article>
@@ -1537,18 +1383,14 @@
   }
 
   window.lcRefreshFloor = () => fetchCompanyFloor();
-  window.lcClickStation = (agentId, status, itemId) => {
-    if (status === 'coding' && itemId) {
-      openSpectator(itemId);
-      return;
-    }
+  window.lcClickStation = (agentId) => {
     if (typeof window.selectAgent === 'function') {
       window.selectAgent(agentId);
     }
   };
 
   // ============================================================================
-  // 6. SURFACE D — Arena: Scorecards, Bake-Off & Chaos Dogfood (#stage-arena)
+  // 6. SURFACE D — Arena: Scorecards & Chaos Dogfood (#stage-arena)
   // ============================================================================
   function openArenaStage() {
     syncArenaTabButtons();
@@ -1565,9 +1407,6 @@
     renderArenaStage();
     if (feat.arena.tab === 'scorecards') {
       if (!feat.arena.scorecards.loaded || force) fetchScorecards();
-    } else if (feat.arena.tab === 'bakeoff') {
-      if (!feat.arena.bakeoff.loaded || force) fetchBakeoffs();
-      syncBakeoffPollTimer();
     } else if (feat.arena.tab === 'chaos') {
       if (!feat.arena.chaos.loaded || force) fetchChaosState();
     }
@@ -1576,7 +1415,6 @@
   window.lcSwitchArenaTab = (tab) => {
     feat.arena.tab = tab;
     syncArenaTabButtons();
-    syncBakeoffPollTimer();
     loadActiveArenaSubtab(false);
   };
 
@@ -1597,9 +1435,7 @@
         next_rank_xp: Number(g.next_rank_xp ?? (Math.ceil((xp + 100) / 500) * 500)),
         streak_7d: g.streak_7d ?? g.merged_7d ?? g.seven_day_streak ?? 0,
         total_shipped: g.total_shipped ?? g.merged_total ?? g.prs_merged ?? 0,
-        first_try_green_pct: g.first_try_green_pct ?? g.first_try_green_rate ?? 100,
         defects_assassinated: g.defects_assassinated ?? g.bugs_closed ?? g.defects_closed ?? 0,
-        avg_diff_lines: g.avg_diff_lines ?? g.avg_lines_changed ?? 0,
         awards,
       };
     });
@@ -1637,169 +1473,7 @@
     }
   }
 
-  // --- Subtab D2: Two-Approach Bake-Off ---
-  function normalizeBakeoffArm(arm, fallbackKey) {
-    const a = arm || {};
-    return {
-      key: a.variant || a.arm || a.id || fallbackKey,
-      strategy: a.strategy || a.approach || a.label || `Strategy ${fallbackKey}`,
-      status: a.status || 'queued',
-      cto_score: a.cto_score ?? a.score ?? null,
-      cto_notes: a.cto_notes || a.rationale || '',
-      lines_added: a.lines_added ?? a.additions ?? 0,
-      lines_deleted: a.lines_deleted ?? a.deletions ?? 0,
-      diff_stat: a.diff_stat || '',
-      gate_passed: typeof a.gate_passed === 'boolean' ? a.gate_passed : (a.ci_green ?? null),
-      elapsed_ms: a.elapsed_ms ?? a.duration_ms ?? null,
-      diff_excerpt: a.diff_excerpt || a.diff || a.patch_excerpt || '',
-      item_id: a.item_id || a.work_item_id || '',
-      pr_url: a.pr_url || '',
-    };
-  }
-
-  function normalizeBakeoffsPayload(data) {
-    const raw = Array.isArray(data?.bakeoffs)
-      ? data.bakeoffs
-      : (Array.isArray(data?.races) ? data.races : (Array.isArray(data?.items) ? data.items : (Array.isArray(data) ? data : [])));
-
-    return raw.map(b => {
-      const armsArr = Array.isArray(b.arms) ? b.arms : (Array.isArray(b.variants) ? b.variants : []);
-      const armA = normalizeBakeoffArm(b.arm_a || b.variant_a || b.approach_a || armsArr[0], 'A');
-      const armB = normalizeBakeoffArm(b.arm_b || b.variant_b || b.approach_b || armsArr[1], 'B');
-      return {
-        id: b.bakeoff_id || b.id || '',
-        title: b.title || 'Two-Approach Bake-Off',
-        domain: b.domain || b.repo || '',
-        prompt: b.prompt || b.summary || '',
-        status: b.status || 'running',
-        winner: b.winner || b.picked_variant || '',
-        pr_url: b.pr_url || '',
-        created_at: b.created_at || b.started_at || '',
-        armA,
-        armB,
-      };
-    });
-  }
-
-  function hasRunningBakeoff() {
-    return feat.arena.bakeoff.items.some(b => String(b.status).toLowerCase() === 'running');
-  }
-
-  function syncBakeoffPollTimer() {
-    const shouldPoll =
-      appUi().stageMode === 'arena' &&
-      feat.arena.tab === 'bakeoff' &&
-      hasRunningBakeoff();
-
-    if (shouldPoll && !feat.arena.bakeoff.pollTimer) {
-      feat.arena.bakeoff.pollTimer = setInterval(() => {
-        if (document.visibilityState === 'visible' && appUi().stageMode === 'arena' && feat.arena.tab === 'bakeoff') {
-          fetchBakeoffs(true);
-        }
-      }, 5000);
-    } else if (!shouldPoll && feat.arena.bakeoff.pollTimer) {
-      clearInterval(feat.arena.bakeoff.pollTimer);
-      feat.arena.bakeoff.pollTimer = null;
-    }
-  }
-
-  async function fetchBakeoffs(silent = false) {
-    if (feat.arena.bakeoff.loading) return;
-    feat.arena.bakeoff.loading = true;
-    if (!silent && appUi().stageMode === 'arena' && feat.arena.tab === 'bakeoff') renderArenaStage();
-    try {
-      const resp = await fetch('/api/bakeoff');
-      if (resp.ok) {
-        const data = await resp.json();
-        feat.arena.bakeoff.items = normalizeBakeoffsPayload(data);
-        feat.arena.bakeoff.loaded = true;
-      }
-    } catch (_) {
-      // Quiet fallback
-    } finally {
-      feat.arena.bakeoff.loading = false;
-      syncBakeoffPollTimer();
-      if (appUi().stageMode === 'arena' && feat.arena.tab === 'bakeoff') renderArenaStage();
-    }
-  }
-
-  async function startBakeoff(e) {
-    if (e && e.preventDefault) e.preventDefault();
-    if (feat.arena.bakeoff.starting) return;
-    const title = (document.getElementById('lc-bo-title')?.value || '').trim();
-    const domain = (document.getElementById('lc-bo-domain')?.value || '').trim();
-    const prompt = (document.getElementById('lc-bo-prompt')?.value || '').trim();
-    const strategyA = (document.getElementById('lc-bo-strat-a')?.value || '').trim();
-    const strategyB = (document.getElementById('lc-bo-strat-b')?.value || '').trim();
-    if (!title || !prompt) {
-      toast('Provide a title and task prompt to start a Bake-Off');
-      return;
-    }
-
-    feat.arena.bakeoff.starting = true;
-    renderArenaStage();
-    try {
-      const resp = await fetch('/api/bakeoff/start', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          title,
-          domain: domain || 'lastcorp',
-          prompt,
-          summary: prompt,
-          strategy_a: strategyA || 'Surgical minimal-diff patch preserving existing abstractions',
-          strategy_b: strategyB || 'Clean modular refactor with explicit state boundaries',
-          approach_a: strategyA || 'Surgical minimal-diff patch preserving existing abstractions',
-          approach_b: strategyB || 'Clean modular refactor with explicit state boundaries',
-        }),
-      });
-      const data = await resp.json().catch(() => ({}));
-      if (!resp.ok) {
-        toast(data?.error?.message || `Bake-Off start failed (${resp.status})`);
-      } else {
-        toast(`Launched 2-worktree Bake-Off: ${title}`);
-        await fetchBakeoffs();
-      }
-    } catch (err) {
-      toast(`Network error: ${err.message || err}`);
-    } finally {
-      feat.arena.bakeoff.starting = false;
-      renderArenaStage();
-    }
-  }
-
-  async function pickBakeoffWinner(bakeoffId, variantKey) {
-    if (!bakeoffId || feat.arena.bakeoff.pickingId) return;
-    feat.arena.bakeoff.pickingId = `${bakeoffId}:${variantKey}`;
-    renderArenaStage();
-    try {
-      const resp = await fetch(`/api/bakeoff/${encodeURIComponent(bakeoffId)}/pick`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          variant: variantKey,
-          winner: variantKey,
-          choice: variantKey,
-          arm: variantKey,
-        }),
-      });
-      const data = await resp.json().catch(() => ({}));
-      if (!resp.ok) {
-        toast(data?.error?.message || `Failed to ship winner (${resp.status})`);
-      } else {
-        toast(`Picked Approach ${variantKey} & dispatched PR!`);
-        await fetchBakeoffs();
-        if (typeof window.loadOverview === 'function') window.loadOverview();
-      }
-    } catch (err) {
-      toast(`Network error: ${err.message || err}`);
-    } finally {
-      feat.arena.bakeoff.pickingId = '';
-      renderArenaStage();
-    }
-  }
-
-  // --- Subtab D3: Break My App (Chaos Dogfood) ---
+  // --- Subtab D2: Break My App (Chaos Dogfood) ---
   function normalizeChaosPayload(data) {
     const targetsRaw = Array.isArray(data?.targets) ? data.targets : [];
     const targets = targetsRaw.map(t => (typeof t === 'string' ? { id: t, label: t } : { id: t.id || t.slug || t.target || 'lastcorp', label: t.label || t.name || t.id || 'lastcorp' }));
@@ -1907,7 +1581,7 @@
         <div class="filter-bar">
           <div>
             <div style="font-size:15px;font-weight:700;">🏆 Guardian Career Leaderboard</div>
-            <div style="font-size:12.5px;color:var(--text-secondary);">Real engineering velocity, surgical diff discipline, first-try CI green rates &amp; unlocked awards</div>
+            <div style="font-size:12.5px;color:var(--text-secondary);">Real engineering velocity, closed defects &amp; unlocked awards</div>
           </div>
           <button type="button" class="quiet-btn" onclick="window.lcRefreshScorecards()">Refresh Stats</button>
         </div>
@@ -1944,16 +1618,8 @@
                       <div class="lc-score-cell-val">${escHtml(g.total_shipped)}</div>
                     </div>
                     <div class="lc-score-cell">
-                      <div class="lc-score-cell-lbl">1st-Try Green</div>
-                      <div class="lc-score-cell-val" style="color:var(--accent);">${escHtml(Math.round(Number(g.first_try_green_pct) || 0))}%</div>
-                    </div>
-                    <div class="lc-score-cell">
                       <div class="lc-score-cell-lbl">Defects Closed</div>
                       <div class="lc-score-cell-val">🗡️ ${escHtml(g.defects_assassinated)}</div>
-                    </div>
-                    <div class="lc-score-cell" style="grid-column: span 2;">
-                      <div class="lc-score-cell-lbl">Avg Diff Lines</div>
-                      <div class="lc-score-cell-val">🪶 ${escHtml(Math.round(Number(g.avg_diff_lines) || 0))} lines</div>
                     </div>
                   </div>
 
@@ -1969,131 +1635,7 @@
       return;
     }
 
-    if (feat.arena.tab === 'bakeoff') {
-      const races = feat.arena.bakeoff.items;
-      const renderArm = (bakeoff, arm, label) => {
-        const isWinner = bakeoff.winner && String(bakeoff.winner).toUpperCase() === String(arm.key).toUpperCase();
-        const gateHtml = arm.gate_passed === true
-          ? `<span class="pill green">✓ Gate Passed</span>`
-          : (arm.gate_passed === false ? `<span class="pill red">✕ Gate Failed</span>` : `<span class="pill neutral">${escHtml(arm.status)}</span>`);
-        const elapsedTxt = arm.elapsed_ms ? `${(Number(arm.elapsed_ms) / 1000).toFixed(1)}s` : '—';
-        const canPick = !bakeoff.winner && String(bakeoff.status).toLowerCase() !== 'running';
-        const isPicking = feat.arena.bakeoff.pickingId === `${bakeoff.id}:${arm.key}`;
-
-        return `
-          <div class="lc-bakeoff-arm ${isWinner ? 'is-winner' : ''}">
-            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
-              <div style="display:flex;align-items:center;gap:7px;">
-                <span class="pill ${isWinner ? 'green' : 'blue'}">Approach ${escHtml(label)}</span>
-                ${isWinner ? `<span class="pill green">🏆 WINNER</span>` : ''}
-              </div>
-              <div style="display:flex;align-items:center;gap:6px;">
-                ${arm.cto_score !== null ? `<span class="pill amber">CTO Score: ${escHtml(arm.cto_score)}</span>` : ''}
-                ${gateHtml}
-              </div>
-            </div>
-
-            <div style="font-size:13px;font-weight:600;color:var(--text);">${escHtml(arm.strategy)}</div>
-            ${arm.cto_notes ? `<div style="font-size:12px;color:var(--text-secondary);">${escHtml(arm.cto_notes)}</div>` : ''}
-
-            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px;color:var(--text-muted);">
-              <span class="lc-diff-stat-pill">
-                <span class="lc-diff-add">+${escHtml(arm.lines_added)}</span>
-                <span>/</span>
-                <span class="lc-diff-del">-${escHtml(arm.lines_deleted)}</span>
-              </span>
-              <span>⏱ ${escHtml(elapsedTxt)}</span>
-            </div>
-
-            ${arm.diff_excerpt ? `
-              <details style="font-size:12px;">
-                <summary style="cursor:pointer;color:var(--accent);font-weight:600;">Inspect Diff Excerpt</summary>
-                <div style="margin-top:8px;max-height:210px;overflow-y:auto;" class="thin-scroll">
-                  ${renderColoredDiffHtml(arm.diff_excerpt)}
-                </div>
-              </details>
-            ` : ''}
-
-            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:auto;padding-top:4px;">
-              ${arm.item_id ? `<button type="button" class="lc-watch-live-btn" onclick="window.lcOpenSpectator('${escHtml(arm.item_id)}')">👁 Watch Live</button>` : '<span></span>'}
-              ${arm.pr_url ? `<a class="quiet-btn" href="${escHtml(arm.pr_url)}" target="_blank" rel="noopener">Open PR ↗</a>` : ''}
-              ${canPick ? `
-                <button type="button" class="quiet-btn primary" ${feat.arena.bakeoff.pickingId ? 'disabled' : ''} onclick="window.lcPickBakeoff('${escHtml(bakeoff.id)}', '${escHtml(arm.key)}')">
-                  ${isPicking ? 'Shipping…' : `🏆 Pick Winner & Ship PR`}
-                </button>
-              ` : ''}
-            </div>
-          </div>
-        `;
-      };
-
-      slot.innerHTML = `
-        <form class="section-card" onsubmit="window.lcStartBakeoff(event)">
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px;">
-            <div>
-              <div class="section-title" style="margin-bottom:2px;">⚔️ Launch Parallel Two-Approach Bake-Off</div>
-              <div class="section-desc" style="margin-bottom:0;">Race two isolated worktrees with competing implementation strategies, let CTO score both diffs, and ship the winner</div>
-            </div>
-            <button type="button" class="quiet-btn" onclick="window.lcRefreshBakeoffs()">Refresh</button>
-          </div>
-          <div style="display:grid;grid-template-columns:2fr 1fr;gap:10px;margin-bottom:10px;">
-            <div class="form-field">
-              <label for="lc-bo-title">Race Title</label>
-              <input id="lc-bo-title" class="form-input" required placeholder="e.g. Eliminate redundant index hydration on status command" />
-            </div>
-            <div class="form-field">
-              <label for="lc-bo-domain">Target Domain / Repo</label>
-              <input id="lc-bo-domain" class="form-input" value="lastcorp" placeholder="lastcorp" />
-            </div>
-          </div>
-          <div class="form-field" style="margin-bottom:10px;">
-            <label for="lc-bo-prompt">Shared Engineering Goal &amp; Verification Signal</label>
-            <textarea id="lc-bo-prompt" class="form-textarea" style="min-height:64px;" required placeholder="Describe the exact behavior, invariants, and live check both worktrees must satisfy…"></textarea>
-          </div>
-          <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:12px;">
-            <div class="form-field">
-              <label for="lc-bo-strat-a">Strategy A</label>
-              <input id="lc-bo-strat-a" class="form-input" value="Surgical minimal-diff patch reusing existing helpers" />
-            </div>
-            <div class="form-field">
-              <label for="lc-bo-strat-b">Strategy B</label>
-              <input id="lc-bo-strat-b" class="form-input" value="Clean modular state refactor with explicit types" />
-            </div>
-          </div>
-          <div style="display:flex;justify-content:flex-end;">
-            <button type="submit" class="quiet-btn primary" ${feat.arena.bakeoff.starting ? 'disabled' : ''}>
-              ${feat.arena.bakeoff.starting ? 'Launching 2 Worktrees…' : '⚔️ Start 2-Worktree Bake-Off'}
-            </button>
-          </div>
-        </form>
-
-        ${races.length ? races.map(b => `
-          <article class="lc-bakeoff-card">
-            <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
-              <div>
-                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-                  <span class="pill ${b.winner ? 'green' : (b.status === 'running' ? 'blue' : 'amber')}">${escHtml(String(b.status).toUpperCase())}</span>
-                  <strong style="font-size:15px;">${escHtml(b.title)}</strong>
-                  ${b.domain ? `<span class="pill neutral">${escHtml(b.domain)}</span>` : ''}
-                </div>
-                ${b.prompt ? `<div style="font-size:12.5px;color:var(--text-secondary);margin-top:4px;">${escHtml(b.prompt)}</div>` : ''}
-              </div>
-              <div style="display:flex;align-items:center;gap:8px;">
-                ${b.pr_url ? `<a class="quiet-btn success" href="${escHtml(b.pr_url)}" target="_blank" rel="noopener">Shipped PR ↗</a>` : ''}
-                ${b.created_at ? `<span style="font-size:12px;color:var(--text-muted);">${escHtml(fmtRelTime(b.created_at))}</span>` : ''}
-              </div>
-            </div>
-            <div class="lc-bakeoff-arms">
-              ${renderArm(b, b.armA, 'A')}
-              ${renderArm(b, b.armB, 'B')}
-            </div>
-          </article>
-        `).join('') : `<div class="empty-box">No Bake-Off races yet — launch one above to pit two strategies head-to-head.</div>`}
-      `;
-      return;
-    }
-
-    // Subtab D3: Chaos Dogfood
+    // Subtab D2: Chaos Dogfood
     const targets = feat.arena.chaos.targets.length
       ? feat.arena.chaos.targets
       : [
@@ -2164,385 +1706,8 @@
   }
 
   window.lcRefreshScorecards = () => fetchScorecards();
-  window.lcRefreshBakeoffs = () => fetchBakeoffs();
-  window.lcStartBakeoff = (e) => startBakeoff(e);
-  window.lcPickBakeoff = (id, variant) => pickBakeoffWinner(id, variant);
   window.lcSetChaosTarget = (val) => { feat.arena.chaos.selectedTarget = val; };
   window.lcRunChaosSprint = () => runChaosSprint();
-
-  // ============================================================================
-  // 7. CONTEXTUAL E — Over-the-Shoulder Live Worktree Spectator (#spectator-drawer)
-  // ============================================================================
-  function renderColoredDiffHtml(rawDiff, filterFile = '') {
-    const text = String(rawDiff || '');
-    if (!text.trim()) {
-      return `<div class="empty-box" style="margin:12px 0;">Worktree is clean or awaiting next edit write…</div>`;
-    }
-    const lines = text.split('\n');
-    const out = [];
-    let includeSection = !filterFile;
-
-    for (const line of lines) {
-      if (line.startsWith('diff --git ')) {
-        if (filterFile) {
-          includeSection = line.includes(filterFile);
-        }
-        if (includeSection) {
-          out.push(`<div class="lc-diff-line hdr">${escHtml(line)}</div>`);
-        }
-        continue;
-      }
-      if (!includeSection) continue;
-
-      if (line.startsWith('@@')) {
-        out.push(`<div class="lc-diff-line hunk">${escHtml(line)}</div>`);
-      } else if (line.startsWith('+++') || line.startsWith('---') || line.startsWith('index ')) {
-        out.push(`<div class="lc-diff-line ctx" style="opacity:0.75;">${escHtml(line)}</div>`);
-      } else if (line.startsWith('+')) {
-        out.push(`<div class="lc-diff-line add">${escHtml(line)}</div>`);
-      } else if (line.startsWith('-')) {
-        out.push(`<div class="lc-diff-line del">${escHtml(line)}</div>`);
-      } else {
-        out.push(`<div class="lc-diff-line ctx">${escHtml(line)}</div>`);
-      }
-    }
-
-    if (!out.length) {
-      return `<div class="empty-box">No diff lines match <code>${escHtml(filterFile)}</code>.</div>`;
-    }
-    return `<div class="lc-diff-block">${out.join('')}</div>`;
-  }
-
-  function normalizeSpectatorSessions(data) {
-    const raw = Array.isArray(data?.sessions)
-      ? data.sessions
-      : (Array.isArray(data?.worktrees) ? data.worktrees : (Array.isArray(data?.items) ? data.items : (Array.isArray(data) ? data : [])));
-    return raw.map(s => ({
-      item_id: s.item_id || s.work_item_id || s.id || '',
-      title: s.title || s.item_id || 'Worktree Session',
-      agent_id: s.agent_id || s.owner_agent || 'Guardian',
-      stage: s.exec_stage || s.stage || s.work_status || 'coding',
-      domain: s.domain || '',
-      lines_added: s.lines_added ?? s.additions ?? 0,
-      lines_deleted: s.lines_deleted ?? s.deletions ?? 0,
-    })).filter(s => s.item_id);
-  }
-
-  function normalizeSpectatorDetail(data, fallbackId) {
-    const d = data || {};
-    const rawFiles = Array.isArray(d.files) ? d.files : (Array.isArray(d.changed_files) ? d.changed_files : []);
-    const files = rawFiles.map(f => {
-      if (typeof f === 'string') return { path: f, status: 'modified', additions: null, deletions: null };
-      return {
-        path: f.path || f.file || f.name || '',
-        status: String(f.status || f.change_type || 'modified').toLowerCase(),
-        additions: f.additions ?? f.lines_added ?? null,
-        deletions: f.deletions ?? f.lines_deleted ?? null,
-      };
-    }).filter(f => f.path);
-
-    return {
-      item_id: d.item_id || fallbackId,
-      title: d.title || d.item_id || fallbackId,
-      agent_id: d.agent_id || d.owner_agent || 'Guardian',
-      stage: d.exec_stage || d.stage || d.work_status || 'worktree_coding',
-      diff: d.diff || d.git_diff || d.patch || '',
-      diff_stat: d.diff_stat || '',
-      last_note: d.last_note || d.signal_output || d.last_error || '',
-      files,
-    };
-  }
-
-  async function ensureSpectatorSessionsCached() {
-    if (Date.now() - feat.spectator.fetchedListAt < 20000) return;
-    await fetchSpectatorList();
-  }
-
-  async function fetchSpectatorList() {
-    if (feat.spectator.loadingList) return;
-    feat.spectator.loadingList = true;
-    try {
-      const resp = await fetch('/api/spectator');
-      if (resp.ok) {
-        const data = await resp.json();
-        feat.spectator.sessions = normalizeSpectatorSessions(data);
-        feat.spectator.fetchedListAt = Date.now();
-      }
-    } catch (_) {
-      // Quiet fallback
-    } finally {
-      feat.spectator.loadingList = false;
-      if (appUi().stageMode === 'agent' && appUi().agentTab === 'work') {
-        injectWorkPanelSpectatorButtons();
-      }
-    }
-  }
-
-  async function fetchSpectatorDetail(itemId) {
-    if (!itemId || feat.spectator.loadingDetail) return;
-    feat.spectator.loadingDetail = true;
-    try {
-      const resp = await fetch(`/api/spectator/${encodeURIComponent(itemId)}`);
-      if (resp.ok) {
-        const data = await resp.json();
-        feat.spectator.detail = normalizeSpectatorDetail(data, itemId);
-      }
-    } catch (_) {
-      // Quiet fallback
-    } finally {
-      feat.spectator.loadingDetail = false;
-      if (feat.spectator.open) renderSpectatorDrawer();
-    }
-  }
-
-  async function openSpectator(itemId = '') {
-    feat.spectator.open = true;
-    feat.spectator.selectedFile = '';
-    const backdrop = document.getElementById('spectator-backdrop');
-    if (backdrop) backdrop.hidden = false;
-
-    renderSpectatorDrawer();
-    await fetchSpectatorList();
-
-    let targetId = itemId;
-    if (!targetId) {
-      if (feat.spectator.sessions.length > 0) {
-        targetId = feat.spectator.sessions[0].item_id;
-      } else {
-        const executing = (appUi().overview?.work_items || []).find(w => !w.finished && w.work_status === 'executing');
-        if (executing) targetId = executing.item_id;
-      }
-    }
-    feat.spectator.activeItemId = targetId || '';
-    if (feat.spectator.activeItemId) {
-      await fetchSpectatorDetail(feat.spectator.activeItemId);
-    } else {
-      feat.spectator.detail = null;
-      renderSpectatorDrawer();
-    }
-
-    // Auto-refresh every 5s ONLY while #spectator-drawer is open!
-    clearInterval(feat.spectator.pollTimer);
-    feat.spectator.pollTimer = setInterval(() => {
-      if (!feat.spectator.open || document.getElementById('spectator-backdrop')?.hidden) {
-        clearInterval(feat.spectator.pollTimer);
-        feat.spectator.pollTimer = null;
-        return;
-      }
-      if (document.visibilityState === 'visible' && feat.spectator.activeItemId) {
-        fetchSpectatorDetail(feat.spectator.activeItemId);
-      }
-    }, 5000);
-  }
-
-  function closeSpectator() {
-    feat.spectator.open = false;
-    clearInterval(feat.spectator.pollTimer);
-    feat.spectator.pollTimer = null;
-    const backdrop = document.getElementById('spectator-backdrop');
-    if (backdrop) backdrop.hidden = true;
-  }
-
-  function renderSpectatorDrawer() {
-    const picker = document.getElementById('lc-spec-session-picker');
-    const titleEl = document.getElementById('lc-spec-title');
-    const stagePill = document.getElementById('lc-spec-stage-pill');
-    const filesEl = document.getElementById('lc-spec-files');
-    const diffEl = document.getElementById('lc-spec-diff');
-    if (!filesEl || !diffEl) return;
-
-    const sessions = feat.spectator.sessions;
-    if (picker) {
-      if (sessions.length > 0) {
-        picker.hidden = false;
-        picker.innerHTML = sessions.map(s => {
-          const m = agentMeta(s.agent_id);
-          const sel = s.item_id === feat.spectator.activeItemId ? 'selected' : '';
-          return `<option value="${escHtml(s.item_id)}" ${sel}>${escHtml(m.name)} · ${escHtml(s.title.slice(0, 34))}</option>`;
-        }).join('');
-      } else {
-        picker.hidden = true;
-      }
-    }
-
-    if (!feat.spectator.activeItemId) {
-      if (titleEl) titleEl.textContent = 'Over-the-Shoulder Live Spectator';
-      if (stagePill) stagePill.textContent = 'idle';
-      filesEl.innerHTML = `<div style="font-size:12px;color:var(--text-muted);padding:8px;">No active worktrees</div>`;
-      diffEl.innerHTML = `<div class="empty-box">No coding worktrees are actively executing right now. Dispatch a task or start a 2-Worktree Bake-Off to watch live diffs stream in.</div>`;
-      return;
-    }
-
-    const d = feat.spectator.detail;
-    if (!d) {
-      filesEl.innerHTML = `<div style="font-size:12px;color:var(--text-muted);padding:8px;">Loading files…</div>`;
-      diffEl.innerHTML = `<div class="empty-box">Reading live worktree diff for <code>${escHtml(feat.spectator.activeItemId)}</code>…</div>`;
-      return;
-    }
-
-    const m = agentMeta(d.agent_id);
-    if (titleEl) titleEl.textContent = `${m.name} — ${d.title}`;
-    if (stagePill) stagePill.textContent = d.stage;
-
-    const statusTag = (st) => {
-      if (st.startsWith('a') || st === 'untracked' || st === 'new') return { cls: 'add', ch: 'A' };
-      if (st.startsWith('d')) return { cls: 'del', ch: 'D' };
-      return { cls: 'mod', ch: 'M' };
-    };
-
-    filesEl.innerHTML = `
-      <button type="button" class="lc-spec-file-btn ${!feat.spectator.selectedFile ? 'active' : ''}" onclick="window.lcFilterSpectatorFile('')">
-        <span style="font-weight:600;">All Changed Files (${d.files.length})</span>
-      </button>
-      ${d.files.map(f => {
-        const tag = statusTag(f.status);
-        const active = feat.spectator.selectedFile === f.path;
-        return `
-          <button type="button" class="lc-spec-file-btn ${active ? 'active' : ''}" onclick="window.lcFilterSpectatorFile('${escHtml(f.path)}')" title="${escHtml(f.path)}">
-            <span class="lc-spec-status-tag ${tag.cls}">${tag.ch}</span>
-            <span class="lc-spec-file-path">${escHtml(f.path)}</span>
-            ${(f.additions !== null || f.deletions !== null) ? `
-              <span style="font-size:10.5px;font-family:monospace;flex-shrink:0;">
-                <span class="lc-diff-add">+${escHtml(f.additions ?? 0)}</span>/<span class="lc-diff-del">-${escHtml(f.deletions ?? 0)}</span>
-              </span>
-            ` : ''}
-          </button>
-        `;
-      }).join('')}
-    `;
-
-    diffEl.innerHTML = `
-      ${d.last_note ? `<div class="mono-box" style="margin-bottom:10px;max-height:80px;">${escHtml(d.last_note)}</div>` : ''}
-      ${renderColoredDiffHtml(d.diff, feat.spectator.selectedFile)}
-    `;
-  }
-
-  async function submitSpectatorNudge(e, restart = false) {
-    if (e && e.preventDefault) e.preventDefault();
-    const itemId = feat.spectator.activeItemId;
-    const inp = document.getElementById('lc-spec-nudge-input');
-    const text = (inp?.value || '').trim();
-    if (!itemId) {
-      toast('No active worktree session selected');
-      return;
-    }
-    if (!text) {
-      toast('Enter a course-correction note first');
-      inp?.focus();
-      return;
-    }
-    if (feat.spectator.nudging) return;
-    feat.spectator.nudging = true;
-
-    try {
-      const resp = await fetch(`/api/spectator/${encodeURIComponent(itemId)}/nudge`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          nudge: text,
-          message: text,
-          note: text,
-          restart: Boolean(restart),
-        }),
-      });
-      const data = await resp.json().catch(() => ({}));
-      if (!resp.ok) {
-        toast(data?.error?.message || `Nudge failed (${resp.status})`);
-      } else {
-        inp.value = '';
-        toast(restart ? 'Sent nudge & restarted worker turn' : 'Course-correction nudge delivered to worker');
-        await fetchSpectatorDetail(itemId);
-      }
-    } catch (err) {
-      toast(`Network error: ${err.message || err}`);
-    } finally {
-      feat.spectator.nudging = false;
-    }
-  }
-
-  function injectWorkPanelSpectatorButtons() {
-    const workPanel = document.getElementById('agent-panel-work');
-    if (!workPanel) return;
-
-    // 1. Add compact "👁 Watch Live (N)" button into the right side of #agent-panel-work .filter-bar
-    const filterBarRight = workPanel.querySelector('.filter-bar > div:last-child');
-    const activeIds = new Set(feat.spectator.sessions.map(s => s.item_id));
-    for (const w of (appUi().overview?.work_items || [])) {
-      if (!w.finished && w.work_status === 'executing') activeIds.add(w.item_id);
-    }
-
-    let headerWatchBtn = document.getElementById('lc-work-watch-live-btn');
-    if (filterBarRight) {
-      if (activeIds.size > 0) {
-        if (!headerWatchBtn) {
-          headerWatchBtn = document.createElement('button');
-          headerWatchBtn.type = 'button';
-          headerWatchBtn.id = 'lc-work-watch-live-btn';
-          headerWatchBtn.className = 'lc-watch-live-btn';
-          headerWatchBtn.onclick = () => openSpectator('');
-          filterBarRight.prepend(headerWatchBtn);
-        }
-        headerWatchBtn.textContent = `👁 Watch Live (${activeIds.size})`;
-      } else if (headerWatchBtn) {
-        headerWatchBtn.remove();
-      }
-    }
-
-    // 2. Inject "👁 Watch Live" pill button onto matching executing / worktree item cards
-    const cards = workPanel.querySelectorAll('#agent-work-list .item-card');
-    cards.forEach(cardEl => {
-      if (cardEl.querySelector('.lc-card-spectate-btn')) return;
-      const headAttr = cardEl.querySelector('.item-card-head')?.getAttribute('onclick') || '';
-      const match = headAttr.match(/toggleExpandCard\('wi-([^']+)'\)/);
-      if (!match) return;
-      const itemId = match[1];
-      const workObj = (appUi().overview?.work_items || []).find(w => w.item_id === itemId);
-      const isLiveOrHasDiff =
-        activeIds.has(itemId) ||
-        workObj?.work_status === 'executing' ||
-        Boolean(workObj?.worker_run?.worktree_path) ||
-        Boolean(workObj?.worker_run?.diff_stat && !workObj?.finished);
-      if (!isLiveOrHasDiff) return;
-
-      let actionsBox = cardEl.querySelector('.item-card-actions');
-      if (!actionsBox) {
-        const rightCol = cardEl.querySelector('.item-card-right');
-        if (!rightCol) return;
-        actionsBox = document.createElement('div');
-        actionsBox.className = 'item-card-actions';
-        actionsBox.onclick = (ev) => ev.stopPropagation();
-        rightCol.appendChild(actionsBox);
-      }
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'lc-watch-live-btn lc-card-spectate-btn';
-      btn.textContent = '👁 Watch Live';
-      btn.onclick = (ev) => {
-        ev.stopPropagation();
-        openSpectator(itemId);
-      };
-      actionsBox.prepend(btn);
-    });
-  }
-
-  window.lcOpenSpectator = (itemId = '') => openSpectator(itemId);
-  window.lcCloseSpectator = () => closeSpectator();
-  window.lcRefreshSpectatorNow = () => {
-    fetchSpectatorList();
-    if (feat.spectator.activeItemId) fetchSpectatorDetail(feat.spectator.activeItemId);
-  };
-  window.lcSelectSpectatorSession = (itemId) => {
-    feat.spectator.activeItemId = itemId;
-    feat.spectator.selectedFile = '';
-    feat.spectator.detail = null;
-    renderSpectatorDrawer();
-    fetchSpectatorDetail(itemId);
-  };
-  window.lcFilterSpectatorFile = (path) => {
-    feat.spectator.selectedFile = path;
-    renderSpectatorDrawer();
-  };
-  window.lcSubmitSpectatorNudge = (e, restart) => submitSpectatorNudge(e, restart);
 
   // ============================================================================
   // 8. CONTEXTUAL F — Promotion Punchlist & Auto-Website Launch (#stage-projects)
@@ -2773,7 +1938,6 @@
       xp,
       streak_7d: streak7d,
       total_shipped: totalShipped,
-      first_try_green_pct: null,
       awards,
     };
   }
@@ -2796,7 +1960,6 @@
         <span class="lc-career-stat">· ${escHtml(card.xp)} XP</span>
         <span class="lc-career-stat">· 🔥 ${escHtml(card.streak_7d)} merged (7d)</span>
         <span class="lc-career-stat">· ${escHtml(card.total_shipped)} shipped</span>
-        ${card.first_try_green_pct !== null && card.first_try_green_pct !== undefined ? `<span class="lc-career-stat">· 🎯 ${escHtml(Math.round(Number(card.first_try_green_pct)))}% 1st-try green</span>` : ''}
         <span class="lc-award-list">${awardsHtml}</span>
       </div>
       <button type="button" class="link-btn" style="flex-shrink:0;" onclick="window.lcOpenGuardianScorecard()">Scorecards →</button>
@@ -2809,27 +1972,20 @@
   };
 
   // ============================================================================
-  // 10. Global Keyboard Shortcuts (Decision Deck Y/N/R/M + Esc for Spectator)
+  // 10. Global Keyboard Shortcuts (Decision Deck Y/N/R)
   // ============================================================================
   function installKeyboardShortcuts() {
     document.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape' && feat.spectator.open) {
-        e.preventDefault();
-        closeSpectator();
-        return;
-      }
-
       if (appUi().stageMode !== 'deck') return;
       if (e.metaKey || e.ctrlKey || e.altKey) return;
 
-      // Ignore if typing inside an input/textarea/select/contenteditable or if any modal/drawer is open
+      // Ignore if typing inside an input/textarea/select/contenteditable or if any modal is open
       const active = document.activeElement;
       const tag = (active?.tagName || '').toLowerCase();
       if (tag === 'input' || tag === 'textarea' || tag === 'select' || active?.isContentEditable) {
         return;
       }
       if (
-        feat.spectator.open ||
         appUi().diagOpen ||
         !document.getElementById('modal-task')?.hidden ||
         !document.getElementById('modal-hire')?.hidden ||
@@ -2850,12 +2006,6 @@
         e.preventDefault();
         feat.deck.redirectOpen = true;
         renderDeckStage();
-      } else if (k === 'm') {
-        const card = feat.deck.cards[feat.deck.activeIndex];
-        if (card && (card.pr_url || card.pr_number)) {
-          e.preventDefault();
-          actOnDecisionCard('merge');
-        }
       }
     });
   }
