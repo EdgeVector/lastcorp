@@ -381,7 +381,7 @@ impl Lifecycle {
         }
     }
 
-    fn load(directory: &Path, state: &HostState) -> Result<Self, String> {
+    fn load(directory: &Path) -> Result<Self, String> {
         let journal = directory.join("coordinators.json");
         let records: Vec<Coordinator> = match OpenOptions::new()
             .read(true)
@@ -1827,7 +1827,7 @@ async fn serve(data: PathBuf) -> Result<Value, String> {
             .map_err(|_| "Cannot encode native provider state".to_string())?,
     )?;
     let accepting = Arc::new(Mutex::new(true));
-    let lifecycle = Arc::new(Mutex::new(Lifecycle::load(&directory, &state)?));
+    let lifecycle = Arc::new(Mutex::new(Lifecycle::load(&directory)?));
     let active = Arc::new(AtomicUsize::new(0));
     let jobs = Arc::new(Semaphore::new(4));
     let native_jobs = Arc::new(Semaphore::new(2));
