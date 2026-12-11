@@ -3053,49 +3053,7 @@ impl AgentRouter {
         cancel: tokio::sync::watch::Receiver<bool>,
         timeout_ms: u64,
     ) -> Result<RouteResult, LastDbError> {
-        self.ensure_operational_codex().await?;
-        let providers = self.list_providers().await?;
-        let provider = providers
-            .iter()
-            .find(|p| p.get("provider_id").and_then(Value::as_str) == Some("codex"))
-            .filter(|p| p.get("enabled").and_then(Value::as_str) != Some("false"))
-            .ok_or_else(|| LastDbError {
-                status: 503,
-                code: "operational_provider_unavailable".into(),
-                message: "The operational runner requires an enabled Codex provider".into(),
-                index: None,
-                reason: None,
-            })?;
-        let credit_status = provider
-            .get("credit_status")
-            .and_then(Value::as_str)
-            .unwrap_or("auth_ready");
-        let cooldown = provider
-            .get("cooldown_until")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        if matches!(credit_status, "missing_binary" | "auth_error")
-            || (matches!(credit_status, "exhausted" | "rate_limited")
-                && !cooldown.is_empty()
-                && cooldown > now_rfc3339().as_str())
-        {
-            return Err(LastDbError {
-                status: 503,
-                code: "operational_provider_unavailable".into(),
-                message: format!("Codex is not ready for an operational turn ({credit_status})"),
-                index: None,
-                reason: None,
-            });
-        }
-        let model = effective_model(
-            "codex",
-            "normal",
-            provider
-                .get(tier_model_key("normal"))
-                .and_then(Value::as_str)
-                .unwrap_or(""),
-        )
-        .await;
+        let model = self.operational_admission().await?;
         let started = Instant::now();
         let result =
             invoke_operational_codex(&model, prompt, cwd, extra_env, cancel, timeout_ms).await;
@@ -3203,6 +3161,54 @@ impl AgentRouter {
             failover_occurred: false,
             attempts,
         })
+    }
+
+    /// Verify the native provider can accept an operational turn without launching it.
+    /// The managed runtime performs this admission before it marks a turn running.
+    pub async fn operational_admission(&self) -> Result<String, LastDbError> {
+        self.ensure_operational_codex().await?;
+        let providers = self.list_providers().await?;
+        let provider = providers
+            .iter()
+            .find(|p| p.get("provider_id").and_then(Value::as_str) == Some("codex"))
+            .filter(|p| p.get("enabled").and_then(Value::as_str) != Some("false"))
+            .ok_or_else(|| LastDbError {
+                status: 503,
+                code: "operational_provider_unavailable".into(),
+                message: "The operational runner requires an enabled Codex provider".into(),
+                index: None,
+                reason: None,
+            })?;
+        let credit_status = provider
+            .get("credit_status")
+            .and_then(Value::as_str)
+            .unwrap_or("auth_ready");
+        let cooldown = provider
+            .get("cooldown_until")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if matches!(credit_status, "missing_binary" | "auth_error")
+            || (matches!(credit_status, "exhausted" | "rate_limited")
+                && !cooldown.is_empty()
+                && cooldown > now_rfc3339().as_str())
+        {
+            return Err(LastDbError {
+                status: 503,
+                code: "operational_provider_unavailable".into(),
+                message: format!("Codex is not ready for an operational turn ({credit_status})"),
+                index: None,
+                reason: None,
+            });
+        }
+        Ok(effective_model(
+            "codex",
+            "normal",
+            provider
+                .get(tier_model_key("normal"))
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+        )
+        .await)
     }
 
     pub async fn dispatch_in_dir(

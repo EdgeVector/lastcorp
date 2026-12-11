@@ -477,6 +477,10 @@ impl AgentRuntime {
             if state["turns_remaining"].as_u64().unwrap_or(0) == 0 {
                 return Err(error("turn_budget_exhausted", "The granted turn budget is exhausted; use owner resume with an explicit additional allocation"));
             }
+            // Provider admission can reject a cooldown before a native process exists.
+            // Keep the agent ready in that case: marking it running would spend an
+            // unlaunched turn and turn a transient provider condition into a failure.
+            self.supervisor.router.operational_admission().await?;
             let permit = self
                 .slots
                 .acquire()
