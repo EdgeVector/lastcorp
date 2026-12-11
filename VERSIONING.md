@@ -59,3 +59,5 @@ Version 0.5.43 adds optional `fast_model_mode`, `normal_model_mode` and `hard_mo
 `lastdb-app.json` and `Cargo.toml`'s package version produce the release. Runtime version output derives from `CARGO_PKG_VERSION`. `Cargo.lock` repeats the root version as generated resolution metadata; it is updated with the package rather than defining an independent release. Dependencies and internal data-format versions are independently versioned.
 
 The canonical vendored checker runs in the existing source gate. Retain the real native signed Papercuts dependency installation, candidate prepare/probe, keyed work-item operations and reopen path, binary/package checks, accepted-main release asset and asset-install verification. Review actual CI results and owned cleanup before publication. Source alignment alone does not prove those operations or establish 1.0 readiness.
+
+0.5.44 separates running provider identity from the registry bootstrap path and adds durable native run outcomes. No dependency, external app scope or schema change is introduced beyond 0.5.43.

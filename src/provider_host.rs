@@ -1,9 +1,11 @@
 //! Native, owner-installed provider host. It has no LastDB client and accepts
 //! only authenticated, same-user requests carrying the scoped runtime bridge.
 //! The host's private authentication state is never an input to the provider.
+use crate::provider_outcome;
 use crate::router::{CallFailureKind, OperationalFailure, OperationalReply};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write as _};
@@ -27,10 +29,47 @@ pub fn validate_app_delivery_target(target: &Value) -> Result<(), String> {
     native_app_host::validate_target(target)
 }
 
-const WIRE_LIMIT: usize = 2 * 1024 * 1024;
+// JSON escaping can expand the bounded 1.5 MiB prompt by up to six times.
+// Keep the encoded transport bound separate from the smaller payload limits.
+const WIRE_LIMIT: usize = 12 * 1024 * 1024;
 const LABEL: &str = "com.lastdb.lastcorp.provider-host";
 const MAX_COORDINATORS: usize = 256;
 static PRIVATE_APP_DATA: OnceLock<PathBuf> = OnceLock::new();
+static PROCESS_IDENTITY: OnceLock<ProcessIdentity> = OnceLock::new();
+static OUTCOME_BARRIER: Mutex<()> = Mutex::new(());
+
+struct ProcessIdentity {
+    executable: PathBuf,
+    device: u64,
+    inode: u64,
+}
+
+/// Capture the running image before the registry's mutable bootstrap can move.
+/// Main calls this before SDK initialization or any command dispatch.
+pub fn initialize_process_identity() -> Result<(), String> {
+    let executable = std::env::current_exe()
+        .and_then(|path| path.canonicalize())
+        .map_err(|_| "Cannot resolve the startup native executable")?;
+    let metadata = std::fs::metadata(&executable)
+        .map_err(|_| "Cannot identify the startup native executable")?;
+    PROCESS_IDENTITY
+        .set(ProcessIdentity {
+            executable,
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        })
+        .map_err(|_| "Native executable identity was already initialized".into())
+}
+
+fn process_identity() -> Result<&'static ProcessIdentity, String> {
+    PROCESS_IDENTITY
+        .get()
+        .ok_or_else(|| "Native executable identity was not captured at startup".into())
+}
+
+pub fn startup_executable() -> Result<&'static Path, String> {
+    Ok(process_identity()?.executable.as_path())
+}
 
 /// The trusted local launcher uses this for deny rules; it is never forwarded
 /// to the model as an environment variable or a provider request field.
@@ -91,6 +130,7 @@ struct TrackedCoordinator {
 struct Lifecycle {
     coordinators: BTreeMap<u32, TrackedCoordinator>,
     native_launch_unknown: usize,
+    unfinished_provider_outcomes: usize,
     upgrade_pending: bool,
     upgrade_identity_unknown: bool,
     watched_binary: Option<PathBuf>,
@@ -121,6 +161,18 @@ struct Reply {
     upgrade_monitored: bool,
     #[serde(default)]
     lifecycle_protocol: u32,
+    #[serde(default)]
+    unfinished_provider_outcomes: usize,
+    #[serde(default)]
+    provider_started: Option<bool>,
+    #[serde(default)]
+    cleanup_confirmed: bool,
+    #[serde(default)]
+    outcome_run_id: Option<String>,
+    #[serde(default)]
+    outcome_recorded: bool,
+    #[serde(default)]
+    retryable_no_start: bool,
 }
 
 fn reply(kind: &str, code: &str, text: String) -> Reply {
@@ -137,6 +189,12 @@ fn reply(kind: &str, code: &str, text: String) -> Reply {
         upgrade_identity_unknown: false,
         upgrade_monitored: false,
         lifecycle_protocol: 1,
+        unfinished_provider_outcomes: 0,
+        provider_started: None,
+        cleanup_confirmed: false,
+        outcome_run_id: None,
+        outcome_recorded: false,
+        retryable_no_start: false,
     }
 }
 
@@ -292,12 +350,10 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 fn same_binary(state: &HostState) -> Result<(), String> {
-    let own = std::env::current_exe()
-        .and_then(std::fs::metadata)
-        .map_err(|_| "Cannot identify provider client binary".to_string())?;
+    let own = process_identity()?;
     let host = std::fs::metadata(&state.executable)
         .map_err(|_| "Cannot identify provider host binary".to_string())?;
-    if own.dev() != host.dev() || own.ino() != host.ino() {
+    if own.device != host.dev() || own.inode != host.ino() {
         return Err(
             "Provider host uses another app version; drain and reinstall the native helper".into(),
         );
@@ -312,6 +368,19 @@ fn installed_binary() -> PathBuf {
 }
 
 impl Lifecycle {
+    fn observe_registry_current(&mut self) {
+        if let Some(path) = &self.watched_binary {
+            match std::fs::metadata(path) {
+                Ok(installed) => {
+                    self.upgrade_pending =
+                        installed.dev() != self.own_device || installed.ino() != self.own_inode;
+                    self.upgrade_identity_unknown = false;
+                }
+                Err(_) => self.upgrade_identity_unknown = true,
+            }
+        }
+    }
+
     fn load(directory: &Path, state: &HostState) -> Result<Self, String> {
         let journal = directory.join("coordinators.json");
         let records: Vec<Coordinator> = match OpenOptions::new()
@@ -382,22 +451,24 @@ impl Lifecycle {
             return Err("Native coordinator receipts exceed provider capacity".into());
         }
         let stable = installed_binary();
-        let own = std::fs::metadata(&state.executable)
-            .map_err(|_| "Cannot identify provider host executable".to_string())?;
+        let own = process_identity()?;
         // A manual, unregistered candidate can still be qualified. It must not
         // retire itself in response to an unrelated installed app's version.
         let watched_binary = std::fs::metadata(&stable)
             .ok()
-            .filter(|file| file.dev() == own.dev() && file.ino() == own.ino())
+            .filter(|file| file.dev() == own.device && file.ino() == own.inode)
             .map(|_| stable);
         Ok(Self {
             coordinators,
             native_launch_unknown,
+            unfinished_provider_outcomes: provider_outcome::unfinished(
+                private_app_data().ok_or("Native host has no app state binding")?,
+            )?,
             upgrade_pending: false,
             upgrade_identity_unknown: false,
             watched_binary,
-            own_device: own.dev(),
-            own_inode: own.ino(),
+            own_device: own.device,
+            own_inode: own.inode,
             journal,
         })
     }
@@ -463,6 +534,7 @@ impl Lifecycle {
             .filter(|record| record.unknown)
             .count();
         response.native_launch_unknown = self.native_launch_unknown;
+        response.unfinished_provider_outcomes = self.unfinished_provider_outcomes;
         response.upgrade_pending = self.upgrade_pending;
         response.upgrade_identity_unknown = self.upgrade_identity_unknown;
         response.upgrade_monitored = self.watched_binary.is_some();
@@ -546,15 +618,38 @@ async fn refresh_lifecycle(lifecycle: &Mutex<Lifecycle>, _state: &HostState) -> 
     Ok(())
 }
 
+fn refresh_provider_outcomes(
+    lifecycle: &Mutex<Lifecycle>,
+    owned_receipts: &AtomicUsize,
+) -> Result<(), String> {
+    let _barrier = OUTCOME_BARRIER
+        .lock()
+        .map_err(|_| "Provider outcome barrier failed")?;
+    refresh_provider_outcomes_locked(lifecycle, owned_receipts)
+}
+
+fn refresh_provider_outcomes_locked(
+    lifecycle: &Mutex<Lifecycle>,
+    owned_receipts: &AtomicUsize,
+) -> Result<(), String> {
+    let data = private_app_data().ok_or("Native host has no app state binding")?;
+    let unfinished = provider_outcome::unfinished(data)?;
+    // Current cleanup futures own their unfinished receipts. Separate active
+    // and connection guards remain held through reply flush. Everything not
+    // owned here is uncertain and cannot be treated as healthy admission.
+    let owned = owned_receipts.load(Ordering::SeqCst);
+    lifecycle
+        .lock()
+        .map_err(|_| "Provider lifecycle lock failed")?
+        .unfinished_provider_outcomes = unfinished.saturating_sub(owned);
+    Ok(())
+}
+
 async fn write_frame<T: Serialize>(
     stream: &mut (impl AsyncWriteExt + Unpin),
     value: &T,
 ) -> Result<(), String> {
-    let bytes =
-        serde_json::to_vec(value).map_err(|_| "Cannot encode provider host message".to_string())?;
-    if bytes.len() > WIRE_LIMIT {
-        return Err("Provider host message exceeds 2 MiB".into());
-    }
+    let bytes = frame_bytes(value)?;
     tokio::time::timeout(Duration::from_secs(5), async {
         stream.write_u32(bytes.len() as u32).await?;
         stream.write_all(&bytes).await
@@ -562,6 +657,14 @@ async fn write_frame<T: Serialize>(
     .await
     .map_err(|_| "Provider host write timed out".to_string())?
     .map_err(|_| "Provider host connection failed".into())
+}
+
+fn frame_bytes<T: Serialize>(value: &T) -> Result<Vec<u8>, String> {
+    let bytes = serde_json::to_vec(value).map_err(|_| "Cannot encode provider host message")?;
+    if bytes.is_empty() || bytes.len() > WIRE_LIMIT {
+        return Err("Encoded provider host message exceeds 12 MiB".into());
+    }
+    Ok(bytes)
 }
 
 async fn read_frame<T: for<'de> Deserialize<'de>>(
@@ -638,7 +741,7 @@ fn forbidden_directory(path: &Path) -> bool {
     })
 }
 
-fn validate(request: &Request) -> Result<(), String> {
+fn validate(request: &Request, own_device: u64, own_inode: u64) -> Result<(), String> {
     if request.model.is_empty()
         || request.model.len() > 200
         || request.model.contains('\0')
@@ -655,7 +758,7 @@ fn validate(request: &Request) -> Result<(), String> {
     let canonical_cwd = cwd
         .canonicalize()
         .map_err(|_| "Cannot resolve provider workspace".to_string())?;
-    if forbidden_directory(&canonical_cwd) {
+    if canonical_cwd != cwd || forbidden_directory(&canonical_cwd) {
         return Err(
             "Provider workspace overlaps private native state or a broad owner directory".into(),
         );
@@ -688,12 +791,9 @@ fn validate(request: &Request) -> Result<(), String> {
         .iter()
         .find(|(key, _)| key == "LASTCORP_TOOL_BIN")
         .unwrap();
-    let own = std::env::current_exe()
-        .and_then(std::fs::metadata)
-        .map_err(|_| "Cannot identify provider tool".to_string())?;
     let tool =
         std::fs::metadata(&tool.1).map_err(|_| "Cannot identify provider tool".to_string())?;
-    if own.dev() != tool.dev() || own.ino() != tool.ino() {
+    if own_device != tool.dev() || own_inode != tool.ino() {
         return Err("Provider bridge tool is not this installed native binary".into());
     }
     let git_dirs = request
@@ -727,7 +827,157 @@ fn validate(request: &Request) -> Result<(), String> {
     if !valid_coordinator(coordinator) {
         return Err("Provider native coordinator identity is invalid".into());
     }
+    run_id(request)?;
     Ok(())
+}
+
+fn run_id(request: &Request) -> Result<&str, String> {
+    let values: Vec<_> = request
+        .extra_env
+        .iter()
+        .filter(|(key, _)| key == "LASTCORP_RUN_ID")
+        .collect();
+    if values.len() != 1 || Uuid::parse_str(&values[0].1).is_err() {
+        return Err("Provider request lacks one native run UUID".into());
+    }
+    Ok(&values[0].1)
+}
+
+fn scope_digest(request: &Request, device: u64, inode: u64) -> Result<String, String> {
+    let git_dirs = request
+        .extra_env
+        .iter()
+        .find(|(key, _)| key == "LASTCORP_GIT_DIRS_JSON")
+        .map(|(_, value)| serde_json::from_str::<Value>(value))
+        .transpose()
+        .map_err(|_| "Invalid native Git scope")?
+        .unwrap_or_else(|| json!([]));
+    // Only immutable native scope enters this digest. No prompt, auth value,
+    // environment dump, run token, stdout or final reply is retained.
+    let scope = json!({"run_id":run_id(request)?,"coordinator":request.coordinator,
+        "model":request.model,"workspace":request.cwd,"tool_device":device,"tool_inode":inode,"git_dirs":git_dirs});
+    Ok(format!(
+        "{:x}",
+        Sha256::digest(
+            serde_json::to_vec(&scope).map_err(|_| "Cannot encode native provider scope")?
+        )
+    ))
+}
+
+fn confirmed_refusal(message: &str) -> Reply {
+    let mut value = reply(
+        "runtime",
+        "operational_provider_not_started",
+        message.into(),
+    );
+    value.provider_started = Some(false);
+    value.cleanup_confirmed = true;
+    value
+}
+
+async fn reject_provider(
+    stream: &mut UnixStream,
+    request: Option<&Request>,
+    reason: &str,
+    message: &str,
+) -> Result<(), String> {
+    let response = refused_provider_metadata(request, reason, message).unwrap_or_else(|_| {
+        reply(
+            "runtime",
+            "operational_stop_unconfirmed",
+            "Native provider outcome membership is uncertain; preserve this run".into(),
+        )
+    });
+    write_frame(stream, &response).await
+}
+
+fn refused_provider_metadata(
+    request: Option<&Request>,
+    reason: &str,
+    message: &str,
+) -> Result<Reply, String> {
+    let _barrier = OUTCOME_BARRIER
+        .lock()
+        .map_err(|_| "Provider outcome barrier failed")?;
+    let mut response = confirmed_refusal(message);
+    response.retryable_no_start = matches!(reason, "provider_busy" | "provider_admission_paused");
+    if let Some(request) = request {
+        if let (Ok(run), Some(coordinator), Ok(identity)) = (
+            run_id(request),
+            request.coordinator.as_ref(),
+            process_identity(),
+        ) {
+            if valid_coordinator(coordinator) {
+                if let Ok(scope) = scope_digest(request, identity.device, identity.inode) {
+                    match provider_outcome::ProviderOutcome::prepare(
+                        private_app_data().ok_or("Native host has no app state binding")?,
+                        run,
+                        coordinator.pid,
+                        &coordinator.start_marker,
+                        &scope,
+                    ) {
+                        Ok(mut outcome) => {
+                            if let Ok(metadata) = outcome
+                                .no_spawn()
+                                .and_then(|()| outcome.finish("runtime", reason))
+                            {
+                                response.outcome_run_id = Some(run.into());
+                                response.outcome_recorded = metadata["finished"] == true;
+                            }
+                        }
+                        Err(_) => {
+                            // A previous request with this run may already have
+                            // started. Never overwrite it with a no-start claim.
+                            response = match provider_outcome::inspect(private_app_data().ok_or("Native host has no app state binding")?, run) {
+                                Ok(metadata) => recovered_outcome(&metadata, run, &scope, coordinator),
+                                Err(_) => reply("runtime", "operational_stop_unconfirmed", "Existing provider outcome cannot be established; preserve this run".into()),
+                            };
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(response)
+}
+
+fn recovered_outcome(value: &Value, run: &str, scope: &str, coordinator: &Coordinator) -> Reply {
+    if value["run_id"] != run
+        || value["scope_digest"] != scope
+        || value["coordinator"]["pid"] != coordinator.pid
+        || value["coordinator"]["start_marker"] != coordinator.start_marker
+        || value["finished"] != true
+        || value["cleanup_confirmed"] != true
+    {
+        return reply(
+            "runtime",
+            "operational_stop_unconfirmed",
+            "Provider outcome remains uncertain; preserve and reconcile the recorded run".into(),
+        );
+    }
+    let mut response = if value["provider_started"] == false {
+        let mut response =
+            confirmed_refusal("Native outcome confirms this provider was not started");
+        response.retryable_no_start = matches!(
+            value["outcome_code"].as_str(),
+            Some("provider_busy" | "provider_admission_paused")
+        );
+        response
+    } else if value["provider_started"] == true {
+        let mut response = reply("runtime", "operational_reply_lost", "Native outcome confirms provider cleanup; its reply was not delivered. Continue from durable work and context without replaying effects".into());
+        response.provider_started = Some(true);
+        response.cleanup_confirmed = true;
+        response
+    } else {
+        return reply(
+            "runtime",
+            "operational_stop_unconfirmed",
+            "Provider start identity remains unknown; preserve this run".into(),
+        );
+    };
+    response.outcome_run_id = Some(run.into());
+    response.outcome_recorded = true;
+    response
 }
 
 fn encode(result: Result<OperationalReply, OperationalFailure>) -> Reply {
@@ -745,6 +995,21 @@ fn encode(result: Result<OperationalReply, OperationalFailure>) -> Reply {
 }
 
 fn decode(reply: Reply) -> Result<OperationalReply, OperationalFailure> {
+    if !reply.cleanup_confirmed {
+        return Err(failed(
+            "operational_stop_unconfirmed",
+            "Native provider cleanup is not confirmed; inspect its durable outcome",
+        ));
+    }
+    if reply.kind == "runtime"
+        && reply.code == "operational_provider_not_started"
+        && reply.retryable_no_start
+    {
+        return Err(OperationalFailure::runtime(
+            "operational_provider_deferred",
+            reply.text,
+        ));
+    }
     match reply.kind.as_str() {
         "completed" => Ok(OperationalReply::Completed(reply.text)),
         "cancelled" => Ok(OperationalReply::Cancelled),
@@ -758,7 +1023,10 @@ fn decode(reply: Reply) -> Result<OperationalReply, OperationalFailure> {
             let code = match reply.code.as_str() {
                 "operational_turn_failed" => "operational_turn_failed",
                 "operational_turn_timeout" => "operational_turn_timeout",
-                _ => "operational_stop_unconfirmed",
+                "operational_provider_not_started" => "operational_provider_not_started",
+                "operational_reply_lost" => "operational_reply_lost",
+                "operational_stop_unconfirmed" => "operational_stop_unconfirmed",
+                _ => "operational_turn_failed",
             };
             Err(OperationalFailure::runtime(code, reply.text))
         }
@@ -780,27 +1048,38 @@ pub async fn invoke(
     if *cancel.borrow() {
         return Ok(OperationalReply::Cancelled);
     }
-    let data = data_dir(&[])
-        .map_err(|message| OperationalFailure::runtime("operational_turn_failed", message))?;
+    let data = data_dir(&[]).map_err(|message| {
+        OperationalFailure::runtime("operational_provider_not_started", message)
+    })?;
+    let identity = process_identity().map_err(|message| {
+        OperationalFailure::runtime("operational_provider_not_started", message)
+    })?;
     let state = read_state(&data)
         .and_then(|state| {
             same_binary(&state)?;
             Ok(state)
         })
-        .map_err(|message| OperationalFailure::runtime("operational_turn_failed", message))?;
+        .map_err(|message| {
+            OperationalFailure::runtime("operational_provider_not_started", message)
+        })?;
     let mut stream =
         tokio::time::timeout(Duration::from_secs(5), UnixStream::connect(&state.socket))
             .await
-            .map_err(|_| failed("operational_turn_failed", "Provider host is unavailable"))?
             .map_err(|_| {
                 failed(
-            "operational_turn_failed",
+                    "operational_provider_not_started",
+                    "Provider host is unavailable",
+                )
+            })?
+            .map_err(|_| {
+                failed(
+            "operational_provider_not_started",
             "Provider host is unavailable; install the native helper outside the app sandbox",
         )
             })?;
     peer(&stream).map_err(|_| {
         failed(
-            "operational_turn_failed",
+            "operational_provider_not_started",
             "Provider host identity was refused",
         )
     })?;
@@ -831,14 +1110,27 @@ pub async fn invoke(
         }),
         native: None,
     };
-    validate(&request)
-        .map_err(|message| OperationalFailure::runtime("operational_turn_failed", message))?;
-    write_frame(&mut stream, &request).await.map_err(|_| {
+    validate(&request, identity.device, identity.inode).map_err(|message| {
+        OperationalFailure::runtime("operational_provider_not_started", message)
+    })?;
+    frame_bytes(&request).map_err(|_| {
         failed(
-            "operational_stop_unconfirmed",
-            "Provider host admission result is unknown; reconcile before resuming",
+            "operational_provider_not_started",
+            "Encoded provider request exceeds its wire bound; no provider was started",
         )
     })?;
+    let run = run_id(&request)
+        .map_err(|message| {
+            OperationalFailure::runtime("operational_provider_not_started", message)
+        })?
+        .to_string();
+    let scope = scope_digest(&request, identity.device, identity.inode).map_err(|message| {
+        OperationalFailure::runtime("operational_provider_not_started", message)
+    })?;
+    let coordinator = request.coordinator.clone().unwrap();
+    if write_frame(&mut stream, &request).await.is_err() {
+        return recover_reply_loss(&run, &scope, &coordinator).await;
+    }
     let (mut input, mut output) = stream.into_split();
     let receive = async { read_frame::<Reply>(&mut input).await };
     tokio::pin!(receive);
@@ -847,15 +1139,37 @@ pub async fn invoke(
     let mut cancellation_sent = false;
     loop {
         tokio::select! {
-            response = &mut receive => return decode(response.map_err(|_| failed("operational_stop_unconfirmed", "Provider host disconnected before confirmed provider cleanup"))?),
+            response = &mut receive => return match response {
+                Ok(response) => decode(response),
+                Err(_) => recover_reply_loss(&run, &scope, &coordinator).await,
+            },
             _ = cancel.changed(), if !cancellation_sent => {
                 if *cancel.borrow() || cancel.has_changed().is_err() {
                     cancellation_sent = true;
-                    output.write_all(b"C").await.map_err(|_| failed("operational_stop_unconfirmed", "Cannot confirm provider cancellation"))?;
+                    if output.write_all(b"C").await.is_err() {
+                        return recover_reply_loss(&run, &scope, &coordinator).await;
+                    }
                 }
             },
-            _ = &mut deadline => return Err(failed("operational_stop_unconfirmed", "Provider host did not confirm its owned process group stopped; preserve and reconcile")),
+            _ = &mut deadline => {
+                let _ = output.write_all(b"C").await;
+                return recover_reply_loss(&run, &scope, &coordinator).await;
+            },
         }
+    }
+}
+
+async fn recover_reply_loss(
+    run: &str,
+    scope: &str,
+    coordinator: &Coordinator,
+) -> Result<OperationalReply, OperationalFailure> {
+    match outcome(run).await {
+        Ok(value) => decode(recovered_outcome(&value, run, scope, coordinator)),
+        Err(_) => Err(failed(
+            "operational_stop_unconfirmed",
+            "Provider reply and durable outcome are unavailable; preserve this run without replay",
+        )),
     }
 }
 
@@ -869,7 +1183,9 @@ impl Drop for Active {
 async fn native_call(operation: &str, payload: Value) -> Result<Value, String> {
     let data = data_dir(&[])?;
     let state = read_state(&data)?;
-    same_binary(&state)?;
+    if operation != "provider_outcome" {
+        same_binary(&state)?;
+    }
     let mut stream =
         tokio::time::timeout(Duration::from_secs(5), UnixStream::connect(&state.socket))
             .await
@@ -896,9 +1212,16 @@ async fn native_call(operation: &str, payload: Value) -> Result<Value, String> {
         native: Some(payload),
     };
     write_frame(&mut stream, &request).await?;
-    let response: Reply = tokio::time::timeout(Duration::from_secs(1800), read_frame(&mut stream))
-        .await
-        .map_err(|_| "Native effect outcome is unknown; observe its durable receipt")??;
+    let response: Reply = tokio::time::timeout(
+        Duration::from_secs(if operation == "provider_outcome" {
+            5
+        } else {
+            1800
+        }),
+        read_frame(&mut stream),
+    )
+    .await
+    .map_err(|_| "Native effect outcome is unknown; observe its durable receipt")??;
     match response.kind.as_str() {
         "native_result" => serde_json::from_str(&response.text)
             .map_err(|_| "Native effect receipt is invalid".into()),
@@ -924,6 +1247,24 @@ pub async fn start_coordinator(request: &Value) -> Result<Value, String> {
     native_call("start_coordinator", request.clone()).await
 }
 
+/// Native owner/client point read. Absence is unknown, never proof of no start.
+pub async fn outcome(run: &str) -> Result<Value, String> {
+    if Uuid::parse_str(run).is_err() {
+        return Err("Provider outcome requires a native run UUID".into());
+    }
+    match native_call("provider_outcome", json!({"run_id":run})).await {
+        Ok(value) => Ok(value),
+        Err(_) => outcome_at(&data_dir(&[])?, run),
+    }
+}
+
+fn outcome_at(data: &Path, run: &str) -> Result<Value, String> {
+    if Uuid::parse_str(run).is_err() {
+        return Err("Provider outcome requires a native run UUID".into());
+    }
+    provider_outcome::inspect(data, run)
+}
+
 async fn connection(
     mut stream: UnixStream,
     state: Arc<HostState>,
@@ -931,24 +1272,73 @@ async fn connection(
     active: Arc<AtomicUsize>,
     jobs: Arc<Semaphore>,
     native_jobs: Arc<Semaphore>,
+    owned_receipts: Arc<AtomicUsize>,
     lifecycle: Arc<Mutex<Lifecycle>>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), String> {
-    peer(&stream)?;
-    let request: Request = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut stream))
-        .await
-        .map_err(|_| "Provider request timed out".to_string())??;
-    if request.auth.len() != 64
-        || request
-            .auth
-            .bytes()
-            .zip(state.auth.bytes())
-            .fold(0u8, |difference, (a, b)| difference | (a ^ b))
-            != 0
-    {
-        return Err("Provider host authentication refused".into());
+    if peer(&stream).is_err() {
+        return reject_provider(
+            &mut stream,
+            None,
+            "provider_peer_refused",
+            "Provider peer was refused before launch",
+        )
+        .await;
+    }
+    let request: Request =
+        match tokio::time::timeout(Duration::from_secs(5), read_frame(&mut stream)).await {
+            Ok(Ok(request)) => request,
+            _ => {
+                return reject_provider(
+                    &mut stream,
+                    None,
+                    "provider_request_invalid",
+                    "Provider request was invalid or incomplete; no provider was started",
+                )
+                .await
+            }
+        };
+    if !authenticated(&request, &state) {
+        return reject_provider(
+            &mut stream,
+            None,
+            "provider_auth_refused",
+            "Provider authentication was refused before launch",
+        )
+        .await;
+    }
+    if request.operation == "provider_outcome" {
+        let response = match request
+            .native
+            .as_ref()
+            .and_then(|value| value["run_id"].as_str())
+        {
+            Some(run) => match outcome_at(
+                private_app_data().ok_or("Native host has no app state binding")?,
+                run,
+            ) {
+                Ok(value) => reply(
+                    "native_result",
+                    "",
+                    serde_json::to_string(&value).map_err(|_| "Cannot encode native outcome")?,
+                ),
+                Err(_) => reply(
+                    "native_error",
+                    "",
+                    "Native provider outcome is unavailable; absence is not proof of no start"
+                        .into(),
+                ),
+            },
+            None => reply(
+                "native_error",
+                "",
+                "Provider outcome requires a native run UUID".into(),
+            ),
+        };
+        return write_frame(&mut stream, &response).await;
     }
     if matches!(request.operation.as_str(), "ping" | "drain") {
+        refresh_provider_outcomes(&lifecycle, &owned_receipts)?;
         if request.operation == "drain" {
             let mut admission = accepting
                 .lock()
@@ -960,6 +1350,7 @@ async fn connection(
             // same admission gate serializes this check with registration.
             if value.coordinators.is_empty()
                 && value.native_launch_unknown == 0
+                && value.unfinished_provider_outcomes == 0
                 && !value.upgrade_identity_unknown
                 && active.load(Ordering::SeqCst) == 0
             {
@@ -973,12 +1364,14 @@ async fn connection(
             .lock()
             .map_err(|_| "Provider lifecycle lock failed".to_string())?
             .status(&mut response);
+        response.accepting &= response.unfinished_provider_outcomes == 0;
         return write_frame(&mut stream, &response).await;
     }
     if matches!(
         request.operation.as_str(),
         "app_delivery" | "start_coordinator"
     ) {
+        refresh_provider_outcomes(&lifecycle, &owned_receipts)?;
         let coordinator = request
             .coordinator
             .as_ref()
@@ -1006,7 +1399,12 @@ async fn connection(
             let admission = accepting
                 .lock()
                 .map_err(|_| "Native admission lock failed")?;
-            if *admission && !*shutdown.borrow() {
+            refresh_provider_outcomes(&lifecycle, &owned_receipts)?;
+            let unfinished = lifecycle
+                .lock()
+                .map_err(|_| "Native lifecycle lock failed")?
+                .unfinished_provider_outcomes;
+            if *admission && !*shutdown.borrow() && unfinished == 0 {
                 active.fetch_add(1, Ordering::SeqCst);
                 true
             } else {
@@ -1079,84 +1477,288 @@ async fn connection(
         return write_frame(&mut stream, &response).await;
     }
     if request.operation != "invoke" {
-        return Err("Unknown provider host operation".into());
+        return reject_provider(
+            &mut stream,
+            None,
+            "provider_operation_invalid",
+            "Unknown provider operation; no provider was started",
+        )
+        .await;
     }
-    validate(&request)?;
+    let identity = lifecycle
+        .lock()
+        .map(|value| (value.own_device, value.own_inode))
+        .map_err(|_| ());
+    let (device, inode) = match identity {
+        Ok(identity) => identity,
+        Err(_) => {
+            return reject_provider(
+                &mut stream,
+                Some(&request),
+                "provider_identity_unknown",
+                "Native provider identity could not be established; no provider was started",
+            )
+            .await
+        }
+    };
+    if let Err(message) = validate(&request, device, inode) {
+        return reject_provider(
+            &mut stream,
+            Some(&request),
+            "provider_request_refused",
+            &message,
+        )
+        .await;
+    }
     let coordinator = request.coordinator.as_ref().unwrap();
-    if stream
+    let peer_matches = stream
         .peer_cred()
-        .map_err(|_| "Cannot identify native coordinator peer".to_string())?
-        .pid()
-        .is_some_and(|pid| pid as u32 != coordinator.pid)
-    {
-        return Err("Provider coordinator does not match its native client".into());
+        .is_ok_and(|peer| !peer.pid().is_some_and(|pid| pid as u32 != coordinator.pid));
+    if !peer_matches {
+        return reject_provider(
+            &mut stream,
+            Some(&request),
+            "provider_coordinator_refused",
+            "Provider coordinator does not match its native client; no provider was started",
+        )
+        .await;
     }
-    if crate::agent_owner::process_marker(coordinator.pid)
-        .await
-        .map_err(|_| "Provider native coordinator identity is unknown".to_string())?
-        .as_deref()
-        != Some(coordinator.start_marker.as_str())
+    if !matches!(crate::agent_owner::process_marker(coordinator.pid).await, Ok(Some(marker)) if marker == coordinator.start_marker)
     {
-        return Err("Provider native coordinator birth marker changed".into());
+        return reject_provider(
+            &mut stream,
+            Some(&request),
+            "provider_coordinator_unknown",
+            "Provider coordinator identity is unknown or changed; no provider was started",
+        )
+        .await;
+    }
+    if refresh_provider_outcomes(&lifecycle, &owned_receipts).is_err() {
+        return reject_provider(
+            &mut stream,
+            Some(&request),
+            "provider_outcome_index_unknown",
+            "Native provider outcome membership is unknown; no new provider was started",
+        )
+        .await;
     }
     let Ok(_permit) = jobs.try_acquire_owned() else {
-        return write_frame(
+        return reject_provider(
             &mut stream,
-            &reply(
-                "runtime",
-                "operational_turn_failed",
-                "Provider host is busy; no process was started".into(),
-            ),
+            Some(&request),
+            "provider_busy",
+            "Provider host is busy; no provider was started",
         )
         .await;
     };
-    let admitted = {
+    let admitted = (|| -> Result<bool, String> {
         let admission = accepting
             .lock()
-            .map_err(|_| "Provider admission lock failed".to_string())?;
-        if *admission && !*shutdown.borrow() {
-            lifecycle
-                .lock()
-                .map_err(|_| "Provider lifecycle lock failed".to_string())?
-                .register(coordinator)?;
+            .map_err(|_| "Provider admission lock failed")?;
+        refresh_provider_outcomes(&lifecycle, &owned_receipts)?;
+        let mut value = lifecycle
+            .lock()
+            .map_err(|_| "Provider lifecycle lock failed")?;
+        value.observe_registry_current();
+        let already_registered = value
+            .coordinators
+            .get(&coordinator.pid)
+            .is_some_and(|existing| existing.start_marker == coordinator.start_marker);
+        if (value.upgrade_pending || value.upgrade_identity_unknown) && !already_registered {
+            return Ok(false);
+        }
+        if *admission && !*shutdown.borrow() && value.unfinished_provider_outcomes == 0 {
+            value.register(coordinator)?;
             active.fetch_add(1, Ordering::SeqCst);
-            true
+            Ok(true)
         } else {
-            false
+            Ok(false)
+        }
+    })();
+    let admitted = match admitted {
+        Ok(value) => value,
+        Err(_) => {
+            return reject_provider(
+                &mut stream,
+                Some(&request),
+                "provider_admission_refused",
+                "Native provider admission could not be established; no provider was started",
+            )
+            .await
         }
     };
     if !admitted {
-        return write_frame(
+        return reject_provider(
             &mut stream,
-            &reply(
-                "runtime",
-                "operational_turn_failed",
-                "Provider host is draining; no process was started".into(),
-            ),
+            Some(&request),
+            "provider_admission_paused",
+            "Provider admission is paused or has unresolved outcomes; no provider was started",
         )
         .await;
     }
     let _active = Active(active);
+    let data = private_app_data().ok_or("Native host has no app state binding")?;
+    let run = run_id(&request)?;
+    let scope = scope_digest(&request, device, inode)?;
+    let prepared = (|| -> Result<_, String> {
+        let _barrier = OUTCOME_BARRIER
+            .lock()
+            .map_err(|_| "Provider outcome barrier failed")?;
+        let outcome = provider_outcome::ProviderOutcome::prepare(
+            data,
+            run,
+            coordinator.pid,
+            &coordinator.start_marker,
+            &scope,
+        )?;
+        owned_receipts.fetch_add(1, Ordering::SeqCst);
+        Ok((outcome, Active(owned_receipts.clone())))
+    })();
+    let (mut outcome, owned_receipt) = match prepared {
+        Ok(prepared) => prepared,
+        Err(_) => {
+            let response = match provider_outcome::inspect(data, run) {
+                Ok(metadata) => recovered_outcome(&metadata, run, &scope, coordinator),
+                Err(_) => reply(
+                    "runtime",
+                    "operational_stop_unconfirmed",
+                    "Existing provider outcome could not be inspected; preserve this run".into(),
+                ),
+            };
+            return write_frame(&mut stream, &response).await;
+        }
+    };
     let (cancel, receiver) = watch::channel(false);
     let (mut input, mut output) = stream.into_split();
-    let dispatch = crate::router::invoke_local_operational_codex(
-        &request.model,
-        &request.prompt,
-        &request.cwd,
-        &request.extra_env,
-        receiver,
-        request.timeout_ms,
-    );
-    tokio::pin!(dispatch);
-    let mut control = [0u8; 1];
-    let result = tokio::select! {
-        result = &mut dispatch => result,
-        _ = input.read(&mut control) => { let _ = cancel.send(true); dispatch.await },
-        _ = shutdown.changed() => { let _ = cancel.send(true); dispatch.await },
+    let result = {
+        let dispatch = crate::router::invoke_local_operational_codex(
+            &request.model,
+            &request.prompt,
+            &request.cwd,
+            &request.extra_env,
+            receiver,
+            request.timeout_ms,
+            &mut outcome,
+        );
+        tokio::pin!(dispatch);
+        let mut control = [0u8; 1];
+        tokio::select! {
+            result = &mut dispatch => result,
+            _ = input.read(&mut control) => { let _ = cancel.send(true); dispatch.await },
+            _ = shutdown.changed() => { let _ = cancel.send(true); dispatch.await },
+        }
     };
+    let mut response = encode(result);
+    let metadata = {
+        let _admission = accepting
+            .lock()
+            .map_err(|_| "Provider admission lock failed")?;
+        let _barrier = OUTCOME_BARRIER
+            .lock()
+            .map_err(|_| "Provider outcome barrier failed")?;
+        drop(owned_receipt);
+        let metadata = outcome.finish(&response.kind, &response.code);
+        if refresh_provider_outcomes_locked(&lifecycle, &owned_receipts).is_err() {
+            lifecycle
+                .lock()
+                .map_err(|_| "Provider lifecycle lock failed")?
+                .unfinished_provider_outcomes = 1;
+        }
+        metadata
+    };
+    match metadata {
+        Ok(metadata) => {
+            response.provider_started = metadata["provider_started"].as_bool();
+            response.cleanup_confirmed = metadata["cleanup_confirmed"] == true;
+            response.outcome_recorded = metadata["finished"] == true;
+            response.outcome_run_id = Some(run.into());
+            if response.provider_started == Some(false) && response.cleanup_confirmed {
+                response.kind = "runtime".into();
+                response.code = "operational_provider_not_started".into();
+            }
+            if frame_bytes(&response).is_err() {
+                response = recovered_outcome(&metadata, run, &scope, coordinator);
+            }
+        }
+        Err(_) => {
+            response = if outcome.cleanup_confirmed() {
+                let mut known = if outcome.provider_started() == Some(false) {
+                    confirmed_refusal(
+                        "Provider was not started; native outcome storage needs owner attention",
+                    )
+                } else {
+                    reply("runtime", "operational_reply_lost", "Provider cleanup is confirmed, but native outcome storage needs owner attention; inspect saved work without replay".into())
+                };
+                known.provider_started = outcome.provider_started();
+                known.cleanup_confirmed = true;
+                known.outcome_run_id = Some(run.into());
+                known
+            } else {
+                reply(
+                    "runtime",
+                    "operational_stop_unconfirmed",
+                    "Native provider cleanup remains unconfirmed; preserve this run".into(),
+                )
+            };
+        }
+    }
     // The local dispatcher confirms process-group disappearance before its
     // future resolves. EOF/cancel never drops that cleanup future prematurely.
-    write_frame(&mut output, &encode(result)).await
+    write_frame(&mut output, &response).await
+}
+
+fn authenticated(request: &Request, state: &HostState) -> bool {
+    request.auth.len() == 64
+        && request
+            .auth
+            .bytes()
+            .zip(state.auth.bytes())
+            .fold(0u8, |difference, (a, b)| difference | (a ^ b))
+            == 0
+}
+
+async fn refuse_saturated_connection(
+    mut stream: UnixStream,
+    state: &HostState,
+) -> Result<(), String> {
+    // Read at most one bounded request in the accept loop. Do not spawn an
+    // unbounded overload task or close a valid invocation without its refusal.
+    let request = if peer(&stream).is_ok() {
+        match tokio::time::timeout(Duration::from_secs(5), read_frame::<Request>(&mut stream)).await
+        {
+            Ok(Ok(request)) if authenticated(&request, state) => Some(request),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    if let Some(request) = request {
+        if request.operation == "invoke" {
+            return reject_provider(
+                &mut stream,
+                Some(&request),
+                "provider_busy",
+                "Provider host connections are busy; no provider was started",
+            )
+            .await;
+        }
+        return write_frame(
+            &mut stream,
+            &reply(
+                "native_error",
+                "",
+                "Native host connections are busy; no native effect was admitted".into(),
+            ),
+        )
+        .await;
+    }
+    reject_provider(
+        &mut stream,
+        None,
+        "provider_request_refused",
+        "Provider connection was refused before launch",
+    )
+    .await
 }
 
 struct HostCleanup {
@@ -1217,11 +1819,7 @@ async fn serve(data: PathBuf) -> Result<Value, String> {
         pid: std::process::id(),
         socket: socket.to_string_lossy().into(),
         auth,
-        executable: std::env::current_exe()
-            .and_then(|path| path.canonicalize())
-            .map_err(|_| "Cannot identify native provider binary".to_string())?
-            .to_string_lossy()
-            .into(),
+        executable: process_identity()?.executable.to_string_lossy().into(),
     });
     write_private(
         &state_path(&data),
@@ -1233,6 +1831,7 @@ async fn serve(data: PathBuf) -> Result<Value, String> {
     let active = Arc::new(AtomicUsize::new(0));
     let jobs = Arc::new(Semaphore::new(4));
     let native_jobs = Arc::new(Semaphore::new(2));
+    let owned_receipts = Arc::new(AtomicUsize::new(0));
     let connections = Arc::new(Semaphore::new(16));
     let (shutdown, signal) = watch::channel(false);
     let mut tasks = tokio::task::JoinSet::new();
@@ -1250,12 +1849,16 @@ async fn serve(data: PathBuf) -> Result<Value, String> {
             result = &mut termination => break result,
             result = listener.accept() => {
                 let (stream, _) = match result { Ok(connection) => connection, Err(_) => break Err("Provider host listener failed".to_string()) };
-                let Ok(permit) = connections.clone().try_acquire_owned() else { continue; };
-                let (state, accepting, active, jobs, native_jobs, lifecycle, signal) = (state.clone(), accepting.clone(), active.clone(), jobs.clone(), native_jobs.clone(), lifecycle.clone(), signal.clone());
-                tasks.spawn(async move { let _permit = permit; let _ = connection(stream, state, accepting, active, jobs, native_jobs, lifecycle, signal).await; });
+                let Ok(permit) = connections.clone().try_acquire_owned() else {
+                    let _ = refuse_saturated_connection(stream, &state).await;
+                    continue;
+                };
+                let (state, accepting, active, jobs, native_jobs, owned_receipts, lifecycle, signal) = (state.clone(), accepting.clone(), active.clone(), jobs.clone(), native_jobs.clone(), owned_receipts.clone(), lifecycle.clone(), signal.clone());
+                tasks.spawn(async move { let _permit = permit; let _ = connection(stream, state, accepting, active, jobs, native_jobs, owned_receipts, lifecycle, signal).await; });
             },
             _ = rollover.tick() => {
-                if refresh_lifecycle(&lifecycle, &state).await.is_err() {
+                if refresh_lifecycle(&lifecycle, &state).await.is_err()
+                    || refresh_provider_outcomes(&lifecycle, &owned_receipts).is_err() {
                     if let Ok(mut value) = lifecycle.lock() { value.upgrade_identity_unknown = true; }
                     continue;
                 }
@@ -1263,6 +1866,7 @@ async fn serve(data: PathBuf) -> Result<Value, String> {
                 let value = lifecycle.lock().map_err(|_| "Provider lifecycle lock failed".to_string())?;
                 if value.upgrade_pending && !value.upgrade_identity_unknown && value.coordinators.is_empty()
                     && value.native_launch_unknown == 0
+                    && value.unfinished_provider_outcomes == 0
                     && active.load(Ordering::SeqCst) == 0 && connections.available_permits() == 16 {
                     *admission = false;
                     break Ok(());
@@ -1330,6 +1934,7 @@ async fn readiness_at(data: &Path) -> Result<Value, String> {
         json!({"provider_host":"running","pid":state.pid,"active":status.active,"accepting":status.accepting,
         "matching_binary":same_binary(&state).is_ok(),"coordinators":status.coordinators,"coordinator_unknown":status.coordinator_unknown,
         "native_launch_unknown":status.native_launch_unknown,
+        "unfinished_provider_outcomes":status.unfinished_provider_outcomes,
         "upgrade_pending":status.upgrade_pending,"upgrade_identity_unknown":status.upgrade_identity_unknown,
         "upgrade_monitored":status.upgrade_monitored,"lifecycle_protocol":status.lifecycle_protocol}),
     )
@@ -1369,12 +1974,10 @@ async fn launchctl(args: &[&str], required: bool) -> Result<(), String> {
 async fn install(data: PathBuf) -> Result<Value, String> {
     owner()?;
     let binary = installed_binary();
-    let own = std::env::current_exe()
-        .and_then(std::fs::metadata)
-        .map_err(|_| "Cannot identify installer binary".to_string())?;
+    let own = process_identity()?;
     let installed = std::fs::metadata(&binary)
         .map_err(|_| "Provider host requires the registry-installed native binary".to_string())?;
-    if own.dev() != installed.dev() || own.ino() != installed.ino() {
+    if own.device != installed.dev() || own.inode != installed.ino() {
         return Err(
             "Install the provider host using the registry current/source/dist/lastcorp binary"
                 .into(),
@@ -1392,6 +1995,7 @@ async fn install(data: PathBuf) -> Result<Value, String> {
             return Err("Existing provider host cannot establish coordinator ownership; reconcile its old roots before replacement".into());
         }
         if status.native_launch_unknown != 0
+            || status.unfinished_provider_outcomes != 0
             || status.coordinator_unknown != 0
             || status.upgrade_identity_unknown
         {
@@ -1399,6 +2003,7 @@ async fn install(data: PathBuf) -> Result<Value, String> {
         }
         let drained = control(&data, "drain").await?;
         if drained.native_launch_unknown != 0
+            || drained.unfinished_provider_outcomes != 0
             || drained.coordinator_unknown != 0
             || drained.upgrade_identity_unknown
         {
@@ -1417,6 +2022,7 @@ async fn install(data: PathBuf) -> Result<Value, String> {
         loop {
             let status = control(&data, "ping").await?;
             if status.native_launch_unknown != 0
+                || status.unfinished_provider_outcomes != 0
                 || status.coordinator_unknown != 0
                 || status.upgrade_identity_unknown
             {
@@ -1487,6 +2093,16 @@ pub async fn command(args: &[String]) -> Result<Value, String> {
         return Err("Provider host lifecycle is an owner operation".into());
     }
     let action = args.first().map(String::as_str).unwrap_or("status");
+    if action == "outcome" {
+        let run = args
+            .iter()
+            .position(|arg| arg == "--run")
+            .and_then(|index| args.get(index + 1))
+            .ok_or(
+                "usage: provider-host outcome --run <native-run-UUID> [--data-dir <app-data>]",
+            )?;
+        return outcome_at(&data_dir(args)?, run);
+    }
     if !matches!(action, "serve" | "install" | "status") {
         return Err(
             "usage: lastcorp provider-host serve|install|status [--data-dir <app-data>]".into(),

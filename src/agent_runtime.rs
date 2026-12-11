@@ -86,8 +86,9 @@ impl AgentRuntime {
         tokio::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))
             .await
             .map_err(|e| error("runtime_socket", e.to_string()))?;
-        let tool_bin =
-            std::env::current_exe().map_err(|e| error("runtime_executable", e.to_string()))?;
+        let tool_bin = crate::provider_host::startup_executable()
+            .map_err(|e| error("runtime_executable", e))?
+            .to_path_buf();
         Ok((
             Arc::new(Self {
                 supervisor,
@@ -690,20 +691,32 @@ impl AgentRuntime {
             self.turn_outcome(agent_id, &run_id, outcome, confirmed, &outcome_summary)
                 .await?;
             if let Err(refusal) = &result {
-                if refusal.code == "operational_provider_unavailable" {
+                if matches!(
+                    refusal.code.as_str(),
+                    "operational_provider_unavailable"
+                        | "operational_provider_not_started"
+                        | "operational_provider_deferred"
+                ) {
                     // This router code is emitted only before process launch.
                     // A health change after admission must not spend a turn or
                     // stop descendants that still own useful work.
-                    let admission = refusal
-                        .reason
-                        .as_deref()
-                        .and_then(|reason| {
-                            serde_json::from_str::<OperationalReadiness>(reason).ok()
-                        })
-                        .filter(|readiness| !matches!(readiness, OperationalReadiness::Ready))
-                        .unwrap_or_else(|| OperationalReadiness::Unavailable {
+                    let admission = if refusal.code == "operational_provider_deferred" {
+                        OperationalReadiness::Cooldown {
+                            wake_at: format_rfc3339_secs(now_epoch_secs() + 30),
                             reason: refusal.message.clone(),
-                        });
+                        }
+                    } else {
+                        refusal
+                            .reason
+                            .as_deref()
+                            .and_then(|reason| {
+                                serde_json::from_str::<OperationalReadiness>(reason).ok()
+                            })
+                            .filter(|readiness| !matches!(readiness, OperationalReadiness::Ready))
+                            .unwrap_or_else(|| OperationalReadiness::Unavailable {
+                                reason: refusal.message.clone(),
+                            })
+                    };
                     if self
                         .park_provider(agent_id, &run_id, &admission, true)
                         .await?
@@ -766,11 +779,13 @@ impl AgentRuntime {
                 .await?;
                 continue;
             }
-            if result
-                .as_ref()
-                .is_err_and(|e| e.code == "operational_turn_timeout")
-            {
-                self.park_continuation(agent_id, &run_id, "Confirmed turn timeout; reconcile saved work and external state before continuing", true).await?;
+            if result.as_ref().is_err_and(|e| {
+                matches!(
+                    e.code.as_str(),
+                    "operational_turn_timeout" | "operational_reply_lost"
+                )
+            }) {
+                self.park_continuation(agent_id, &run_id, "Provider cleanup confirmed; inspect saved work and native effect receipts before continuing without replay", true).await?;
                 continue;
             }
             let route = result?;

@@ -4173,8 +4173,41 @@ pub(crate) async fn invoke_local_operational_codex(
     prompt: &str,
     cwd: &str,
     extra_env: &[(String, String)],
+    cancel: tokio::sync::watch::Receiver<bool>,
+    timeout_ms: u64,
+    outcome: &mut crate::provider_outcome::ProviderOutcome,
+) -> Result<OperationalReply, OperationalFailure> {
+    let result = invoke_tracked_operational_codex(
+        model, prompt, cwd, extra_env, cancel, timeout_ms, outcome,
+    )
+    .await;
+    if !outcome.has_spawned()
+        && !matches!(
+            &result,
+            Err(OperationalFailure::Runtime {
+                code: "operational_stop_unconfirmed",
+                ..
+            })
+        )
+    {
+        outcome.no_spawn().map_err(|_| {
+            OperationalFailure::runtime(
+                "operational_turn_failed",
+                "Provider was not started but its native no-start receipt could not be saved",
+            )
+        })?;
+    }
+    result
+}
+
+async fn invoke_tracked_operational_codex(
+    model: &str,
+    prompt: &str,
+    cwd: &str,
+    extra_env: &[(String, String)],
     mut cancel: tokio::sync::watch::Receiver<bool>,
     timeout_ms: u64,
+    outcome: &mut crate::provider_outcome::ProviderOutcome,
 ) -> Result<OperationalReply, OperationalFailure> {
     if *cancel.borrow() {
         return Ok(OperationalReply::Cancelled);
@@ -4393,6 +4426,25 @@ pub(crate) async fn invoke_local_operational_codex(
         )
     })?;
     let process_group = child.id();
+    // Persist the actual owned PID/birth/group immediately after spawn. Any
+    // journal failure still drains this exact child before returning; dropping
+    // an audit future must never abandon a provider process group.
+    let spawn_receipt = match process_group {
+        Some(pid) => outcome.spawned(pid).await,
+        None => Err("Provider process group is missing".into()),
+    };
+    if spawn_receipt.is_err() {
+        let stopped = stop_operational_process(&mut child, process_group).await;
+        let saved = outcome.cleanup(stopped.is_ok());
+        stopped?;
+        saved.map_err(|_| {
+            OperationalFailure::runtime(
+                "operational_turn_failed",
+                "Provider cleanup was confirmed but its native receipt could not be saved",
+            )
+        })?;
+        return Err(OperationalFailure::runtime("operational_turn_failed", "Provider was stopped after its spawn receipt could not be confirmed; progress was preserved"));
+    }
     let input = prompt.as_bytes().to_vec();
     let stdin = child.stdin.take();
     let writer = tokio::spawn(async move {
@@ -4434,6 +4486,7 @@ pub(crate) async fn invoke_local_operational_codex(
     // or resumes the shared workspace. Retain `wait` so normal route outcomes
     // still reflect the provider's original exit status, not cleanup signals.
     let stop = stop_operational_process(&mut child, process_group).await;
+    let cleanup_receipt = outcome.cleanup(stop.is_ok());
     writer.abort();
     let stderr = match tokio::time::timeout(Duration::from_secs(1), &mut reader).await {
         Ok(Ok(stderr)) => stderr,
@@ -4443,6 +4496,12 @@ pub(crate) async fn invoke_local_operational_codex(
         }
     };
     stop?;
+    cleanup_receipt.map_err(|_| {
+        OperationalFailure::runtime(
+            "operational_turn_failed",
+            "Provider cleanup was confirmed but its native receipt could not be saved",
+        )
+    })?;
     let status = match wait {
         Wait::Cancelled => return Ok(OperationalReply::Cancelled),
         Wait::TimedOut => {
