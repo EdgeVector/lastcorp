@@ -4157,6 +4157,15 @@ fn redact_operational_credentials(reply: &str, extra_env: &[(String, String)]) -
     clean
 }
 
+fn disable_codex_connected_authority(command: &mut Command) {
+    // Hosted app/plugin tools are separate from shell sandbox/network grants.
+    // Disable their feature gates explicitly; ignoring user config and clearing
+    // local MCP servers does not disable capabilities enabled by default.
+    for feature in ["apps", "plugins", "remote_plugin"] {
+        command.arg("--disable").arg(feature);
+    }
+}
+
 async fn invoke_operational_codex(
     model: &str,
     prompt: &str,
@@ -4304,6 +4313,7 @@ async fn invoke_tracked_operational_codex(
         "-c",
         "model_reasoning_effort=\"medium\"",
     ]);
+    disable_codex_connected_authority(&mut cmd);
     let quoted = |value: &str| serde_json::to_string(value).expect("string");
     let mut filesystem = vec![
         "\":root\"=\"deny\"".to_string(),
@@ -4662,6 +4672,7 @@ async fn invoke_provider_cli(
                 "-c",
                 "model_reasoning_effort=\"low\"",
             ]);
+            disable_codex_connected_authority(&mut cmd);
             // Grounded reasoning gets telemetry in its prompt and has no tools
             // or filesystem grants beyond Codex's native read-only baseline.
             cmd.args([

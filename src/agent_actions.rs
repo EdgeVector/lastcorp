@@ -2212,6 +2212,11 @@ async fn open_pr(
             "PR content contains a native credential",
         ));
     }
+    // Make the native merge owner visible to other clients sharing the same
+    // GitHub account. This notice is coordination metadata, not a remote gate.
+    let body = format!(
+        "{body}\n\n<!-- lastcorp-managed -->\nMerge owner: LastCorp's native runner. Please leave merge to that runner; it verifies source-bound operational proofs, independent review and owner holds. Do not enable auto-merge or merge this PR from another client.\n"
+    );
     let existing = gh(
         token,
         &[

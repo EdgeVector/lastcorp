@@ -12,6 +12,7 @@ use crate::time_util::{
 use lastdb_app_client::{Key, Write};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use uuid::Uuid;
@@ -1045,22 +1046,46 @@ async fn work_snapshot_once(db: &LastDbClient, agent_id: &str) -> Result<Value, 
     Ok(snapshot)
 }
 
-pub(crate) async fn work_snapshot_from_root(
-    db: &LastDbClient,
-    root_id: &str,
-    root: &Value,
-    revision: &str,
-) -> Result<Value, LastDbError> {
-    if root["spec"]["agent_id"].as_str() != Some(root_id)
-        || root["spec"]["root_agent"].as_str() != Some(root_id)
-        || !root["spec"]["parent_agent"].is_null()
-    {
+/// Preserve the accepted native assignment independently of mutable plans and
+/// abbreviated work previews. Scoped tools cannot replace an existing spec.
+fn root_assignment(root_id: &str, root: &Value) -> Result<Value, LastDbError> {
+    let spec: AgentSpec = serde_json::from_value(root["spec"].clone()).map_err(|_| {
+        error(
+            409,
+            "invalid_runtime_record",
+            "Team root assignment spec is missing or invalid",
+        )
+    })?;
+    validate_spec(&spec).map_err(|_| {
+        error(
+            409,
+            "invalid_runtime_record",
+            "Team root assignment exceeds its accepted spec bounds",
+        )
+    })?;
+    if spec.agent_id != root_id || spec.root_agent != root_id || spec.parent_agent.is_some() {
         return Err(error(
             409,
             "invalid_runtime_record",
             "Team root identity is invalid",
         ));
     }
+    // Hash exact UTF-8 content, not runtime revision, child goal or shared plan.
+    // No normalization/truncation may change an accepted assignment's digest.
+    let content_digest = format!("{:x}", Sha256::digest(spec.goal.as_bytes()));
+    Ok(
+        json!({"root_agent":spec.root_agent,"project":spec.project,"workspace":spec.workspace,
+        "goal":spec.goal,"content_digest":content_digest}),
+    )
+}
+
+pub(crate) async fn work_snapshot_from_root(
+    db: &LastDbClient,
+    root_id: &str,
+    root: &Value,
+    revision: &str,
+) -> Result<Value, LastDbError> {
+    let assignment = root_assignment(root_id, root)?;
     let ids = member_ids(root.get("work_ids"), MAX_WORK, "work")?;
     let slugs: Vec<String> = ids.iter().map(|id| work_slug(id)).collect();
     let mut keys = Vec::with_capacity(ids.len() * 2);
@@ -1171,7 +1196,7 @@ pub(crate) async fn work_snapshot_from_root(
             "result":bounded_text(result,detail_budget - detail_part * 2),"disposition":meta["disposition"]}));
     }
     Ok(
-        json!({"root_agent":root_id,"project":root["spec"]["project"],"revision":revision,
+        json!({"root_agent":root_id,"project":root["spec"]["project"],"revision":revision,"root_assignment":assignment,
         "total":items.len(),"unfinished_count":unfinished,"all_terminal":unfinished == 0,"items":items}),
     )
 }
@@ -2476,7 +2501,7 @@ pub async fn adopt_legacy_work(
 
 fn management_tool_guide() -> String {
     r#"Use the real shell tool to call `lastcorp tool OP --request-id ID` with one JSON arguments object on stdin. Choose a stable ID per intended operation; reuse it only to retry that same operation. The runtime supplies identity and credentials; never print them. Operations:
-- spawn_agent: {"goal":"bounded assignment","max_turns":1}; optional agent_id and wall_time_secs. Child allocations come from your remaining turns and must leave one turn for your continuation. Give a child >=3 turns if it needs to delegate.
+- spawn_agent: {"goal":"bounded assignment","max_turns":1}; optional agent_id and wall_time_secs. Child allocations come from your remaining turns and must leave one turn for your continuation. Give a child >=3 turns if it needs to delegate. The child goal defines its delegated role; native root_assignment preserves the original acceptance separately from this goal and mutable project context.
 - inspect_agent: {"agent_id":"ID"}; defaults to yourself. Returns agent status, spec, children, remaining turns, result/summary, and checkpoint.
 - message_agent: {"agent_id":"ID","message":"facts or request"}.
 - stop_agent: {"agent_id":"your child ID"}. Stops owned execution; unfinished work remains.
