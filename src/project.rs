@@ -1,12 +1,13 @@
 //! Project lead sessions and CEO decisions, keyed by the project register's yard and slug.
 
 use crate::company::{comm_message, CompanySupervisor};
+use crate::lastdb::mutation;
 use crate::lastdb::{LastDbError, StoredRecord};
 use crate::probes::{probe_project_register, ProjectRegisterItem};
 use crate::registry_catalog::declared_project_register_cli_command;
 use crate::schemas::{SCHEMA_AGENT_STATE, SCHEMA_COMM_MESSAGE, SCHEMA_PROJECT_RUN};
 use crate::time_util::{format_rfc3339_secs, now_epoch_secs, now_rfc3339, parse_rfc3339_secs};
-use lastdb_app_client::{Key, Write};
+use lastdb_app_client::WriteItem;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -248,18 +249,22 @@ fn message(
     kind: &str,
     subject: &str,
     body: &str,
-) -> Write {
+) -> WriteItem {
     let (_, range, value) = comm_message(
         inbox, thread, sender, recipient, kind, subject, body, "unread", "",
     );
-    Write::create(SCHEMA_COMM_MESSAGE, Key::hash_range(inbox, &range), value)
+    mutation::create(
+        SCHEMA_COMM_MESSAGE,
+        mutation::key_range(inbox, &range),
+        value,
+    )
 }
 
-fn run_write(key: &str, revision: Option<&str>, run: &ProjectRun) -> Write {
+fn run_write(key: &str, revision: Option<&str>, run: &ProjectRun) -> WriteItem {
     let value = json!(run);
     match revision {
-        Some(rev) => Write::replace(SCHEMA_PROJECT_RUN, Key::hash(key), value, rev),
-        None => Write::create(SCHEMA_PROJECT_RUN, Key::hash(key), value),
+        Some(rev) => mutation::replace(SCHEMA_PROJECT_RUN, mutation::key(key), value, rev),
+        None => mutation::create(SCHEMA_PROJECT_RUN, mutation::key(key), value),
     }
 }
 
@@ -458,7 +463,7 @@ pub async fn show(sup: &CompanySupervisor, key: &str) -> Result<Value, LastDbErr
     )
 }
 
-fn conflict_notice(thread: &str, key: &str, other: &str, sender: &str, detail: &str) -> Write {
+fn conflict_notice(thread: &str, key: &str, other: &str, sender: &str, detail: &str) -> WriteItem {
     message(CEO, thread, sender, CEO, "escalation", "Project conflict needs a CEO decision", &format!(
         "Projects: {key} and {other}\n\n{detail}\n\nOpen the project in LastCorp or run lastcorp project resolve {key}."
     ))

@@ -13,10 +13,11 @@
 //! every legacy agent's owned repositories and domain ownership.
 
 use crate::company::CompanySupervisor;
+use crate::lastdb::mutation;
 use crate::lastdb::{LastDbError, StoredRecord};
 use crate::schemas::{SCHEMA_AGENT_DOC, SCHEMA_AGENT_REGISTRY, SCHEMA_AGENT_STATE};
 use crate::time_util::now_rfc3339;
-use lastdb_app_client::{Key, Write};
+use lastdb_app_client::WriteItem;
 use serde_json::{json, Value};
 
 /// Agents whose cycles are chosen by id in `run_single_agent_cycle`; renaming them would
@@ -127,8 +128,8 @@ fn doc_range(row: &StoredRecord) -> Result<String, LastDbError> {
 }
 
 /// Split writes into batches of bounded size, keeping their order.
-fn batches(writes: Vec<(usize, Write)>) -> Vec<Vec<Write>> {
-    let mut out: Vec<Vec<Write>> = Vec::new();
+fn batches(writes: Vec<(usize, WriteItem)>) -> Vec<Vec<WriteItem>> {
+    let mut out: Vec<Vec<WriteItem>> = Vec::new();
     let mut size = 0usize;
     for (bytes, write) in writes {
         if out.is_empty() || size + bytes > BATCH_BYTES {
@@ -156,9 +157,9 @@ async fn delete_old(
     for row in docs {
         deletes.push((
             64,
-            Write::delete(
+            mutation::delete(
                 SCHEMA_AGENT_DOC,
-                Key::hash_range(from, &doc_range(row)?),
+                mutation::key_range(from, &doc_range(row)?),
                 &row.revision,
             ),
         ));
@@ -166,14 +167,14 @@ async fn delete_old(
     if let Some(row) = state {
         deletes.push((
             64,
-            Write::delete(SCHEMA_AGENT_STATE, Key::hash(from), &row.revision),
+            mutation::delete(SCHEMA_AGENT_STATE, mutation::key(from), &row.revision),
         ));
     }
     // The registry goes last: its absence is what stops the old loop.
     if let Some(row) = registry {
         deletes.push((
             64,
-            Write::delete(SCHEMA_AGENT_REGISTRY, Key::hash(from), &row.revision),
+            mutation::delete(SCHEMA_AGENT_REGISTRY, mutation::key(from), &row.revision),
         ));
     }
     let count = deletes.len();
@@ -299,10 +300,10 @@ pub async fn rename(sup: &CompanySupervisor, args: &[String]) -> Result<Value, L
         let mut record = rw.value(&row.record);
         record["owner_id"] = json!(to);
         record["updated_at"] = json!(now);
-        let key = Key::hash_range(&to, &range);
+        let key = mutation::key_range(&to, &range);
         let write = match copied.get(&range) {
-            Some(revision) => Write::replace(SCHEMA_AGENT_DOC, key, record.clone(), revision),
-            None => Write::create(SCHEMA_AGENT_DOC, key, record.clone()),
+            Some(revision) => mutation::replace(SCHEMA_AGENT_DOC, key, record.clone(), revision),
+            None => mutation::create(SCHEMA_AGENT_DOC, key, record.clone()),
         };
         doc_writes.push((size_of(&record), write));
     }
@@ -329,8 +330,8 @@ pub async fn rename(sup: &CompanySupervisor, args: &[String]) -> Result<Value, L
     state["last_signal_summary"] = json!(format!("Renamed from {from} at {now}"));
     sup.db
         .write_list(vec![
-            Write::create(SCHEMA_AGENT_REGISTRY, Key::hash(&to), registry),
-            Write::create(SCHEMA_AGENT_STATE, Key::hash(&to), state),
+            mutation::create(SCHEMA_AGENT_REGISTRY, mutation::key(&to), registry),
+            mutation::create(SCHEMA_AGENT_STATE, mutation::key(&to), state),
         ])
         .await?;
 
@@ -399,9 +400,9 @@ pub async fn rename_repo(sup: &CompanySupervisor, args: &[String]) -> Result<Val
         changed.push(row.key.hash.clone());
         writes.push((
             size_of(&record),
-            Write::replace(
+            mutation::replace(
                 SCHEMA_AGENT_STATE,
-                Key::hash(&row.key.hash),
+                mutation::key(&row.key.hash),
                 record,
                 &row.revision,
             ),
@@ -435,9 +436,9 @@ pub async fn rename_repo(sup: &CompanySupervisor, args: &[String]) -> Result<Val
         }
         writes.push((
             size_of(&record),
-            Write::replace(
+            mutation::replace(
                 SCHEMA_AGENT_REGISTRY,
-                Key::hash(&row.key.hash),
+                mutation::key(&row.key.hash),
                 record,
                 &row.revision,
             ),

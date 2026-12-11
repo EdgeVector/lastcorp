@@ -360,10 +360,11 @@ async fn probe_project_register_uncached() -> ProjectRegisterSignal {
 pub async fn probe_lastdb_node() -> NodeSignal {
     let mut sig = NodeSignal::default();
 
-    // Node facts come from the crate's `node_status` / `node_ops`, which find the owner socket
-    // through the `lastdb` command. Inside the per-app capability sandbox (`LASTDB_IN_APP_SANDBOX=1`),
-    // owner-socket access is denied by design; fall back to probing our bound capability socket directly
-    // so Guardians never report a false `cloud_sync: offline` / `degraded` state.
+    // Node facts come from the node's own `lastdb status --json` / `lastdb ops --json`, parsed
+    // as the contract's `CliStatusJson` / `CliOpsJson`; the command finds the owner socket.
+    // Inside the per-app capability sandbox (`LASTDB_IN_APP_SANDBOX=1`), owner-socket access is
+    // denied by design; fall back to probing our bound capability socket directly so Guardians
+    // never report a false `cloud_sync: offline` / `degraded` state.
     let in_app_sandbox = env::var("LASTDB_IN_APP_SANDBOX").ok().as_deref() == Some("1");
     let owner_status = if in_app_sandbox {
         Err(())
@@ -374,21 +375,17 @@ pub async fn probe_lastdb_node() -> NodeSignal {
     };
 
     if let Ok(status) = owner_status {
-        sig.serving = status.get("daemon_status").and_then(Value::as_str) == Some("serving");
-        sig.build = status
-            .get("daemon_build")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
+        sig.serving = status.daemon_status == "serving";
+        sig.build = status.daemon_build.unwrap_or_default();
         let connected = status
-            .pointer("/cloud_sync/connected")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+            .cloud_sync
+            .as_ref()
+            .is_some_and(|sync| sync.connected);
         sig.cloud_sync = if connected { "connected" } else { "offline" }.to_string();
         let open = status
-            .pointer("/databases/open")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
+            .databases
+            .as_ref()
+            .map_or(0, |databases| databases.open);
         sig.databases = format!("{} database(s) open", open);
     } else {
         let app_db = crate::lastdb::LastDbClient::from_env();
@@ -405,76 +402,38 @@ pub async fn probe_lastdb_node() -> NodeSignal {
         return sig;
     }
 
-    let ops_json = crate::lastdb::ops_json(Duration::from_secs(5)).await.ok();
-    if let Some(ops_json) = ops_json {
-        sig.uptime_secs = ops_json
-            .get("uptime_secs")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        if let Some(calls) = ops_json.get("calls").and_then(|v| v.as_array()) {
-            let mut caller_totals: Vec<(u64, String)> = Vec::new();
-            for row in calls {
-                let count = row
-                    .get("requests")
-                    .or_else(|| row.get("count"))
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0);
-                sig.total_requests += count;
-
-                let slowest = row
-                    .get("slowest_ns")
-                    .and_then(|v| v.as_f64())
-                    .map(|ns| ns / 1_000_000.0)
-                    .or_else(|| row.get("slowest_ms").and_then(|v| v.as_f64()))
-                    .or_else(|| {
-                        row.get("slowest_us")
-                            .and_then(|v| v.as_f64())
-                            .map(|us| us / 1000.0)
-                    })
-                    .unwrap_or(0.0);
-                if slowest > sig.slowest_ms {
-                    sig.slowest_ms = slowest;
-                }
-
-                if let Some(refused) = row.get("refused").and_then(|v| v.as_object()) {
-                    for val in refused.values() {
-                        sig.refused_requests += val.as_u64().unwrap_or(0);
-                    }
-                }
-
-                let route = row
-                    .get("call")
-                    .or_else(|| row.get("route"))
-                    .or_else(|| row.get("path"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                if route.starts_with("/api/query")
-                    || route.starts_with("/api/list")
-                    || route.starts_with("/api/db/list")
-                    || route.starts_with("/api/changes")
-                {
-                    let caller = row
-                        .get("client")
-                        .or_else(|| row.get("caller"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("unknown");
-                    let entry = format!("{} -> {} ({}x)", caller, route, count);
-                    if !sig.retired_route_hits.contains(&entry) {
-                        sig.retired_route_hits.push(entry);
-                    }
-                }
-
-                let label = row
-                    .get("client")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| row.get("caller").and_then(|v| v.as_str()))
-                    .unwrap_or("owner");
-                caller_totals.push((count, format!("{} {} ({})", label, route, count)));
+    if let Ok(ops) = crate::lastdb::ops_json(Duration::from_secs(5)).await {
+        sig.uptime_secs = ops.uptime_secs;
+        let mut caller_totals: Vec<(u64, String)> = Vec::new();
+        for row in &ops.calls {
+            let count = row.count;
+            sig.total_requests += count;
+            let slowest = row.slowest_ns as f64 / 1_000_000.0;
+            if slowest > sig.slowest_ms {
+                sig.slowest_ms = slowest;
             }
-            caller_totals.sort_by(|a, b| b.0.cmp(&a.0));
-            sig.top_callers = caller_totals.into_iter().take(5).map(|(_, s)| s).collect();
+            sig.refused_requests += row.refused.values().sum::<u64>();
+
+            let route = row.call.as_str();
+            let label = row
+                .client
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(row.caller.as_str());
+            if route.starts_with("/api/query")
+                || route.starts_with("/api/list")
+                || route.starts_with("/api/db/list")
+                || route.starts_with("/api/changes")
+            {
+                let entry = format!("{} -> {} ({}x)", label, route, count);
+                if !sig.retired_route_hits.contains(&entry) {
+                    sig.retired_route_hits.push(entry);
+                }
+            }
+            caller_totals.push((count, format!("{} {} ({})", label, route, count)));
         }
+        caller_totals.sort_by(|a, b| b.0.cmp(&a.0));
+        sig.top_callers = caller_totals.into_iter().take(5).map(|(_, s)| s).collect();
     }
 
     sig

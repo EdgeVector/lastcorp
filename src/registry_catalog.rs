@@ -514,7 +514,6 @@ fn build_isolated_dependency_cli_command(bin: &str, args: &[&str]) -> tokio::pro
     cmd.env_remove("LASTDB_APP")
         .env_remove("LASTDB_APP_ID")
         .env_remove("LASTDB_SOCKET_PATH")
-        .env_remove("FOLDDB_SOCKET_PATH")
         .env_remove("LASTDB_APP_DATA");
     cmd.kill_on_drop(true);
     cmd

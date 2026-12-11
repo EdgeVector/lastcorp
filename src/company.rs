@@ -1,3 +1,4 @@
+use crate::lastdb::mutation;
 use crate::lastdb::{LastDbClient, LastDbError, StoredRecord};
 use crate::probes::{
     metrics_summary_json, probe_failure_review_scopes, probe_github_prs, probe_github_prs_batched,
@@ -9,7 +10,6 @@ use crate::time_util::{
     format_rfc3339_millis, inv_ts_range_key, now_epoch_ms, now_epoch_secs, now_rfc3339,
     parse_rfc3339_secs, today_ymd,
 };
-use lastdb_app_client::{Key, Write};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -609,10 +609,13 @@ impl CompanySupervisor {
                 record["CreatedAt"] = json!(now);
             }
             writes.push(match registry {
-                Some(row) => {
-                    Write::replace(SCHEMA_AGENT_REGISTRY, Key::hash(id), record, &row.revision)
-                }
-                None => Write::create(SCHEMA_AGENT_REGISTRY, Key::hash(id), record),
+                Some(row) => mutation::replace(
+                    SCHEMA_AGENT_REGISTRY,
+                    mutation::key(id),
+                    record,
+                    &row.revision,
+                ),
+                None => mutation::create(SCHEMA_AGENT_REGISTRY, mutation::key(id), record),
             });
         }
         if overwrite_state_meta || state.is_none() {
@@ -639,18 +642,18 @@ impl CompanySupervisor {
             );
             writes.push(match state {
                 Some(row) => {
-                    Write::replace(SCHEMA_AGENT_STATE, Key::hash(id), record, &row.revision)
+                    mutation::replace(SCHEMA_AGENT_STATE, mutation::key(id), record, &row.revision)
                 }
-                None => Write::create(SCHEMA_AGENT_STATE, Key::hash(id), record),
+                None => mutation::create(SCHEMA_AGENT_STATE, mutation::key(id), record),
             });
         }
         for ((slug, title, kind, body), previous) in
             default_docs.into_iter().zip(existing.iter().skip(2))
         {
             if previous.is_none() {
-                writes.push(Write::create(
+                writes.push(mutation::create(
                     SCHEMA_AGENT_DOC,
-                    Key::hash_range(id, slug),
+                    mutation::key_range(id, slug),
                     json!({
                         "owner_id": id,
                         "doc_slug": slug,

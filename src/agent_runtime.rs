@@ -1040,7 +1040,7 @@ impl AgentRuntime {
         attempt: ProviderAttempt,
         attention: TurnAttentionKind,
     ) -> Result<bool, LastDbError> {
-        use lastdb_app_client::{Key, Write};
+        use crate::lastdb::mutation;
         let refund = matches!(attempt, ProviderAttempt::UnstartedReservation);
         let started = matches!(attempt, ProviderAttempt::Started);
         let (wake, reason) = match admission {
@@ -1201,9 +1201,9 @@ impl AgentRuntime {
             state["last_heartbeat_at"] = json!(now_rfc3339());
             let writes = vec![
                 agent_tools::doc_write(agent, "runtime", &body, agent, Some(row))?,
-                Write::replace(
+                mutation::replace(
                     SCHEMA_AGENT_STATE,
-                    Key::hash(agent),
+                    mutation::key(agent),
                     state,
                     &state_row.revision,
                 ),
@@ -1480,7 +1480,7 @@ impl AgentRuntime {
     }
 
     async fn claim_run(&self, agent: &str, run: &str) -> Result<(), LastDbError> {
-        use lastdb_app_client::{Key, Write};
+        use crate::lastdb::mutation;
         // Shared-root children may race on the same ownership fence. Only
         // these no-effect conditional admissions are retried, never a provider.
         for _ in 0..8 {
@@ -1534,9 +1534,9 @@ impl AgentRuntime {
             body["owner_action_id"] = Value::Null;
             record["body_markdown"] = json!(body.to_string());
             record["updated_at"] = json!(now_rfc3339());
-            writes.push(Write::replace(
+            writes.push(mutation::replace(
                 SCHEMA_AGENT_DOC,
-                Key::hash_range(agent, "runtime"),
+                mutation::key_range(agent, "runtime"),
                 record,
                 &row.revision,
             ));

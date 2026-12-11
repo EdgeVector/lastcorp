@@ -2,10 +2,11 @@
 //! action policy, an approval, a proof receipt, or a replacement for WorkItems.
 
 use crate::agent_tools::{self, AgentContext, ToolRequest};
+use crate::lastdb::mutation;
 use crate::lastdb::{LastDbClient, LastDbError, StoredRecord};
 use crate::schemas::{SCHEMA_AGENT_DOC, SCHEMA_COMM_MESSAGE, SCHEMA_WORK_ITEM};
 use crate::time_util::now_rfc3339;
-use lastdb_app_client::{Key, Write};
+use lastdb_app_client::WriteItem;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{collections::HashSet, path::PathBuf, process::Stdio, sync::OnceLock, time::Duration};
@@ -17,7 +18,7 @@ const OUTPUT_LIMIT: usize = 1024 * 1024;
 
 pub struct Prepared {
     pub result: Value,
-    pub writes: Vec<Write>,
+    pub writes: Vec<WriteItem>,
 }
 
 fn error(status: u16, code: &str, message: impl Into<String>) -> LastDbError {
@@ -300,7 +301,6 @@ async fn run_dependency(
             "LASTDB_APP",
             "LASTDB_APP_ID",
             "LASTDB_SOCKET_PATH",
-            "FOLDDB_SOCKET_PATH",
             "LASTDB_APP_DATA",
             "LASTDB_APP_DATA_DIR",
             "LASTDB_APP_CAPABILITY_ID",
@@ -1084,9 +1084,9 @@ pub async fn prepare_ack(
         }
         let mut record = row.record;
         record["msg_status"] = json!("processed");
-        writes.push(Write::replace(
+        writes.push(mutation::replace(
             SCHEMA_COMM_MESSAGE,
-            Key::hash_range(&ctx.agent_id, range),
+            mutation::key_range(&ctx.agent_id, range),
             record,
             &row.revision,
         ));

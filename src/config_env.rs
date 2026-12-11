@@ -222,7 +222,6 @@ pub fn lastdb_cli_xdg_state_home() -> PathBuf {
 pub fn configure_lastdb_subprocess_env(cmd: &mut tokio::process::Command, clear_sock: bool) {
     if clear_sock {
         cmd.env_remove("LASTDB_SOCKET_PATH")
-            .env_remove("FOLDDB_SOCKET_PATH")
             .env_remove("LASTDB_SOCKET")
             .env_remove("LASTDB_APP_CAPABILITY_ID");
     }

@@ -137,7 +137,6 @@ async fn exec_cmd(
         cmd.env_remove("LASTDB_APP")
             .env_remove("LASTDB_APP_ID")
             .env_remove("LASTDB_SOCKET_PATH")
-            .env_remove("FOLDDB_SOCKET_PATH")
             .env_remove("LASTDB_SOCKET")
             .env_remove("LASTDB_APP_DATA")
             .env_remove("LASTDB_APP_CAPABILITY_ID");

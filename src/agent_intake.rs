@@ -2,13 +2,14 @@
 //! not agent context. A workspace is consumed by one root; it is never reset or
 //! automatically recycled merely because a process or lease looks old.
 use crate::agent_tools::{self, AgentSpec};
+use crate::lastdb::mutation;
 use crate::lastdb::{LastDbClient, LastDbError, StoredRecord};
 use crate::schemas::{
     SCHEMA_AGENT_DOC, SCHEMA_AGENT_REGISTRY, SCHEMA_AGENT_STATE, SCHEMA_COMM_MESSAGE,
     SCHEMA_WORK_ITEM,
 };
 use crate::time_util::now_rfc3339;
-use lastdb_app_client::{Key, Write};
+use lastdb_app_client::WriteItem;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -145,10 +146,10 @@ fn validate_template(value: &Value) -> Result<PathBuf, LastDbError> {
     Ok(workspace)
 }
 
-fn write_work(id: &str, record: Value, current: Option<&StoredRecord>) -> Write {
+fn write_work(id: &str, record: Value, current: Option<&StoredRecord>) -> WriteItem {
     match current {
-        Some(row) => Write::replace(SCHEMA_WORK_ITEM, Key::hash(id), record, &row.revision),
-        None => Write::create(SCHEMA_WORK_ITEM, Key::hash(id), record),
+        Some(row) => mutation::replace(SCHEMA_WORK_ITEM, mutation::key(id), record, &row.revision),
+        None => mutation::create(SCHEMA_WORK_ITEM, mutation::key(id), record),
     }
 }
 
@@ -158,7 +159,7 @@ fn write_work(id: &str, record: Value, current: Option<&StoredRecord>) -> Write 
 pub(crate) async fn workspace_claim(
     db: &LastDbClient,
     spec: &AgentSpec,
-) -> Result<Vec<Write>, LastDbError> {
+) -> Result<Vec<WriteItem>, LastDbError> {
     let supplied = Path::new(&spec.workspace);
     let canonical = supplied
         .canonicalize()
@@ -216,7 +217,7 @@ pub(crate) async fn workspace_claim(
                     }
                     // Preserve original work/scope provenance. This conditional
                     // same-root assertion is an ownership fence, not renewal.
-                    writes.push(Write::replace(SCHEMA_AGENT_DOC, Key::hash_range(OWNER, key), row.record.clone(), &row.revision));
+                    writes.push(mutation::replace(SCHEMA_AGENT_DOC, mutation::key_range(OWNER, key), row.record.clone(), &row.revision));
                 }
                 _ => return Err(error("intake_workspace_lease", "Native workspace claim has an unknown ownership format")),
             }
@@ -238,7 +239,7 @@ pub(crate) async fn workspace_claim(
     Ok(writes)
 }
 
-fn owner_message(id: &str, title: &str, detail: &str) -> Write {
+fn owner_message(id: &str, title: &str, detail: &str) -> WriteItem {
     let (_, range, record) = crate::company::comm_message(
         "FOUNDER",
         &format!("work--{id}"),
@@ -250,9 +251,9 @@ fn owner_message(id: &str, title: &str, detail: &str) -> Write {
         "unread",
         id,
     );
-    Write::create(
+    mutation::create(
         SCHEMA_COMM_MESSAGE,
-        Key::hash_range("FOUNDER", &range),
+        mutation::key_range("FOUNDER", &range),
         record,
     )
 }
@@ -312,15 +313,15 @@ async fn blocked(
                 return Err(error("intake_owner_collision", "The reserved native intake owner belongs to another agent; reconcile it before creating work"));
             }
         } else if index == 0 {
-            writes.push(Write::create(
+            writes.push(mutation::create(
                 SCHEMA_AGENT_REGISTRY,
-                Key::hash(OWNER),
+                mutation::key(OWNER),
                 json!({
                 "AgentID":OWNER,"Role":"Native work intake","Capabilities":["native-intake"],
                 "DomainOwnership":[],"Status":"PAUSED","CreatedAt":now}),
             ));
         } else {
-            writes.push(Write::create(SCHEMA_AGENT_STATE, Key::hash(OWNER), json!({
+            writes.push(mutation::create(SCHEMA_AGENT_STATE, mutation::key(OWNER), json!({
                 "agent_id":OWNER,"title":"Native work intake","tier":"native-intake","manager_id":"FOUNDER",
                 "mission":"Retain blocked work until its native owner policy and isolated workspace are registered",
                 "current_focus":"Owner policy required; no runnable agent or workspace has been invented",
@@ -512,9 +513,9 @@ async fn prepare(
                 "owner-intake",
                 rows[1].as_ref(),
             )?,
-            Write::replace(
+            mutation::replace(
                 SCHEMA_AGENT_DOC,
-                Key::hash_range(OWNER, &template_slug),
+                mutation::key_range(OWNER, &template_slug),
                 template_row.record.clone(),
                 &template_row.revision,
             ),
@@ -558,9 +559,9 @@ async fn prepare_retry(
 ) -> Result<Value, LastDbError> {
     for _ in 0..4 {
         match prepare(db, record.clone(), workspace).await {
-            // Match the SDK's Error::Conflict conversion exactly. Other 409
+            // Only a failed write condition (409 `conflict`) is a retry. Other 409
             // refusals (workspace ownership, policy, scope) are not retries.
-            Err(e) if e.status == 409 && e.code == "conflict" => continue,
+            Err(e) if e.is_conflict() => continue,
             result => return result,
         }
     }

@@ -16,7 +16,7 @@
 //!   reloads a page only when data that page shows was written.
 
 use crate::lastdb::{LastDbClient, LastDbError};
-use lastdb_app_client::ChangeEntry;
+use lastdb_api::ChangeEntry;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;

@@ -2,10 +2,11 @@
 //! GitHub credential, policy, proof outcome, or another actor's identity.
 
 use crate::agent_tools::{self, AgentContext, ToolRequest};
+use crate::lastdb::mutation;
 use crate::lastdb::{LastDbClient, LastDbError, StoredRecord};
 use crate::schemas::SCHEMA_AGENT_DOC;
 use crate::time_util::now_rfc3339;
-use lastdb_app_client::{Key, Write};
+use lastdb_app_client::WriteItem;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -131,13 +132,13 @@ impl Drop for ActionGuard {
     }
 }
 
-fn root_fence(root: &str, row: &StoredRecord) -> Write {
+fn root_fence(root: &str, row: &StoredRecord) -> WriteItem {
     let mut value = row.record.clone();
     value["updated_by_agent"] = json!(format!("native-action:{}", uuid::Uuid::new_v4()));
     value["updated_at"] = json!(now_rfc3339());
-    Write::replace(
+    mutation::replace(
         SCHEMA_AGENT_DOC,
-        Key::hash_range(root, agent_tools::RUNTIME_SLUG),
+        mutation::key_range(root, agent_tools::RUNTIME_SLUG),
         value,
         &row.revision,
     )
@@ -196,7 +197,7 @@ fn action_index_write(
     root: &str,
     index: &Value,
     current: Option<&StoredRecord>,
-) -> Result<Write, LastDbError> {
+) -> Result<WriteItem, LastDbError> {
     indexed_action_ids(index)?;
     let raw = serde_json::to_string(index)
         .map_err(|_| error("action_index", "Native action index is not serializable"))?;
@@ -227,13 +228,13 @@ fn action_index_write(
         ));
     }
     Ok(match current {
-        Some(row) => Write::replace(
+        Some(row) => mutation::replace(
             SCHEMA_AGENT_DOC,
-            Key::hash_range(root, INDEX),
+            mutation::key_range(root, INDEX),
             record,
             &row.revision,
         ),
-        None => Write::create(SCHEMA_AGENT_DOC, Key::hash_range(root, INDEX), record),
+        None => mutation::create(SCHEMA_AGENT_DOC, mutation::key_range(root, INDEX), record),
     })
 }
 
@@ -509,7 +510,7 @@ pub async fn blocking_message_write(
     reason: &str,
     detail_ref: Value,
     _guard: &ActionGuard,
-) -> Result<Write, LastDbError> {
+) -> Result<WriteItem, LastDbError> {
     agent_tools::identifier(hold_id, "hold ID")?;
     if reason.is_empty() || reason.len() > 2000 {
         return Err(error(
@@ -1034,16 +1035,16 @@ async fn admit(
         writes.push(root_fence(&ctx.agent_id, rows[2].as_ref().expect("actor")));
     }
     // Policy and work revisions are fenced in the same transaction as admission.
-    writes.push(Write::replace(
+    writes.push(mutation::replace(
         SCHEMA_AGENT_DOC,
-        Key::hash_range(&ctx.root_agent, POLICY),
+        mutation::key_range(&ctx.root_agent, POLICY),
         policy_row.record.clone(),
         &policy_row.revision,
     ));
     let work_row = rows[3].as_ref().expect("work");
-    writes.push(Write::replace(
+    writes.push(mutation::replace(
         SCHEMA_AGENT_DOC,
-        Key::hash_range(&ctx.root_agent, &work_slug),
+        mutation::key_range(&ctx.root_agent, &work_slug),
         work_row.record.clone(),
         &work_row.revision,
     ));
@@ -1230,9 +1231,9 @@ async fn start_effect(
     }
     for (index, key) in [(2, work_key.as_str()), (3, POLICY)] {
         let row = rows[index].as_ref().expect("fenced record");
-        writes.push(Write::replace(
+        writes.push(mutation::replace(
             SCHEMA_AGENT_DOC,
-            Key::hash_range(&ctx.root_agent, key),
+            mutation::key_range(&ctx.root_agent, key),
             row.record.clone(),
             &row.revision,
         ));

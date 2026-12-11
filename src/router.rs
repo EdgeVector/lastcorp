@@ -1,4 +1,5 @@
 use crate::agent_role::AgentRole;
+use crate::lastdb::mutation;
 use crate::lastdb::{LastDbClient, LastDbError};
 use crate::schemas::{
     SCHEMA_ACTION_LEDGER, SCHEMA_AGENT_REGISTRY, SCHEMA_AGENT_STATE, SCHEMA_PROVIDER_CREDIT,
@@ -8,7 +9,6 @@ use crate::time_util::{
     format_rfc3339_secs, inv_ts_range_key, now_epoch_ms, now_epoch_secs, now_rfc3339,
     parse_rfc3339_secs,
 };
-use lastdb_app_client::{Key, Write};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::env;
@@ -2747,9 +2747,9 @@ impl AgentRouter {
         let record = provider_seed_record(seed, &binary_path, &now_rfc3339());
         match self
             .db
-            .write_list(vec![Write::create(
+            .write_list(vec![mutation::create(
                 SCHEMA_PROVIDER_CREDIT,
-                Key::hash(seed.id),
+                mutation::key(seed.id),
                 record,
             )])
             .await
@@ -4281,7 +4281,6 @@ async fn invoke_tracked_operational_codex(
         "LASTDB_APP",
         "LASTDB_APP_ID",
         "LASTDB_SOCKET_PATH",
-        "FOLDDB_SOCKET_PATH",
         "LASTDB_APP_DATA",
         "LASTDB_BOUND_APP_SOCKETS",
     ] {

@@ -1,10 +1,11 @@
 //! Native owner recovery and decisions. These commands never borrow a model's
 //! active capability or infer process death from an empty local task list.
 use crate::agent_tools::{self, body, doc_write, identifier, terminal, work_slug, RUNTIME_SLUG};
+use crate::lastdb::mutation;
 use crate::lastdb::{LastDbClient, LastDbError, StoredRecord};
 use crate::schemas::{SCHEMA_AGENT_DOC, SCHEMA_AGENT_STATE, SCHEMA_COMM_MESSAGE, SCHEMA_WORK_ITEM};
 use crate::time_util::now_rfc3339;
-use lastdb_app_client::{Key, Write};
+use lastdb_app_client::WriteItem;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 #[cfg(target_os = "linux")]
@@ -409,15 +410,15 @@ async fn inactive_team(
     Ok(members)
 }
 
-fn fence_root(id: &str, row: &StoredRecord) -> Write {
+fn fence_root(id: &str, row: &StoredRecord) -> WriteItem {
     // Preserve the historical runtime body exactly. A fresh wrapper author
     // makes the revision change even when two owner actions occur in one second.
     let mut record = row.record.clone();
     record["updated_by_agent"] = json!(format!("owner:{}", Uuid::new_v4()));
     record["updated_at"] = json!(now_rfc3339());
-    Write::replace(
+    mutation::replace(
         SCHEMA_AGENT_DOC,
-        Key::hash_range(id, RUNTIME_SLUG),
+        mutation::key_range(id, RUNTIME_SLUG),
         record,
         &row.revision,
     )
@@ -777,7 +778,11 @@ pub async fn owner_message(db: &LastDbClient, args: &[String]) -> Result<Value, 
             json!({"intent":intent,"reply":reply,"created_at":now_rfc3339(),"updated_by":"owner"});
         let mut writes = vec![
             fence_root(&id, root_row),
-            Write::create(SCHEMA_COMM_MESSAGE, Key::hash_range(&id, &range), message),
+            mutation::create(
+                SCHEMA_COMM_MESSAGE,
+                mutation::key_range(&id, &range),
+                message,
+            ),
             doc_write(&id, &receipt_slug, &audit, "owner", None)?,
         ];
         if let (Some(hold_id), Some(guard)) = (&hold_id, &action_guard) {
@@ -924,7 +929,12 @@ pub async fn owner_reconcile(db: &LastDbClient, args: &[String]) -> Result<Value
         let audit = json!({"intent":intent,"reply":reply,"previous_agent_status":root["status"],"previous_work":prior,"updated_by":"owner","created_at":now_rfc3339()});
         let writes = vec![
             fence_root(&id, root_row),
-            Write::replace(SCHEMA_WORK_ITEM, Key::hash(&work_id), value, &work.revision),
+            mutation::replace(
+                SCHEMA_WORK_ITEM,
+                mutation::key(&work_id),
+                value,
+                &work.revision,
+            ),
             doc_write(&id, &meta_slug, &meta, "owner", Some(metadata))?,
             doc_write(&id, &receipt_slug, &audit, "owner", None)?,
         ];
@@ -1235,9 +1245,9 @@ pub async fn prepare_resume(
             value["health_signal"] = json!("waiting");
             value["last_signal_summary"] = actor["summary"].clone();
             value["last_heartbeat_at"] = json!(now_rfc3339());
-            writes.push(Write::replace(
+            writes.push(mutation::replace(
                 SCHEMA_AGENT_STATE,
-                Key::hash(id),
+                mutation::key(id),
                 value,
                 &state.revision,
             ));

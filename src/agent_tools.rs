@@ -1,6 +1,7 @@
 //! Agent-owned work and delegation. The caller identity is supplied by the run's
 //! authenticated transport, never by model-provided tool arguments.
 
+use crate::lastdb::mutation;
 use crate::lastdb::{LastDbClient, LastDbError, StoredRecord};
 use crate::schemas::{
     SCHEMA_AGENT_DOC, SCHEMA_AGENT_REGISTRY, SCHEMA_AGENT_STATE, SCHEMA_COMM_MESSAGE,
@@ -9,7 +10,7 @@ use crate::schemas::{
 use crate::time_util::{
     format_rfc3339_millis, format_rfc3339_secs, inv_ts_range_key, now_epoch_ms, now_rfc3339,
 };
-use lastdb_app_client::{Key, Write};
+use lastdb_app_client::WriteItem;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -249,7 +250,7 @@ pub(crate) fn doc_write(
     value: &Value,
     actor: &str,
     existing: Option<&StoredRecord>,
-) -> Result<Write, LastDbError> {
+) -> Result<WriteItem, LastDbError> {
     let mut record = existing
         .map(|r| r.record.clone())
         .unwrap_or_else(|| json!({}));
@@ -258,13 +259,13 @@ pub(crate) fn doc_write(
         record[key] = value.clone();
     }
     Ok(match existing {
-        Some(cur) => Write::replace(
+        Some(cur) => mutation::replace(
             SCHEMA_AGENT_DOC,
-            Key::hash_range(owner, slug),
+            mutation::key_range(owner, slug),
             record,
             &cur.revision,
         ),
-        None => Write::create(SCHEMA_AGENT_DOC, Key::hash_range(owner, slug), record),
+        None => mutation::create(SCHEMA_AGENT_DOC, mutation::key_range(owner, slug), record),
     })
 }
 
@@ -330,22 +331,22 @@ pub(crate) fn initial_runtime(spec: &AgentSpec, ancestors: &[String]) -> Value {
 pub(crate) fn agent_writes(
     spec: &AgentSpec,
     ancestors: &[String],
-) -> Result<Vec<Write>, LastDbError> {
+) -> Result<Vec<WriteItem>, LastDbError> {
     validate_spec(spec)?;
     let now = now_rfc3339();
     let runtime = initial_runtime(spec, ancestors);
     Ok(vec![
-        Write::create(
+        mutation::create(
             SCHEMA_AGENT_REGISTRY,
-            Key::hash(&spec.agent_id),
+            mutation::key(&spec.agent_id),
             json!({
                 "AgentID":spec.agent_id,"Role":"Project agent","Capabilities":[RUNTIME_WORKFLOW],
                 "DomainOwnership":[spec.project],"Status":"PAUSED","CreatedAt":now
             }),
         ),
-        Write::create(
+        mutation::create(
             SCHEMA_AGENT_STATE,
-            Key::hash(&spec.agent_id),
+            mutation::key(&spec.agent_id),
             json!({
                 "agent_id":spec.agent_id,"title":"Project agent","tier":"runtime",
                 "manager_id":spec.parent_agent.as_deref().unwrap_or("FOUNDER"),"mission":spec.goal,
@@ -615,7 +616,7 @@ pub async fn stop_tree(db: &LastDbClient, id: &str) -> Result<Vec<String>, LastD
                 break;
             }
         }
-        let mut writes: Vec<Write> = changed
+        let mut writes: Vec<WriteItem> = changed
             .iter()
             .map(|agent| {
                 let (record, value) = records.get(agent).expect("changed runtime");
@@ -631,9 +632,9 @@ pub async fn stop_tree(db: &LastDbClient, id: &str) -> Result<Vec<String>, LastD
             record["health_signal"] = value["status"].clone();
             record["last_signal_summary"] = value["summary"].clone();
             record["last_heartbeat_at"] = json!(now_rfc3339());
-            writes.push(Write::replace(
+            writes.push(mutation::replace(
                 SCHEMA_AGENT_STATE,
-                Key::hash(agent),
+                mutation::key(agent),
                 record,
                 &state.revision,
             ));
@@ -903,9 +904,9 @@ pub async fn set_status(
             value["health_signal"] = json!(status);
             value["last_signal_summary"] = runtime["summary"].clone();
             value["last_heartbeat_at"] = json!(now_rfc3339());
-            writes.push(Write::replace(
+            writes.push(mutation::replace(
                 SCHEMA_AGENT_STATE,
-                Key::hash(id),
+                mutation::key(id),
                 value,
                 &state.revision,
             ));
@@ -1730,7 +1731,7 @@ pub async fn execute(
                 let short = Uuid::new_v4().simple().to_string();
                 let id = format!("rm-{short}");
                 let range = inv_ts_range_key(epoch, &short);
-                writes.push(Write::create(SCHEMA_COMM_MESSAGE,Key::hash_range(&recipient,&range),json!({
+                writes.push(mutation::create(SCHEMA_COMM_MESSAGE,mutation::key_range(&recipient,&range),json!({
                     "msg_id":id,"thread_id":format!("runtime/{}",ctx.root_agent),"inbox_id":recipient,
                     "sender_id":ctx.agent_id,"recipient_id":recipient,"msg_kind":"runtime",
                     "subject":"Agent message","body":message,"msg_status":"unread","related_work_id":"",
@@ -1831,7 +1832,11 @@ pub async fn execute(
                     "summary":goal,"validation_signal":"Agent result with observed operation, version, environment, and evidence",
                     "cto_verdict":"not_required","cto_notes":"Owned by the managed agent runtime","created_at":now,"updated_at":now});
                 crate::work_index::complete_work_fields(SCHEMA_WORK_ITEM, &mut record);
-                writes.push(Write::create(SCHEMA_WORK_ITEM, Key::hash(&id), record));
+                writes.push(mutation::create(
+                    SCHEMA_WORK_ITEM,
+                    mutation::key(&id),
+                    record,
+                ));
                 let meta = json!({"id":id,"parent_id":parent,"root_agent":ctx.root_agent,"project":ctx.project,"owner":owner,
                     "creator":ctx.agent_id,"claim_generation":1,"completion_scope":completion_scope,"status":"open","execution_started":false,"next_action":"","result":"","result_links":[],"disposition":null});
                 writes.push(doc_write(
@@ -1988,9 +1993,9 @@ pub async fn execute(
                 }
                 record["updated_at"] = json!(now_rfc3339());
                 crate::work_index::complete_work_fields(SCHEMA_WORK_ITEM, &mut record);
-                writes.push(Write::replace(
+                writes.push(mutation::replace(
                     SCHEMA_WORK_ITEM,
-                    Key::hash(&id),
+                    mutation::key(&id),
                     record,
                     &work.revision,
                 ));
