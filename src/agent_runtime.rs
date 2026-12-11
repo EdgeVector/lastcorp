@@ -992,6 +992,25 @@ impl AgentRuntime {
                     "Provider wait no longer owns this confirmed-ended attempt",
                 ));
             }
+            // A previously admitted tool can finish while the provider exits.
+            // Recheck terminal/stop priority inside every conditional-write
+            // attempt; a conflict must never reopen completed or stopped work.
+            if matches!(
+                body["status"].as_str(),
+                Some("completed" | "stopped" | "failed")
+            ) {
+                return Ok(false);
+            }
+            if body["stop_requested"] == true {
+                self.wait_tick(agent, Duration::ZERO).await?;
+                return Ok(false);
+            }
+            if body["budget_returned"] == true {
+                return Err(error(
+                    "runtime_invalid",
+                    "A returned allocation cannot enter a provider wait",
+                ));
+            }
             if refund && body["unstarted_turn_refunded_run"].as_str() != Some(run) {
                 if body["status"] != "running" || body["budget_returned"].as_bool() != Some(false) {
                     return Err(error(
