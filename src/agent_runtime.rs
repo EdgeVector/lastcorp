@@ -3,7 +3,8 @@
 use crate::agent_tools::{self, AgentContext, AgentSpec, ToolEffect, ToolRequest};
 use crate::company::CompanySupervisor;
 use crate::lastdb::LastDbError;
-use crate::schemas::{SCHEMA_AGENT_DOC, SCHEMA_COMM_MESSAGE};
+use crate::router::OperationalReadiness;
+use crate::schemas::{SCHEMA_AGENT_DOC, SCHEMA_AGENT_STATE, SCHEMA_COMM_MESSAGE};
 use crate::time_util::{format_rfc3339_secs, now_epoch_secs, now_rfc3339, parse_rfc3339_secs};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -477,11 +478,6 @@ impl AgentRuntime {
             if state["turns_remaining"].as_u64().unwrap_or(0) == 0 {
                 return Err(error("turn_budget_exhausted", "The granted turn budget is exhausted; use owner resume with an explicit additional allocation"));
             }
-            let permit = self
-                .slots
-                .acquire()
-                .await
-                .map_err(|_| error("runtime_stopped", "runtime is stopping"))?;
             let run_id = Uuid::new_v4().to_string();
             if let Err(e) = self.claim_run(agent_id, &run_id).await {
                 if e.code == "agent_stopped" && self.owned_runs.lock().await.contains_key(agent_id)
@@ -496,25 +492,29 @@ impl AgentRuntime {
                 }
                 return Err(e);
             }
-            if let Err(e) = agent_tools::set_status(
-                &self.supervisor.db,
-                agent_id,
-                "running",
-                "Tool-enabled agent turn",
-            )
-            .await
-            {
-                if e.code == "agent_stopped" {
-                    agent_tools::set_status(
-                        &self.supervisor.db,
-                        agent_id,
-                        "stopped",
-                        "Stopped before provider launch",
-                    )
-                    .await?;
+            let admission = match self.supervisor.router.operational_readiness().await {
+                Ok(readiness) => readiness,
+                Err(e) => OperationalReadiness::Unavailable {
+                    reason: format!(
+                        "Provider admission could not be confirmed ({}): {}",
+                        e.code, e.message
+                    ),
+                },
+            };
+            if !matches!(&admission, OperationalReadiness::Ready) {
+                if self
+                    .park_provider(agent_id, &run_id, &admission, false)
+                    .await?
+                {
+                    continue;
                 }
-                return Err(e);
+                return Ok(());
             }
+            let permit = self
+                .slots
+                .acquire()
+                .await
+                .map_err(|_| error("runtime_stopped", "runtime is stopping"))?;
             let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
             let context = AgentContext {
                 agent_id: spec.agent_id.clone(),
@@ -537,12 +537,6 @@ impl AgentRuntime {
                         + Duration::from_secs(spec.wall_time_secs + 60),
                 },
             );
-            // A stop committed before capability insertion cannot be missed;
-            // a later stop sees this capability and cancels its owned process.
-            let launch_state = agent_tools::read_runtime(&self.supervisor.db, agent_id).await?;
-            if launch_state.get("stop_requested").and_then(Value::as_bool) == Some(true) {
-                let _ = cancel.send(true);
-            }
             let checkpoint = self
                 .supervisor
                 .db
@@ -563,6 +557,33 @@ impl AgentRuntime {
             let work = agent_tools::work_snapshot(&self.supervisor.db, agent_id).await?;
             let owner_actions =
                 agent_tools::owner_actions_snapshot(&self.supervisor.db, agent_id).await?;
+            // Admission and context preparation do not consume a provider turn.
+            // Reserve only when this owned attempt is ready to dispatch.
+            if let Err(e) = agent_tools::set_status(
+                &self.supervisor.db,
+                agent_id,
+                "running",
+                "Tool-enabled agent turn",
+            )
+            .await
+            {
+                if e.code == "agent_stopped" {
+                    agent_tools::set_status(
+                        &self.supervisor.db,
+                        agent_id,
+                        "stopped",
+                        "Stopped before provider launch",
+                    )
+                    .await?;
+                }
+                return Err(e);
+            }
+            // A stop committed before capability insertion cannot be missed;
+            // a later stop sees this capability and cancels its owned process.
+            let launch_state = agent_tools::read_runtime(&self.supervisor.db, agent_id).await?;
+            if launch_state.get("stop_requested").and_then(Value::as_bool) == Some(true) {
+                let _ = cancel.send(true);
+            }
             let turn_context = json!({
                 "run_id": run_id,
                 "deadline_at": format_rfc3339_secs(now_epoch_secs() + spec.wall_time_secs.clamp(15, 600)),
@@ -618,6 +639,30 @@ impl AgentRuntime {
             };
             self.turn_outcome(agent_id, &run_id, outcome, confirmed, &outcome_summary)
                 .await?;
+            if let Err(refusal) = &result {
+                if refusal.code == "operational_provider_unavailable" {
+                    // This router code is emitted only before process launch.
+                    // A health change after admission must not spend a turn or
+                    // stop descendants that still own useful work.
+                    let admission = refusal
+                        .reason
+                        .as_deref()
+                        .and_then(|reason| {
+                            serde_json::from_str::<OperationalReadiness>(reason).ok()
+                        })
+                        .filter(|readiness| !matches!(readiness, OperationalReadiness::Ready))
+                        .unwrap_or_else(|| OperationalReadiness::Unavailable {
+                            reason: refusal.message.clone(),
+                        });
+                    if self
+                        .park_provider(agent_id, &run_id, &admission, true)
+                        .await?
+                    {
+                        continue;
+                    }
+                    return Ok(());
+                }
+            }
             if !confirmed {
                 return match result {
                     Err(e) => Err(e),
@@ -752,6 +797,142 @@ impl AgentRuntime {
                 Err(e) => return Err(e),
             }
         }
+    }
+
+    /// A refusal before launch is a durable wait, not a failed provider turn.
+    /// The optional reservation refund and waiting state share one transaction.
+    async fn park_provider(
+        self: &Arc<Self>,
+        agent: &str,
+        run: &str,
+        admission: &OperationalReadiness,
+        refund: bool,
+    ) -> Result<bool, LastDbError> {
+        use lastdb_app_client::{Key, Write};
+        let (wake, reason) = match admission {
+            OperationalReadiness::Cooldown { wake_at, reason } => {
+                let wake = parse_rfc3339_secs(wake_at).map(|_| wake_at.clone());
+                (wake, reason.as_str())
+            }
+            OperationalReadiness::Unavailable { reason } => (None, reason.as_str()),
+            OperationalReadiness::Ready => {
+                return Err(error(
+                    "runtime_invalid",
+                    "A ready provider cannot be parked",
+                ))
+            }
+        };
+        let summary: String = format!("Provider admission deferred: {reason}")
+            .chars()
+            .take(512)
+            .collect();
+        for _ in 0..4 {
+            let rows = self
+                .supervisor
+                .db
+                .read_keys(&[
+                    (SCHEMA_AGENT_DOC, agent, Some("runtime")),
+                    (SCHEMA_AGENT_STATE, agent, None),
+                ])
+                .await?;
+            let row = rows[0]
+                .as_ref()
+                .ok_or_else(|| error("agent_missing", "Runtime record is missing"))?;
+            let state_row = rows[1]
+                .as_ref()
+                .ok_or_else(|| error("agent_missing", "Agent state is missing"))?;
+            let mut body = agent_tools::body(row)?;
+            if body["current_run"].as_str() != Some(run)
+                || body["coordinator"]["id"] != self.coordinator["id"]
+                || body["process_exit_confirmed"].as_bool() != Some(true)
+            {
+                return Err(error(
+                    "runtime_claim_conflict",
+                    "Provider admission no longer owns a confirmed unstarted attempt",
+                ));
+            }
+            if refund && body["unstarted_turn_refunded_run"].as_str() != Some(run) {
+                if body["status"] != "running" || body["budget_returned"].as_bool() != Some(false) {
+                    return Err(error(
+                        "runtime_invalid",
+                        "Only this unstarted running reservation can be refunded",
+                    ));
+                }
+                let capacity = body["turns_granted"]
+                    .as_u64()
+                    .or_else(|| body["spec"]["max_turns"].as_u64())
+                    .ok_or_else(|| error("runtime_invalid", "Turn allocation is missing"))?;
+                let remaining = body["turns_remaining"]
+                    .as_u64()
+                    .and_then(|turns| turns.checked_add(1))
+                    .filter(|turns| *turns <= capacity)
+                    .ok_or_else(|| {
+                        error(
+                            "runtime_invalid",
+                            "Unused reservation exceeds the granted allocation",
+                        )
+                    })?;
+                let used = body["turns_used"]
+                    .as_u64()
+                    .and_then(|turns| turns.checked_sub(1))
+                    .ok_or_else(|| {
+                        error("runtime_invalid", "Unused reservation has no charged turn")
+                    })?;
+                body["turns_remaining"] = json!(remaining);
+                body["turns_used"] = json!(used);
+                body["unstarted_turn_refunded_run"] = json!(run);
+            }
+            body["status"] = json!("waiting");
+            body["summary"] = json!(summary);
+            body["wait_kind"] = if wake.is_some() {
+                json!("provider")
+            } else {
+                Value::Null
+            };
+            body["wake_at"] = json!(wake);
+            body["wait_children"] = json!([]);
+            body["owner_attention"] = if wake.is_none() {
+                json!({"code":"operational_provider_unavailable","message":summary,"run_id":run,"at":now_rfc3339()})
+            } else {
+                Value::Null
+            };
+            body["last_outcome"] = json!({"run_id":run,"outcome":"operational_provider_unavailable","provider_started":false,
+                "process_exit_confirmed":true,"unused_turn_refunded":refund,"summary":summary,"at":now_rfc3339()});
+            body["updated_at"] = json!(now_rfc3339());
+            if !agent_tools::is_managed_agent(&state_row.record) {
+                return Err(error(
+                    "runtime_invalid",
+                    "Provider wait state is not runtime-managed",
+                ));
+            }
+            let mut state = state_row.record.clone();
+            state["health_signal"] = json!("waiting");
+            state["last_signal_summary"] = json!(summary);
+            state["last_heartbeat_at"] = json!(now_rfc3339());
+            let writes = vec![
+                agent_tools::doc_write(agent, "runtime", &body, agent, Some(row))?,
+                Write::replace(
+                    SCHEMA_AGENT_STATE,
+                    Key::hash(agent),
+                    state,
+                    &state_row.revision,
+                ),
+            ];
+            match self.supervisor.db.write_list(writes).await {
+                Ok(_) => {
+                    // A stop committed during admission still belongs to this
+                    // coordinator and must be honored before it leaves the task.
+                    self.wait_tick(agent, Duration::ZERO).await?;
+                    return Ok(wake.is_some());
+                }
+                Err(e) if e.is_conflict() => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Err(error(
+            "runtime_claim_conflict",
+            "Provider admission changed concurrently",
+        ))
     }
 
     async fn update_owned<F>(&self, agent: &str, run: &str, update: F) -> Result<(), LastDbError>
@@ -907,7 +1088,7 @@ impl AgentRuntime {
                     .unwrap_or_default();
                 *child_results = self.wait_children(agent, &ids).await?;
             }
-            Some("external") => {
+            Some("external" | "provider") => {
                 let wake = state["wake_at"]
                     .as_str()
                     .and_then(parse_rfc3339_secs)

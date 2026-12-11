@@ -1824,14 +1824,10 @@ pub struct RouterRecommendation {
 }
 
 fn provider_is_healthy(provider: &Value) -> bool {
-    provider.get("enabled").and_then(Value::as_str) != Some("false")
-        && matches!(
-            provider
-                .get("credit_status")
-                .and_then(Value::as_str)
-                .unwrap_or("auth_ready"),
-            "has_credits" | "auth_ready"
-        )
+    matches!(
+        provider_readiness(provider, &now_rfc3339()),
+        OperationalReadiness::Ready
+    )
 }
 
 /// Classify one configured provider using its current availability and the
@@ -2501,6 +2497,74 @@ pub struct AgentRouter {
     pub db: LastDbClient,
 }
 
+/// Admission says whether a native provider can start, independently of the
+/// agent's allocated turns. A bounded health backoff is not a quota claim.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum OperationalReadiness {
+    Ready,
+    Cooldown { wake_at: String, reason: String },
+    Unavailable { reason: String },
+}
+
+impl OperationalReadiness {
+    fn refusal(&self) -> LastDbError {
+        let message = match self {
+            Self::Ready => "Provider admission changed before launch".to_string(),
+            Self::Cooldown { reason, .. } | Self::Unavailable { reason } => reason.clone(),
+        };
+        LastDbError {
+            status: 503,
+            // This code is emitted exclusively before invoking a provider. The
+            // runner may refund its charged turn; started failures use other codes.
+            code: "operational_provider_unavailable".into(),
+            message,
+            index: None,
+            reason: serde_json::to_string(self).ok(),
+        }
+    }
+}
+
+fn has_health_backoff(status: &str) -> bool {
+    matches!(status, "exhausted" | "rate_limited" | "transient_errors")
+}
+
+fn provider_readiness(provider: &Value, now: &str) -> OperationalReadiness {
+    let status = provider["credit_status"].as_str().unwrap_or("auth_ready");
+    let status_label = truncate_clean(status, 80);
+    let unavailable = |reason: String| OperationalReadiness::Unavailable { reason };
+    if provider["enabled"].as_str() == Some("false") || status == "disabled" {
+        return unavailable("Provider is disabled by its owner".into());
+    }
+    if matches!(status, "missing_binary" | "auth_error") {
+        return unavailable(format!("Provider is unavailable ({status_label})"));
+    }
+    if !matches!(status, "has_credits" | "auth_ready") && !has_health_backoff(status) {
+        return unavailable(format!(
+            "Provider health state is unsupported ({status_label})"
+        ));
+    }
+    let cooldown = provider["cooldown_until"].as_str().unwrap_or("");
+    if !cooldown.is_empty() {
+        if parse_rfc3339_secs(cooldown).is_none() {
+            return unavailable(format!(
+                "Provider has an invalid health backoff ({status_label})"
+            ));
+        }
+        if cooldown > now {
+            return OperationalReadiness::Cooldown {
+                wake_at: cooldown.to_string(),
+                reason: format!("Provider health backoff ({status_label}) until {cooldown}"),
+            };
+        }
+    } else if has_health_backoff(status) {
+        return unavailable(format!(
+            "Provider requires a new health observation ({status_label})"
+        ));
+    }
+    OperationalReadiness::Ready
+}
+
 #[derive(Debug)]
 enum CallFailureKind {
     Exhausted(String),
@@ -2679,18 +2743,6 @@ impl AgentRouter {
             if pid.is_empty() {
                 continue;
             }
-            let cur_status = row
-                .get("credit_status")
-                .and_then(|v| v.as_str())
-                .unwrap_or("auth_ready");
-            let cooldown = row
-                .get("cooldown_until")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-
-            // Auto-expire elapsed cooldowns!
-            let cooldown_expired = !cooldown.is_empty() && cooldown <= now.as_str();
-
             let (bin_path, auth_ok, auth_note) = check_provider_auth_zero_token(&pid).await;
             let has_bin = !bin_path.is_empty();
 
@@ -2699,6 +2751,14 @@ impl AgentRouter {
                     let mut rec = existing
                         .map(|e| e.record.clone())
                         .unwrap_or_else(|| json!({}));
+                    let cur_status = rec["credit_status"]
+                        .as_str()
+                        .unwrap_or("auth_ready")
+                        .to_string();
+                    let cooldown = rec["cooldown_until"].as_str().unwrap_or("");
+                    let cooldown_expired = has_health_backoff(&cur_status)
+                        && parse_rfc3339_secs(cooldown).is_some()
+                        && cooldown <= now.as_str();
                     let manual_disabled = is_manually_disabled(&rec);
                     let preserved_note = |msg: &str| {
                         if manual_disabled {
@@ -2753,8 +2813,9 @@ impl AgentRouter {
                 .unwrap_or("")
                 .to_string();
             if !cd.is_empty()
+                && parse_rfc3339_secs(&cd).is_some()
                 && cd.as_str() <= now.as_str()
-                && (status == "exhausted" || status == "rate_limited")
+                && has_health_backoff(&status)
             {
                 obj["credit_status"] = json!("auth_ready");
                 obj["cooldown_until"] = json!("");
@@ -2832,14 +2893,13 @@ impl AgentRouter {
         Ok(providers)
     }
 
-    /// Returns `true` when the `#1` ranked enabled provider is in cooldown, `exhausted`, or
-    /// `rate_limited`, or when fewer than 2 enabled providers are currently ready
+    /// Returns `true` when the `#1` ranked enabled provider is unavailable or
+    /// cooling down, or when fewer than 2 enabled providers are currently ready
     /// (`has_credits` / `auth_ready` and not in cooldown).
     pub async fn is_under_quota_pressure(&self) -> bool {
         let Ok(providers) = self.list_providers().await else {
             return true;
         };
-        let now = now_rfc3339();
         let enabled: Vec<&Value> = providers
             .iter()
             .filter(|p| p.get("enabled").and_then(Value::as_str).unwrap_or("true") == "true")
@@ -2849,30 +2909,11 @@ impl AgentRouter {
             return true;
         };
 
-        let is_in_cooldown = |p: &Value| -> bool {
-            p.get("cooldown_until")
-                .and_then(Value::as_str)
-                .is_some_and(|cd| !cd.is_empty() && cd > now.as_str())
-        };
-
-        let primary_status = primary
-            .get("credit_status")
-            .and_then(Value::as_str)
-            .unwrap_or("auth_ready");
-        if is_in_cooldown(primary) || matches!(primary_status, "exhausted" | "rate_limited") {
+        if !provider_is_healthy(primary) {
             return true;
         }
 
-        let ready_enabled_count = enabled
-            .iter()
-            .filter(|p| {
-                let status = p
-                    .get("credit_status")
-                    .and_then(Value::as_str)
-                    .unwrap_or("auth_ready");
-                matches!(status, "has_credits" | "auth_ready") && !is_in_cooldown(p)
-            })
-            .count();
+        let ready_enabled_count = enabled.iter().filter(|p| provider_is_healthy(p)).count();
 
         ready_enabled_count < 2
     }
@@ -3041,6 +3082,32 @@ impl AgentRouter {
             .await
     }
 
+    async fn operational_provider_admission(
+        &self,
+    ) -> Result<(Option<Value>, OperationalReadiness), LastDbError> {
+        self.ensure_operational_codex().await?;
+        let provider = self
+            .list_providers()
+            .await?
+            .into_iter()
+            .find(|provider| provider["provider_id"].as_str() == Some("codex"));
+        let readiness = provider.as_ref().map_or_else(
+            || OperationalReadiness::Unavailable {
+                reason: "The operational runner requires a configured Codex provider".into(),
+            },
+            |provider| provider_readiness(provider, &now_rfc3339()),
+        );
+        Ok((provider, readiness))
+    }
+
+    /// Inspect admission before claiming a provider turn. Dispatch rechecks the
+    /// same policy, so a racing health update is a definitive not-started refusal.
+    pub async fn operational_readiness(&self) -> Result<OperationalReadiness, LastDbError> {
+        self.operational_provider_admission()
+            .await
+            .map(|(_, readiness)| readiness)
+    }
+
     /// Run one acting turn with Codex's native shell/file tool loop. A started turn is
     /// never replayed on another provider and its workspace is never reset on failure.
     /// The runtime owns logical checkpoints and interprets cancellation as stop or yield.
@@ -3053,40 +3120,28 @@ impl AgentRouter {
         cancel: tokio::sync::watch::Receiver<bool>,
         timeout_ms: u64,
     ) -> Result<RouteResult, LastDbError> {
-        self.ensure_operational_codex().await?;
-        let providers = self.list_providers().await?;
-        let provider = providers
-            .iter()
-            .find(|p| p.get("provider_id").and_then(Value::as_str) == Some("codex"))
-            .filter(|p| p.get("enabled").and_then(Value::as_str) != Some("false"))
-            .ok_or_else(|| LastDbError {
-                status: 503,
-                code: "operational_provider_unavailable".into(),
-                message: "The operational runner requires an enabled Codex provider".into(),
-                index: None,
-                reason: None,
-            })?;
-        let credit_status = provider
-            .get("credit_status")
-            .and_then(Value::as_str)
-            .unwrap_or("auth_ready");
-        let cooldown = provider
-            .get("cooldown_until")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        if matches!(credit_status, "missing_binary" | "auth_error")
-            || (matches!(credit_status, "exhausted" | "rate_limited")
-                && !cooldown.is_empty()
-                && cooldown > now_rfc3339().as_str())
-        {
-            return Err(LastDbError {
-                status: 503,
-                code: "operational_provider_unavailable".into(),
-                message: format!("Codex is not ready for an operational turn ({credit_status})"),
-                index: None,
-                reason: None,
-            });
+        let (provider, readiness) =
+            self.operational_provider_admission()
+                .await
+                .map_err(|error| {
+                    OperationalReadiness::Unavailable {
+                        reason: format!(
+                            "Provider admission could not be confirmed ({}): {}",
+                            truncate_clean(&error.code, 80),
+                            truncate_clean(&error.message, 512)
+                        ),
+                    }
+                    .refusal()
+                })?;
+        if !matches!(&readiness, OperationalReadiness::Ready) {
+            return Err(readiness.refusal());
         }
+        let provider = provider.ok_or_else(|| {
+            OperationalReadiness::Unavailable {
+                reason: "The operational provider is no longer configured".into(),
+            }
+            .refusal()
+        })?;
         let model = effective_model(
             "codex",
             "normal",
@@ -3228,11 +3283,6 @@ impl AgentRouter {
                 .get("credit_status")
                 .and_then(|v| v.as_str())
                 .unwrap_or("auth_ready");
-            let cooldown = p
-                .get("cooldown_until")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-
             if !enabled {
                 attempts.push(json!({
                     "provider": pid,
@@ -3249,18 +3299,6 @@ impl AgentRouter {
                 }));
                 continue;
             }
-            if (status == "exhausted" || status == "rate_limited")
-                && !cooldown.is_empty()
-                && cooldown > now.as_str()
-            {
-                failover_occurred = true;
-                attempts.push(json!({
-                    "provider": pid,
-                    "outcome": format!("skipped_{}", status),
-                    "reason": format!("fenced until {}", cooldown),
-                }));
-                continue;
-            }
             if status == "auth_error" {
                 failover_occurred = true;
                 attempts.push(json!({
@@ -3269,6 +3307,17 @@ impl AgentRouter {
                     "reason": p.get("last_error").and_then(|v| v.as_str()).unwrap_or("auth error"),
                 }));
                 continue;
+            }
+            match provider_readiness(p, &now) {
+                OperationalReadiness::Ready => {}
+                OperationalReadiness::Cooldown { reason, .. }
+                | OperationalReadiness::Unavailable { reason } => {
+                    failover_occurred = true;
+                    attempts.push(json!({
+                        "provider":pid,"outcome":format!("skipped_{status}"),"reason":reason,
+                    }));
+                    continue;
+                }
             }
 
             let model = effective_model(
@@ -3581,7 +3630,7 @@ impl AgentRouter {
                 ("auth_error", String::new(), format!("Auth error: {}", msg))
             }
             CallFailureKind::Transient(msg) => (
-                "rate_limited",
+                "transient_errors",
                 format_rfc3339_secs(now_s + 5 * 60),
                 format!("Transient CLI failure (5m cooldown): {}", msg),
             ),
@@ -3594,10 +3643,21 @@ impl AgentRouter {
                     .unwrap_or_else(|| json!({}));
                 let total = parse_u64_field(&rec, "total_calls") + 1;
                 let fails = parse_u64_field(&rec, "failover_count") + 1;
-                rec["credit_status"] = json!(new_status);
-                rec["cooldown_until"] = json!(cooldown);
-                rec["last_error"] = json!(summary);
-                rec["remaining_note"] = json!(preserve_manual_disabled_tag(&rec, &summary));
+                let status = rec["credit_status"].as_str().unwrap_or("");
+                let previous_cooldown = rec["cooldown_until"].as_str().unwrap_or("");
+                // A concurrent transient observation must not erase an actual
+                // authentication or quota fence established by another call.
+                let preserve_fence = matches!(fail, CallFailureKind::Transient(_))
+                    && (matches!(status, "auth_error" | "missing_binary" | "disabled")
+                        || (matches!(status, "exhausted" | "rate_limited")
+                            && (parse_rfc3339_secs(previous_cooldown).is_none()
+                                || previous_cooldown > now.as_str())));
+                if !preserve_fence {
+                    rec["credit_status"] = json!(new_status);
+                    rec["cooldown_until"] = json!(cooldown);
+                    rec["last_error"] = json!(summary);
+                    rec["remaining_note"] = json!(preserve_manual_disabled_tag(&rec, &summary));
+                }
                 rec["total_calls"] = json!(total.to_string());
                 rec["failover_count"] = json!(fails.to_string());
                 rec["last_latency_ms"] = json!(latency_ms.to_string());
