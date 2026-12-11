@@ -374,6 +374,12 @@ async fn prepare(
                     "Managed work has no native intake receipt; use its owning root",
                 ));
             }
+            // A pending original assignment keeps its stored scope. A fresh
+            // caller cannot select another template while retaining its ID and
+            // brief. Already-owned root replays above retain their old owner.
+            if scope(&row.record)? != target {
+                return Err(error("intake_scope_changed", "The supplied scope differs from the stored original WorkItem. Reconcile that original assignment; intake will not redirect it to another native policy."));
+            }
         }
         let record = rows[0]
             .as_ref()
