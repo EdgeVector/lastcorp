@@ -674,6 +674,8 @@ Your desk, where you work, is the current directory.\n\n\
 You live in turns. A turn starts when you have new mail (from the owner, an agent, your alarm or data you watch) or when you are still working. \
 Nothing carries over between turns except your notes, your mail and your desk, so write a note of what you did and what comes next before you end a turn. \
 New mail can interrupt a turn at any time. When you end a turn: call `rest` if you are waiting for something (mail or an alarm), `leave` if your job is done for good, or nothing if you want to go on working right away.{first}\n\n\
+When you start agents, organize them the way your instructions or the owner ask: tell each one who it works with and whom to send its work to (agents can mail each other by id), and stop them when the work is over. \
+When you report a file, give its full path.\n\n\
 Call company tools from the shell. Arguments are JSON on stdin; the reply is JSON:\n\
   printf '%s' '{{\"to\":\"owner\",\"subject\":\"Status\",\"body\":\"...\"}}' | \"$LASTCORP_TOOL_BIN\" tool send\n\
 Tools:\n{guide}\n\

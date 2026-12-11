@@ -20,7 +20,7 @@ pub const GUIDE: &str = "\
 - watch {schema, hash?, what} : wake when records of a LastDB schema change, for example papercuts/Papercut.
 - unwatch {id} : stop one watch.
 - rest {until?} : end your shift until mail arrives (or until the time, written like an alarm).
-- leave {result} : your job is done; your parent gets the result. Agents under you move to your parent.
+- leave {result} : your job is done for good; your parent gets the result. Agents under you move to your parent. If more work may still come to you (review fixes, questions, a next round), send your result and rest instead; whoever started you can stop you when it is over.
 - stop {id} : stop an agent under you, and everyone under it.
 - charter {} : read the company charter.
 - app {app, args} : run an installed app's command line, for example {\"app\":\"brain\",\"args\":[\"ask\",\"...\"]}.
