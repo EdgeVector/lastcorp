@@ -1132,7 +1132,11 @@ fn command_help_requested(args: &[String]) -> bool {
         "ask" | "chat" => return false,
         // Tool operations have an option-only suffix. Recognize trailing help before the client
         // can connect, but do not reinterpret a request id value as help.
-        "tool" => return help_in_options(&args[2..], |option| option == "--request-id"),
+        "tool" => {
+            return help_in_options(args.get(2..).unwrap_or_default(), |option| {
+                option == "--request-id"
+            })
+        }
         "project" => return project_help_requested(args),
         "router" => return router_help_requested(args),
         // `autonomy cap <number>` has a required positional operand, so `--help` in that slot
@@ -1145,7 +1149,7 @@ fn command_help_requested(args: &[String]) -> bool {
             if help(args.get(2)) {
                 return true;
             }
-            return help_in_options(&args[2..], |option| {
+            return help_in_options(args.get(2..).unwrap_or_default(), |option| {
                 command_option_takes_value(command, args.get(1).map(String::as_str), option)
             });
         }
@@ -1180,24 +1184,30 @@ fn project_help_requested(args: &[String]) -> bool {
         // These forms consist entirely of literal project identifiers and text payloads.
         "show" | "conflict" => false,
         "launch" | "resume" | "resolve" => {
-            let Some(key) = args.get(2) else {
+            if args.get(2).is_none() {
                 return false;
-            };
+            }
             let after_key = &args[3..];
-            // A first `--help` after the key is the optional brief, not a flag. Once a known
-            // project option starts the suffix, ordinary trailing help is command help.
-            if after_key
-                .first()
-                .is_some_and(|arg| matches!(arg.as_str(), "--workspace" | "--agent" | "--runtime"))
-            {
-                return help_in_options(after_key, |option| {
-                    matches!(option, "--workspace" | "--agent")
+            let starts_options = |args: &[String]| {
+                args.first().is_some_and(|arg| {
+                    matches!(arg.as_str(), "--workspace" | "--agent" | "--runtime")
+                })
+            };
+            // The parser consumes at most one optional brief before runtime options.
+            // Keep that operand opaque even when it is literally `--help`.
+            let options = if starts_options(after_key) {
+                after_key
+            } else {
+                after_key.get(1..).unwrap_or_default()
+            };
+            if starts_options(options) {
+                return help_in_options(options, |option| {
+                    command_option_takes_value("project", Some(action), option)
                 });
             }
-            let _ = key;
             false
         }
-        _ => help_in_options(&args[2..], |_| false),
+        _ => help_in_options(args.get(2..).unwrap_or_default(), |_| false),
     }
 }
 
@@ -1209,14 +1219,15 @@ fn router_help_requested(args: &[String]) -> bool {
             .is_some_and(|_| help_in_options(&args[3..], |option| option == "--tier")),
         // Model operands are enum-like command syntax, so help is valid at any incomplete
         // position instead of attempting a provider update after bootstrap.
-        "model" => help_in_options(&args[2..], |_| false),
+        "model" => help_in_options(args.get(2..).unwrap_or_default(), |_| false),
         // Other router actions have option-free operands and accept help after the action.
-        _ => help_in_options(&args[2..], |_| false),
+        _ => help_in_options(args.get(2..).unwrap_or_default(), |_| false),
     }
 }
 
 fn command_option_takes_value(command: &str, nested: Option<&str>, option: &str) -> bool {
     match command {
+        "serve" => option == "--port",
         "hire" => matches!(option, "--domain" | "--id" | "--title"),
         "propose" => matches!(option, "--title" | "--domain" | "--signal" | "--summary"),
         "project" => matches!(option, "--workspace" | "--agent"),
@@ -1233,6 +1244,16 @@ fn command_option_takes_value(command: &str, nested: Option<&str>, option: &str)
                 | "--request-id"
                 | "--reason"
                 | "--additional-turns"
+                | "--work"
+                | "--claim-generation"
+                | "--result"
+                | "--evidence"
+                | "--disposition"
+                | "--action"
+                | "--outcome"
+                | "--references-json"
+                | "--message"
+                | "--subject"
         ),
         "router" => match nested.unwrap_or_default() {
             "run" => matches!(option, "--tier"),
@@ -1346,7 +1367,7 @@ fn print_command_help(command: &str) {
         "execute" => println!("usage: lastcorp execute <WORK_ITEM_ID>"),
         "ask" | "chat" => println!("usage: lastcorp ask <AGENT_ID> \"<MESSAGE>\" [--llm]"),
         "project" => println!("usage: lastcorp project list | show <project> | launch <project> [brief] | resume <project> [brief] | conflict <project> <other> <detail> | resolve <project> [brief]"),
-        "agent" => println!("usage: lastcorp agent run|manage --agent <id> --workspace <isolated-path> [--project <yard/slug>] [--goal <goal>] [--max-turns 6] [--timeout-secs 180]"),
+        "agent" => println!("usage: lastcorp agent run|manage --agent <id> --workspace <isolated-path> [--project <yard/slug>] [--goal <goal>] [--max-turns 6] [--timeout-secs 180]\n       lastcorp agent inspect|actions <id>\n       lastcorp agent message --agent <id> --expected-run <run> --request-id <id> --message <feedback>\n       lastcorp agent resume|reconcile|resolve <owner-options>"),
         _ => print_help(),
     }
 }
@@ -1364,7 +1385,7 @@ fn print_help() {
            lastcorp agents                       List all registered leadership & teammates\n\
            lastcorp inspect <AGENT_ID>           Inspect a teammate's charter, docs & ledger\n\
            lastcorp project [list|show|launch|resume|conflict|resolve] Work from registered projects\n\
-           lastcorp agent [run|manage|inspect|actions|resume|reconcile|resolve]  Capable agents and owner controls\n\
+           lastcorp agent [run|manage|inspect|actions|message|resume|reconcile|resolve]  Capable agents and owner controls\n\
            lastcorp tool <operation> --request-id <id>  Run-scoped tool; JSON arguments on stdin\n\
            lastcorp ask <AGENT_ID> \"<MSG>\"       Talk directly to any teammate (--llm for CLI model)\n\
            lastcorp hire --domain <OWNER/REPO>   Register & spawn a new Domain Teammate\n\

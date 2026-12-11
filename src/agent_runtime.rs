@@ -596,6 +596,7 @@ impl AgentRuntime {
                 spec.goal, spec.agent_id, spec.project, spec.workspace, json!({"checkpoint":checkpoint,"inbox":inbox,"turn":turn_context}), json!(child_results), agent_tools::tool_guide(), guides
             );
             let prompt = format!("{prompt}\nThe turn deadline is absolute. External CI/release/owner waits can outlive a turn: save concrete progress and references, call yield with a suitable resume_after_secs, then finish your reply. Do not spend the turn in a watch command. Request owner actions through request_owner; a file is an artifact, not an owner-control channel. On a confirmed timeout you continue as the SAME agent with remaining budget: reconcile real Git/work/PR/action state before acting again, and never blindly repeat an external effect. Before a root finishes, close every unfinished item from the current work snapshot using observed evidence or an explicit disposition. Prose alone does not complete owned work.\n");
+            let prompt = format!("{prompt}\nRead owner feedback in your turn inbox before further effects. Before enabling PR merge, read all current issue comments and reviews, including comments from the author. Resolve every actionable blocker explicitly. Green CI and a child review do not override unresolved owner feedback. Feedback is work context; privileged action approval/results still require the corresponding resolved owner action.\n");
             let env = vec![
                 (
                     "LASTCORP_CONTROL_SOCKET".into(),
@@ -1379,6 +1380,9 @@ pub async fn command(supervisor: CompanySupervisor, args: &[String]) -> Result<V
         ));
     }
     let action = args.first().map(String::as_str).unwrap_or("help");
+    if action == "message" {
+        return crate::agent_owner::owner_message(&supervisor.db, args).await;
+    }
     if action == "reconcile" {
         return crate::agent_owner::owner_reconcile(&supervisor.db, args).await;
     }
@@ -1469,7 +1473,7 @@ pub async fn command(supervisor: CompanySupervisor, args: &[String]) -> Result<V
     }
     if !matches!(action, "run" | "manage") {
         return Ok(
-            json!({"usage":"lastcorp agent run|manage --agent <id> --workspace <isolated-path> [--project <yard/slug>] [--goal <goal>] [--max-turns 6] [--timeout-secs 180]; inspect|actions <id>; resume --agent <id> --expected-run <run> --request-id <id> --reason <evidence> [--confirm-stopped] [--additional-turns 1..12]; reconcile|resolve: see installed skill"}),
+            json!({"usage":"lastcorp agent run|manage --agent <id> --workspace <isolated-path> [--project <yard/slug>] [--goal <goal>] [--max-turns 6] [--timeout-secs 180]; inspect|actions <id>; message --agent <id> --expected-run <run> --request-id <id> --message <feedback>; resume --agent <id> --expected-run <run> --request-id <id> --reason <evidence> [--confirm-stopped] [--additional-turns 1..12]; reconcile|resolve: see installed skill"}),
         );
     }
     let id = flag(args, "--agent").ok_or_else(|| {

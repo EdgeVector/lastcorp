@@ -2,7 +2,7 @@
 //! active capability or infer process death from an empty local task list.
 use crate::agent_tools::{self, body, doc_write, identifier, terminal, work_slug, RUNTIME_SLUG};
 use crate::lastdb::{LastDbClient, LastDbError, StoredRecord};
-use crate::schemas::{SCHEMA_AGENT_DOC, SCHEMA_AGENT_STATE, SCHEMA_WORK_ITEM};
+use crate::schemas::{SCHEMA_AGENT_DOC, SCHEMA_AGENT_STATE, SCHEMA_COMM_MESSAGE, SCHEMA_WORK_ITEM};
 use crate::time_util::now_rfc3339;
 use lastdb_app_client::{Key, Write};
 use serde_json::{json, Value};
@@ -448,6 +448,93 @@ fn bounded_intent(intent: &Value) -> Result<(), LastDbError> {
         ));
     }
     Ok(())
+}
+
+/// Queue owner feedback for the root's next normal inbox read. This is message
+/// data, not a scoped agent capability, an approval, or an execution transition.
+pub async fn owner_message(db: &LastDbClient, args: &[String]) -> Result<Value, LastDbError> {
+    let id = required(args, "--agent", 80)?;
+    identifier(&id, "agent_id")?;
+    let expected = required(args, "--expected-run", 80)?;
+    identifier(&expected, "expected_run")?;
+    if expected == "none" {
+        return Err(error(
+            "owner_usage",
+            "Owner feedback requires an existing current run",
+        ));
+    }
+    let request = required(args, "--request-id", 80)?;
+    identifier(&request, "request_id")?;
+    let message = required(args, "--message", 8192)?;
+    let subject = flag(args, "--subject").unwrap_or_else(|| "Owner feedback".into());
+    let subject = subject.trim().to_string();
+    if subject.is_empty() || subject.len() > 256 {
+        return Err(error("owner_usage", "--subject must contain 1-256 bytes"));
+    }
+    let refs = references(args)?;
+    let mut text = message;
+    if !refs.is_empty() {
+        text.push_str("\n\nReferences:\n");
+        for reference in &refs {
+            text.push_str("- ");
+            text.push_str(reference);
+            text.push('\n');
+        }
+    }
+    if text.len() > 8192 {
+        return Err(error(
+            "owner_usage",
+            "Message and rendered references must fit within 8192 bytes",
+        ));
+    }
+    let intent = json!({"operation":"message","root_agent":id,"expected_run":expected,
+        "subject":subject,"message":text,"references":refs});
+    bounded_intent(&intent)?;
+    let receipt_slug = format!("runtime-owner-op-{request}");
+    for _ in 0..4 {
+        let rows = db
+            .read_keys(&[
+                (SCHEMA_AGENT_DOC, &id, Some(RUNTIME_SLUG)),
+                (SCHEMA_AGENT_DOC, &id, Some(&receipt_slug)),
+            ])
+            .await?;
+        let root_row = rows[0]
+            .as_ref()
+            .ok_or_else(|| error("agent_not_found", "Team root is missing"))?;
+        let root = body(root_row)?;
+        root_identity(&root, &id)?;
+        if let Some(mut reply) = receipt_matches(rows[1].as_ref(), &intent)? {
+            reply["replayed"] = json!(true);
+            return Ok(reply);
+        }
+        expected_run(&root, &expected)?;
+        let (message_id, range, message) = crate::company::comm_message(
+            &id,
+            &format!("runtime/{id}"),
+            "FOUNDER",
+            &id,
+            "owner_feedback",
+            &subject,
+            &text,
+            "unread",
+            "",
+        );
+        let reply = json!({"root_agent":id,"expected_run":expected,"request_id":request,
+            "message_id":message_id,"status":"queued","delivery":"next_turn_inbox"});
+        let audit =
+            json!({"intent":intent,"reply":reply,"created_at":now_rfc3339(),"updated_by":"owner"});
+        let writes = vec![
+            fence_root(&id, root_row),
+            Write::create(SCHEMA_COMM_MESSAGE, Key::hash_range(&id, &range), message),
+            doc_write(&id, &receipt_slug, &audit, "owner", None)?,
+        ];
+        match db.write_list(writes).await {
+            Ok(_) => return Ok(reply),
+            Err(e) if e.is_conflict() => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(error("owner_conflict", "Root changed while queuing feedback; inspect its current run and retry the same request ID"))
 }
 
 /// Close one stranded work record without rewriting the historical agent run.
