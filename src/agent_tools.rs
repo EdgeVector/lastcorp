@@ -39,6 +39,12 @@ pub struct AgentSpec {
     pub wall_time_secs: u64,
 }
 
+impl AgentSpec {
+    pub fn execution_role(&self) -> crate::agent_role::AgentRole {
+        crate::agent_role::AgentRole::for_parent(self.parent_agent.as_deref())
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct AgentContext {
     pub agent_id: String,
@@ -48,6 +54,16 @@ pub struct AgentContext {
     pub workspace: String,
     pub max_turns: u32,
     pub wall_time_secs: u64,
+}
+
+impl AgentContext {
+    pub fn execution_role(&self) -> crate::agent_role::AgentRole {
+        if self.agent_id == self.root_agent {
+            crate::agent_role::AgentRole::Orchestrator
+        } else {
+            crate::agent_role::AgentRole::Worker
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -2392,9 +2408,13 @@ pub async fn execute(
 }
 
 pub fn tool_guide() -> String {
+    tool_guide_for(crate::agent_role::AgentRole::Worker)
+}
+
+pub fn tool_guide_for(role: crate::agent_role::AgentRole) -> String {
     format!(
         "{}\n{}\n{}",
-        management_tool_guide(),
+        management_tool_guide(role),
         crate::agent_context::tool_guide(),
         crate::agent_actions::tool_guide()
     )
@@ -2499,8 +2519,13 @@ pub async fn adopt_legacy_work(
     Ok(json!({"work_id":work_id,"root_agent":root_id,"claim_generation":1,"previous":previous}))
 }
 
-fn management_tool_guide() -> String {
-    r#"Use the real shell tool to call `lastcorp tool OP --request-id ID` with one JSON arguments object on stdin. Choose a stable ID per intended operation; reuse it only to retry that same operation. The runtime supplies identity and credentials; never print them. Operations:
+fn management_tool_guide(role: crate::agent_role::AgentRole) -> String {
+    let mut guide = if role.is_orchestrator() {
+        "Use the native LastCorp manage MCP tool with {request_id, operation, arguments}; names below are operation values. Employees orchestrate; delegate hands-on implementation to worker subagents. "
+    } else {
+        "Use the real shell tool to call `lastcorp tool OP --request-id ID` with one JSON arguments object on stdin. "
+    }.to_string();
+    guide.push_str(r#"Choose a stable ID per intended operation; reuse it only to retry that same operation. The runtime supplies identity and credentials; never print them. Operations:
 - spawn_agent: {"goal":"bounded assignment","max_turns":1}; optional agent_id and wall_time_secs. Child allocations come from your remaining turns and must leave one turn for your continuation. Give a child >=3 turns if it needs to delegate. The child goal defines its delegated role; native root_assignment preserves the original acceptance separately from this goal and mutable project context.
 - inspect_agent: {"agent_id":"ID"}; defaults to yourself. Returns agent status, spec, children, remaining turns, result/summary, and checkpoint.
 - message_agent: {"agent_id":"ID","message":"facts or request"}.
@@ -2514,5 +2539,11 @@ fn management_tool_guide() -> String {
 - yield: {"summary":"current facts","next_action":"the external state to inspect on resume","references":[],"resume_after_secs":60}. Checkpoint without requiring a child, then immediately end this native turn. The same agent resumes after 1-300 seconds (default 60), subject to its remaining budget. Use this instead of polling external CI inside a long provider turn. The refs alias is accepted for references.
 - request_owner: {"summary":"current facts","next_action":"what to inspect after the owner responds","kind":"install_app","request":"concrete authorized owner operation","work_id":"optional owned work ID","payload":{},"references":[]}. Payload is a JSON object below 8 KiB. This saves a durable pending owner action and checkpoint; the reply includes action_id, agent_id, run_id, root_agent and waiting=true. Immediately end this provider turn. Use this for authorized operations outside your scoped binding, not direct owner-socket access or a file-handshake workaround. The same agent resumes with the recorded owner outcome.
 - cancel_owner: {"action_id":"owned pending action ID","reason":"why it is no longer needed"}. Cancel your own or your descendants' pending request. This does not claim the requester process stopped.
-Your turn context lists existing work and owner actions. Update those work IDs; creating a second item does not finish the first. A root can complete only after every team work item has an explicit done disposition/result and no owner action is pending. A child can return results to its live parent; the parent retains responsibility to verify and close or explicitly resolve the work. Blocked work requires yield, owner action or reconciliation, not a claim of completion. Use isolated workspaces and existing build/review/release gates. Check actual PR/app state before repeating external actions. A source fix or merged PR is not original-symptom verification. Finish, stop, or transfer child responsibilities before your own final reply. These tools provide management; use your ordinary file/shell tools to do the assigned product work."#.to_string()
+Your turn context lists existing work and owner actions. Update those work IDs; creating a second item does not finish the first. A root can complete only after every team work item has an explicit done disposition/result and no owner action is pending. A child can return results to its live parent; the parent retains responsibility to verify and close or explicitly resolve the work. Blocked work requires yield, owner action or reconciliation, not a claim of completion. Use isolated workspaces and existing build/review/release gates. Check actual PR/app state before repeating external actions. A source fix or merged PR is not original-symptom verification. Finish, stop, or transfer child responsibilities before your own final reply. "#);
+    guide.push_str(if role.is_orchestrator() {
+        "Create a worker-owned child work item for implementation through native PR, independent review, proofs and merge. Workers can delegate further. Keep the original assignment and verify team delivery before closing it. Existing PRs retain their native claim; delegate any new source work and coordinate publication only from a worker's native producer receipt. You have no implementation shell or workspace-write authority."
+    } else {
+        "Use your file/shell tools for assigned product work. You may spawn subagents for implementation or independent review while preserving your work claim through native merge and reporting the observed result to your parent."
+    });
+    guide
 }

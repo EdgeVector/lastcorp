@@ -1319,7 +1319,7 @@ pub fn handles(operation: &str) -> bool {
 
 pub fn tool_guide() -> &'static str {
     r#"Native GitHub actions keep all credentials in the executor. Every operation requires your owned work_id and current claim_generation. Targets, branches, required checks/proofs and holds come from native owner policy; agents cannot set or waive them. Owner max_actions defaults to 128 and may be set explicitly from 1 through 512; action_budget reports used/remaining. Every native action ID retains its journal entry; a depleted budget requires owner policy, never deleting receipts or bypassing native tools.
-- github_push: {work_id,claim_generation,head_sha,branch,bundle_path,expected_remote_sha?:fullSHA}. First create a full self-contained Git bundle for the requested commit inside your sandboxed workspace, without prerequisites or filters. Supply its absolute regular-file path (no symlinks, at most 128MiB). Native push snapshots and verifies only that bundle in a fresh mirror, never reads your repository metadata. Keep the bundle untracked and remove it after delivery. Branch must match policy prefix. expected_remote_sha gives an explicit force-with-lease for a rebase.
+- github_push: {work_id,claim_generation,head_sha,branch,bundle_path,expected_remote_sha?:fullSHA}. A worker first creates a full self-contained Git bundle inside its sandboxed workspace, without prerequisites or filters, and performs its native push. An orchestrator may broker-publish only a repository/branch/head already pushed by a worker in this same root; native history supplies producer identity, never model author text. Supply the bundle's absolute regular-file path (no symlinks, at most 128MiB). Native push snapshots and verifies only that bundle in a fresh mirror, never reads repository metadata. Keep the bundle untracked and delegate its removal after delivery. Branch must match policy prefix. expected_remote_sha gives an explicit force-with-lease for a rebase.
 - github_open_pr: {work_id,claim_generation,head_sha,branch,push_action_id,title,body}. Requires your exact-head native push receipt. Opens ready for review or returns the matching existing PR; retains native implementer identity.
 - github_inspect: {work_id,claim_generation,pr,head_sha}. Fetches full PR metadata, diff, all bounded-paginated issue comments/reviews/review threads, and checks. Returns read_id, page0 and total pages. No silent truncation.
 - github_read: {work_id,claim_generation,read_id,page}. Read every remaining page of your own snapshot before issuing a review.
@@ -2082,6 +2082,33 @@ async fn push(
     let policy = a.policy.clone();
     let head = head(args)?;
     let branch = branch(args, &policy)?;
+    if ctx.execution_role().is_orchestrator() {
+        // The root's authenticated native index, not a model-named author or
+        // Git commit field, establishes worker provenance. Keep that push in
+        // the existing history so implemented_by also excludes its producer
+        // from independent review after the root republishes the same source.
+        let actions = all_actions(db, &ctx.root_agent).await?;
+        let produced_by_worker = actions.iter().any(|action| {
+            action["status"] == "completed"
+                && action["intent"]["operation"] == "github_push"
+                && action["intent"]["actor"].as_str().is_some_and(|actor| {
+                    actor != ctx.root_agent
+                        && agent_tools::identifier(actor, "worker producer").is_ok()
+                })
+                && action["intent"]["project"] == ctx.project
+                && action["intent"]["repository"] == policy["repository"]
+                && action["result"]["repository"] == policy["repository"]
+                && action["result"]["branch"] == branch
+                && action["result"]["head_sha"] == head
+                && action["result"]["pushed"] == true
+        });
+        if !produced_by_worker {
+            return Err(error(
+                "action_worker_producer_required",
+                "Delegate implementation, commit/bundle creation and the first native push to a worker child. An orchestrator can publish only that worker's completed same-repository/branch/head push in this team.",
+            ));
+        }
+    }
     let original_workspace = Path::new(&ctx.workspace);
     let workspace = original_workspace
         .canonicalize()

@@ -1,3 +1,4 @@
+use crate::agent_role::AgentRole;
 use crate::lastdb::{LastDbClient, LastDbError};
 use crate::schemas::{
     SCHEMA_ACTION_LEDGER, SCHEMA_AGENT_REGISTRY, SCHEMA_AGENT_STATE, SCHEMA_PROVIDER_CREDIT,
@@ -3154,12 +3155,13 @@ impl AgentRouter {
             .map(|(_, readiness)| readiness)
     }
 
-    /// Run one acting turn with Codex's native shell/file tool loop. A started turn is
+    /// Run one role-scoped management or worker shell/file turn. A started turn is
     /// never replayed on another provider and its workspace is never reset on failure.
     /// The runtime owns logical checkpoints and interprets cancellation as stop or yield.
     pub async fn dispatch_operational(
         &self,
         caller_agent: &str,
+        execution_role: AgentRole,
         prompt: &str,
         cwd: &str,
         extra_env: &[(String, String)],
@@ -3190,8 +3192,16 @@ impl AgentRouter {
         })?;
         let model = effective_model("codex", "normal", &provider).await;
         let started = Instant::now();
-        let result =
-            invoke_operational_codex(&model, prompt, cwd, extra_env, cancel, timeout_ms).await;
+        let result = invoke_operational_codex(
+            execution_role,
+            &model,
+            prompt,
+            cwd,
+            extra_env,
+            cancel,
+            timeout_ms,
+        )
+        .await;
         let elapsed_ms = started.elapsed().as_millis() as u64;
         let (outcome, reply, failure) = match result {
             Ok(OperationalReply::Completed(reply)) => ("ok", reply, None),
@@ -4186,6 +4196,7 @@ fn disable_codex_connected_authority(command: &mut Command) {
 }
 
 async fn invoke_operational_codex(
+    execution_role: AgentRole,
     model: &str,
     prompt: &str,
     cwd: &str,
@@ -4193,10 +4204,20 @@ async fn invoke_operational_codex(
     cancel: tokio::sync::watch::Receiver<bool>,
     timeout_ms: u64,
 ) -> Result<OperationalReply, OperationalFailure> {
-    crate::provider_host::invoke(model, prompt, cwd, extra_env, cancel, timeout_ms).await
+    crate::provider_host::invoke(
+        execution_role,
+        model,
+        prompt,
+        cwd,
+        extra_env,
+        cancel,
+        timeout_ms,
+    )
+    .await
 }
 
 pub(crate) async fn invoke_local_operational_codex(
+    execution_role: AgentRole,
     model: &str,
     prompt: &str,
     cwd: &str,
@@ -4206,7 +4227,14 @@ pub(crate) async fn invoke_local_operational_codex(
     outcome: &mut crate::provider_outcome::ProviderOutcome,
 ) -> Result<OperationalReply, OperationalFailure> {
     let result = invoke_tracked_operational_codex(
-        model, prompt, cwd, extra_env, cancel, timeout_ms, outcome,
+        execution_role,
+        model,
+        prompt,
+        cwd,
+        extra_env,
+        cancel,
+        timeout_ms,
+        outcome,
     )
     .await;
     if !outcome.has_spawned()
@@ -4229,6 +4257,7 @@ pub(crate) async fn invoke_local_operational_codex(
 }
 
 async fn invoke_tracked_operational_codex(
+    execution_role: AgentRole,
     model: &str,
     prompt: &str,
     cwd: &str,
@@ -4309,10 +4338,6 @@ async fn invoke_tracked_operational_codex(
         "--model",
         model,
         "--skip-git-repo-check",
-        "--enable",
-        "shell_tool",
-        "--enable",
-        "unified_exec",
         "--disable",
         "multi_agent",
         "--disable",
@@ -4333,11 +4358,48 @@ async fn invoke_tracked_operational_codex(
         "model_reasoning_effort=\"medium\"",
     ]);
     disable_codex_connected_authority(&mut cmd);
+    if execution_role.is_orchestrator() {
+        for feature in [
+            "shell_tool",
+            "unified_exec",
+            "code_mode",
+            "code_mode_buffered_exec",
+            "code_mode_host",
+            "code_mode_only",
+            "view_image",
+            "image_generation",
+            "browser_use_external",
+            "browser_use_full_cdp_access",
+            "in_app_browser",
+        ] {
+            cmd.arg("--disable").arg(feature);
+        }
+        let tool = crate::provider_host::scoped_mcp_executable(extra_env)
+            .map_err(|message| OperationalFailure::runtime("provider_bridge_tool", message))?;
+        let tool = serde_json::to_string(&tool.to_string_lossy()).map_err(|_| {
+            OperationalFailure::runtime("provider_bridge_tool", "Invalid native tool path")
+        })?;
+        // Only this native adapter gets the two scoped bridge variables. Their
+        // values never enter argv or config, and no app/helper auth is passed.
+        // Codex may call this approved bridge without prompting; native caller
+        // scope and action policy still decide each actual operation.
+        cmd.arg("-c").arg(format!(
+            "mcp_servers={{lastcorp={{command={tool},args=[\"tool-mcp\"],env_vars=[\"LASTCORP_RUN_TOKEN\",\"LASTCORP_CONTROL_SOCKET\"],enabled_tools=[\"manage\"],default_tools_approval_mode=\"approve\",required=true,startup_readiness=\"connection\",tool_timeout_sec=600}}}}"
+        ));
+        cmd.arg("-c").arg("web_search=\"disabled\"");
+    } else {
+        cmd.args(["--enable", "shell_tool", "--enable", "unified_exec"]);
+    }
     let quoted = |value: &str| serde_json::to_string(value).expect("string");
+    let workspace_access = if execution_role.is_orchestrator() {
+        "read"
+    } else {
+        "write"
+    };
     let mut filesystem = vec![
         "\":root\"=\"deny\"".to_string(),
         "\":minimal\"=\"read\"".to_string(),
-        format!("{}=\"write\"", quoted(cwd)),
+        format!("{}=\"{workspace_access}\"", quoted(cwd)),
     ];
     // Read-only toolchains are separate from user homes and mutable app state.
     for path in [
@@ -4374,7 +4436,7 @@ async fn invoke_tracked_operational_codex(
                 "Native Git paths must be absolute",
             ));
         }
-        filesystem.push(format!("{}=\"write\"", quoted(&git_dir)));
+        filesystem.push(format!("{}=\"{workspace_access}\"", quoted(&git_dir)));
         for protected in [
             "config",
             "config.worktree",
