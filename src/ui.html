@@ -2913,7 +2913,7 @@
                       <span class="pill ${healthy ? 'green' : (enabled ? 'amber' : 'neutral')}">${esc(enabled ? (p.credit_status || 'ready') : 'disabled')}</span>
                     </div>
                     <div style="font-size:12px;color:var(--text-secondary);margin-top:3px;">
-                      Model: <code>${esc(p.normal_model_effective || p.normal_model || 'default')}</code>${p.normal_model_auto ? ' <span title="Newest model this provider offers. Use Model to pin one.">(auto)</span>' : ''} · Calls: ${esc(p.success_calls || '0')}/${esc(p.total_calls || '0')} · Last: ${esc(p.last_latency_ms || '—')} ms
+                      Model: <code>${esc(p.normal_model_effective || p.normal_model || 'default')}</code>${p.normal_model_auto ? ' <span title="Newest model this provider offers. Use Model to pin one.">(auto)</span>' : ' <span title="This named model stays selected until you change it.">(pinned)</span>'} · Calls: ${esc(p.success_calls || '0')}/${esc(p.total_calls || '0')} · Last: ${esc(p.last_latency_ms || '—')} ms
                     </div>
                   </div>
                   <div style="display:flex;gap:6px;">
@@ -3347,6 +3347,7 @@
         `Model for ${providerId} (default tier).\n` +
         `Type "auto" to always use the newest model it offers` +
         (effective ? ` (now: ${effective}).` : '.') +
+        `\nAny named model is pinned, including a previously seeded model.` +
         `\nCLI: lastcorp router models ${providerId} lists what is available.`,
         current || 'auto');
       if (answer === null) return;

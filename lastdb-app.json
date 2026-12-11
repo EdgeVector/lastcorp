@@ -1,6 +1,6 @@
 {
   "app_id": "lastcorp",
-  "version": "0.5.42",
+  "version": "0.5.43",
   "skills": {
     "lastcorp-inspect-company": {
       "path": "skills/lastcorp-inspect-company/SKILL.md",
@@ -955,8 +955,11 @@
         "enabled",
         "credit_status",
         "fast_model",
+        "fast_model_mode",
         "normal_model",
+        "normal_model_mode",
         "hard_model",
+        "hard_model_mode",
         "auth_source",
         "remaining_note",
         "cooldown_until",
@@ -985,7 +988,10 @@
         "failover_count": "String",
         "last_latency_ms": "String",
         "last_checked_at": "String",
-        "last_error": "String"
+        "last_error": "String",
+        "fast_model_mode": "String",
+        "normal_model_mode": "String",
+        "hard_model_mode": "String"
       },
       "field_descriptions": {
         "provider_id": "Harness identifier such as codex, claude, agy, or grok; primary key.",
@@ -1005,7 +1011,10 @@
         "failover_count": "Times this provider failed over as a decimal string.",
         "last_latency_ms": "Wall-clock latency of most recent call in milliseconds.",
         "last_checked_at": "RFC 3339 UTC timestamp of most recent probe or call.",
-        "last_error": "Sanitized error excerpt from last failure, or empty."
+        "last_error": "Sanitized error excerpt from last failure, or empty.",
+        "fast_model_mode": "Optional explicit fast-tier model choice mode: auto or pinned. Absence preserves legacy seeded-model compatibility.",
+        "normal_model_mode": "Optional explicit normal-tier model choice mode: auto or pinned. Absence preserves legacy seeded-model compatibility.",
+        "hard_model_mode": "Optional explicit hard-tier model choice mode: auto or pinned. Absence preserves legacy seeded-model compatibility."
       },
       "field_classifications": {},
       "field_data_classifications": {
@@ -1080,6 +1089,18 @@
         "last_error": {
           "sensitivity_level": 0,
           "data_domain": "general"
+        },
+        "fast_model_mode": {
+          "sensitivity_level": 0,
+          "data_domain": "general"
+        },
+        "normal_model_mode": {
+          "sensitivity_level": 0,
+          "data_domain": "general"
+        },
+        "hard_model_mode": {
+          "sensitivity_level": 0,
+          "data_domain": "general"
         }
       },
       "field_versions": {
@@ -1100,7 +1121,10 @@
         "failover_count": 1,
         "last_latency_ms": 1,
         "last_checked_at": 1,
-        "last_error": 1
+        "last_error": 1,
+        "fast_model_mode": 1,
+        "normal_model_mode": 1,
+        "hard_model_mode": 1
       }
     },
     {

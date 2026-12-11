@@ -28,6 +28,13 @@ capture version "$bin" --version
 capture papercuts-ping papercut ping
 capture project-register-list shipyard list --json
 capture agents-initial "$bin" agents
+# Exercise an explicit choice that also appeared in historical defaults. Only
+# settings/readback run here; no model or authenticated provider is started.
+capture router-models-before "$bin" router models codex
+capture router-model-pinned "$bin" router model codex normal gpt-5.6-sol
+capture router-models-pinned "$bin" router models codex
+capture router-model-auto "$bin" router model codex normal auto
+capture router-models-auto "$bin" router models codex
 capture propose-first "$bin" propose --title "Review LastCorp CI work lifecycle" \
   --domain lastcorp --signal "Review the captured native app operations" \
   --summary "A work item created by the real installed CLI in the generated CI session."
@@ -113,6 +120,7 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
     echo "### LastCorp native app operation capture"
     echo "Source: $GITHUB_SHA. The native manifest prepare/probe and declared dependency installs ran before this capture."
     echo "Captured CLI creation, agent/document keyed reads, actor/global ledger reads, digest/node request metadata and repeated CLI status/read commands."
+    echo "Captured an explicit legacy-default model selection, fresh readback, and restoration to auto in this generated session; no provider executed."
     echo "Captured scoped work/child creation, same-request-ID retries, live inspection/listing, a shared brief with conditional creation, real context/work pagination from returned offsets/digests, inbox delivery/acknowledgement with actual keys/revisions, checkpoint and an explicit stop of the ready child. Owner reconciliation uses the actual created work ID/current generation with fresh readback. This capture starts no model/provider."
     echo "Management replies do not establish provider-timeout continuation, native release, helper isolation, owner-action wake-up, delegated feature delivery, browser behavior or native Brain publication. Those require their actual authorized execution paths and observed results."
     echo "Read the lastcorp-operations artifact to assess behavior; successful command completion does not establish live-worker preservation or a 1.0 readiness verdict."

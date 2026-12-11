@@ -1490,6 +1490,9 @@ pub async fn command(supervisor: CompanySupervisor, args: &[String]) -> Result<V
         ));
     }
     let action = args.first().map(String::as_str).unwrap_or("help");
+    if action == "pause" {
+        return crate::agent_owner::owner_pause(&supervisor.db, args).await;
+    }
     if action == "message" {
         return crate::agent_owner::owner_message(&supervisor.db, args).await;
     }
@@ -1622,7 +1625,7 @@ pub async fn command(supervisor: CompanySupervisor, args: &[String]) -> Result<V
     }
     if !matches!(action, "run" | "manage") {
         return Ok(
-            json!({"usage":"lastcorp agent run|manage --agent <id> --workspace <isolated-path> [--project <yard/slug>] [--goal <goal>] [--max-turns 6] [--timeout-secs 180]; inspect|actions <id>; message --agent <id> --expected-run <run> --request-id <id> --message <feedback>; resume --agent <id> --expected-run <run> --request-id <id> --reason <evidence> [--confirm-stopped] [--additional-turns 1..12]; reconcile|resolve: see installed skill"}),
+            json!({"usage":"lastcorp agent run|manage --agent <id> --workspace <isolated-path> [--project <yard/slug>] [--goal <goal>] [--max-turns 6] [--timeout-secs 180]; inspect|actions <id>; message --agent <id> --expected-run <run> --request-id <id> --message <feedback>; resume --agent <id> --expected-run <run> --request-id <id> --reason <evidence> [--confirm-stopped] [--additional-turns 1..12]; pause --agent <root> --expected-run <run> --expected-coordinator <id> --request-id <id> --reason <evidence>; reconcile|resolve: see installed skill"}),
         );
     }
     let id = flag(args, "--agent").ok_or_else(|| {
