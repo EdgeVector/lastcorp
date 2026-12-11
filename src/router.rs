@@ -2257,14 +2257,13 @@ const DEFAULT_PROVIDERS: &[ProviderSeed] = &[
     },
 ];
 
-/// Stored model value meaning "use the newest model this provider offers".
-/// Any other stored value is a model the user pinned.
+/// Explicit model choice meaning "use the newest model this provider offers".
 pub const AUTO_MODEL: &str = "auto";
 
 /// Codex defaults written by releases before 0.5.13. They were seeded, never
 /// chosen, and kept codex on the 5.6 generation after newer models shipped, so
-/// they are treated as `auto`. A model the user wants to keep from this list
-/// can still be selected by choosing it again with `lastcorp router model`.
+/// missing-mode records retain that legacy interpretation. An explicit choice
+/// stores a separate pinned mode, even when the plain model name is in this list.
 const LEGACY_SEEDED_MODELS: &[(&str, &str)] = &[
     ("codex", "gpt-5.6-luna"),
     ("codex", "gpt-5.6-terra"),
@@ -2331,6 +2330,25 @@ fn normalize_model_choice(choice: &str) -> String {
     }
 }
 
+/// Interpret a new owner input, never a stored migration default. A named model
+/// from LEGACY_SEEDED_MODELS is still an explicit pin when chosen again.
+pub fn is_auto_model_choice(choice: &str) -> bool {
+    choice.trim().eq_ignore_ascii_case(AUTO_MODEL)
+}
+
+fn store_model_choice(record: &mut Value, tier: &str, choice: &str) {
+    if choice.trim().is_empty() {
+        return;
+    }
+    let key = tier_model_key(tier);
+    record[key] = json!(normalize_model_choice(choice));
+    record[format!("{key}_mode")] = json!(if is_auto_model_choice(choice) {
+        "auto"
+    } else {
+        "pinned"
+    });
+}
+
 fn tier_model_key(tier: &str) -> &'static str {
     match tier {
         "fast" => "fast_model",
@@ -2354,14 +2372,22 @@ fn fallback_model(provider_id: &str, tier: &str) -> String {
         .to_string()
 }
 
-/// True when the stored value asks for the newest available model.
-pub fn is_auto_model(provider_id: &str, stored: &str) -> bool {
-    let v = stored.trim();
-    v.is_empty()
-        || v.eq_ignore_ascii_case(AUTO_MODEL)
-        || LEGACY_SEEDED_MODELS
+/// An explicit pin governs a named model. Named values with missing/stale auto
+/// mode retain the raw-name compatibility rule: older clients can change the
+/// name without clearing fields they do not know. New auto writes always store
+/// raw `auto`, which remains automatic regardless of an older mode field.
+fn stored_model_is_auto(provider_id: &str, tier: &str, record: &Value) -> bool {
+    let key = tier_model_key(tier);
+    let stored = record[key].as_str().unwrap_or("").trim();
+    if stored.is_empty() || is_auto_model_choice(stored) {
+        return true;
+    }
+    match record[format!("{key}_mode")].as_str() {
+        Some("pinned") => false,
+        _ => LEGACY_SEEDED_MODELS
             .iter()
-            .any(|(p, m)| *p == provider_id && v == *m)
+            .any(|(provider, model)| *provider == provider_id && stored == *model),
+    }
 }
 
 /// Splits `gpt-6.1-terra` into (`[6, 1]`, `terra`).
@@ -2480,9 +2506,13 @@ async fn fetch_codex_catalog() -> Vec<CodexModel> {
 
 /// The model a call will actually use for `tier`: the user's pinned model, or
 /// for `auto` the newest one the provider offers.
-pub async fn effective_model(provider_id: &str, tier: &str, stored: &str) -> String {
-    if !is_auto_model(provider_id, stored) {
-        return stored.trim().to_string();
+pub async fn effective_model(provider_id: &str, tier: &str, record: &Value) -> String {
+    if !stored_model_is_auto(provider_id, tier, record) {
+        return record[tier_model_key(tier)]
+            .as_str()
+            .unwrap_or("")
+            .trim()
+            .to_string();
     }
     if provider_id == "codex" {
         if let Some(m) = newest_codex_model(&codex_catalog().await, tier) {
@@ -2885,9 +2915,10 @@ impl AgentRouter {
                 .to_string();
             for tier in ["fast", "normal", "hard"] {
                 let key = tier_model_key(tier);
-                let stored = p.get(key).and_then(Value::as_str).unwrap_or("").to_string();
-                p[format!("{}_effective", key)] = json!(effective_model(&id, tier, &stored).await);
-                p[format!("{}_auto", key)] = json!(is_auto_model(&id, &stored));
+                let automatic = stored_model_is_auto(&id, tier, p);
+                let model = effective_model(&id, tier, p).await;
+                p[format!("{}_effective", key)] = json!(model);
+                p[format!("{}_auto", key)] = json!(automatic);
             }
         }
         Ok(providers)
@@ -2942,15 +2973,7 @@ impl AgentRouter {
             });
         };
 
-        let fast_model = effective_model(
-            provider_id,
-            "fast",
-            cur.record
-                .get("fast_model")
-                .and_then(|v| v.as_str())
-                .unwrap_or(""),
-        )
-        .await;
+        let fast_model = effective_model(provider_id, "fast", &cur.record).await;
         let prompt = "Reply with the exact single word READY and nothing else.";
 
         let t0 = Instant::now();
@@ -3164,15 +3187,7 @@ impl AgentRouter {
             }
             .refusal()
         })?;
-        let model = effective_model(
-            "codex",
-            "normal",
-            provider
-                .get(tier_model_key("normal"))
-                .and_then(Value::as_str)
-                .unwrap_or(""),
-        )
-        .await;
+        let model = effective_model("codex", "normal", &provider).await;
         let started = Instant::now();
         let result =
             invoke_operational_codex(&model, prompt, cwd, extra_env, cancel, timeout_ms).await;
@@ -3354,14 +3369,7 @@ impl AgentRouter {
                 }
             }
 
-            let model = effective_model(
-                pid,
-                tier,
-                p.get(tier_model_key(tier))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(""),
-            )
-            .await;
+            let model = effective_model(pid, tier, p).await;
 
             let leg_t0 = Instant::now();
             match invoke_provider_cli(pid, &model, prompt, cwd, write_access, timeout_ms).await {
@@ -3578,19 +3586,13 @@ impl AgentRouter {
                     "update_models" => {}
                     _ => {}
                 }
-                if let Some(fm) = &fast_model {
-                    if !fm.trim().is_empty() {
-                        rec["fast_model"] = json!(normalize_model_choice(fm));
-                    }
-                }
-                if let Some(nm) = &normal_model {
-                    if !nm.trim().is_empty() {
-                        rec["normal_model"] = json!(normalize_model_choice(nm));
-                    }
-                }
-                if let Some(hm) = &hard_model {
-                    if !hm.trim().is_empty() {
-                        rec["hard_model"] = json!(normalize_model_choice(hm));
+                for (tier, choice) in [
+                    ("fast", &fast_model),
+                    ("normal", &normal_model),
+                    ("hard", &hard_model),
+                ] {
+                    if let Some(choice) = choice {
+                        store_model_choice(&mut rec, tier, choice);
                     }
                 }
                 rec["last_checked_at"] = json!(now);

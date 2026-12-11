@@ -296,7 +296,7 @@ dependencies = [
 
 [[package]]
 name = "lastcorp"
-version = "0.5.42"
+version = "0.5.43"
 dependencies = [
  "axum",
  "lastdb_app_client",

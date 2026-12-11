@@ -644,12 +644,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         std::process::exit(2);
                     }
                     let (provider, tier, choice) =
-                        (args[2].as_str(), args[3].as_str(), args[4].as_str());
-                    if !["fast", "normal", "hard", "all"].contains(&tier) {
+                        (args[2].as_str(), args[3].as_str(), args[4].trim());
+                    if choice.is_empty() || !["fast", "normal", "hard", "all"].contains(&tier) {
                         eprintln!("{}", usage);
                         std::process::exit(2);
                     }
-                    if provider == "codex" && !router::is_auto_model(provider, choice) {
+                    if provider == "codex" && !router::is_auto_model_choice(choice) {
                         let catalog = router::codex_catalog().await;
                         if !catalog.is_empty() && !catalog.iter().any(|m| m.slug == choice) {
                             eprintln!(
@@ -1255,6 +1255,7 @@ fn command_option_takes_value(command: &str, nested: Option<&str>, option: &str)
                 | "--timeout-secs"
                 | "--concurrency"
                 | "--expected-run"
+                | "--expected-coordinator"
                 | "--request-id"
                 | "--reason"
                 | "--additional-turns"
@@ -1390,7 +1391,7 @@ fn print_command_help(command: &str) {
         "execute" => println!("usage: lastcorp execute <ORIGINAL_WORK_ID> (common-runner owner; historical legacy work needs explicit transfer)"),
         "ask" | "chat" => println!("usage: lastcorp ask <AGENT_ID> \"<MESSAGE>\" [--llm]"),
         "project" => println!("usage: lastcorp project list | show <project> | launch <project> [brief] | resume <project> [brief] | conflict <project> <other> <detail> | resolve <project> [brief]"),
-        "agent" => println!("usage: lastcorp agent run|manage --agent <id> --workspace <isolated-path> [--project <yard/slug>] [--goal <goal>] [--policy-file <JSON>] [--max-turns 6] [--timeout-secs 180]\n       lastcorp agent inspect|actions <id>\n       lastcorp agent message --agent <id> --expected-run <run> --request-id <id> --message <feedback> [--hold-id <blocking-hold>]\n       lastcorp agent policy --agent <root> --expected-run <run|none> --request-id <id> --file <JSON>\n       lastcorp agent hold|clear-hold --agent <root> --expected-run <run|none> --request-id <id> --hold-id <id> --reason <reason>\n       lastcorp agent run --agent <id> --workspace <path> --work <legacy-id> --expected-work-revision <revision> [--expected-worker-revision <revision|absent>] --confirm-legacy-stopped --legacy-stop-evidence <evidence>\n       lastcorp agent resume|reconcile|resolve <owner-options>\nMessages provide context; only native holds block external release actions."),
+        "agent" => println!("usage: lastcorp agent run|manage --agent <id> --workspace <isolated-path> [--project <yard/slug>] [--goal <goal>] [--policy-file <JSON>] [--max-turns 6] [--timeout-secs 180]\n       lastcorp agent inspect|actions <id>\n       lastcorp agent message --agent <id> --expected-run <run> --request-id <id> --message <feedback> [--hold-id <blocking-hold>]\n       lastcorp agent policy --agent <root> --expected-run <run|none> --request-id <id> --file <JSON>\n       lastcorp agent hold|clear-hold --agent <root> --expected-run <run|none> --request-id <id> --hold-id <id> --reason <reason>\n       lastcorp agent run --agent <id> --workspace <path> --work <legacy-id> --expected-work-revision <revision> [--expected-worker-revision <revision|absent>] --confirm-legacy-stopped --legacy-stop-evidence <evidence>\n       lastcorp agent pause --agent <root> --expected-run <run> --expected-coordinator <id> --request-id <id> --reason <evidence>\n       lastcorp agent resume|reconcile|resolve <owner-options>\nMessages provide context; only native holds block external release actions."),
         "provider-host" => println!("usage: lastcorp provider-host install|serve --data-dir <private-app-data>\n       lastcorp provider-host status\nInstall from the native registry binary outside the app sandbox. The helper executes isolated Codex turns and never initializes LastDB or release credentials."),
         _ => print_help(),
     }

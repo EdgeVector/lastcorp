@@ -23,6 +23,10 @@ use tokio::process::Command;
 
 const POLICY: &str = "runtime-action-policy";
 const INDEX: &str = "runtime-action-index";
+pub(crate) const MAX_NATIVE_ACTIONS: usize = 512;
+const DEFAULT_NATIVE_ACTIONS: usize = 128;
+const MAX_NATIVE_INDEX_BODY: usize = 48 * 1024;
+const MAX_NATIVE_INDEX_RECORD: usize = 60 * 1024;
 const MAX_OUTPUT: usize = 512 * 1024;
 const CHUNK_BYTES: usize = 8 * 1024;
 const MAX_BUNDLE_BYTES: u64 = 128 * 1024 * 1024;
@@ -139,7 +143,102 @@ fn root_fence(root: &str, row: &StoredRecord) -> Write {
     )
 }
 
+fn action_budget(policy: &Value) -> Result<usize, LastDbError> {
+    match policy.get("max_actions") {
+        None => Ok(DEFAULT_NATIVE_ACTIONS),
+        Some(value) => value
+            .as_u64()
+            .filter(|n| (1..=MAX_NATIVE_ACTIONS as u64).contains(n))
+            .map(|n| n as usize)
+            .ok_or_else(|| {
+                error(
+                    "action_policy",
+                    "max_actions must be an integer from 1 through 512",
+                )
+            }),
+    }
+}
+
+fn indexed_action_ids(index: &Value) -> Result<Vec<String>, LastDbError> {
+    let values = index["ids"]
+        .as_array()
+        .filter(|ids| ids.len() <= MAX_NATIVE_ACTIONS)
+        .ok_or_else(|| {
+            error(
+                "action_index",
+                "Native action history is missing or exceeds its hard bound",
+            )
+        })?;
+    let mut seen = BTreeSet::new();
+    let mut ids = Vec::with_capacity(values.len());
+    for value in values {
+        let id = value.as_str().ok_or_else(|| {
+            error(
+                "action_index",
+                "Native action history contains a non-string ID",
+            )
+        })?;
+        if agent_tools::identifier(id, "native action ID").is_err() || !seen.insert(id) {
+            return Err(error(
+                "action_index",
+                "Native action history contains an invalid or duplicate ID",
+            ));
+        }
+        ids.push(id.to_string());
+    }
+    Ok(ids)
+}
+
+/// Only this native journal may exceed the generic 24KiB runtime-body limit.
+/// 512 maximum-length IDs fit within 48KiB; serialized AgentDoc data remains
+/// below the database's 64KiB record ceiling. Model/context limits stay intact.
+fn action_index_write(
+    root: &str,
+    index: &Value,
+    current: Option<&StoredRecord>,
+) -> Result<Write, LastDbError> {
+    indexed_action_ids(index)?;
+    let raw = serde_json::to_string(index)
+        .map_err(|_| error("action_index", "Native action index is not serializable"))?;
+    if raw.len() > MAX_NATIVE_INDEX_BODY {
+        return Err(error(
+            "action_index",
+            "Native action index exceeds its bounded body size",
+        ));
+    }
+    let mut record = current
+        .map(|row| row.record.clone())
+        .unwrap_or_else(|| json!({}));
+    record["owner_id"] = json!(root);
+    record["doc_slug"] = json!(INDEX);
+    record["title"] = json!(format!("Agent runtime / {INDEX}"));
+    record["doc_kind"] = json!("agent-runtime");
+    record["body_markdown"] = json!(raw);
+    record["updated_by_agent"] = json!("native");
+    record["updated_at"] = json!(now_rfc3339());
+    if serde_json::to_vec(&record)
+        .map(|bytes| bytes.len())
+        .unwrap_or(usize::MAX)
+        > MAX_NATIVE_INDEX_RECORD
+    {
+        return Err(error(
+            "action_index",
+            "Native action index exceeds its bounded record size",
+        ));
+    }
+    Ok(match current {
+        Some(row) => Write::replace(
+            SCHEMA_AGENT_DOC,
+            Key::hash_range(root, INDEX),
+            record,
+            &row.revision,
+        ),
+        None => Write::create(SCHEMA_AGENT_DOC, Key::hash_range(root, INDEX), record),
+    })
+}
+
 pub(crate) fn validate_policy(value: &Value) -> Result<(), LastDbError> {
+    action_budget(value)?;
     if value["schema_version"] != 1 || !repository(value["repository"].as_str().unwrap_or("")) {
         return Err(error(
             "action_policy",
@@ -878,14 +977,16 @@ async fn admit(
         .map(agent_tools::body)
         .transpose()?
         .unwrap_or_else(|| json!({"ids":[]}));
+    indexed_action_ids(&ids)?;
+    let budget = action_budget(&policy)?;
     let list = ids["ids"]
         .as_array_mut()
         .ok_or_else(|| error("action_index", "Invalid action index"))?;
     if !list.contains(&json!(request.request_id)) {
-        if list.len() >= 128 {
+        if list.len() >= budget {
             return Err(error(
                 "action_limit",
-                "Project action receipt limit reached",
+                "Owner-authorized action budget reached; inspect native policy instead of deleting or bypassing receipts",
             ));
         }
         list.push(json!(request.request_id));
@@ -927,7 +1028,7 @@ async fn admit(
             &ctx.agent_id,
             rows[4].as_ref(),
         )?,
-        agent_tools::doc_write(&ctx.root_agent, INDEX, &ids, "native", rows[5].as_ref())?,
+        action_index_write(&ctx.root_agent, &ids, rows[5].as_ref())?,
     ];
     if ctx.agent_id != ctx.root_agent {
         writes.push(root_fence(&ctx.agent_id, rows[2].as_ref().expect("actor")));
@@ -1188,11 +1289,14 @@ pub async fn snapshot(db: &LastDbClient, root: &str) -> Result<Value, LastDbErro
         .transpose()?
         .unwrap_or_else(|| json!({"ids":[]}));
     let mut public_policy = policy.unwrap_or(Value::Null);
+    let ids = indexed_action_ids(&index)?;
+    let budget = action_budget(&public_policy)?;
     if let Some(value) = public_policy.as_object_mut() {
         value.remove("credential");
     }
     Ok(
-        json!({"policy_revision":public_policy["revision_id"],"policy":public_policy,"action_ids":index["ids"]}),
+        json!({"policy_revision":public_policy["revision_id"],"policy":public_policy,"action_ids":ids,
+            "action_budget":{"limit":budget,"used":ids.len(),"remaining":budget.saturating_sub(ids.len()),"hard_limit":MAX_NATIVE_ACTIONS}}),
     )
 }
 
@@ -1214,7 +1318,7 @@ pub fn handles(operation: &str) -> bool {
 }
 
 pub fn tool_guide() -> &'static str {
-    r#"Native GitHub actions keep all credentials in the executor. Every operation requires your owned work_id and current claim_generation. Targets, branches, required checks/proofs and holds come from native owner policy; agents cannot set or waive them.
+    r#"Native GitHub actions keep all credentials in the executor. Every operation requires your owned work_id and current claim_generation. Targets, branches, required checks/proofs and holds come from native owner policy; agents cannot set or waive them. Owner max_actions defaults to 128 and may be set explicitly from 1 through 512; action_budget reports used/remaining. Every native action ID retains its journal entry; a depleted budget requires owner policy, never deleting receipts or bypassing native tools.
 - github_push: {work_id,claim_generation,head_sha,branch,bundle_path,expected_remote_sha?:fullSHA}. First create a full self-contained Git bundle for the requested commit inside your sandboxed workspace, without prerequisites or filters. Supply its absolute regular-file path (no symlinks, at most 128MiB). Native push snapshots and verifies only that bundle in a fresh mirror, never reads your repository metadata. Keep the bundle untracked and remove it after delivery. Branch must match policy prefix. expected_remote_sha gives an explicit force-with-lease for a rebase.
 - github_open_pr: {work_id,claim_generation,head_sha,branch,push_action_id,title,body}. Requires your exact-head native push receipt. Opens ready for review or returns the matching existing PR; retains native implementer identity.
 - github_inspect: {work_id,claim_generation,pr,head_sha}. Fetches full PR metadata, diff, all bounded-paginated issue comments/reviews/review threads, and checks. Returns read_id, page0 and total pages. No silent truncation.
@@ -2734,7 +2838,7 @@ async fn review(
             "native",
             Some(&action_row),
         )?,
-        agent_tools::doc_write(&ctx.root_agent, INDEX, &index, "native", Some(&index_row))?,
+        action_index_write(&ctx.root_agent, &index, Some(&index_row))?,
         agent_tools::doc_write(
             &ctx.root_agent,
             &key,
@@ -2752,22 +2856,32 @@ async fn all_actions(db: &LastDbClient, root: &str) -> Result<Vec<Value>, LastDb
         .await?
         .ok_or_else(|| error("action_index", "Action index is missing"))?;
     let index = agent_tools::body(&row)?;
-    let ids: Vec<String> = index["ids"]
-        .as_array()
-        .ok_or_else(|| error("action_index", "Invalid action index"))?
-        .iter()
-        .filter_map(Value::as_str)
-        .map(|id| slug("action", id))
-        .collect();
+    let action_ids = indexed_action_ids(&index)?;
+    let ids: Vec<String> = action_ids.iter().map(|id| slug("action", id)).collect();
     let keys: Vec<_> = ids
         .iter()
         .map(|id| (SCHEMA_AGENT_DOC, root, Some(id.as_str())))
         .collect();
     let rows = db.read_keys(&keys).await?;
+    if rows.len() != action_ids.len() {
+        return Err(error(
+            "action_receipt",
+            "Native action history read is incomplete",
+        ));
+    }
     rows.into_iter()
-        .map(|row| {
-            row.ok_or_else(|| error("action_receipt", "Indexed action is missing"))
-                .and_then(|r| agent_tools::body(&r))
+        .zip(&action_ids)
+        .map(|(row, id)| {
+            let value = row
+                .ok_or_else(|| error("action_receipt", "Indexed action is missing"))
+                .and_then(|r| agent_tools::body(&r))?;
+            if value["id"] != id.as_str() {
+                return Err(error(
+                    "action_receipt",
+                    "Indexed action identity does not match its receipt",
+                ));
+            }
+            Ok(value)
         })
         .collect()
 }

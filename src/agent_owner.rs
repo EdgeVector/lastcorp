@@ -450,6 +450,244 @@ fn bounded_intent(intent: &Value) -> Result<(), LastDbError> {
     Ok(())
 }
 
+async fn live_coordinator(coordinator: &Value, expected_id: &str) -> Result<(), LastDbError> {
+    if coordinator["id"].as_str() != Some(expected_id) {
+        return Err(error(
+            "owner_coordinator_changed",
+            "The stored coordinator differs from --expected-coordinator",
+        ));
+    }
+    let pid = coordinator["pid"]
+        .as_u64()
+        .and_then(|pid| u32::try_from(pid).ok())
+        .filter(|pid| *pid > 0 && *pid <= i32::MAX as u32)
+        .ok_or_else(|| {
+            error(
+                "coordinator_identity_unknown",
+                "Stored coordinator PID is invalid",
+            )
+        })?;
+    let expected = coordinator["start_marker"]
+        .as_str()
+        .filter(|marker| marker.len() <= 1024 && marker_kind(marker).is_some())
+        .ok_or_else(|| {
+            error(
+                "coordinator_identity_unknown",
+                "Stored coordinator birth marker is invalid",
+            )
+        })?;
+    let actual = process_marker(pid).await?.ok_or_else(|| {
+        error(
+            "coordinator_identity_unknown",
+            "The recorded coordinator is not confirmed live; inspect it before recovery",
+        )
+    })?;
+    if actual != expected {
+        return Err(error(
+            "owner_coordinator_changed",
+            "The recorded coordinator process identity changed; no pause was requested",
+        ));
+    }
+    Ok(())
+}
+
+/// Request a stop only at an observed provider-free boundary. The existing
+/// coordinator owns shutdown: older runners already honor stop_requested in
+/// wait_tick, so this command never signals or impersonates their processes.
+pub async fn owner_pause(db: &LastDbClient, args: &[String]) -> Result<Value, LastDbError> {
+    let id = required(args, "--agent", 80)?;
+    identifier(&id, "agent_id")?;
+    let expected = required(args, "--expected-run", 80)?;
+    identifier(&expected, "expected_run")?;
+    if expected == "none" {
+        return Err(error(
+            "owner_usage",
+            "Pause requires an existing launched run",
+        ));
+    }
+    let coordinator_id = required(args, "--expected-coordinator", 80)?;
+    identifier(&coordinator_id, "coordinator_id")?;
+    let request = required(args, "--request-id", 80)?;
+    identifier(&request, "request_id")?;
+    let reason = required(args, "--reason", 2000)?;
+    let intent = json!({"operation":"pause","root_agent":id,"expected_run":expected,
+        "expected_coordinator":coordinator_id,"reason":reason});
+    bounded_intent(&intent)?;
+    let receipt_slug = format!("runtime-owner-op-{request}");
+    // Serializes with native effects, policy changes and manager stop requests.
+    // A busy handler must finish and journal its outcome before pause admission.
+    for _ in 0..4 {
+        let guard = crate::agent_actions::management_lock(db, &id)?;
+        let rows = db
+            .read_keys(&[
+                (SCHEMA_AGENT_DOC, id.as_str(), Some(RUNTIME_SLUG)),
+                (SCHEMA_AGENT_DOC, id.as_str(), Some(receipt_slug.as_str())),
+                (SCHEMA_AGENT_DOC, id.as_str(), Some("runtime-action-index")),
+            ])
+            .await?;
+        let row = rows[0]
+            .as_ref()
+            .ok_or_else(|| error("agent_not_found", "Team root is missing"))?;
+        let mut root = body(row)?;
+        root_identity(&root, &id)?;
+        if let Some(mut reply) = receipt_matches(rows[1].as_ref(), &intent)? {
+            reply["replayed"] = json!(true);
+            return Ok(reply);
+        }
+        expected_run(&root, &expected)?;
+        if root["status"] != "waiting" || root["process_exit_confirmed"] != true {
+            return Err(error(
+                "owner_pause_not_idle",
+                "Pause requires a waiting root with confirmed provider exit",
+            ));
+        }
+        if root["stop_requested"] == true {
+            return Err(error(
+                "owner_stop_pending",
+                "A different stop request is already pending; inspect its outcome",
+            ));
+        }
+        live_coordinator(&root["coordinator"], &coordinator_id).await?;
+        let index = rows[2]
+            .as_ref()
+            .map(body)
+            .transpose()?
+            .unwrap_or_else(|| json!({"ids":[]}));
+        let action_ids = index["ids"]
+            .as_array()
+            .filter(|ids| ids.len() <= crate::agent_actions::MAX_NATIVE_ACTIONS)
+            .ok_or_else(|| {
+                error(
+                    "action_index",
+                    "Native action membership is invalid or exceeds its bound",
+                )
+            })?;
+        let mut action_slugs = Vec::with_capacity(action_ids.len());
+        let mut seen_actions = HashSet::new();
+        for action_id in action_ids {
+            let action_id = action_id
+                .as_str()
+                .ok_or_else(|| error("action_index", "Native action ID is invalid"))?;
+            identifier(action_id, "native action ID")?;
+            if !seen_actions.insert(action_id) {
+                return Err(error(
+                    "action_index",
+                    "Native action membership contains a duplicate",
+                ));
+            }
+            action_slugs.push(format!("runtime-action-{action_id}"));
+        }
+        let action_keys: Vec<_> = action_slugs
+            .iter()
+            .map(|slug| (SCHEMA_AGENT_DOC, id.as_str(), Some(slug.as_str())))
+            .collect();
+        let read_actions = async {
+            if action_keys.is_empty() {
+                Ok(Vec::new())
+            } else {
+                db.read_keys(&action_keys).await
+            }
+        };
+        let (tree, actions) = tokio::try_join!(agent_tools::subtree(db, &id), read_actions)?;
+        for (action_id, action) in action_ids.iter().zip(actions.iter()) {
+            let action =
+                body(action.as_ref().ok_or_else(|| {
+                    error("action_receipt", "An indexed native action is missing")
+                })?)?;
+            if action["id"] != *action_id
+                || !matches!(action["status"].as_str(), Some("completed" | "blocked"))
+                || (action["status"] == "blocked" && action["effect_started"] != false)
+            {
+                return Err(error(
+                    "owner_actions_active",
+                    "Native admitted or uncertain effects must be reconciled before pausing",
+                ));
+            }
+        }
+        let mut child_fences = Vec::new();
+        let mut checked_coordinators = HashSet::new();
+        for (member, record, value) in tree {
+            if value["spec"]["root_agent"] != id
+                || value["spec"]["project"] != root["spec"]["project"]
+            {
+                return Err(error(
+                    "invalid_agent_tree",
+                    "Pause membership belongs to another team",
+                ));
+            }
+            if member == id {
+                if record.revision != row.revision {
+                    return Err(error(
+                        "owner_state_changed",
+                        "The root changed during pause inspection",
+                    ));
+                }
+                continue;
+            }
+            if !terminal(value["status"].as_str().unwrap_or("")) {
+                return Err(error(
+                    "owner_children_active",
+                    "Every descendant must be terminal before pausing",
+                ));
+            }
+            let coordinator = value.get("coordinator").filter(|value| !value.is_null());
+            if !(value["process_exit_confirmed"] == true
+                || (never_launched(&value) && coordinator.is_none()))
+            {
+                return Err(error(
+                    "owner_stop_unconfirmed",
+                    "A descendant has no confirmed provider exit",
+                ));
+            }
+            if let Some(coordinator) = coordinator {
+                if *coordinator != root["coordinator"]
+                    && checked_coordinators.insert(coordinator.to_string())
+                {
+                    coordinator_ended(coordinator).await?;
+                }
+            } else if !never_launched(&value) {
+                return Err(error(
+                    "coordinator_identity_unknown",
+                    "A launched descendant lacks coordinator identity",
+                ));
+            }
+            // Fence the observed terminal membership without rewriting results,
+            // work, budgets or runtime bodies.
+            child_fences.push(fence_root(&member, &record));
+        }
+        // Recheck native identity immediately before the conditional admission.
+        // A changed run or newly claimed provider conflicts on the root revision.
+        live_coordinator(&root["coordinator"], &coordinator_id).await?;
+        let now = now_rfc3339();
+        let reply = json!({"root_agent":id,"expected_run":expected,"request_id":request,
+            "status":"pause_requested","stop_requested":true,"coordinator":root["coordinator"],
+            "provider_exit_confirmed":true,"coordinator_exit_confirmed":false});
+        let audit = json!({"intent":intent,"reply":reply,"created_at":now,"updated_by":"owner"});
+        root["stop_requested"] = json!(true);
+        root["updated_at"] = json!(now);
+        let mut writes = vec![
+            doc_write(&id, RUNTIME_SLUG, &root, "owner", Some(row))?,
+            doc_write(&id, &receipt_slug, &audit, "owner", None)?,
+        ];
+        writes.extend(child_fences);
+        // Older coordinators take this same nonblocking lock when they honor
+        // stop_requested. Release it before publication so they cannot observe
+        // the flag while we still hold their shutdown lock. The conditional
+        // root revision still excludes every competing native admission and
+        // provider claim; a conflict restarts preflight under a fresh guard.
+        drop(guard);
+        match db.write_list(writes).await {
+            Ok(_) => return Ok(reply),
+            Err(error) if error.is_conflict() => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Err(error(
+        "owner_conflict",
+        "The team changed during pause admission; inspect and retry the same request ID",
+    ))
+}
+
 /// Queue owner feedback for the root's next normal inbox read. This is message
 /// data, not a scoped agent capability, an approval, or an execution transition.
 pub async fn owner_message(db: &LastDbClient, args: &[String]) -> Result<Value, LastDbError> {

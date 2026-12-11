@@ -958,7 +958,11 @@ async fn connection(
                 .map_err(|_| "Provider lifecycle lock failed".to_string())?;
             // Installation must not strand a coordinator between turns. The
             // same admission gate serializes this check with registration.
-            if value.coordinators.is_empty() && active.load(Ordering::SeqCst) == 0 {
+            if value.coordinators.is_empty()
+                && value.native_launch_unknown == 0
+                && !value.upgrade_identity_unknown
+                && active.load(Ordering::SeqCst) == 0
+            {
                 *admission = false;
             }
         }
@@ -1387,7 +1391,22 @@ async fn install(data: PathBuf) -> Result<Value, String> {
         if status.lifecycle_protocol == 0 {
             return Err("Existing provider host cannot establish coordinator ownership; reconcile its old roots before replacement".into());
         }
+        if status.native_launch_unknown != 0
+            || status.coordinator_unknown != 0
+            || status.upgrade_identity_unknown
+        {
+            return Err("Provider host has unknown launch, coordinator or upgrade identity; preserve and reconcile it before replacement".into());
+        }
         let drained = control(&data, "drain").await?;
+        if drained.native_launch_unknown != 0
+            || drained.coordinator_unknown != 0
+            || drained.upgrade_identity_unknown
+        {
+            return Err(
+                "Provider host identity became unknown while draining; replacement was refused"
+                    .into(),
+            );
+        }
         if drained.accepting {
             let mut pending = readiness_at(&data).await?;
             pending["provider_host"] = json!("upgrade_pending");
@@ -1397,6 +1416,15 @@ async fn install(data: PathBuf) -> Result<Value, String> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
         loop {
             let status = control(&data, "ping").await?;
+            if status.native_launch_unknown != 0
+                || status.coordinator_unknown != 0
+                || status.upgrade_identity_unknown
+            {
+                return Err(
+                    "Provider host identity became unknown while draining; replacement was refused"
+                        .into(),
+                );
+            }
             if status.active == 0 && status.coordinators == 0 {
                 break;
             }
