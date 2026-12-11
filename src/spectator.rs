@@ -17,7 +17,6 @@ use std::time::{Duration, SystemTime};
 use tokio::process::Command;
 
 const NUDGE_OWNER_ID: &str = "SPECTATOR_NUDGE";
-const NUDGE_MARKER_PREFIX: &str = "[FOUNDER LIVE COURSE-CORRECTION NUDGE]: ";
 const DONE_SESSION_SCAN_LIMIT: usize = 12;
 const MAX_SPECTATOR_SESSIONS: usize = 16;
 const GIT_TIMEOUT_MS: u64 = 2_500;
@@ -85,16 +84,6 @@ fn parse_any_ts_secs(raw: &str) -> Option<u64> {
         return parse_rfc3339_secs(&fixed);
     }
     None
-}
-
-fn truncate_chars(s: &str, max_chars: usize) -> String {
-    let mut chars = s.chars();
-    let prefix: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        format!("{}…", prefix)
-    } else {
-        prefix
-    }
 }
 
 fn is_safe_item_token(item_id: &str) -> bool {
@@ -846,53 +835,6 @@ fn extract_active_nudge(doc: Option<&StoredRecord>) -> (Option<String>, Option<S
             Some(updated_at.to_string())
         },
     )
-}
-
-fn append_nudge_once(existing_text: &str, guidance: &str) -> String {
-    let note = format!("{}{}", NUDGE_MARKER_PREFIX, guidance);
-    let trimmed = existing_text.trim_end();
-    if trimmed.ends_with(&note) {
-        return trimmed.to_string();
-    }
-    if trimmed.is_empty() {
-        note
-    } else {
-        format!("{}\n\n{}", trimmed, note)
-    }
-}
-
-async fn write_gitdir_nudge_note(wt: &Path, item_id: &str, guidance: &str, now: &str) {
-    if crate::config_env::install_tree_containing(wt).is_some() {
-        return;
-    }
-    let Some(git_dir_out) = run_git_bounded(wt, &["rev-parse", "--git-dir"]).await else {
-        return;
-    };
-    let raw = git_dir_out.trim();
-    if raw.is_empty() {
-        return;
-    }
-    let candidate = PathBuf::from(raw);
-    let resolved = if candidate.is_absolute() {
-        candidate
-    } else {
-        wt.join(candidate)
-    };
-    if crate::config_env::install_tree_containing(&resolved).is_some() {
-        return;
-    }
-    if !tokio::fs::metadata(&resolved)
-        .await
-        .is_ok_and(|m| m.is_dir())
-    {
-        return;
-    }
-    let note_path = resolved.join("lastcorp-founder-nudge.md");
-    let content = format!(
-        "# Founder Live Worktree Course-Correction\n\n- Work Item: `{}`\n- Recorded At: `{}`\n\n## Guidance\n{}\n",
-        item_id, now, guidance
-    );
-    let _ = tokio::fs::write(note_path, content).await;
 }
 
 pub async fn list_spectator_sessions(sup: &CompanySupervisor) -> Result<Value, LastDbError> {

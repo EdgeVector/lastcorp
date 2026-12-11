@@ -904,26 +904,6 @@ pub fn original_symptom_brief(symptom: &str, sightings: &str) -> String {
     out
 }
 
-/// Coarse failure class used in the evidence key (so a new kind of failure counts as new evidence).
-pub fn failure_class(last_error: &str) -> &'static str {
-    let l = last_error.to_ascii_lowercase();
-    if l.is_empty() {
-        "none"
-    } else if l.contains("provider")
-        || l.contains("rate limit")
-        || l.contains("rate_limit")
-        || l.contains("credits")
-    {
-        "provider"
-    } else if l.contains("checkout") || l.contains("worktree") || l.contains("git ") {
-        "repo"
-    } else if l.contains("ci") && (l.contains("fail") || l.contains("check")) {
-        "ci"
-    } else {
-        "other"
-    }
-}
-
 /// Evidence key: FNV-1a hash of latest-sighting marker + runtime version + failure class.
 pub fn papercut_evidence_key(
     latest_sighting: &str,
@@ -954,15 +934,6 @@ pub fn papercut_detail_evidence_key(
         env!("CARGO_PKG_VERSION"),
         failure_class,
     )
-}
-
-/// Reads the `EVIDENCE_KEY:` marker out of a WorkItem summary.
-pub fn evidence_key_from_summary(summary: &str) -> Option<String> {
-    summary
-        .lines()
-        .find_map(|l| l.trim().strip_prefix(EVIDENCE_KEY_PREFIX))
-        .map(|k| k.trim().to_string())
-        .filter(|k| !k.is_empty())
 }
 
 /// Returns `summary` with exactly one `EVIDENCE_KEY:` marker line set to `key`.
@@ -1440,41 +1411,6 @@ pub fn summarize_subsystem_effectiveness(
         ));
     }
     lines.join("\n")
-}
-
-fn is_recoverable_worker_error(last_error: &str, signal_output: &str) -> bool {
-    if signal_output.contains("[auto-retry-2]") || signal_output.contains("[transient-retry-2]") {
-        return false;
-    }
-    if crate::worker::is_transient_provider_pause_error(last_error) {
-        return false;
-    }
-    let lower = last_error.to_ascii_lowercase();
-    // Permanent repository / local hook / branch-reference errors never heal by re-running the
-    // exact same command; keep them parked in `needs_attention` until the repo or hook changes.
-    if lower.contains("invalid reference:")
-        || lower.contains("not a git repository")
-        || lower.contains("no such file or directory")
-        || lower.contains("permission denied")
-    {
-        return false;
-    }
-    if lower.contains("providers failed")
-        || lower.contains("out of credits")
-        || lower.contains("rate_limit")
-        || lower.contains("rate limit")
-        || lower.contains("local repository checkout not found")
-        || lower.contains("portal wt start failed")
-        || lower.contains("git worktree add failed")
-    {
-        return true;
-    }
-    // Allow one fresh retry on `without modifying any files` so the upgraded ALREADY_FIXED-aware
-    // worker can inspect `origin/main` cleanly and either close as resolved upstream or apply the fix.
-    if lower.contains("without modifying any files") && !signal_output.contains("[auto-retry-1]") {
-        return true;
-    }
-    false
 }
 
 async fn untriaged_open_p2_slugs(triaged: &[String]) -> Vec<String> {
