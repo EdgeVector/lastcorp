@@ -704,7 +704,7 @@ fn deterministic_roundtable_turn(
         ),
         _ => format!(
             "- {}Speaking as **{}**, I own `{}` (`{}` active item(s) currently in flight; latest signal: `{}`).\n\
-             - For *\"{}\"*, I can execute an isolated worktree change in `{}` with zero cross-repo hardcoding and clean Stage 4 read-gate compliance.\n\
+             - For *\"{}\"*, I can execute an isolated worktree change in `{}` with zero cross-repo hardcoding and batched keyed LastDB reads.\n\
              - Recommended Proof-by-Signal: verify live build/lint health and endpoint/CLI behavior directly against `{}` before arming auto-merge.",
             prior_ref,
             title,

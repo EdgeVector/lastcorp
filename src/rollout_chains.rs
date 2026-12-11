@@ -2,7 +2,7 @@ use crate::company::{CompanySupervisor, NewWorkRequest};
 use crate::failure_intake::is_retired_or_paused_repo_or_component;
 use crate::lastdb::{LastDbClient, LastDbError, StoredRecord};
 use crate::probes::{invalidate_papercut_probe_cache, probe_lastdb_apps, probe_lastdb_node};
-use crate::schemas::{SCHEMA_AGENT_DOC, SCHEMA_WORK_ITEM};
+use crate::schemas::SCHEMA_AGENT_DOC;
 use crate::time_util::now_rfc3339;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -141,60 +141,6 @@ pub fn unresolved_dependencies(
                 .and_then(|&st| blocking_reason(&id, st))
         })
         .collect()
-}
-
-pub async fn check_item_dependencies_ready(
-    sup: &CompanySupervisor,
-    summary: &str,
-    open_work: &[StoredRecord],
-) -> Result<(), Vec<String>> {
-    let deps = parse_work_dependencies(summary);
-    if deps.is_empty() {
-        return Ok(());
-    }
-    let open_map = status_map(open_work);
-    let (mut blocking, mut to_fetch) = (Vec::new(), Vec::new());
-    for dep_id in deps {
-        match open_map.get(dep_id.as_str()) {
-            Some(&"completed") | None => to_fetch.push(dep_id),
-            Some(&st) => {
-                if let Some(reason) = blocking_reason(&dep_id, st) {
-                    blocking.push(reason);
-                }
-            }
-        }
-    }
-    if !to_fetch.is_empty() {
-        let dep_keys: Vec<(&str, &str, Option<&str>)> = to_fetch
-            .iter()
-            .map(|id| (SCHEMA_WORK_ITEM, id.as_str(), None))
-            .collect();
-        match sup.db.read_keys(&dep_keys).await {
-            Ok(rows) => {
-                for (dep_id, row) in to_fetch.into_iter().zip(rows) {
-                    match row {
-                        Some(rec) => {
-                            let st = rec
-                                .record
-                                .get("work_status")
-                                .and_then(Value::as_str)
-                                .unwrap_or("");
-                            if let Some(reason) = blocking_reason(&dep_id, st) {
-                                blocking.push(reason);
-                            }
-                        }
-                        None => blocking.push(format!("{} (missing)", dep_id)),
-                    }
-                }
-            }
-            Err(_) => blocking.extend(to_fetch),
-        }
-    }
-    if blocking.is_empty() {
-        Ok(())
-    } else {
-        Err(blocking)
-    }
 }
 
 pub async fn create_rollout_chain(

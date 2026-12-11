@@ -2979,8 +2979,7 @@ impl AgentRouter {
         let prompt = "Reply with the exact single word READY and nothing else.";
 
         let t0 = Instant::now();
-        let exec_res =
-            invoke_provider_cli(provider_id, &fast_model, prompt, None, false, 35_000).await;
+        let exec_res = invoke_provider_cli(provider_id, &fast_model, prompt, 35_000).await;
         let elapsed_ms = t0.elapsed().as_millis() as u64;
 
         let updated = match exec_res {
@@ -3103,7 +3102,7 @@ impl AgentRouter {
                 reason: None,
             });
         }
-        self.dispatch_in_dir(caller_agent, tier, prompt, None, false, timeout_ms)
+        self.dispatch_with_failover(caller_agent, tier, prompt, timeout_ms)
             .await
     }
 
@@ -3322,27 +3321,13 @@ impl AgentRouter {
         })
     }
 
-    pub async fn dispatch_in_dir(
+    async fn dispatch_with_failover(
         &self,
         caller_agent: &str,
         tier: &str,
         prompt: &str,
-        cwd: Option<&str>,
-        write_access: bool,
         timeout_ms: u64,
     ) -> Result<RouteResult, LastDbError> {
-        // Refuse before provider accounting or the legacy failover/reset path.
-        // Existing provider processes keep running; future repairs must use the
-        // scoped common runner and its native action policy.
-        if write_access {
-            return Err(LastDbError {
-                status: 409,
-                code: "legacy_execution_retired".into(),
-                message: "New legacy acting turns are disabled; use the common agent runner with an explicit native project policy".into(),
-                index: None,
-                reason: None,
-            });
-        }
         let providers = self.list_providers().await?;
         let now = now_rfc3339();
         let start_all = Instant::now();
@@ -3397,7 +3382,7 @@ impl AgentRouter {
             let model = effective_model(pid, tier, p).await;
 
             let leg_t0 = Instant::now();
-            match invoke_provider_cli(pid, &model, prompt, cwd, write_access, timeout_ms).await {
+            match invoke_provider_cli(pid, &model, prompt, timeout_ms).await {
                 Ok(reply) => {
                     let leg_ms = leg_t0.elapsed().as_millis() as u64;
                     let total_ms = start_all.elapsed().as_millis() as u64;
@@ -3462,12 +3447,6 @@ impl AgentRouter {
                 Err(fail) => {
                     let leg_ms = leg_t0.elapsed().as_millis() as u64;
                     let (reason, _) = self.record_provider_failure(pid, leg_ms, &fail).await?;
-                    // If a writer leg failed mid-turn inside an isolated git worktree, clean partial dirty files before failing over!
-                    if write_access {
-                        if let Some(dir) = cwd {
-                            reset_dirty_worktree(dir).await;
-                        }
-                    }
                     failover_occurred = true;
                     attempts.push(json!({
                         "provider": pid,
@@ -3997,21 +3976,6 @@ async fn check_provider_auth_zero_token(provider_id: &str) -> (String, bool, Str
         ),
         _ => (bin, true, "Ready".to_string()),
     }
-}
-
-async fn reset_dirty_worktree(dir: &str) {
-    if let Err(e) =
-        crate::config_env::refuse_install_tree(Path::new(dir), "git reset --hard / clean")
-    {
-        eprintln!("{}", e);
-        return;
-    }
-    let mut r1 = Command::new("/usr/bin/git");
-    r1.args(["-C", dir, "reset", "--hard", "HEAD"]);
-    let _ = r1.output().await;
-    let mut r2 = Command::new("/usr/bin/git");
-    r2.args(["-C", dir, "clean", "-fd"]);
-    let _ = r2.output().await;
 }
 
 pub(crate) enum OperationalReply {
@@ -4658,29 +4622,12 @@ async fn invoke_tracked_operational_codex(
     )))
 }
 
-pub(crate) fn legacy_acting_admission() -> Result<(), LastDbError> {
-    Err(LastDbError {
-        status: 409,
-        code: "legacy_execution_retired".into(),
-        message: "New legacy acting turns are disabled; use the scoped common agent runner".into(),
-        index: None,
-        reason: None,
-    })
-}
-
 async fn invoke_provider_cli(
     provider_id: &str,
     model: &str,
     prompt: &str,
-    cwd: Option<&str>,
-    write_access: bool,
     timeout_ms: u64,
 ) -> Result<String, CallFailureKind> {
-    if write_access {
-        return Err(CallFailureKind::Transient(
-            "Legacy acting launches are disabled; use the scoped common agent runner".into(),
-        ));
-    }
     if !matches!(provider_id, "codex" | "claude") {
         return Err(CallFailureKind::Transient("This provider has no verified tool-less legacy mode; use the scoped common agent runner".into()));
     }
@@ -4691,12 +4638,6 @@ async fn invoke_provider_cli(
         )));
     };
 
-    // A coding agent gets write access to its working directory: never an installed app tree.
-    if let Some(dir) = cwd {
-        if let Err(e) = crate::config_env::refuse_install_tree(Path::new(dir), "coding agent run") {
-            return Err(CallFailureKind::Transient(e));
-        }
-    }
     let mut cmd = Command::new(&bin);
     cmd.env_clear().env("PATH", standard_path_env());
     // Pure synthesis still needs the provider's own login and locale. It must
@@ -4716,7 +4657,7 @@ async fn invoke_provider_cli(
         }
     }
     // Never default to $HOME (avoids macOS TCC protected-folder scans on ~/Documents or ~/Desktop).
-    cmd.current_dir(cwd.unwrap_or("/tmp"));
+    cmd.current_dir("/tmp");
     cmd.stdin(Stdio::piped());
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());

@@ -1,6 +1,6 @@
 {
   "app_id": "lastcorp",
-  "version": "0.5.51",
+  "version": "0.6.0",
   "skills": {
     "lastcorp-inspect-company": {
       "path": "skills/lastcorp-inspect-company/SKILL.md",
@@ -71,7 +71,6 @@
       "lastcorp/CompanyConfig",
       "lastcorp/ProviderCredit",
       "lastcorp/RouteDecisionLog",
-      "lastcorp/WorkerRun",
       "lastcorp/ProjectRun"
     ],
     "write": [
@@ -85,7 +84,6 @@
       "lastcorp/CompanyConfig",
       "lastcorp/ProviderCredit",
       "lastcorp/RouteDecisionLog",
-      "lastcorp/WorkerRun",
       "lastcorp/ProjectRun"
     ],
     "extensions": [
@@ -1238,158 +1236,6 @@
         "prompt_preview": 1,
         "reply_preview": 1,
         "created_at": 1
-      }
-    },
-    {
-      "name": "WorkerRun",
-      "owner_app_id": "lastcorp",
-      "descriptive_name": "WorkerRun",
-      "purpose_statement": "Execution record per WorkItem tracking scoping brief, CTO review, isolated git worktree, PR URL, diff stat, and signal proof.",
-      "schema_type": "Hash",
-      "record_keys": {
-        "primary": {
-          "kind": "hash"
-        },
-        "alternates": {}
-      },
-      "fields": [
-        "item_id",
-        "exec_stage",
-        "ceo_brief",
-        "ceo_route",
-        "cto_route",
-        "worker_route",
-        "worktree_path",
-        "branch_name",
-        "commit_sha",
-        "diff_stat",
-        "pr_url",
-        "pr_number",
-        "signal_output",
-        "worker_summary",
-        "last_error",
-        "updated_at"
-      ],
-      "field_types": {
-        "item_id": "String",
-        "exec_stage": "String",
-        "ceo_brief": "String",
-        "ceo_route": "String",
-        "cto_route": "String",
-        "worker_route": "String",
-        "worktree_path": "String",
-        "branch_name": "String",
-        "commit_sha": "String",
-        "diff_stat": "String",
-        "pr_url": "String",
-        "pr_number": "String",
-        "signal_output": "String",
-        "worker_summary": "String",
-        "last_error": "String",
-        "updated_at": "String"
-      },
-      "field_descriptions": {
-        "item_id": "Matching WorkItem identifier; primary key.",
-        "exec_stage": "Pipeline stage: queued, ceo_scoping, cto_reviewing, worktree_coding, pr_watching, verified, or failed.",
-        "ceo_brief": "Synthesized implementation brief from CEO.",
-        "ceo_route": "Provider and model used by CEO.",
-        "cto_route": "Provider and model used by CTO.",
-        "worker_route": "Provider and model used by coding worker.",
-        "worktree_path": "Isolated git worktree path while active, or empty.",
-        "branch_name": "Git branch name.",
-        "commit_sha": "Committed git revision SHA.",
-        "diff_stat": "Git diff stat summary of committed changes.",
-        "pr_url": "GitHub PR URL or local merge summary.",
-        "pr_number": "GitHub PR number as string, or empty.",
-        "signal_output": "Live verification check output.",
-        "worker_summary": "Final summary emitted by the coding worker.",
-        "last_error": "Terminal error reason when failed, else empty.",
-        "updated_at": "RFC 3339 UTC timestamp when updated."
-      },
-      "field_classifications": {},
-      "field_data_classifications": {
-        "item_id": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "exec_stage": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "ceo_brief": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "ceo_route": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "cto_route": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "worker_route": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "worktree_path": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "branch_name": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "commit_sha": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "diff_stat": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "pr_url": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "pr_number": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "signal_output": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "worker_summary": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "last_error": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "updated_at": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        }
-      },
-      "field_versions": {
-        "item_id": 1,
-        "exec_stage": 1,
-        "ceo_brief": 1,
-        "ceo_route": 1,
-        "cto_route": 1,
-        "worker_route": 1,
-        "worktree_path": 1,
-        "branch_name": 1,
-        "commit_sha": 1,
-        "diff_stat": 1,
-        "pr_url": 1,
-        "pr_number": 1,
-        "signal_output": 1,
-        "worker_summary": 1,
-        "last_error": 1,
-        "updated_at": 1
       }
     },
     {

@@ -670,10 +670,8 @@ pub async fn count_open_lastcorp_papercuts() -> usize {
 
 const GITHUB_PR_PROBE_TTL: Duration = Duration::from_secs(60);
 const PR_DIFF_CACHE_MAX_ENTRIES: usize = 128;
-const ETAG_REST_CACHE_MAX_ENTRIES: usize = 256;
 const GRAPHQL_PR_ROLLUP_SELECTION: &str = "commits(last: 1) { nodes { commit { oid statusCheckRollup { state contexts(first: 25) { nodes { ... on CheckRun { name status conclusion detailsUrl databaseId } ... on StatusContext { context state targetUrl } } } } } } }";
 const GRAPHQL_PR_LIST_FIELDS: &str = "number title headRefName headRefOid baseRefOid isDraft updatedAt reviewDecision mergeable mergeStateStatus autoMergeRequest { enabledAt }";
-const GRAPHQL_PR_STATUS_FIELDS: &str = "number state url isDraft headRefName headRefOid baseRefOid reviewDecision mergeable mergeStateStatus autoMergeRequest { enabledAt } mergeCommit { oid }";
 
 type PrProbeCacheMap = HashMap<String, (Instant, Vec<RepoPrItem>)>;
 
@@ -720,15 +718,9 @@ impl<K: Eq + Hash + Clone, V: Clone> BoundedLru<K, V> {
         self.order.push_back(key.clone());
         self.map.insert(key, val);
     }
-
-    pub(crate) fn remove_where(&mut self, pred: impl Fn(&K) -> bool) {
-        self.order.retain(|k| !pred(k));
-        self.map.retain(|k, _| !pred(k));
-    }
 }
 
 type PrDiffCache = Mutex<BoundedLru<(String, u64, String), String>>;
-type RestEtagCache = Mutex<BoundedLru<String, (String, String)>>;
 
 static GITHUB_PR_REFRESH_INFLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 
@@ -761,11 +753,6 @@ fn github_pr_diff_cache() -> &'static PrDiffCache {
     CACHE.get_or_init(|| Mutex::new(BoundedLru::new(PR_DIFF_CACHE_MAX_ENTRIES)))
 }
 
-fn github_rest_etag_cache() -> &'static RestEtagCache {
-    static CACHE: OnceLock<RestEtagCache> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(BoundedLru::new(ETAG_REST_CACHE_MAX_ENTRIES)))
-}
-
 pub(crate) fn extract_pr_head_oid(pr_node: &Value) -> String {
     pr_node
         .get("headRefOid")
@@ -794,31 +781,6 @@ pub(crate) fn normalize_graphql_check_contexts(pr_node: &Value) -> Vec<Value> {
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default()
-}
-
-pub(crate) fn normalize_graphql_pr_node(pr_node: &Value) -> Value {
-    let head_oid = extract_pr_head_oid(pr_node);
-    let rollup_state = pr_node
-        .pointer("/commits/nodes/0/commit/statusCheckRollup/state")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let contexts = normalize_graphql_check_contexts(pr_node);
-    json!({
-        "number": pr_node.get("number").and_then(Value::as_u64).unwrap_or(0),
-        "state": pr_node.get("state").and_then(Value::as_str).unwrap_or(""),
-        "url": pr_node.get("url").and_then(Value::as_str).unwrap_or(""),
-        "isDraft": pr_node.get("isDraft").and_then(Value::as_bool).unwrap_or(false),
-        "headRefName": pr_node.get("headRefName").and_then(Value::as_str).unwrap_or(""),
-        "headRefOid": head_oid,
-        "baseRefOid": pr_node.get("baseRefOid").and_then(Value::as_str).unwrap_or(""),
-        "reviewDecision": pr_node.get("reviewDecision").and_then(Value::as_str).unwrap_or(""),
-        "mergeable": pr_node.get("mergeable").and_then(Value::as_str).unwrap_or(""),
-        "mergeStateStatus": pr_node.get("mergeStateStatus").and_then(Value::as_str).unwrap_or(""),
-        "autoMergeRequest": pr_node.get("autoMergeRequest").cloned().unwrap_or(Value::Null),
-        "mergeCommit": pr_node.get("mergeCommit").cloned().unwrap_or(Value::Null),
-        "statusCheckRollupState": rollup_state,
-        "statusCheckRollup": contexts,
-    })
 }
 
 fn parse_check_contexts(pr_node: &Value) -> Vec<PrCheckContext> {
@@ -930,101 +892,6 @@ fn parse_concrete_github_repo(raw: &str) -> Option<(String, String, String)> {
     Some((trimmed.to_string(), owner.to_string(), name.to_string()))
 }
 
-fn split_http_header_body(raw: &str) -> Option<(&str, &str)> {
-    match (raw.find("\r\n\r\n"), raw.find("\n\n")) {
-        (Some(crlf), Some(lf)) => {
-            if crlf <= lf {
-                Some((&raw[..crlf], &raw[crlf + 4..]))
-            } else {
-                Some((&raw[..lf], &raw[lf + 2..]))
-            }
-        }
-        (Some(crlf), None) => Some((&raw[..crlf], &raw[crlf + 4..])),
-        (None, Some(lf)) => Some((&raw[..lf], &raw[lf + 2..])),
-        (None, None) => Some((raw, "")),
-    }
-}
-
-fn parse_http_headers_and_body(raw: &str) -> Option<(u16, Option<String>, &str)> {
-    let mut rest = raw;
-    let mut last_status = None;
-    let mut last_etag = None;
-    while rest.starts_with("HTTP/1.") || rest.starts_with("HTTP/2") {
-        let (hdrs, body) = split_http_header_body(rest)?;
-        let status_code = hdrs
-            .lines()
-            .next()
-            .and_then(|line| line.split_whitespace().nth(1))
-            .and_then(|code| code.parse::<u16>().ok())?;
-        let mut etag = None;
-        for line in hdrs.lines().skip(1) {
-            if let Some((name, val)) = line.split_once(':') {
-                if name.trim().eq_ignore_ascii_case("etag") {
-                    let trimmed = val.trim();
-                    if !trimmed.is_empty() {
-                        etag = Some(trimmed.to_string());
-                    }
-                }
-            }
-        }
-        last_status = Some(status_code);
-        last_etag = etag;
-        rest = body;
-        if status_code != 301 && status_code != 302 && status_code != 307 && status_code != 308 {
-            break;
-        }
-    }
-    last_status.map(|st| (st, last_etag, rest))
-}
-
-/// Conditional GitHub REST GET using `If-None-Match` ETag headers (`gh api -i`).
-/// On `304 Not Modified` (which costs 0 GitHub REST rate-limit quota and causes `gh api`
-/// to exit non-zero), returns the cached body immediately.
-pub(crate) async fn gh_api_rest_conditional(endpoint: &str, timeout_ms: u64) -> Option<String> {
-    let cached = github_rest_etag_cache()
-        .lock()
-        .ok()
-        .and_then(|mut guard| guard.get(&endpoint.to_string()));
-
-    let mut attempt_with_etag = cached.is_some();
-    for _ in 0..2 {
-        let mut args = vec!["api", "-i", endpoint];
-        let header_arg;
-        if attempt_with_etag {
-            if let Some((ref etag, _)) = cached {
-                header_arg = format!("If-None-Match: {}", etag);
-                args.push("-H");
-                args.push(&header_arg);
-            }
-        }
-        let out = run_cmd_raw("gh", &args, true, timeout_ms).await?;
-        let raw = String::from_utf8_lossy(&out.stdout);
-        if let Some((status, new_etag, body)) = parse_http_headers_and_body(&raw) {
-            if status == 304 {
-                if let Some((_, cached_body)) = cached {
-                    return Some(cached_body);
-                }
-            }
-            if out.status.success() && (200..300).contains(&status) {
-                let body_str = body.trim().to_string();
-                if let Some(etag) = new_etag {
-                    if let Ok(mut guard) = github_rest_etag_cache().lock() {
-                        guard.insert(endpoint.to_string(), (etag, body_str.clone()));
-                    }
-                }
-                return Some(body_str);
-            }
-        }
-        if attempt_with_etag {
-            // Retry once unconditionally if the server rejected our conditional header.
-            attempt_with_etag = false;
-            continue;
-        }
-        break;
-    }
-    None
-}
-
 async fn run_gh_graphql(query: &str, timeout_ms: u64) -> Option<Value> {
     let query_arg = format!("query={}", query);
     let out = run_cmd_raw(
@@ -1070,228 +937,6 @@ pub(crate) async fn fetch_pr_diff_cached(repo: &str, pr_number: u64, head_ref_oi
         }
     }
     diff
-}
-
-struct RepoPrBatchTarget {
-    full: String,
-    owner: String,
-    name: String,
-    pr_nums: Vec<u64>,
-}
-
-/// Batches open PR status queries across `(repo, pr_number)` pairs into GraphQL (using the
-/// separate 5,000/hr `graphql` pool instead of `core` REST) for `worker::poll_open_worker_prs`.
-pub(crate) async fn probe_github_prs_status_batched(
-    targets: &[(String, u64)],
-) -> HashMap<(String, u64), Value> {
-    let mut out = HashMap::new();
-    if targets.is_empty() {
-        return out;
-    }
-
-    let mut by_repo: std::collections::BTreeMap<String, (String, String, Vec<u64>)> =
-        std::collections::BTreeMap::new();
-    for (repo, num) in targets {
-        if *num == 0 {
-            continue;
-        }
-        if let Some((full, owner, name)) = parse_concrete_github_repo(repo) {
-            let entry = by_repo
-                .entry(full)
-                .or_insert_with(|| (owner, name, Vec::new()));
-            if !entry.2.contains(num) {
-                entry.2.push(*num);
-            }
-        }
-    }
-    if by_repo.is_empty() {
-        return out;
-    }
-
-    // Chunk at ~20 PRs per GraphQL request to stay safely inside GitHub's GraphQL node budget.
-    let mut repo_chunks: Vec<Vec<RepoPrBatchTarget>> = Vec::new();
-    let mut current_chunk: Vec<RepoPrBatchTarget> = Vec::new();
-    let mut current_count = 0usize;
-    for (full, (owner, name, nums)) in by_repo {
-        for num_slice in nums.chunks(20) {
-            if current_count + num_slice.len() > 20 && !current_chunk.is_empty() {
-                repo_chunks.push(current_chunk);
-                current_chunk = Vec::new();
-                current_count = 0;
-            }
-            current_count += num_slice.len();
-            current_chunk.push(RepoPrBatchTarget {
-                full: full.clone(),
-                owner: owner.clone(),
-                name: name.clone(),
-                pr_nums: num_slice.to_vec(),
-            });
-        }
-    }
-    if !current_chunk.is_empty() {
-        repo_chunks.push(current_chunk);
-    }
-
-    for chunk in repo_chunks {
-        let mut repo_fragments = Vec::with_capacity(chunk.len());
-        for (r_idx, item) in chunk.iter().enumerate() {
-            let mut pr_fragments = Vec::with_capacity(item.pr_nums.len());
-            for (p_idx, num) in item.pr_nums.iter().enumerate() {
-                pr_fragments.push(format!(
-                    "p{}: pullRequest(number: {}) {{ {} {} }}",
-                    p_idx, num, GRAPHQL_PR_STATUS_FIELDS, GRAPHQL_PR_ROLLUP_SELECTION
-                ));
-            }
-            repo_fragments.push(format!(
-                "r{}: repository(owner: \"{}\", name: \"{}\") {{ {} }}",
-                r_idx,
-                item.owner,
-                item.name,
-                pr_fragments.join(" ")
-            ));
-        }
-        let query = format!("query {{ {} }}", repo_fragments.join(" "));
-        let Some(parsed_root) = run_gh_graphql(&query, 12_000).await else {
-            continue;
-        };
-        let Some(data_obj) = parsed_root.get("data").and_then(Value::as_object) else {
-            continue;
-        };
-        for (r_idx, item) in chunk.iter().enumerate() {
-            let repo_alias = format!("r{}", r_idx);
-            let Some(repo_obj) = data_obj.get(&repo_alias) else {
-                continue;
-            };
-            for (p_idx, num) in item.pr_nums.iter().enumerate() {
-                let pr_alias = format!("p{}", p_idx);
-                if let Some(pr_node) = repo_obj.get(&pr_alias).filter(|v| !v.is_null()) {
-                    out.insert(
-                        (item.full.clone(), *num),
-                        normalize_graphql_pr_node(pr_node),
-                    );
-                }
-            }
-        }
-    }
-    out
-}
-
-/// Normalizes REST `commits/<sha>/check-runs` JSON into the GraphQL `statusCheckRollup`
-/// check-context shape and computes the aggregate `statusCheckRollupState`.
-fn normalize_rest_check_runs(raw_json: &str) -> (String, Vec<Value>) {
-    let Ok(parsed) = serde_json::from_str::<Value>(raw_json) else {
-        return (String::new(), Vec::new());
-    };
-    let Some(runs) = parsed.get("check_runs").and_then(Value::as_array) else {
-        return (String::new(), Vec::new());
-    };
-    if runs.is_empty() {
-        return (String::new(), Vec::new());
-    }
-    let mut any_pending = false;
-    let mut any_failed = false;
-    let mut contexts = Vec::with_capacity(runs.len());
-    for run in runs {
-        let name = run.get("name").and_then(Value::as_str).unwrap_or("");
-        let status = run
-            .get("status")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_ascii_uppercase();
-        let conclusion = run
-            .get("conclusion")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_ascii_uppercase();
-        if status != "COMPLETED" {
-            any_pending = true;
-        } else if !matches!(conclusion.as_str(), "SUCCESS" | "SKIPPED" | "NEUTRAL") {
-            any_failed = true;
-        }
-        let html_url = run.get("html_url").and_then(Value::as_str).unwrap_or("");
-        let details_url = run.get("details_url").and_then(Value::as_str).unwrap_or("");
-        let resolved_url = if html_url.contains("/actions/runs/") || details_url.is_empty() {
-            html_url
-        } else {
-            details_url
-        };
-        contexts.push(json!({
-            "name": name,
-            "status": status,
-            "conclusion": conclusion,
-            "detailsUrl": resolved_url,
-            "databaseId": run.get("id").cloned().unwrap_or(Value::Null),
-        }));
-    }
-    let rollup_state = if any_pending {
-        "PENDING"
-    } else if any_failed {
-        "FAILURE"
-    } else {
-        "SUCCESS"
-    };
-    (rollup_state.to_string(), contexts)
-}
-
-/// Conditional ETag REST fallback for reading a single PR when GraphQL does not return it.
-pub(crate) async fn probe_github_pr_rest_conditional(repo: &str, pr_number: u64) -> Option<Value> {
-    let endpoint = format!("repos/{}/pulls/{}", repo, pr_number);
-    let body = gh_api_rest_conditional(&endpoint, 12_000).await?;
-    let v: Value = serde_json::from_str(&body).ok()?;
-    let merged = v.get("merged").and_then(Value::as_bool).unwrap_or(false);
-    let raw_state = v.get("state").and_then(Value::as_str).unwrap_or("");
-    let state = if merged {
-        "MERGED"
-    } else if raw_state.eq_ignore_ascii_case("closed") {
-        "CLOSED"
-    } else if raw_state.eq_ignore_ascii_case("open") {
-        "OPEN"
-    } else {
-        raw_state
-    };
-    let mergeable = match v.get("mergeable").and_then(Value::as_bool) {
-        Some(true) => "MERGEABLE",
-        Some(false) => "CONFLICTING",
-        None => "UNKNOWN",
-    };
-    let merge_state = v
-        .get("mergeable_state")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_ascii_uppercase();
-    let merge_commit = v
-        .get("merge_commit_sha")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(|oid| json!({ "oid": oid }))
-        .unwrap_or(Value::Null);
-    let head_sha = v.pointer("/head/sha").and_then(Value::as_str).unwrap_or("");
-    let base_sha = v.pointer("/base/sha").and_then(Value::as_str).unwrap_or("");
-    let (rollup_state, check_contexts) = if state == "OPEN" && !head_sha.is_empty() {
-        let check_runs_ep = format!("repos/{repo}/commits/{head_sha}/check-runs?per_page=100");
-        gh_api_rest_conditional(&check_runs_ep, 8_000)
-            .await
-            .map(|raw| normalize_rest_check_runs(&raw))
-            .unwrap_or_default()
-    } else {
-        (String::new(), Vec::new())
-    };
-    Some(json!({
-        "number": pr_number,
-        "state": state,
-        "url": v.get("html_url").and_then(Value::as_str).unwrap_or(""),
-        "isDraft": v.get("draft").and_then(Value::as_bool).unwrap_or(false),
-        "headRefName": v.pointer("/head/ref").and_then(Value::as_str).unwrap_or(""),
-        "headRefOid": head_sha,
-        "baseRefOid": base_sha,
-        "reviewDecision": v.get("reviewDecision").and_then(Value::as_str).unwrap_or(""),
-        "mergeable": mergeable,
-        "mergeStateStatus": merge_state,
-        "autoMergeRequest": v.get("auto_merge").cloned().unwrap_or(Value::Null),
-        "mergeCommit": merge_commit,
-        "statusCheckRollupState": rollup_state,
-        "statusCheckRollup": check_contexts,
-    }))
 }
 
 pub async fn probe_github_prs_batched(repos: &[String]) -> HashMap<String, Vec<RepoPrItem>> {
@@ -1668,87 +1313,6 @@ pub fn probe_failure_review_scopes() -> (bool, usize) {
         })
         .count();
     (true, count)
-}
-
-/// Bounded, deterministic root-cause categories for a failed or incomplete Work run.
-/// These mirror signals the WorkerRun record already carries (`exec_stage`,
-/// `last_error`) and the aging check `worker::current_stage_duration` already
-/// computes; no new schema field and no extra LastDB read.
-pub const WORK_RUN_CAUSE_MISSING_RUN: &str = "missing_worker_run";
-pub const WORK_RUN_CAUSE_BUILD_FAILURE: &str = "build_or_compile_failure";
-pub const WORK_RUN_CAUSE_TEST_FAILURE: &str = "test_failure";
-pub const WORK_RUN_CAUSE_PR_FAILURE: &str = "pr_or_review_failure";
-pub const WORK_RUN_CAUSE_LASTDB_FAILURE: &str = "lastdb_or_read_gate_failure";
-pub const WORK_RUN_CAUSE_TIMEOUT: &str = "timeout_or_hang";
-pub const WORK_RUN_CAUSE_STALLED_STAGE: &str = "stalled_stage";
-pub const WORK_RUN_CAUSE_UNCLASSIFIED: &str = "unclassified_failure";
-
-/// Classify a WorkerRun's terminal `last_error` text into one of the bounded
-/// categories above by matching known failure signals (case-insensitive). Anything
-/// that does not match a known signal falls back to `WORK_RUN_CAUSE_UNCLASSIFIED`.
-fn classify_worker_run_failure(last_error: &str) -> &'static str {
-    let err = last_error.trim().to_ascii_lowercase();
-    if err.is_empty() {
-        WORK_RUN_CAUSE_UNCLASSIFIED
-    } else if err.contains("timed out") || err.contains("timeout") {
-        WORK_RUN_CAUSE_TIMEOUT
-    } else if err.contains("cargo build")
-        || err.contains("cargo check")
-        || err.contains("compile")
-        || err.contains("error[e")
-    {
-        WORK_RUN_CAUSE_BUILD_FAILURE
-    } else if err.contains("cargo test") || err.contains("test failed") || err.contains("assertion")
-    {
-        WORK_RUN_CAUSE_TEST_FAILURE
-    } else if err.contains("lastdb")
-        || err.contains("read_gate")
-        || err.contains("read gate")
-        || err.contains("read-allowlist")
-    {
-        WORK_RUN_CAUSE_LASTDB_FAILURE
-    } else if err.contains("gh pr")
-        || err.contains("github")
-        || err.contains("pull request")
-        || err.contains("push rejected")
-    {
-        WORK_RUN_CAUSE_PR_FAILURE
-    } else {
-        WORK_RUN_CAUSE_UNCLASSIFIED
-    }
-}
-
-/// A bounded, human-readable likely-cause summary for one failed or incomplete Work
-/// run, or `None` when the run is healthy (verified, or still progressing within the
-/// normal aging window). `exec_stage` is `None` when the open WorkItem has no current
-/// WorkerRun record at all; `is_stalled` is the aging/overdue flag the caller already
-/// derives from `worker::current_stage_duration`.
-pub fn work_run_root_cause(
-    exec_stage: Option<&str>,
-    last_error: &str,
-    is_stalled: bool,
-) -> Option<(&'static str, String)> {
-    match exec_stage {
-        None => Some((
-            WORK_RUN_CAUSE_MISSING_RUN,
-            "No WorkerRun record exists yet for this open WorkItem; execution has not started or its run record is missing.".to_string(),
-        )),
-        Some("verified") => None,
-        Some("failed") => {
-            let cause = classify_worker_run_failure(last_error);
-            let detail: String = if last_error.trim().is_empty() {
-                "failed with no recorded error".to_string()
-            } else {
-                last_error.trim().chars().take(160).collect()
-            };
-            Some((cause, format!("Run failed ({}): {}", cause, detail)))
-        }
-        Some(stage) if is_stalled => Some((
-            WORK_RUN_CAUSE_STALLED_STAGE,
-            format!("Run has been stuck in `{}` past the normal aging window without failing or completing.", stage),
-        )),
-        Some(_) => None,
-    }
 }
 
 pub fn metrics_summary_json(

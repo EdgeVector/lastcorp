@@ -713,7 +713,6 @@
     }
     .mini-btn:hover { border-color: var(--border-strong); color: var(--text); background: var(--surface-hover); }
     .mini-btn.retry:hover { border-color: var(--accent); color: var(--accent); }
-    .mini-btn.dismiss:hover { border-color: var(--danger); color: var(--danger); }
     .item-card-right {
       display: flex;
       flex-direction: column;
@@ -1435,7 +1434,6 @@
       agentTab: 'chat',            // 'chat' | 'work' | 'docs'
       useDeepLlm: localStorage.getItem('lastcorp_deep_llm') !== 'false',
       latestStripExpanded: false,
-      latestStripDismissedFor: '',
       agentWorkFilter: 'all',      // 'all' | 'active' | 'shipped' | 'audits'
       shippedFilter: 'deliveries', // 'deliveries' | 'in_progress' | 'pr_review' | 'all'
       expandedIds: new Set(),
@@ -1619,31 +1617,20 @@
         if (w.finished || ['completed', 'rejected'].includes(w.work_status)) continue;
         const owned = w.owner_agent === agentId || (agentId === 'CEO' && w.work_status === 'waiting_on_founder');
         if (!owned) continue;
-        const run = w.worker_run || {};
-        const sig = `${run.signal_output || ''} ${run.last_error || ''}`;
-        const prUrl = run.pr_url && run.pr_url.startsWith('http') ? run.pr_url : '';
-        const prNum = run.pr_number || '';
         if (w.work_status === 'waiting_on_founder' || w.approval_needed) {
           out.push({
             item_id: w.item_id, kind: 'needs_you', badge: 'NEEDS YOU', pillCls: 'amber',
             short: 'Needs your approval', headline: "Hey — here's what I need from you",
-            title: w.title || w.item_id, pr_url: prUrl, pr_num: prNum, canApprove: true,
-            reason: w.founder_action || w.blocker_reason || 'Waiting on your approval before I proceed.',
+            title: w.title || w.item_id, canApprove: true,
+            reason: w.blocker_reason || 'Waiting on your approval before I proceed.',
           });
-        } else if (w.work_status === 'pr_open' && (sig.includes('REVIEW_REQUIRED') || sig.includes('mergeStateStatus=BLOCKED'))) {
-          out.push({
-            item_id: w.item_id, kind: 'needs_you', badge: prNum ? `PR #${prNum}` : 'PR BLOCKED', pillCls: 'amber',
-            short: prNum ? `PR #${prNum} needs review` : 'PR needs review', headline: "Hey — here's what I need from you",
-            title: w.title || w.item_id, pr_url: prUrl, pr_num: prNum, canApprove: false,
-            reason: 'All CI checks passed, and GitHub branch protection needs an approving review to merge.',
-          });
-        } else if (['agent_paused', 'needs_attention'].includes(w.work_status) || run.exec_stage === 'failed') {
-          const rawReason = (run.last_error || run.signal_output || w.founder_action || 'Paused after bounded automatic attempts.')
+        } else if (['agent_paused', 'needs_attention'].includes(w.work_status)) {
+          const rawReason = (w.blocker_reason || 'Paused after bounded automatic attempts.')
             .replace(/^\[[^\]]+\]\s*/, '').trim();
           out.push({
             item_id: w.item_id, kind: 'stuck', badge: 'STUCK', pillCls: 'amber',
             short: 'Stuck on 1 task', headline: "Here's what I'm stuck on",
-            title: w.title || w.item_id, pr_url: prUrl, pr_num: prNum, canApprove: false,
+            title: w.title || w.item_id, canApprove: false,
             reason: rawReason.slice(0, 220),
           });
         }
@@ -1672,10 +1659,7 @@
       const coding = workItems.find(w => w.owner_agent === id && w.work_status === 'executing');
       if (coding) return { state: 'working', shortText: 'Coding fix…' };
       const openPr = workItems.find(w => w.owner_agent === id && w.work_status === 'pr_open');
-      if (openPr) {
-        const prNum = openPr.worker_run?.pr_number;
-        return { state: 'working', shortText: prNum ? `PR #${prNum} in CI` : 'Open PR in CI' };
-      }
+      if (openPr) return { state: 'working', shortText: 'Open PR in CI' };
       return { state: 'calm', shortText: 'All clear' };
     }
 
@@ -1704,17 +1688,16 @@
         if (!isOwner && !isRequester && !isCtoGate && !isCeoActive) continue;
 
         seenWorkIds.add(w.item_id);
-        const run = w.worker_run || {};
         const status = w.work_status || 'proposed';
         let kind = 'active';
         let pillCls = 'blue';
         let badge = status.replace(/_/g, ' ').toUpperCase();
-        if (status === 'completed') { kind = 'shipped'; pillCls = 'green'; badge = run.pr_number ? `MERGED #${run.pr_number}` : 'SHIPPED'; }
-        else if (status === 'pr_open') { kind = 'active'; pillCls = 'blue'; badge = run.pr_number ? `OPEN PR #${run.pr_number}` : 'PR OPEN'; }
+        if (status === 'completed') { kind = 'shipped'; pillCls = 'green'; badge = 'SHIPPED'; }
+        else if (status === 'pr_open') { kind = 'active'; pillCls = 'blue'; badge = 'PR OPEN'; }
         else if (status === 'executing') { kind = 'active'; pillCls = 'blue'; badge = 'CODING'; }
         else if (status === 'waiting_on_founder') { kind = 'active'; pillCls = 'amber'; badge = 'NEEDS YOU'; }
         else if (status === 'agent_paused' || status === 'needs_attention') { kind = 'active'; pillCls = 'neutral'; badge = 'PAUSED · AUTO'; }
-        else if (status === 'rejected') { kind = 'shipped'; pillCls = 'neutral'; badge = 'DISMISSED'; }
+        else if (status === 'rejected') { kind = 'shipped'; pillCls = 'neutral'; badge = 'REJECTED'; }
 
         list.push({
           uid: `wi-${w.item_id}`,
@@ -1727,20 +1710,12 @@
           title: w.title || w.item_id,
           domain: w.domain || '',
           timestamp: w.terminal_at || w.updated_at || w.created_at || '',
-          pr_url: run.pr_url && run.pr_url.startsWith('http') ? run.pr_url : '',
-          commit_sha: run.commit_sha || '',
           summary: w.summary || '',
-          founder_action: w.founder_action || '',
           blocker: w.blocker_reason || '',
-          last_error: run.last_error || '',
-          diff_stat: run.diff_stat || '',
-          signal_output: run.signal_output || '',
-          signal: (run.signal_output || w.validation_signal || '').replace(/\[auto-retry-\d+\]\s*/g, '').trim(),
-          ceo_brief: run.ceo_brief || '',
+          signal: (w.validation_signal || '').replace(/\[auto-retry-\d+\]\s*/g, '').trim(),
           cto_notes: w.cto_notes || '',
           work_status: status,
-          exec_stage: run.exec_stage || '',
-          stage_name: w.current_stage_duration?.stage || run.exec_stage || status,
+          stage_name: w.current_stage_duration?.stage || status,
           stage_age_secs: w.current_stage_duration?.duration_secs ?? null,
           is_aging: Boolean(w.current_stage_duration?.is_aging),
           rawWork: w,
@@ -1766,13 +1741,9 @@
           commit_sha: d.commit_sha || '',
           summary: d.details || '',
           blocker: '',
-          diff_stat: d.diff_stat || '',
-          signal_output: d.signal || '',
           signal: d.signal || '',
-          ceo_brief: '',
           cto_notes: '',
           work_status: 'completed',
-          exec_stage: '',
         });
       }
 
@@ -1794,12 +1765,9 @@
             commit_sha: '',
             summary: l.payload_json || '',
             blocker: '',
-            diff_stat: '',
             signal: '',
-            ceo_brief: '',
             cto_notes: '',
             work_status: '',
-            exec_stage: '',
           });
         }
       }
@@ -1881,14 +1849,12 @@
         return;
       }
       const top = waiting[0];
-      const isResumeGate = Boolean(top.worker_run && top.worker_run.last_error);
-      const actionHint = top.founder_action || 'Your approval is needed before LastCorp proceeds.';
+      const actionHint = top.blocker_reason || 'Your approval is needed before LastCorp proceeds.';
       banner.hidden = false;
       document.getElementById('founder-banner-text').innerHTML =
         `<strong>Needs you (${waiting.length}):</strong> ${esc(top.title || top.item_id)} — <span style="opacity:0.9;">${esc(actionHint)}</span>`;
       document.getElementById('founder-banner-actions').innerHTML = `
-        <button type="button" class="quiet-btn success" onclick="actOnWorkItem('${esc(top.item_id)}', '${isResumeGate ? 'resume' : 'approve'}')">${isResumeGate ? 'I Fixed It — Resume' : 'Approve'}</button>
-        <button type="button" class="quiet-btn danger" onclick="actOnWorkItem('${esc(top.item_id)}', 'dismiss')">Dismiss</button>
+        <button type="button" class="quiet-btn success" onclick="actOnWorkItem('${esc(top.item_id)}', 'approve')">Approve</button>
       `;
     }
 
@@ -1976,10 +1942,8 @@
                   <span class="latest-work-title">${esc(b.title)}</span>
                 </div>
                 <div class="latest-work-actions">
-                  ${b.pr_url ? `<a class="link-btn" href="${esc(b.pr_url)}" target="_blank" rel="noopener">Open PR ↗</a>` : ''}
                   ${b.canApprove ? `<button type="button" class="link-btn" onclick="actOnWorkItem('${esc(b.item_id)}', 'approve')">Approve</button>` : `<button type="button" class="link-btn" onclick="retryWorkItem('${esc(b.item_id)}')">Retry</button>`}
                   <button type="button" class="link-btn" onclick="askAboutBlocker('${esc(b.item_id)}')">Ask in Chat</button>
-                  <button type="button" class="link-btn" style="color:var(--text-muted);" onclick="dismissWorkItem('${esc(b.item_id)}')">Dismiss</button>
                 </div>
               </div>
               <div class="blocker-reason">${esc(b.reason)}</div>
@@ -2325,21 +2289,17 @@
       renderAgentWorkPanel();
     }
 
-    function stageStepsHtml(status, execStage) {
+    function stageStepsHtml(status) {
       if (!['proposed', 'cto_review', 'active', 'executing', 'pr_open', 'needs_attention'].includes(status)) {
         return '';
       }
-      const order = ['queued', 'ceo_scoping', 'cto_reviewing', 'worktree_coding', 'pr_watching'];
-      let idx = execStage === 'ceo_revising' ? 2 : order.indexOf(execStage);
-      if (idx < 0) {
-        if (status === 'pr_open') idx = 4;
-        else if (status === 'executing') idx = 3;
-        else if (status === 'cto_review') idx = 2;
-        else idx = 0;
-      }
-      const failed = execStage === 'failed' || status === 'needs_attention';
+      let idx = 0;
+      if (status === 'pr_open') idx = 4;
+      else if (status === 'executing') idx = 3;
+      else if (status === 'cto_review') idx = 2;
+      const failed = status === 'needs_attention';
       return `
-        <div class="stage-progress" title="Pipeline stage: ${esc(execStage || status)}">
+        <div class="stage-progress" title="Pipeline stage: ${esc(status)}">
           ${[0, 1, 2, 3, 4].map(i => {
             let cls = '';
             if (i < idx) cls = 'done';
@@ -2392,20 +2352,17 @@
         const isUnfinished = it.uid.startsWith('wi-') && !['completed', 'rejected'].includes(it.work_status);
         const showRetry = isUnfinished && (
           isPausedAuto
-          || it.exec_stage === 'failed'
-          || (it.work_status === 'executing' && (it.is_aging || Boolean(it.last_error) || Boolean(it.rawWork?.stalled_failure)))
+          || (it.work_status === 'executing' && (it.is_aging || Boolean(it.rawWork?.stalled_failure)))
         );
         const stageAgeLbl = (isUnfinished && it.stage_age_secs !== null && it.stage_age_secs !== undefined)
           ? `${it.stage_name || it.work_status} · ${fmtAgeSecs(it.stage_age_secs)}${it.is_aging ? ' (aging)' : ''}`
           : '';
-        const isResumeGate = isNeedsYou && Boolean(it.last_error);
         const isCompletedAudit = it.work_status === 'completed' && (
           it.work_kind === 'audit'
           || it.domain === '*'
           || (typeof it.domain === 'string' && it.domain.endsWith('/*'))
-          || (it.signal_output || it.signal || '').includes('Saved living inventory doc')
+          || (it.signal || '').includes('Saved living inventory doc')
         );
-        const hasTechDetails = Boolean(it.ceo_brief || it.diff_stat || it.signal || it.last_error);
         return `
           <div class="item-card">
             <div class="item-card-head" onclick="toggleExpandCard('${esc(it.uid)}')">
@@ -2422,15 +2379,13 @@
                   ${it.commit_sha ? `<code>${esc(it.commit_sha.slice(0, 7))}</code>` : ''}
                   <span>${open ? 'Hide details ▴' : 'Details ▾'}</span>
                 </div>
-                ${isUnfinished && it.last_error && !open ? `<div style="font-size:11.5px;color:var(--warning);margin-top:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(it.last_error)}</div>` : ''}
-                ${stageStepsHtml(it.work_status, it.exec_stage)}
+                ${stageStepsHtml(it.work_status)}
               </div>
               <div class="item-card-right">
                 <div class="item-card-time">${esc(relTime(it.timestamp))}</div>
-                ${isUnfinished ? `
+                ${showRetry ? `
                   <div class="item-card-actions" onclick="event.stopPropagation()">
-                    ${showRetry ? `<button type="button" class="mini-btn retry" onclick="retryWorkItem('${esc(it.item_id)}')">Retry</button>` : ''}
-                    <button type="button" class="mini-btn dismiss" onclick="dismissWorkItem('${esc(it.item_id)}')">Dismiss</button>
+                    <button type="button" class="mini-btn retry" onclick="retryWorkItem('${esc(it.item_id)}')">Retry</button>
                   </div>
                 ` : ''}
               </div>
@@ -2445,33 +2400,28 @@
                 ${isNeedsYou ? `
                   <div style="padding:10px 12px;border-radius:8px;background:var(--bg);border:1px solid var(--warning);">
                     <div style="font-weight:600;color:var(--warning);margin-bottom:4px;">What's needed from you</div>
-                    <div>${esc(it.founder_action || 'Approve to proceed, or Dismiss to skip this item.')}</div>
+                    <div>${esc(it.blocker || 'Approve to proceed.')}</div>
                   </div>
                   <div style="display:flex;gap:8px;flex-wrap:wrap;">
-                    <button type="button" class="quiet-btn success" onclick="actOnWorkItem('${esc(it.item_id)}', '${isResumeGate ? 'resume' : 'approve'}')">${isResumeGate ? 'I Fixed It — Resume' : 'Approve'}</button>
-                    <button type="button" class="quiet-btn danger" onclick="dismissWorkItem('${esc(it.item_id)}')">Dismiss / Ignore</button>
+                    <button type="button" class="quiet-btn success" onclick="actOnWorkItem('${esc(it.item_id)}', 'approve')">Approve</button>
                     <button type="button" class="quiet-btn" onclick="askGuardianAboutItem('${esc(it.owner_agent || ui.selectedAgentId)}', '${esc(it.title)}')">Talk to Guardian</button>
                   </div>
                 ` : ''}
                 ${isPausedAuto ? `
                   <div style="padding:10px 12px;border-radius:8px;background:var(--bg);border:1px solid var(--border);color:var(--muted);">
-                    ${esc(it.founder_action || 'No action needed from you — Guardian is monitoring live checks and will clear this automatically once green.')}
+                    ${esc(it.blocker || 'No action needed from you — Guardian is monitoring live checks and will clear this automatically once green.')}
                   </div>
                   <div style="display:flex;gap:8px;flex-wrap:wrap;">
                     <button type="button" class="quiet-btn primary" onclick="retryWorkItem('${esc(it.item_id)}')">Retry Now</button>
-                    <button type="button" class="quiet-btn" onclick="dismissWorkItem('${esc(it.item_id)}')">Dismiss</button>
                     <button type="button" class="quiet-btn" onclick="askGuardianAboutItem('${esc(it.owner_agent || ui.selectedAgentId)}', '${esc(it.title)}')">Give Hint in Chat</button>
                   </div>
                 ` : ''}
                 ${it.summary ? `<div>${renderMarkdown(it.summary)}</div>` : ''}
-                ${hasTechDetails ? `
+                ${it.signal ? `
                   <details style="font-size:12px;color:var(--muted);">
                     <summary style="cursor:pointer;user-select:none;">Technical details</summary>
                     <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px;">
-                      ${it.last_error ? `<div><strong>Last Worker Note</strong><div class="mono-box">${esc(it.last_error)}</div></div>` : ''}
-                      ${it.diff_stat ? `<div><strong>Diff Stat</strong><div class="mono-box">${esc(it.diff_stat)}</div></div>` : ''}
-                      ${it.signal ? `<div><strong>Target Check</strong><div class="mono-box">${esc(it.signal)}</div></div>` : ''}
-                      ${it.ceo_brief ? `<div><strong>Internal Scope</strong><div class="mono-box">${esc(it.ceo_brief)}</div></div>` : ''}
+                      <div><strong>Target Check</strong><div class="mono-box">${esc(it.signal)}</div></div>
                     </div>
                   </details>
                 ` : ''}
@@ -2743,7 +2693,7 @@
         const isCompletedAudit = d.work_kind === 'audit'
           || d.domain === '*'
           || (typeof d.domain === 'string' && d.domain.endsWith('/*'))
-          || (d.signal_output || d.signal || d.details || '').includes('Saved living inventory doc');
+          || (d.signal || d.details || '').includes('Saved living inventory doc');
         return `
           <div class="item-card">
             <div class="item-card-head" onclick="toggleExpandCard('${esc(uid)}')">
@@ -2770,7 +2720,6 @@
                   </div>
                 ` : ''}
                 ${d.details ? `<div>${renderMarkdown(d.details)}</div>` : ''}
-                ${d.diff_stat ? `<div class="mono-box">${esc(d.diff_stat)}</div>` : ''}
                 ${d.signal ? `<div class="mono-box">${esc(d.signal)}</div>` : ''}
               </div>
             ` : ''}
@@ -3242,7 +3191,6 @@
     }
 
     async function actOnWorkItem(itemId, action) {
-      if (action === 'dismiss') return dismissWorkItem(itemId);
       const resp = await fetch(`/api/work/${encodeURIComponent(itemId)}/action`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -3269,21 +3217,6 @@
       } else {
         const err = await resp.json().catch(() => ({}));
         showToast(err?.error?.message || `Retry failed (${resp.status})`);
-      }
-    }
-
-    async function dismissWorkItem(itemId, reason = '') {
-      const resp = await fetch(`/api/work/${encodeURIComponent(itemId)}/dismiss`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(reason ? { reason } : {}),
-      });
-      if (resp.ok) {
-        showToast(`Dismissed ${itemId}`);
-        await Promise.all([loadOverview(), loadShipped(), loadAgentDetail(ui.selectedAgentId)]);
-      } else {
-        const err = await resp.json().catch(() => ({}));
-        showToast(err?.error?.message || `Dismiss failed (${resp.status})`);
       }
     }
 

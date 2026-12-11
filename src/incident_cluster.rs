@@ -97,12 +97,11 @@ pub fn extract_ci_workflow_from_title(title: &str) -> Option<String> {
 }
 
 /// Enforces per-repo worker execution & open-PR queue limits:
-/// - Returns `false` when any open item on `domain` is currently `executing` or running in `sup.workers`.
+/// - Returns `false` when any open item on `domain` is currently `executing`.
 /// - Returns `false` when `pr_open` items on `domain` reach `max_concurrent_prs_for_domain(domain)`.
 /// - Even on monorepos with `cap = 2`, returns `false` when an existing
 ///   `pr_open` item on that domain already targets the exact same CI workflow extracted from `title`.
-pub async fn can_dispatch_domain_now(
-    sup: &CompanySupervisor,
+pub fn can_dispatch_domain_now(
     domain: &str,
     open_work: &[StoredRecord],
     candidate_title: &str,
@@ -125,13 +124,12 @@ pub async fn can_dispatch_domain_now(
         if w_dom != target {
             continue;
         }
-        let wid = crate::work_index::item_id(w);
         let status = w
             .record
             .get("work_status")
             .and_then(Value::as_str)
             .unwrap_or("");
-        if status == "executing" || sup.workers.is_running(wid).await {
+        if status == "executing" {
             return false;
         }
         if status == "pr_open" {

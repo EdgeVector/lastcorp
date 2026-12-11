@@ -1,4 +1,5 @@
 use crate::change_watch::{PageSpec, ReadCtx, READ_CTX};
+use crate::company::current_stage_duration;
 use crate::company::{
     default_guardian_spec_for_domain, guardian_attention_score, guardian_heartbeat_is_overdue,
     guardian_pr_merge_readiness, guardian_pr_review_state_totals, work_attention_reasons,
@@ -17,8 +18,7 @@ use crate::router::{
     with_provider_fallback_readiness, ProviderHealthSummary, RouteCallerSummary,
 };
 use crate::schemas::*;
-use crate::time_util::{now_epoch_secs, now_rfc3339, parse_rfc3339_secs, today_ymd};
-use crate::worker::current_stage_duration;
+use crate::time_util::{now_epoch_secs, parse_rfc3339_secs, today_ymd};
 use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
@@ -64,14 +64,6 @@ pub fn build_router(sup: CompanySupervisor) -> Router {
         .route("/api/roster", get(api_roster))
         .route("/api/shipped", get(api_shipped))
         .route("/api/changes", get(api_changes))
-        .route(
-            "/api/diagnostics/work-run-integrity",
-            get(api_work_run_integrity),
-        )
-        .route(
-            "/api/work/diagnostics/failure-concentrations",
-            get(api_work_failure_concentrations),
-        )
         .route("/api/agents/hire", post(api_hire_agent))
         .route("/api/agents/{id}", get(api_agent_detail))
         .route("/api/agents/{id}/chat", post(api_agent_chat))
@@ -90,7 +82,6 @@ pub fn build_router(sup: CompanySupervisor) -> Router {
         .route("/api/work", post(api_create_work))
         .route("/api/work/{id}/action", post(api_work_action))
         .route("/api/work/{id}/retry", post(api_work_retry))
-        .route("/api/work/{id}/dismiss", post(api_work_dismiss))
         .route("/api/digest/compile", post(api_compile_digest))
         .route("/api/config", post(api_update_config))
         .route("/api/router", get(api_router_state))
@@ -130,17 +121,11 @@ pub fn build_router(sup: CompanySupervisor) -> Router {
         .route("/api/decision-deck", get(api_get_decision_deck))
         .route("/api/decision-deck/act", post(api_decision_deck_act))
         .route("/api/company-floor", get(api_get_company_floor))
-        .route("/api/spectator", get(api_list_spectator))
-        .route("/api/spectator/{id}", get(api_inspect_spectator))
-        .route("/api/spectator/{id}/nudge", post(api_nudge_spectator))
         .route("/api/project-readiness", get(api_get_project_readiness))
         .route(
             "/api/project-readiness/{slug}/promote",
             post(api_promote_project_readiness),
         )
-        .route("/api/bakeoff", get(api_list_bakeoffs))
-        .route("/api/bakeoff/start", post(api_start_bakeoff))
-        .route("/api/bakeoff/{id}/pick", post(api_pick_bakeoff))
         .route("/api/scorecards", get(api_get_scorecards))
         .route("/api/chaos-dogfood", get(api_get_chaos_dogfood))
         .route("/api/chaos-dogfood/run", post(api_run_chaos_dogfood))
@@ -196,156 +181,6 @@ async fn api_shipped(State(sup): State<CompanySupervisor>) -> impl IntoResponse 
         Ok(report) => Json(report).into_response(),
         Err(e) => err_response(e).into_response(),
     }
-}
-
-#[derive(Serialize)]
-struct WorkRunDiagnostic {
-    item_id: String,
-    owner_agent: String,
-    exec_stage: Option<String>,
-    cause: String,
-    summary: String,
-}
-
-#[derive(Serialize)]
-struct WorkRunIntegrityResponse {
-    open_work_item_count: usize,
-    current_worker_run_count: usize,
-    missing_current_worker_run_count: usize,
-    missing_current_worker_runs_by_owner: BTreeMap<String, Vec<String>>,
-    failed_or_incomplete_run_count: usize,
-    likely_root_causes: Vec<WorkRunDiagnostic>,
-}
-
-/// A recurring root cause across multiple failed or incomplete Work runs.
-/// `root_cause` is whitespace- and case-normalized before grouping.
-#[derive(Serialize)]
-struct WorkFailureConcentration {
-    root_cause: String,
-    affected_work_ids: Vec<String>,
-    run_count: usize,
-}
-
-#[derive(Serialize)]
-struct WorkFailureConcentrationsResponse {
-    failure_concentrations: Vec<WorkFailureConcentration>,
-}
-
-/// Read the bounded failed-run diagnostics once from the Work index and keyed
-/// WorkerRun batch. Both diagnostics endpoints derive their projections from this.
-async fn work_run_integrity_diagnostics(
-    sup: &CompanySupervisor,
-) -> Result<WorkRunIntegrityResponse, LastDbError> {
-    let open_items = crate::work_index::open_items(&sup.db).await?;
-    let work_ids: Vec<&str> = open_items.iter().map(crate::work_index::item_id).collect();
-    let runs_by_id = crate::work_index::worker_runs_for(&sup.db, &work_ids).await?;
-
-    let now_secs = now_epoch_secs();
-    let mut missing_by_owner: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut likely_causes = Vec::new();
-    for item in &open_items {
-        let item_id = crate::work_index::item_id(item);
-        let owner_agent = item
-            .record
-            .get("owner_agent")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        let run = runs_by_id.get(item_id);
-        if run.is_none() {
-            missing_by_owner
-                .entry(owner_agent.clone())
-                .or_default()
-                .push(item_id.to_string());
-        }
-        let exec_stage = run
-            .and_then(|r| r.record.get("exec_stage"))
-            .and_then(Value::as_str);
-        let last_error = run
-            .and_then(|r| r.record.get("last_error"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let is_stalled = run
-            .map(|r| {
-                current_stage_duration(&item.record, &r.record, now_secs)
-                    .get("overdue")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false)
-            })
-            .unwrap_or(false);
-        if let Some((cause, summary)) =
-            crate::probes::work_run_root_cause(exec_stage, last_error, is_stalled)
-        {
-            likely_causes.push(WorkRunDiagnostic {
-                item_id: item_id.to_string(),
-                owner_agent,
-                exec_stage: exec_stage.map(str::to_string),
-                cause: cause.to_string(),
-                summary,
-            });
-        }
-    }
-
-    let missing_current_runs = missing_by_owner.values().map(Vec::len).sum::<usize>();
-    Ok(WorkRunIntegrityResponse {
-        open_work_item_count: open_items.len(),
-        current_worker_run_count: runs_by_id.len(),
-        missing_current_worker_run_count: missing_current_runs,
-        missing_current_worker_runs_by_owner: missing_by_owner,
-        failed_or_incomplete_run_count: likely_causes.len(),
-        likely_root_causes: likely_causes,
-    })
-}
-
-/// Report open WorkItems that do not have their keyed current WorkerRun record.
-async fn api_work_run_integrity(State(sup): State<CompanySupervisor>) -> impl IntoResponse {
-    match work_run_integrity_diagnostics(&sup).await {
-        Ok(diagnostics) => Json(diagnostics).into_response(),
-        Err(e) => err_response(e).into_response(),
-    }
-}
-
-/// Report normalized root causes shared by multiple failed or incomplete Work runs.
-async fn api_work_failure_concentrations(
-    State(sup): State<CompanySupervisor>,
-) -> impl IntoResponse {
-    let diagnostics = match work_run_integrity_diagnostics(&sup).await {
-        Ok(diagnostics) => diagnostics,
-        Err(e) => return err_response(e).into_response(),
-    };
-    let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for diagnostic in diagnostics.likely_root_causes {
-        let root_cause = normalize_ledger_pattern_part(&diagnostic.summary);
-        groups
-            .entry(root_cause)
-            .or_default()
-            .push(diagnostic.item_id);
-    }
-
-    let mut failure_concentrations: Vec<WorkFailureConcentration> = groups
-        .into_iter()
-        .filter_map(|(root_cause, mut affected_work_ids)| {
-            if affected_work_ids.len() < 2 {
-                return None;
-            }
-            affected_work_ids.sort();
-            Some(WorkFailureConcentration {
-                root_cause,
-                run_count: affected_work_ids.len(),
-                affected_work_ids,
-            })
-        })
-        .collect();
-    failure_concentrations.sort_by(|a, b| {
-        b.run_count
-            .cmp(&a.run_count)
-            .then_with(|| a.root_cause.cmp(&b.root_cause))
-    });
-
-    Json(WorkFailureConcentrationsResponse {
-        failure_concentrations,
-    })
-    .into_response()
 }
 
 fn err_response(err: LastDbError) -> (StatusCode, Json<Value>) {
@@ -1327,31 +1162,6 @@ fn truncate_utf8_chars(s: &str, max_chars: usize) -> Option<String> {
     Some(prefix)
 }
 
-fn compact_overview_worker_run(mut worker_run: Value, is_finished_item: bool) -> Value {
-    let Some(map) = worker_run.as_object_mut() else {
-        return worker_run;
-    };
-    let text_cap = if is_finished_item { 320 } else { 800 };
-    let err_cap = if is_finished_item { 500 } else { 800 };
-    for field in ["signal_output", "worker_summary", "ceo_brief", "diff_stat"] {
-        if let Some(val) = map.get_mut(field) {
-            if let Some(s) = val.as_str() {
-                if let Some(truncated) = truncate_utf8_chars(s, text_cap) {
-                    *val = Value::String(truncated);
-                }
-            }
-        }
-    }
-    if let Some(val) = map.get_mut("last_error") {
-        if let Some(s) = val.as_str() {
-            if let Some(truncated) = truncate_utf8_chars(s, err_cap) {
-                *val = Value::String(truncated);
-            }
-        }
-    }
-    worker_run
-}
-
 fn merge_registry_and_state(
     registries: Vec<StoredRecord>,
     states: Vec<StoredRecord>,
@@ -1508,7 +1318,7 @@ async fn api_roster(State(sup): State<CompanySupervisor>) -> impl IntoResponse {
         .into_iter()
         .map(|w| {
             let mut obj = w.record;
-            let mut status = obj
+            let status = obj
                 .get("work_status")
                 .and_then(Value::as_str)
                 .unwrap_or("")
@@ -1519,16 +1329,11 @@ async fn api_roster(State(sup): State<CompanySupervisor>) -> impl IntoResponse {
                     *count += 1;
                 }
             }
-            if status == "needs_attention" {
-                let (mapped_status, _) = crate::human_gates::classify_work_failure("");
-                status = mapped_status.to_string();
-                obj["work_status"] = json!(status);
-            }
             if status == "waiting_on_founder" {
                 obj["blocker_reason"] =
                     json!("Founder approval is required before this work can proceed.");
             }
-            obj["attention_reasons"] = json!(work_attention_reasons(&obj, &Value::Null, now_secs));
+            obj["attention_reasons"] = json!(work_attention_reasons(&obj, now_secs));
             obj
         })
         .collect();
@@ -1996,17 +1801,6 @@ async fn api_overview(
             .into_iter()
             .filter(|item| seen_work_ids.insert(item.key.hash.clone())),
     );
-    // WorkerRun by key for exactly the listed items, in one batched read.
-    let mut runs_map: HashMap<String, Value> = {
-        let work_ids: Vec<&str> = work_list.iter().map(crate::work_index::item_id).collect();
-        crate::work_index::worker_runs_for(&sup.db, &work_ids)
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(id, r)| (id, r.record))
-            .collect()
-    };
-
     let mut dep_blockers_map: HashMap<String, Vec<String>> = work_list
         .iter()
         .filter_map(|w| {
@@ -2037,8 +1831,7 @@ async fn api_overview(
             if let Some(blockers) = dep_blockers_map.remove(&wid) {
                 obj["unresolved_dependencies"] = json!(blockers);
             }
-            let worker_run = runs_map.remove(&wid).unwrap_or(Value::Null);
-            let mut status = obj
+            let status = obj
                 .get("work_status")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
@@ -2069,49 +1862,16 @@ async fn api_overview(
                 .unwrap_or("")
                 .trim()
                 .to_string();
-            let worker_error = worker_run
-                .get("last_error")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim();
-
-            let work_kind = obj
-                .get("work_kind")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            let title_str = obj
-                .get("title")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            if status == "needs_attention" {
-                let (mapped_status, _) = crate::human_gates::classify_work_failure(worker_error);
-                status = mapped_status.to_string();
-                obj["work_status"] = json!(status);
-            }
             let approval_needed = status == "waiting_on_founder";
-            if let Some(founder_action) = crate::human_gates::describe_card_for_founder(
-                &status,
-                &work_kind,
-                &title_str,
-                worker_error,
-                &cto_notes,
-            ) {
-                obj["founder_action"] = json!(founder_action);
-            }
 
             // WorkItem has no persisted blocker field. Expose the current reason
-            // already recorded by the CTO review or the linked WorkerRun instead.
+            // already recorded on the WorkItem instead.
             let is_finished_item = crate::work_index::is_finished(&status);
             let blocker_reason = match status.as_str() {
-                "waiting_on_founder" => obj.get("founder_action").and_then(Value::as_str).or(Some(
-                    "Founder approval is required before this work can proceed.",
-                )),
+                "waiting_on_founder" => {
+                    Some("Founder approval is required before this work can proceed.")
+                }
                 "rejected" if !cto_notes.is_empty() => Some(cto_notes.as_str()),
-                "rejected" if !worker_error.is_empty() => Some(worker_error),
                 _ => None,
             };
             let blocker_owned = blocker_reason.map(|r| {
@@ -2137,11 +1897,9 @@ async fn api_overview(
             // Keep the boolean on the response projection so Work can filter it
             // without inferring workflow semantics from display text.
             obj["approval_needed"] = json!(approval_needed);
-            // This projection is derived only from the WorkItem and WorkerRun
-            // values the overview already read.
-            obj["attention_reasons"] = json!(work_attention_reasons(&obj, &worker_run, now_secs));
-            obj["current_stage_duration"] = current_stage_duration(&obj, &worker_run, now_secs);
-            obj["worker_run"] = compact_overview_worker_run(worker_run, is_finished_item);
+            // This projection is derived only from the WorkItem the overview already read.
+            obj["attention_reasons"] = json!(work_attention_reasons(&obj, now_secs));
+            obj["current_stage_duration"] = current_stage_duration(&obj, now_secs);
             obj
         })
         .collect();
@@ -2170,7 +1928,7 @@ async fn api_overview(
 
     // The finished WorkItems above come from `work_index::done_items` with the
     // overview bound. Keep this compact digest projection read-free: rejection
-    // rationale is already attached from the WorkItem or its keyed WorkerRun.
+    // rationale is already attached from the WorkItem.
     let recent_rejections: Vec<Value> = work_items
         .iter()
         .filter(|item| item.get("work_status").and_then(Value::as_str) == Some("rejected"))
@@ -2285,7 +2043,6 @@ async fn api_overview(
     // health, heartbeat, and work signals (no new persisted fields).
     let mut overdue_guardians = Vec::new();
     let mut open_pr_counts: HashMap<String, u64> = HashMap::new();
-    let mut merged_pr_counts: HashMap<String, u64> = HashMap::new();
     let mut pending_counts: HashMap<String, u64> = HashMap::new();
     let mut needs_attention_counts: HashMap<String, u64> = HashMap::new();
     for w in &work_items {
@@ -2295,14 +2052,6 @@ async fn api_overview(
         }
         match w.get("work_status").and_then(|v| v.as_str()).unwrap_or("") {
             "pr_open" => *open_pr_counts.entry(owner.to_string()).or_insert(0) += 1,
-            "completed"
-                if w.get("worker_run")
-                    .and_then(|run| run.get("pr_number"))
-                    .and_then(Value::as_str)
-                    .is_some_and(|pr_number| !pr_number.is_empty()) =>
-            {
-                *merged_pr_counts.entry(owner.to_string()).or_insert(0) += 1
-            }
             "waiting_on_founder" => {
                 *needs_attention_counts.entry(owner.to_string()).or_insert(0) += 1;
                 *pending_counts.entry(owner.to_string()).or_insert(0) += 1;
@@ -2376,7 +2125,6 @@ async fn api_overview(
                 .cloned()
                 .unwrap_or_else(|| json!({ "active": 0, "blocked": 0, "needs_attention": 0, "completed": 0, "rejected": 0, "total": 0 }));
             agent["open_pr_count"] = json!(open_pr_counts.get(&id).copied().unwrap_or(0));
-            agent["merged_pr_count"] = json!(merged_pr_counts.get(&id).copied().unwrap_or(0));
         }
     }
     overdue_guardians.sort_by(|left, right| {
@@ -2727,16 +2475,7 @@ async fn api_overview(
         summarize_stale_provider_telemetry(&route_logs, now_epoch_secs());
     // Keep the original aggregate list for existing API consumers, and expose
     // status-specific sets so the Work tabs can switch synchronously without
-    // asking the server for another view of the same indexed batch. Strip the
-    // nested `worker_run` from the secondary convenience arrays because full
-    // `work_items` in the same payload already carries `worker_run` per item.
-    let strip_secondary_worker_run = |item: &Value| -> Value {
-        let mut cloned = item.clone();
-        if let Some(map) = cloned.as_object_mut() {
-            map.remove("worker_run");
-        }
-        cloned
-    };
+    // asking the server for another view of the same indexed batch.
     let active_work_items: Vec<Value> = work_items
         .iter()
         .filter(|item| {
@@ -2746,17 +2485,17 @@ async fn api_overview(
                     .unwrap_or(""),
             )
         })
-        .map(strip_secondary_worker_run)
+        .cloned()
         .collect();
     let completed_work_items: Vec<Value> = work_items
         .iter()
         .filter(|item| item.get("work_status").and_then(Value::as_str) == Some("completed"))
-        .map(strip_secondary_worker_run)
+        .cloned()
         .collect();
     let rejected_work_items: Vec<Value> = work_items
         .iter()
         .filter(|item| item.get("work_status").and_then(Value::as_str) == Some("rejected"))
-        .map(strip_secondary_worker_run)
+        .cloned()
         .collect();
     let aging_work_count = active_work_items
         .iter()
@@ -2815,7 +2554,7 @@ async fn api_overview(
     });
     // Keep the already-large JSON macro below its expansion limit while adding
     // the review-load projection computed from this overview's existing data.
-    response["aging_work_threshold_secs"] = json!(crate::worker::WORK_STALE_AFTER_SECS);
+    response["aging_work_threshold_secs"] = json!(crate::company::WORK_ATTENTION_STALE_AFTER_SECS);
     response["aging_work_count"] = json!(aging_work_count);
     response["guardian_review_load_imbalance"] = guardian_review_load_imbalance;
     response["guardian_pr_merge_readiness_totals"] = guardian_pr_merge_readiness_totals;
@@ -3635,45 +3374,6 @@ async fn api_work_action(
     }
 }
 
-#[derive(Deserialize, Default)]
-struct DismissWorkReq {
-    #[serde(default)]
-    reason: Option<String>,
-    #[serde(default)]
-    note: Option<String>,
-}
-
-async fn read_work_and_run(
-    sup: &CompanySupervisor,
-    item_id: &str,
-) -> Result<(Option<StoredRecord>, Option<StoredRecord>), LastDbError> {
-    let keys = [
-        (SCHEMA_WORK_ITEM, item_id, None),
-        (SCHEMA_WORKER_RUN, item_id, None),
-    ];
-    let (work_res, run_res) = split_two(sup.db.read_keys(&keys).await);
-    Ok((work_res?, run_res?))
-}
-
-async fn cleanup_worktree_dir_if_safe(wt_raw: &str) -> bool {
-    let wt = wt_raw.trim();
-    let wt_path = std::path::Path::new(wt);
-    if wt.is_empty()
-        || wt == "cross-repo-audit"
-        || wt.contains("..")
-        || !crate::config_env::is_managed_worktree_path(wt_path)
-    {
-        return false;
-    }
-    if crate::config_env::refuse_install_tree(wt_path, "dismiss worktree cleanup").is_err() {
-        return false;
-    }
-    if !wt_path.is_dir() {
-        return false;
-    }
-    tokio::fs::remove_dir_all(wt_path).await.is_ok()
-}
-
 async fn api_work_retry(
     State(sup): State<CompanySupervisor>,
     Path(id): Path<String>,
@@ -3682,166 +3382,6 @@ async fn api_work_retry(
         Ok(value) => Json(value).into_response(),
         Err(e) => err_response(e).into_response(),
     }
-}
-
-async fn api_work_dismiss(
-    State(sup): State<CompanySupervisor>,
-    Path(id): Path<String>,
-    body: Option<Json<DismissWorkReq>>,
-) -> impl IntoResponse {
-    let item_id = id.trim().to_string();
-    let req = body.map(|Json(r)| r).unwrap_or_default();
-    let (work_opt, run_opt) = match read_work_and_run(&sup, &item_id).await {
-        Ok(pair) => pair,
-        Err(e) => return err_response(e).into_response(),
-    };
-    let Some(work_rec) = work_opt else {
-        return err_response(LastDbError {
-            status: 404,
-            code: "not_found".to_string(),
-            message: format!("work item {} not found", item_id),
-            index: None,
-            reason: None,
-        })
-        .into_response();
-    };
-
-    if crate::agent_tools::is_managed_work(&work_rec.record) {
-        return err_response(LastDbError {
-            status: 409,
-            code: "agent_runtime_owned".into(),
-            message: "Use the owning agent's scoped management tools for this work".into(),
-            index: None,
-            reason: None,
-        })
-        .into_response();
-    }
-
-    let reason = req
-        .reason
-        .as_deref()
-        .map(str::trim)
-        .unwrap_or("")
-        .to_string();
-    let note = req.note.as_deref().map(str::trim).unwrap_or("").to_string();
-    let next_status = if reason == "resolved_upstream" {
-        "completed"
-    } else {
-        "rejected"
-    };
-    let summary = work_rec
-        .record
-        .get("summary")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let now = now_rfc3339();
-
-    if next_status == "rejected" {
-        crate::human_gates::close_dismissed_work_item_papercut(&sup, &item_id, &summary).await;
-    }
-
-    let wt_removed = match run_opt
-        .as_ref()
-        .and_then(|r| r.record.get("worktree_path"))
-        .and_then(Value::as_str)
-    {
-        Some(wt) => cleanup_worktree_dir_if_safe(wt).await,
-        None => false,
-    };
-
-    let updated_work = match sup
-        .db
-        .upsert_with(SCHEMA_WORK_ITEM, &item_id, None, |existing| {
-            let mut r = existing
-                .map(|e| e.record.clone())
-                .unwrap_or_else(|| json!({ "item_id": item_id }));
-            r["work_status"] = json!(next_status);
-            r["finished"] = json!(true);
-            r["finished_at"] = json!(now);
-            r["updated_at"] = json!(now);
-            let extra_note = if !note.is_empty() {
-                note.clone()
-            } else if reason == "resolved_upstream" {
-                "Dismissed from UI (resolved_upstream)".to_string()
-            } else {
-                String::new()
-            };
-            if !extra_note.is_empty() {
-                let prev = r
-                    .get("cto_notes")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .trim();
-                r["cto_notes"] = json!(if prev.is_empty() {
-                    extra_note
-                } else {
-                    format!("{} · {}", prev, extra_note)
-                });
-            }
-            r
-        })
-        .await
-    {
-        Ok((stored, _)) => stored.record,
-        Err(e) => return err_response(e).into_response(),
-    };
-
-    let updated_run = if run_opt.is_some() {
-        match sup
-            .db
-            .upsert_with(SCHEMA_WORKER_RUN, &item_id, None, |existing| {
-                let mut r = existing
-                    .map(|e| e.record.clone())
-                    .unwrap_or_else(|| json!({ "item_id": item_id }));
-                r["exec_stage"] = json!("cancelled");
-                r["worktree_path"] = json!("");
-                r["updated_at"] = json!(now);
-                if next_status == "completed"
-                    && r.get("signal_output")
-                        .and_then(Value::as_str)
-                        .is_none_or(|s| s.trim().is_empty())
-                {
-                    r["signal_output"] = json!("Resolved upstream (dismissed from UI)");
-                }
-                r
-            })
-            .await
-        {
-            Ok((stored, _)) => Some(stored.record),
-            Err(e) => return err_response(e).into_response(),
-        }
-    } else {
-        None
-    };
-
-    if let Err(e) = sup
-        .log_ledger(
-            "FOUNDER",
-            "WORK_DISMISSED",
-            &item_id,
-            "info",
-            &format!("Founder dismissed {} from UI", item_id),
-            json!({
-                "item_id": item_id,
-                "reason": reason,
-                "work_status": next_status,
-                "worktree_removed": wt_removed,
-            }),
-        )
-        .await
-    {
-        return err_response(e).into_response();
-    }
-
-    Json(json!({
-        "ok": true,
-        "item_id": item_id,
-        "work_item": updated_work,
-        "worker_run": updated_run,
-        "worktree_removed": wt_removed,
-    }))
-    .into_response()
 }
 
 async fn api_compile_digest(State(sup): State<CompanySupervisor>) -> impl IntoResponse {
@@ -4219,34 +3759,6 @@ async fn api_get_company_floor(State(sup): State<CompanySupervisor>) -> impl Int
     }
 }
 
-async fn api_list_spectator(State(sup): State<CompanySupervisor>) -> impl IntoResponse {
-    match crate::spectator::list_spectator_sessions(&sup).await {
-        Ok(val) => Json(val).into_response(),
-        Err(e) => err_response(e).into_response(),
-    }
-}
-
-async fn api_inspect_spectator(
-    State(sup): State<CompanySupervisor>,
-    Path(id): Path<String>,
-) -> impl IntoResponse {
-    match crate::spectator::inspect_spectator_item(&sup, &id).await {
-        Ok(val) => Json(val).into_response(),
-        Err(e) => err_response(e).into_response(),
-    }
-}
-
-async fn api_nudge_spectator(
-    State(sup): State<CompanySupervisor>,
-    Path(id): Path<String>,
-    Json(req): Json<crate::spectator::SpectatorNudgeReq>,
-) -> impl IntoResponse {
-    match crate::spectator::nudge_spectator_item(&sup, &id, req).await {
-        Ok(val) => Json(val).into_response(),
-        Err(e) => err_response(e).into_response(),
-    }
-}
-
 async fn api_get_project_readiness(State(sup): State<CompanySupervisor>) -> impl IntoResponse {
     match crate::launch_pipeline::compute_project_readiness(&sup).await {
         Ok(val) => Json(val).into_response(),
@@ -4267,34 +3779,6 @@ async fn api_promote_project_readiness(
             public_text: None,
         });
     match crate::launch_pipeline::promote_project_with_pipeline(&sup, &slug, req).await {
-        Ok(val) => Json(val).into_response(),
-        Err(e) => err_response(e).into_response(),
-    }
-}
-
-async fn api_list_bakeoffs(State(sup): State<CompanySupervisor>) -> impl IntoResponse {
-    match crate::arena::list_bakeoffs(&sup).await {
-        Ok(val) => Json(val).into_response(),
-        Err(e) => err_response(e).into_response(),
-    }
-}
-
-async fn api_start_bakeoff(
-    State(sup): State<CompanySupervisor>,
-    Json(req): Json<crate::arena::StartBakeoffReq>,
-) -> impl IntoResponse {
-    match crate::arena::start_bakeoff(&sup, req).await {
-        Ok(val) => Json(val).into_response(),
-        Err(e) => err_response(e).into_response(),
-    }
-}
-
-async fn api_pick_bakeoff(
-    State(sup): State<CompanySupervisor>,
-    Path(id): Path<String>,
-    Json(req): Json<crate::arena::PickBakeoffReq>,
-) -> impl IntoResponse {
-    match crate::arena::pick_bakeoff_winner(&sup, &id, req).await {
         Ok(val) => Json(val).into_response(),
         Err(e) => err_response(e).into_response(),
     }

@@ -570,8 +570,8 @@ async fn prepare_retry(
     ))
 }
 
-/// Route execution/retry to the original owning root. No WorkerRun is created,
-/// cleared or queued. The helper's durable launch receipt handles lost replies.
+/// Route execution/retry to the original owning root. The helper's durable launch
+/// receipt handles lost replies.
 pub async fn dispatch(db: &LastDbClient, id: &str) -> Result<Value, LastDbError> {
     agent_tools::identifier(id, "work ID")?;
     let work = db
