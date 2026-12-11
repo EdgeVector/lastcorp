@@ -86,6 +86,37 @@ pub struct Watch {
     pub what: String,
 }
 
+/// Each agent's secretary: it decides whether new mail interrupts a running turn or waits
+/// for the turn to end. Mail from the owner, the agent's boss (its parent), alarms and
+/// watches always interrupt; so does mail from the agents listed here.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct Secretary {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub interrupt_from: Vec<String>,
+    /// The longest a turn may run with mail waiting before the secretary interrupts it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_hold_secs: Option<u64>,
+}
+
+/// Held mail never waits longer than this unless the agent says otherwise.
+pub const DEFAULT_MAX_HOLD_SECS: u64 = 300;
+/// A resting agent woken by agent mail waits this long, so a burst arrives in one turn.
+pub const SETTLE_SECS: u64 = 3;
+
+impl Secretary {
+    /// True when this mail should interrupt `agent`'s running turn now.
+    pub fn interrupts(&self, agent: &Agent, mail: &Mail) -> bool {
+        mail.from == OWNER
+            || matches!(mail.kind.as_str(), "alarm" | "watch")
+            || agent.parent.as_deref() == Some(mail.from.as_str())
+            || self.interrupt_from.contains(&mail.from)
+    }
+
+    pub fn max_hold(&self) -> u64 {
+        self.max_hold_secs.unwrap_or(DEFAULT_MAX_HOLD_SECS)
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct Usage {
     pub turns: u64,
@@ -114,6 +145,8 @@ pub struct Agent {
     pub summary: String,
     #[serde(default)]
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub secretary: Secretary,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -124,7 +157,7 @@ impl Agent {
             "id": self.id, "name": self.name, "parent": self.parent, "state": self.state,
             "instructions": self.instructions, "desk": self.desk, "alarms": self.alarms,
             "watches": self.watches, "result": self.result, "usage": self.usage,
-            "summary": self.summary, "last_error": self.last_error,
+            "summary": self.summary, "last_error": self.last_error, "secretary": self.secretary,
             "created_at": self.created_at, "updated_at": self.updated_at,
         })
     }
@@ -283,6 +316,7 @@ pub fn new_agent(
         usage: Usage::default(),
         summary: String::new(),
         last_error: None,
+        secretary: Secretary::default(),
         created_at: now.clone(),
         updated_at: now,
     }

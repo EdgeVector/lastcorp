@@ -47,6 +47,7 @@ async fn company_view(State(rt): App) -> Response {
     let result = async {
         let agents = company::list_agents(&rt.db).await?;
         let active = rt.active().await;
+        let held = rt.held().await;
         let owner_unread = company::unread_mail(&rt.db, OWNER, 200).await?.len();
         let readiness = rt.router.operational_readiness().await.ok();
         let list: Vec<Value> = agents
@@ -54,6 +55,7 @@ async fn company_view(State(rt): App) -> Response {
             .map(|a| {
                 let mut v = a.view();
                 v["in_turn"] = json!(active.contains(&a.id));
+                v["held"] = json!(held.get(&a.id).copied().unwrap_or(0));
                 v
             })
             .collect();
@@ -73,6 +75,7 @@ async fn agent_view(State(rt): App, Path(id): Path<String>) -> Response {
         let mail = company::recent_mail(&rt.db, &id, 50).await?;
         let mut v = agent.view();
         v["in_turn"] = json!(rt.active().await.contains(&id));
+        v["held"] = json!(rt.held().await.get(&id).copied().unwrap_or(0));
         Ok::<_, LastDbError>(json!({"agent": v, "notes": notes, "mail": mail}))
     }
     .await;

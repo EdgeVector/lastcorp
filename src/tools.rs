@@ -3,6 +3,7 @@
 use crate::company::{self, error, Alarm, Watch, LEFT, RESTING, WORKING};
 use crate::lastdb::LastDbError;
 use crate::shifts::Runtime;
+use crate::time_util::now_epoch_secs;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -20,7 +21,8 @@ pub const GUIDE: &str = "\
 - watch {schema, hash?, what} : wake when records of a LastDB schema change, for example papercuts/Papercut.
 - unwatch {id} : stop one watch.
 - rest {until?} : end your shift until mail arrives (or until the time, written like an alarm).
-- leave {result} : your job is done for good; your parent gets the result. Agents under you move to your parent. If more work may still come to you (review fixes, questions, a next round), send your result and rest instead; whoever started you can stop you when it is over.
+- secretary {interrupt_from?, max_hold?} : your secretary's rules. Mail from the owner, your boss, alarms and watches always interrupts; interrupt_from lists other agent ids whose mail should too; max_hold (for example \"2m\", at most \"1h\") is how long other mail may wait while you work (default 5m). No arguments: read the rules.
+- leave {result} : your job is done for good; your parent gets the result, which is your report: do not also send a separate message. Agents under you move to your parent. If more work may still come to you (review fixes, questions, a next round), send your result and rest instead; whoever started you can stop you when it is over.
 - stop {id} : stop an agent under you, and everyone under it.
 - charter {} : read the company charter.
 - app {app, args} : run an installed app's command line, for example {\"app\":\"brain\",\"args\":[\"ask\",\"...\"]}.
@@ -174,7 +176,11 @@ pub async fn handle(
             rt.nudge(Some(&to));
             Ok(json!({"sent": id, "to": to}))
         }
-        "mail" => Ok(json!({"mail": company::recent_mail(db, me, limit(args, 20, 100)).await?})),
+        "mail" => {
+            let mail = company::recent_mail(db, me, limit(args, 20, 100)).await?;
+            rt.saw(me, &mail).await;
+            Ok(json!({"mail": mail}))
+        }
         "note" => {
             company::add_note(db, me, &text(args, "text", 20_000)?).await?;
             Ok(json!({"noted": true}))
@@ -263,6 +269,53 @@ pub async fn handle(
             })
             .await?;
             Ok(json!({"removed": id}))
+        }
+        "secretary" => {
+            let interrupt_from = match args.get("interrupt_from") {
+                None | Some(Value::Null) => None,
+                Some(Value::Array(items)) if items.len() <= 32 => Some(
+                    items
+                        .iter()
+                        .map(|v| v.as_str().map(str::to_string))
+                        .collect::<Option<Vec<String>>>()
+                        .ok_or_else(|| {
+                            error(400, "bad_args", "interrupt_from must list agent ids")
+                        })?,
+                ),
+                Some(_) => {
+                    return Err(error(
+                        400,
+                        "bad_args",
+                        "interrupt_from must list at most 32 agent ids",
+                    ))
+                }
+            };
+            let max_hold = match optional(args, "max_hold", 20)? {
+                None => None,
+                Some(raw) => {
+                    let (at, _) = company::parse_when(&format!("in {}", raw.trim()))?;
+                    Some(at.saturating_sub(now_epoch_secs()).clamp(30, 3600))
+                }
+            };
+            let agent = if interrupt_from.is_some() || max_hold.is_some() {
+                company::update_agent(db, me, |a| {
+                    if let Some(list) = &interrupt_from {
+                        a.secretary.interrupt_from = list.clone();
+                    }
+                    if let Some(secs) = max_hold {
+                        a.secretary.max_hold_secs = Some(secs);
+                    }
+                    Ok(())
+                })
+                .await?
+            } else {
+                agent
+            };
+            Ok(json!({
+                "always_interrupt": "the owner, your boss, alarms and watches",
+                "interrupt_from": agent.secretary.interrupt_from,
+                "max_hold_secs": agent.secretary.max_hold(),
+            }))
         }
         "rest" => {
             let until = match optional(args, "until", 100)? {

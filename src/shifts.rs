@@ -41,6 +41,12 @@ struct Turn {
     /// The agent called `leave` in this turn: let the turn finish.
     left_itself: bool,
     tool_calls: u32,
+    /// Mail the secretary holds until this turn ends, and since when (epoch seconds).
+    held: usize,
+    held_since: Option<u64>,
+    /// Unread mail the agent read itself with the `mail` tool during this turn: it counts as
+    /// delivered, so it is marked read with the turn's own mail and not delivered again.
+    seen: Vec<company::Mail>,
 }
 
 #[derive(Deserialize)]
@@ -136,6 +142,17 @@ impl Runtime {
     }
 
     /// The agent left by its own `leave` call; its turn finishes normally.
+    /// The agent read this mail itself during its turn.
+    pub async fn saw(&self, id: &str, mail: &[company::Mail]) {
+        if let Some(turn) = self.turns.lock().await.get_mut(id) {
+            for m in mail.iter().filter(|m| m.unread) {
+                if turn.batch.insert(m.id.clone()) {
+                    turn.seen.push(m.clone());
+                }
+            }
+        }
+    }
+
     pub async fn left_itself(&self, id: &str) {
         if let Some(turn) = self.turns.lock().await.get_mut(id) {
             turn.left_itself = true;
@@ -144,6 +161,17 @@ impl Runtime {
 
     pub async fn active(&self) -> HashSet<String> {
         self.turns.lock().await.keys().cloned().collect()
+    }
+
+    /// How many messages each agent's secretary holds until its running turn ends.
+    pub async fn held(&self) -> std::collections::HashMap<String, usize> {
+        self.turns
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, t)| t.held > 0)
+            .map(|(id, t)| (id.clone(), t.held))
+            .collect()
     }
 
     async fn run(self: Arc<Self>) {
@@ -201,11 +229,34 @@ impl Runtime {
                 if agent.state == LEFT && !turn.left_itself {
                     turn.stopped = true;
                     let _ = turn.cancel.send(true);
-                } else if check {
-                    let unread = company::unread_mail(&self.db, &agent.id, 50)
-                        .await
-                        .unwrap_or_default();
-                    if unread.iter().any(|m| !turn.batch.contains(&m.id)) && !turn.interrupted {
+                } else if !turn.interrupted {
+                    // The secretary: mail from the owner, the boss, an alarm or a watch
+                    // interrupts now; the rest waits for the turn to end, at most max_hold.
+                    let mut interrupt = false;
+                    if check {
+                        let unread = company::unread_mail(&self.db, &agent.id, 50)
+                            .await
+                            .unwrap_or_default();
+                        let new: Vec<&company::Mail> = unread
+                            .iter()
+                            .filter(|m| !turn.batch.contains(&m.id))
+                            .collect();
+                        if new.iter().any(|m| agent.secretary.interrupts(&agent, m)) {
+                            interrupt = true;
+                        } else if !new.is_empty() {
+                            turn.held = new.len();
+                            turn.held_since.get_or_insert(now_epoch_secs());
+                        } else {
+                            turn.held = 0;
+                            turn.held_since = None;
+                        }
+                    }
+                    if let Some(since) = turn.held_since {
+                        if now_epoch_secs().saturating_sub(since) >= agent.secretary.max_hold() {
+                            interrupt = true;
+                        }
+                    }
+                    if interrupt {
                         turn.interrupted = true;
                         let _ = turn.cancel.send(true);
                     }
@@ -215,10 +266,25 @@ impl Runtime {
             drop(turns);
             let wants = match agent.state.as_str() {
                 WORKING => true,
-                RESTING if check => company::unread_mail(&self.db, &agent.id, 1)
-                    .await
-                    .map(|m| !m.is_empty())
-                    .unwrap_or(false),
+                RESTING if check => {
+                    let unread = company::unread_mail(&self.db, &agent.id, 50)
+                        .await
+                        .unwrap_or_default();
+                    match unread.last() {
+                        None => false,
+                        // Agent mail lets a burst settle first, so it lands in one turn.
+                        Some(newest)
+                            if !unread.iter().any(|m| agent.secretary.interrupts(&agent, m))
+                                && now_epoch_secs().saturating_sub(
+                                    parse_rfc3339_secs(&newest.sent_at).unwrap_or(0),
+                                ) < company::SETTLE_SECS =>
+                        {
+                            retry.insert(agent.id.clone());
+                            false
+                        }
+                        Some(_) => true,
+                    }
+                }
                 _ => false,
             };
             if !wants {
@@ -239,6 +305,9 @@ impl Runtime {
                             stopped: false,
                             left_itself: false,
                             tool_calls: 0,
+                            held: 0,
+                            held_since: None,
+                            seen: Vec::new(),
                         },
                     );
                     tokio::spawn(async move {
@@ -431,9 +500,15 @@ impl Runtime {
                 stopped: false,
                 left_itself: false,
                 tool_calls: 0,
+                held: 0,
+                held_since: None,
+                seen: Vec::new(),
             });
             turn.cancel = tx;
             turn.interrupted = false;
+            turn.held = 0;
+            turn.held_since = None;
+            turn.seen.clear();
             turn.batch = unread.iter().map(|m| m.id.clone()).collect();
         }
         self.tokens
@@ -501,7 +576,15 @@ impl Runtime {
                 Ok(())
             }
             Ok(reply) => {
-                company::mark_read(&self.db, &unread).await?;
+                let seen = self
+                    .turns
+                    .lock()
+                    .await
+                    .get(id)
+                    .map(|t| t.seen.clone())
+                    .unwrap_or_default();
+                let delivered: Vec<company::Mail> = unread.iter().cloned().chain(seen).collect();
+                company::mark_read(&self.db, &delivered).await?;
                 let summary: String = reply.reply.trim().chars().take(2000).collect();
                 let agent = company::update_agent(&self.db, id, |a| {
                     a.usage.turns += 1;
@@ -677,7 +760,7 @@ Your desk, where you work, is the current directory.\n\n\
 # How you work\n\
 You live in turns. A turn starts when you have new mail (from the owner, an agent, your alarm or data you watch) or when you are still working. \
 Nothing carries over between turns except your notes, your mail and your desk, so write a note of what you did and what comes next before you end a turn. \
-New mail can interrupt a turn at any time. When you end a turn: call `rest` if you are waiting for something (mail or an alarm), `leave` if your job is done for good, or nothing if you want to go on working right away.{first}\n\n\
+Your secretary sorts new mail. Mail from the owner, your boss (your parent), an alarm or a watch interrupts your turn at once. Mail from other agents (reports, results) waits until your turn ends, at most 5 minutes, and then arrives together; use the `secretary` tool to let particular agents interrupt you. You never need an alarm to wait for an agent: its mail wakes you. When you end a turn: call `rest` if you are waiting for something (mail or an alarm), `leave` if your job is done for good, or nothing if you want to go on working right away.{first}\n\n\
 When you start agents, organize them the way your instructions or the owner ask: tell each one who it works with and whom to send its work to (agents can mail each other by id), and stop them when the work is over. \
 When you report a file, give its full path.\n\n\
 Call company tools from the shell. Arguments are JSON on stdin; the reply is JSON:\n\

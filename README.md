@@ -31,13 +31,14 @@ The page shows the same: the agents as a tree, each with its mail and notes, you
 
 - **Turns.** An agent that is working, or resting with new mail, gets a turn: one model run with its instructions, the charter, its notes, the company and its new mail. Between turns only its notes, mail and desk remain.
 - **Wake-ups are mail.** Mail from you or another agent, a child's result, one of its own alarms, and a change in LastDB data it watches all arrive in its inbox.
-- **Interrupts.** New mail interrupts a running turn. The next turn shows the old and the new mail. Mail is marked read only when a turn finishes.
-- **Rest and leave.** An agent calls `rest` when it waits for something and `leave` when its job is done; its parent gets the result. Otherwise it keeps working.
+- **The secretary.** Each agent's secretary sorts mail that arrives during a turn. Mail from you, from the agent's boss (its parent), an alarm or a watch interrupts the turn at once. Mail from other agents, such as reports and results, waits until the turn ends and then arrives together in one turn. Held mail never waits longer than 5 minutes: then the secretary interrupts. A resting agent woken by agent mail waits 3 seconds, so a burst lands in one turn. An agent can name other agents whose mail interrupts it, and change the 5 minutes, with the `secretary` tool. The page shows each agent's rules and how much mail is held.
+- **Interrupts.** An interrupted turn stops; the next turn shows the old and the new mail. Mail is marked read only when a turn finishes, together with any unread mail the agent read itself with `mail`.
+- **Rest and leave.** An agent calls `rest` when it waits for something and `leave` when its job is done; its parent gets the result, which is its report. Otherwise it keeps working.
 - **No permissions between agents.** Any agent can start agents under it, write to anyone and stop agents under it. You can stop any agent.
 
 ## Tools
 
-Agents call tools from their shell (`"$LASTCORP_TOOL_BIN" tool <name>` with JSON on stdin): `spawn`, `send`, `mail`, `note`, `notes`, `alarm`, `alarm_cancel`, `watch`, `unwatch`, `rest`, `leave`, `stop`, `agents`, `inspect`, `whoami`, `charter`, `app` (an installed dependency app's command line) and the GitHub tools.
+Agents call tools from their shell (`"$LASTCORP_TOOL_BIN" tool <name>` with JSON on stdin): `spawn`, `send`, `mail`, `note`, `notes`, `alarm`, `alarm_cancel`, `watch`, `unwatch`, `rest`, `leave`, `stop`, `secretary`, `agents`, `inspect`, `whoami`, `charter`, `app` (an installed dependency app's command line) and the GitHub tools.
 
 An agent's shell has no GitHub credential. `github_clone`, `github_push`, `github_open_pr`, `github_pr`, `github_merge`, `github_comment` and `github_read` run natively with the token from LastSecrets (`github-token`, or the key named in `LASTCORP_GITHUB_SECRET`). A push never goes to the default branch. A merge happens only when GitHub reports the pull request mergeable and its required checks are green; a branch behind its base is updated instead.
 
