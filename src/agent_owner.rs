@@ -529,7 +529,12 @@ pub async fn owner_message(db: &LastDbClient, args: &[String]) -> Result<Value, 
             doc_write(&id, &receipt_slug, &audit, "owner", None)?,
         ];
         match db.write_list(writes).await {
-            Ok(_) => return Ok(reply),
+            Ok(_) => {
+                // A running managed lead may otherwise issue a GitHub merge between
+                // this durable feedback write and its next inbox read.
+                crate::agent_runtime::interrupt_for_owner_feedback(&id);
+                return Ok(reply);
+            }
             Err(e) if e.is_conflict() => continue,
             Err(e) => return Err(e.into()),
         }
