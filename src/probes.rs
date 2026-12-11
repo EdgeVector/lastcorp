@@ -95,6 +95,8 @@ pub struct RepoPrItem {
     pub title: String,
     pub branch: String,
     pub head_sha: String,
+    #[serde(default)]
+    pub base_sha: String,
     pub is_draft: bool,
     pub updated_at: String,
     pub review_decision: String,
@@ -137,6 +139,8 @@ pub struct PrDiffSnapshot {
     pub title: String,
     pub body: String,
     pub branch: String,
+    pub head_sha: String,
+    pub base_sha: String,
     pub files: Vec<String>,
     pub green_checks: usize,
     pub pending_checks: usize,
@@ -668,8 +672,8 @@ const GITHUB_PR_PROBE_TTL: Duration = Duration::from_secs(60);
 const PR_DIFF_CACHE_MAX_ENTRIES: usize = 128;
 const ETAG_REST_CACHE_MAX_ENTRIES: usize = 256;
 const GRAPHQL_PR_ROLLUP_SELECTION: &str = "commits(last: 1) { nodes { commit { oid statusCheckRollup { state contexts(first: 25) { nodes { ... on CheckRun { name status conclusion detailsUrl databaseId } ... on StatusContext { context state targetUrl } } } } } } }";
-const GRAPHQL_PR_LIST_FIELDS: &str = "number title headRefName headRefOid isDraft updatedAt reviewDecision mergeable mergeStateStatus autoMergeRequest { enabledAt }";
-const GRAPHQL_PR_STATUS_FIELDS: &str = "number state url isDraft headRefName headRefOid reviewDecision mergeable mergeStateStatus autoMergeRequest { enabledAt } mergeCommit { oid }";
+const GRAPHQL_PR_LIST_FIELDS: &str = "number title headRefName headRefOid baseRefOid isDraft updatedAt reviewDecision mergeable mergeStateStatus autoMergeRequest { enabledAt }";
+const GRAPHQL_PR_STATUS_FIELDS: &str = "number state url isDraft headRefName headRefOid baseRefOid reviewDecision mergeable mergeStateStatus autoMergeRequest { enabledAt } mergeCommit { oid }";
 
 type PrProbeCacheMap = HashMap<String, (Instant, Vec<RepoPrItem>)>;
 
@@ -806,6 +810,7 @@ pub(crate) fn normalize_graphql_pr_node(pr_node: &Value) -> Value {
         "isDraft": pr_node.get("isDraft").and_then(Value::as_bool).unwrap_or(false),
         "headRefName": pr_node.get("headRefName").and_then(Value::as_str).unwrap_or(""),
         "headRefOid": head_oid,
+        "baseRefOid": pr_node.get("baseRefOid").and_then(Value::as_str).unwrap_or(""),
         "reviewDecision": pr_node.get("reviewDecision").and_then(Value::as_str).unwrap_or(""),
         "mergeable": pr_node.get("mergeable").and_then(Value::as_str).unwrap_or(""),
         "mergeStateStatus": pr_node.get("mergeStateStatus").and_then(Value::as_str).unwrap_or(""),
@@ -872,6 +877,11 @@ fn parse_repo_pr_items(items: &[Value]) -> Vec<RepoPrItem> {
                     .unwrap_or("")
                     .to_string(),
                 head_sha,
+                base_sha: v
+                    .get("baseRefOid")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
                 is_draft: v.get("isDraft").and_then(|x| x.as_bool()).unwrap_or(false),
                 updated_at: v
                     .get("updatedAt")
@@ -1256,6 +1266,7 @@ pub(crate) async fn probe_github_pr_rest_conditional(repo: &str, pr_number: u64)
         .map(|oid| json!({ "oid": oid }))
         .unwrap_or(Value::Null);
     let head_sha = v.pointer("/head/sha").and_then(Value::as_str).unwrap_or("");
+    let base_sha = v.pointer("/base/sha").and_then(Value::as_str).unwrap_or("");
     let (rollup_state, check_contexts) = if state == "OPEN" && !head_sha.is_empty() {
         let check_runs_ep = format!("repos/{repo}/commits/{head_sha}/check-runs?per_page=100");
         gh_api_rest_conditional(&check_runs_ep, 8_000)
@@ -1272,6 +1283,7 @@ pub(crate) async fn probe_github_pr_rest_conditional(repo: &str, pr_number: u64)
         "isDraft": v.get("draft").and_then(Value::as_bool).unwrap_or(false),
         "headRefName": v.pointer("/head/ref").and_then(Value::as_str).unwrap_or(""),
         "headRefOid": head_sha,
+        "baseRefOid": base_sha,
         "reviewDecision": v.get("reviewDecision").and_then(Value::as_str).unwrap_or(""),
         "mergeable": mergeable,
         "mergeStateStatus": merge_state,
@@ -1384,7 +1396,7 @@ async fn probe_github_prs_cli_fallback(repo: &str) -> Vec<RepoPrItem> {
             "--limit",
             "8",
             "--json",
-            "number,title,headRefName,headRefOid,isDraft,updatedAt,reviewDecision",
+            "number,title,headRefName,headRefOid,baseRefOid,isDraft,updatedAt,reviewDecision",
         ],
         true,
         6000,
@@ -1511,7 +1523,7 @@ pub async fn probe_papercut_detail(slug: &str) -> Option<PapercutDetail> {
 async fn fetch_single_pr_metadata_graphql(repo: &str, pr_number: u64) -> Option<Value> {
     let (_, owner, name) = parse_concrete_github_repo(repo)?;
     let query = format!(
-        "query {{ repository(owner: \"{}\", name: \"{}\") {{ pullRequest(number: {}) {{ number title body isDraft headRefName headRefOid reviewDecision mergeable mergeStateStatus autoMergeRequest {{ enabledAt }} files(first: 40) {{ nodes {{ path }} }} {} }} }} }}",
+        "query {{ repository(owner: \"{}\", name: \"{}\") {{ pullRequest(number: {}) {{ number title body isDraft headRefName headRefOid baseRefOid reviewDecision mergeable mergeStateStatus autoMergeRequest {{ enabledAt }} files(first: 40) {{ nodes {{ path }} }} {} }} }} }}",
         owner, name, pr_number, GRAPHQL_PR_ROLLUP_SELECTION
     );
     let root = run_gh_graphql(&query, 10_000).await?;
@@ -1533,7 +1545,7 @@ pub async fn probe_github_pr_diff(repo: &str, pr_number: u64) -> Option<PrDiffSn
                     "-R",
                     repo,
                     "--json",
-                    "number,title,body,isDraft,headRefName,headRefOid,reviewDecision,mergeable,mergeStateStatus,autoMergeRequest,statusCheckRollup,files",
+                    "number,title,body,isDraft,headRefName,headRefOid,baseRefOid,reviewDecision,mergeable,mergeStateStatus,autoMergeRequest,statusCheckRollup,files",
                 ],
                 true,
                 10_000,
@@ -1599,6 +1611,11 @@ pub async fn probe_github_pr_diff(repo: &str, pr_number: u64) -> Option<PrDiffSn
     }
 
     let head_ref_oid = extract_pr_head_oid(&meta);
+    let base_ref_oid = meta
+        .get("baseRefOid")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
     let diff_raw = fetch_pr_diff_cached(repo, pr_number, &head_ref_oid).await;
     let diff_excerpt: String = diff_raw.chars().take(8500).collect();
     let body: String = meta
@@ -1622,6 +1639,8 @@ pub async fn probe_github_pr_diff(repo: &str, pr_number: u64) -> Option<PrDiffSn
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string(),
+        head_sha: head_ref_oid,
+        base_sha: base_ref_oid,
         files,
         green_checks,
         pending_checks,

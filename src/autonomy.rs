@@ -529,10 +529,10 @@ pub async fn run_guardian_autonomous_pr_review(
             if pr.is_draft || is_bot_pr(pr) {
                 continue;
             }
-            let rev_token = if !pr.head_sha.is_empty() {
-                &pr.head_sha
+            let rev_token = if !pr.head_sha.is_empty() && !pr.base_sha.is_empty() {
+                format!("{}:{}", pr.head_sha, pr.base_sha)
             } else {
-                &pr.updated_at
+                pr.updated_at.clone()
             };
             let pr_key = format!("{}#{}@{}", repo, pr.number, rev_token);
             if st.reviewed_pr_keys.iter().any(|k| k == &pr_key) {
@@ -547,6 +547,10 @@ pub async fn run_guardian_autonomous_pr_review(
             let Some(snap) = probe_github_pr_diff(repo, pr.number).await else {
                 return None;
             };
+            if snap.head_sha.is_empty() || snap.base_sha.is_empty() {
+                continue;
+            }
+            let pr_key = format!("{}#{}@{}:{}", repo, pr.number, snap.head_sha, snap.base_sha);
 
             // Deterministic contract pre-scan (0 tokens)
             let mut det_flags: Vec<String> = Vec::new();
@@ -707,6 +711,19 @@ pub async fn run_guardian_autonomous_pr_review(
                 repo, pr.number, snap.title, route_tag, first_line, ci_line
             );
 
+            let Some(current) = probe_github_pr_diff(repo, pr.number).await else {
+                return Some(format!(
+                    "Review of `{}#{}` was not stamped because the inspected revision could not be re-read",
+                    repo, pr.number
+                ));
+            };
+            if current.head_sha != snap.head_sha || current.base_sha != snap.base_sha {
+                return Some(format!(
+                    "Review of `{}#{}` was not stamped because its inspected head/base changed",
+                    repo, pr.number
+                ));
+            }
+
             let _ = sup
                 .log_ledger(
                     guardian_id,
@@ -718,6 +735,8 @@ pub async fn run_guardian_autonomous_pr_review(
                         "repo": repo,
                         "pr_number": pr.number,
                         "title": snap.title,
+                        "inspected_head_sha": snap.head_sha,
+                        "inspected_base_sha": snap.base_sha,
                         "ci": ci_line,
                         "route": route_tag,
                         "review": reply,
