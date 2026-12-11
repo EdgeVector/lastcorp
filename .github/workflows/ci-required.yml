@@ -114,18 +114,10 @@ jobs:
           echo "$LASTDB_BIN" >> "$GITHUB_PATH"
       - name: Start a node
         run: lastdb dev up --json
-      - name: Install the declared dependencies
+      - name: Install the unchanged released-self dependency baseline
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          deps=()
-          while IFS= read -r dep; do
-            [ -n "$dep" ] && deps+=("$dep")
-          done < <(jq -r '.dependencies | keys[]' lastdb-app.json)
-          if [ "${#deps[@]}" -gt 0 ]; then
-            lastdb dev exec owner -- lastdb app install "${deps[@]}" --env prod --channel next --accept-install --json
-          fi
+        run: python3 scripts/install-ci-baseline.py
       - name: Install the candidate checkout
         run: lastdb dev install owner "$PWD"
       - name: Prepare and probe the checkout using the registry manifest

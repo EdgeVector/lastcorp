@@ -49,6 +49,13 @@ struct ActiveTurn {
     expires: std::time::Instant,
 }
 
+#[derive(Clone, Copy)]
+enum ProviderAttempt {
+    Unreserved,
+    UnstartedReservation,
+    Started,
+}
+
 pub struct AgentRuntime {
     supervisor: CompanySupervisor,
     socket: PathBuf,
@@ -531,7 +538,7 @@ impl AgentRuntime {
             };
             if !matches!(&admission, OperationalReadiness::Ready) {
                 if self
-                    .park_provider(agent_id, &run_id, &admission, false)
+                    .park_provider(agent_id, &run_id, &admission, ProviderAttempt::Unreserved)
                     .await?
                 {
                     continue;
@@ -749,7 +756,12 @@ impl AgentRuntime {
                             })
                     };
                     if self
-                        .park_provider(agent_id, &run_id, &admission, true)
+                        .park_provider(
+                            agent_id,
+                            &run_id,
+                            &admission,
+                            ProviderAttempt::UnstartedReservation,
+                        )
                         .await?
                     {
                         continue;
@@ -818,6 +830,31 @@ impl AgentRuntime {
             }) {
                 self.park_continuation(agent_id, &run_id, "Provider cleanup confirmed; inspect saved work and native effect receipts before continuing without replay", true).await?;
                 continue;
+            }
+            if let Err(failure) = &result {
+                if failure.code == "operational_provider_failed" {
+                    // A started turn can perform useful work before its provider
+                    // fails. Retain its charge and exact outcome, then wait on
+                    // the router's captured health observation. Never replay it
+                    // on another provider or reload a racy global cooldown.
+                    let admission = failure
+                        .reason
+                        .as_deref()
+                        .and_then(|reason| {
+                            serde_json::from_str::<OperationalReadiness>(reason).ok()
+                        })
+                        .filter(|value| !matches!(value, OperationalReadiness::Ready))
+                        .unwrap_or_else(|| OperationalReadiness::Unavailable {
+                            reason: failure.message.clone(),
+                        });
+                    if self
+                        .park_provider(agent_id, &run_id, &admission, ProviderAttempt::Started)
+                        .await?
+                    {
+                        continue;
+                    }
+                    return Ok(());
+                }
             }
             let route = result?;
             let state = agent_tools::read_runtime(&self.supervisor.db, agent_id).await?;
@@ -901,16 +938,18 @@ impl AgentRuntime {
         }
     }
 
-    /// A refusal before launch is a durable wait, not a failed provider turn.
-    /// The optional reservation refund and waiting state share one transaction.
+    /// Provider availability is a durable wait after confirmed process exit.
+    /// Only an unstarted reservation is refunded in the waiting transaction.
     async fn park_provider(
         self: &Arc<Self>,
         agent: &str,
         run: &str,
         admission: &OperationalReadiness,
-        refund: bool,
+        attempt: ProviderAttempt,
     ) -> Result<bool, LastDbError> {
         use lastdb_app_client::{Key, Write};
+        let refund = matches!(attempt, ProviderAttempt::UnstartedReservation);
+        let started = matches!(attempt, ProviderAttempt::Started);
         let (wake, reason) = match admission {
             OperationalReadiness::Cooldown { wake_at, reason } => {
                 let wake = parse_rfc3339_secs(wake_at).map(|_| wake_at.clone());
@@ -924,7 +963,7 @@ impl AgentRuntime {
                 ))
             }
         };
-        let summary: String = format!("Provider admission deferred: {reason}")
+        let summary: String = format!("Provider availability deferred: {reason}")
             .chars()
             .take(512)
             .collect();
@@ -950,8 +989,38 @@ impl AgentRuntime {
             {
                 return Err(error(
                     "runtime_claim_conflict",
-                    "Provider admission no longer owns a confirmed unstarted attempt",
+                    "Provider wait no longer owns this confirmed-ended attempt",
                 ));
+            }
+            // A previously admitted tool can finish while the provider exits.
+            // Recheck terminal/stop priority inside every conditional-write
+            // attempt; a conflict must never reopen completed or stopped work.
+            if matches!(
+                body["status"].as_str(),
+                Some("completed" | "stopped" | "failed")
+            ) {
+                return Ok(false);
+            }
+            if body["stop_requested"] == true {
+                self.wait_tick(agent, Duration::ZERO).await?;
+                return Ok(false);
+            }
+            if body["budget_returned"] == true {
+                return Err(error(
+                    "runtime_invalid",
+                    "A returned allocation cannot enter a provider wait",
+                ));
+            }
+            if started
+                && body["status"] == "waiting"
+                && matches!(
+                    body["wait_kind"].as_str(),
+                    Some("children" | "external" | "owner")
+                )
+            {
+                // The tool can commit before publishing its in-memory effect.
+                // Honor that durable checkpoint on the next loop iteration.
+                return Ok(true);
             }
             if refund && body["unstarted_turn_refunded_run"].as_str() != Some(run) {
                 if body["status"] != "running" || body["budget_returned"].as_bool() != Some(false) {
@@ -998,8 +1067,22 @@ impl AgentRuntime {
             } else {
                 Value::Null
             };
-            body["last_outcome"] = json!({"run_id":run,"outcome":"operational_provider_unavailable","provider_started":false,
-                "process_exit_confirmed":true,"unused_turn_refunded":refund,"summary":summary,"at":now_rfc3339()});
+            if started {
+                if body["last_outcome"]["run_id"].as_str() != Some(run)
+                    || body["last_outcome"]["process_exit_confirmed"] != true
+                {
+                    return Err(error(
+                        "runtime_invalid",
+                        "A started provider wait requires its confirmed native outcome",
+                    ));
+                }
+                body["last_outcome"]["provider_started"] = json!(true);
+                body["last_outcome"]["unused_turn_refunded"] = json!(false);
+                body["last_outcome"]["provider_wake_at"] = json!(wake);
+            } else {
+                body["last_outcome"] = json!({"run_id":run,"outcome":"operational_provider_unavailable","provider_started":false,
+                    "process_exit_confirmed":true,"unused_turn_refunded":refund,"summary":summary,"at":now_rfc3339()});
+            }
             body["updated_at"] = json!(now_rfc3339());
             if !agent_tools::is_managed_agent(&state_row.record) {
                 return Err(error(

@@ -2527,8 +2527,9 @@ pub struct AgentRouter {
     pub db: LastDbClient,
 }
 
-/// Admission says whether a native provider can start, independently of the
-/// agent's allocated turns. A bounded health backoff is not a quota claim.
+/// Provider health observed for admission or an owned failed turn, independently
+/// of the agent's allocated turns. A bounded backoff is not a quota claim or
+/// permission to replay a started turn on another provider.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum OperationalReadiness {
@@ -3016,7 +3017,7 @@ impl AgentRouter {
                     .unwrap_or_default()
             }
             Err(fail) => {
-                let err_summary = self
+                let (err_summary, _) = self
                     .record_provider_failure(provider_id, elapsed_ms, &fail)
                     .await?;
                 self.write_route_log(
@@ -3268,16 +3269,30 @@ impl AgentRouter {
             .await
             .unwrap_or_default();
         if let Some(failure) = failure {
-            let reason = self
+            let (summary, readiness) = match self
                 .record_provider_failure("codex", elapsed_ms, &failure)
                 .await
-                .unwrap_or_else(|_| "Operational provider failed; progress was preserved".into());
+            {
+                Ok(observation) => observation,
+                Err(error) => (
+                    "Operational provider failed; progress was preserved".into(),
+                    OperationalReadiness::Unavailable {
+                        reason: format!(
+                            "Provider failure health could not be recorded ({}); confirm availability before resuming",
+                            truncate_clean(&error.code, 80)
+                        ),
+                    },
+                ),
+            };
             return Err(LastDbError {
                 status: 502,
                 code: "operational_provider_failed".into(),
-                message: reason,
+                message: summary,
                 index: None,
-                reason: Some("progress_preserved_no_replay".into()),
+                // This is postlaunch health evidence, not the prelaunch code
+                // that authorizes a refund. Keep the exact failure observation
+                // even if an unrelated success clears global health meanwhile.
+                reason: serde_json::to_string(&readiness).ok(),
             });
         }
         if outcome == "ok" {
@@ -3436,7 +3451,7 @@ impl AgentRouter {
                 }
                 Err(fail) => {
                     let leg_ms = leg_t0.elapsed().as_millis() as u64;
-                    let reason = self.record_provider_failure(pid, leg_ms, &fail).await?;
+                    let (reason, _) = self.record_provider_failure(pid, leg_ms, &fail).await?;
                     // If a writer leg failed mid-turn inside an isolated git worktree, clean partial dirty files before failing over!
                     if write_access {
                         if let Some(dir) = cwd {
@@ -3648,7 +3663,7 @@ impl AgentRouter {
         provider_id: &str,
         latency_ms: u64,
         fail: &CallFailureKind,
-    ) -> Result<String, LastDbError> {
+    ) -> Result<(String, OperationalReadiness), LastDbError> {
         let now = now_rfc3339();
         let now_s = now_epoch_secs();
         let (new_status, cooldown, summary) = match fail {
@@ -3672,7 +3687,8 @@ impl AgentRouter {
             ),
         };
 
-        self.db
+        let (stored, _) = self
+            .db
             .upsert_with(SCHEMA_PROVIDER_CREDIT, provider_id, None, |existing| {
                 let mut rec = existing
                     .map(|e| e.record.clone())
@@ -3702,7 +3718,10 @@ impl AgentRouter {
             })
             .await?;
 
-        Ok(summary)
+        // Use the winning conditional write's returned record, not a fresh
+        // read: another model's success may immediately clear its cooldown.
+        let readiness = provider_readiness(&stored.record, &now);
+        Ok((summary, readiness))
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -63,3 +63,5 @@ The canonical vendored checker runs in the existing source gate. Retain the real
 0.5.44 separates running provider identity from the registry bootstrap path and adds durable native run outcomes. No dependency, external app scope or schema change is introduced beyond 0.5.43.
 
 0.5.46 automatically carries the full immutable root assignment and its content digest to every agent turn. Delegated tasks and mutable plans remain separate. App-owned Codex workers explicitly disable connected app/plugin tools; authenticated release effects use native controls. No dependency or schema change is introduced.
+
+0.5.47 preserves confirmed provider health failures as durable availability waits. The captured cooldown survives unrelated health updates, started turns remain charged, and only unstarted reservations are refunded. Owner stops, committed checkpoints and unknown-cleanup fences retain priority. Work, native effects, model choice and provider isolation remain unchanged. No dependency, schema or host schedule change is introduced.
