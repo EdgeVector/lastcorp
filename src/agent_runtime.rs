@@ -1629,6 +1629,12 @@ pub async fn command(supervisor: CompanySupervisor, args: &[String]) -> Result<V
         ));
     }
     let action = args.first().map(String::as_str).unwrap_or("help");
+    if action == "rename" {
+        return crate::agent_rename::rename(&supervisor, args).await;
+    }
+    if action == "rename-repo" {
+        return crate::agent_rename::rename_repo(&supervisor, args).await;
+    }
     if action == "pause" {
         return crate::agent_owner::owner_pause(&supervisor.db, args).await;
     }

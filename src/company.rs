@@ -684,6 +684,10 @@ impl CompanySupervisor {
 
     pub async fn start_all_loops(&self) -> Result<(), LastDbError> {
         let reg_records = self.db.read_all_in_schema(SCHEMA_AGENT_REGISTRY).await?;
+        // The roster refresh in `serve` calls this every minute: skip running loops before
+        // `spawn_agent_task` reads anything for them.
+        let running: std::collections::HashSet<String> =
+            self.agents.read().await.keys().cloned().collect();
         for (idx, rec) in reg_records.into_iter().enumerate() {
             if crate::agent_tools::is_managed_agent(&rec.record) {
                 continue;
@@ -694,6 +698,9 @@ impl CompanySupervisor {
                 .and_then(|v| v.as_str())
                 .unwrap_or(&rec.key.hash)
                 .to_string();
+            if running.contains(&agent_id) {
+                continue;
+            }
             let status = rec
                 .record
                 .get("Status")
@@ -735,6 +742,16 @@ impl CompanySupervisor {
             }
             loop {
                 if ctrl.stopped.load(Ordering::Relaxed) {
+                    break;
+                }
+                // A renamed or removed agent has no registry record: end its loop.
+                if let Ok(None) = sup
+                    .db
+                    .read_one(SCHEMA_AGENT_REGISTRY, &agent_id, None)
+                    .await
+                {
+                    ctrl.stopped.store(true, Ordering::Relaxed);
+                    sup.agents.write().await.remove(&agent_id);
                     break;
                 }
                 if !ctrl.paused.load(Ordering::Relaxed) {
