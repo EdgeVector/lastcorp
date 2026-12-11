@@ -9,10 +9,13 @@ use lastdb_app_client::{Key, Write};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::CString;
 use std::fs::{File, OpenOptions};
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::io::{BufRead, BufReader, Read, Write as IoWrite};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -22,6 +25,7 @@ const POLICY: &str = "runtime-action-policy";
 const INDEX: &str = "runtime-action-index";
 const MAX_OUTPUT: usize = 512 * 1024;
 const CHUNK_BYTES: usize = 8 * 1024;
+const MAX_BUNDLE_BYTES: u64 = 128 * 1024 * 1024;
 
 fn error(code: &str, message: impl Into<String>) -> LastDbError {
     LastDbError {
@@ -1169,7 +1173,7 @@ pub fn handles(operation: &str) -> bool {
 
 pub fn tool_guide() -> &'static str {
     r#"Native GitHub actions keep all credentials in the executor. Every operation requires your owned work_id and current claim_generation. Targets, branches, required checks/proofs and holds come from native owner policy; agents cannot set or waive them.
-- github_push: {work_id,claim_generation,head_sha,branch,expected_remote_sha?:fullSHA}. Commits already exist in your workspace; native push imports exact HEAD into a trusted credentialed mirror. Branch must match policy prefix. expected_remote_sha gives an explicit force-with-lease for a rebase.
+- github_push: {work_id,claim_generation,head_sha,branch,bundle_path,expected_remote_sha?:fullSHA}. First create a full self-contained Git bundle for the requested commit inside your sandboxed workspace, without prerequisites or filters. Supply its absolute regular-file path (no symlinks, at most 128MiB). Native push snapshots and verifies only that bundle in a fresh mirror, never reads your repository metadata. Keep the bundle untracked and remove it after delivery. Branch must match policy prefix. expected_remote_sha gives an explicit force-with-lease for a rebase.
 - github_open_pr: {work_id,claim_generation,head_sha,branch,push_action_id,title,body}. Requires your exact-head native push receipt. Opens ready for review or returns the matching existing PR; retains native implementer identity.
 - github_inspect: {work_id,claim_generation,pr,head_sha}. Fetches full PR metadata, diff, all bounded-paginated issue comments/reviews/review threads, and checks. Returns read_id, page0 and total pages. No silent truncation.
 - github_read: {work_id,claim_generation,read_id,page}. Read every remaining page of your own snapshot before issuing a review.
@@ -1463,6 +1467,103 @@ impl Drop for Scratch {
     }
 }
 
+/// The model exports Git objects under its own filesystem authority. Native Git
+/// must never follow a model repository's alternates, config, or object paths.
+fn snapshot_bundle(
+    workspace: &Path,
+    supplied: &str,
+    scratch: &Scratch,
+) -> Result<PathBuf, LastDbError> {
+    let reject = || {
+        error("action_bundle", "Bundle must be a regular self-contained file within the workspace, without symlinks or hardlinks, at most 128MiB")
+    };
+    let supplied = Path::new(supplied);
+    let canonical = supplied.canonicalize().map_err(|_| reject())?;
+    if !supplied.is_absolute() || supplied != canonical {
+        return Err(reject());
+    }
+    let relative = supplied.strip_prefix(workspace).map_err(|_| reject())?;
+    let parts: Vec<_> = relative.components().collect();
+    if parts.is_empty()
+        || parts
+            .iter()
+            .any(|part| !matches!(part, Component::Normal(_)))
+    {
+        return Err(reject());
+    }
+    let mut directory = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(workspace)
+        .map_err(|_| reject())?;
+    let mut source = None;
+    for (index, part) in parts.iter().enumerate() {
+        let Component::Normal(name) = part else {
+            return Err(reject());
+        };
+        let name = CString::new(name.as_bytes()).map_err(|_| reject())?;
+        let last = index + 1 == parts.len();
+        let flags = libc::O_RDONLY
+            | libc::O_NOFOLLOW
+            | libc::O_CLOEXEC
+            | libc::O_NONBLOCK
+            | if last { 0 } else { libc::O_DIRECTORY };
+        // Each component is opened relative to the already opened directory;
+        // swapping any parent to a symlink cannot redirect the native read.
+        let fd = unsafe { libc::openat(directory.as_raw_fd(), name.as_ptr(), flags) };
+        if fd < 0 {
+            return Err(reject());
+        }
+        let opened = unsafe { File::from_raw_fd(fd) };
+        if last {
+            source = Some(opened);
+        } else {
+            directory = opened;
+        }
+    }
+    let source = source.ok_or_else(reject)?;
+    let metadata = source.metadata().map_err(|_| reject())?;
+    if !metadata.is_file() || metadata.nlink() != 1 || metadata.len() > MAX_BUNDLE_BYTES {
+        return Err(reject());
+    }
+    let destination = scratch.0.join("source.bundle");
+    let mut output = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&destination)
+        .map_err(|_| error("action_scratch", "Cannot create private bundle snapshot"))?;
+    let copied =
+        std::io::copy(&mut source.take(MAX_BUNDLE_BYTES + 1), &mut output).map_err(|_| reject())?;
+    if copied > MAX_BUNDLE_BYTES {
+        return Err(reject());
+    }
+    output.flush().map_err(|_| reject())?;
+    // Bound parsing before handing a private, immutable snapshot to Git. A fresh
+    // empty mirror also verifies that no prerequisite object is required.
+    let file = File::open(&destination).map_err(|_| reject())?;
+    let mut header = BufReader::new(file.take(64 * 1024 + 1));
+    let mut line = String::new();
+    header.read_line(&mut line).map_err(|_| reject())?;
+    if line != "# v2 git bundle\n" && line != "# v3 git bundle\n" {
+        return Err(reject());
+    }
+    loop {
+        line.clear();
+        if header.read_line(&mut line).map_err(|_| reject())? == 0 {
+            return Err(reject());
+        }
+        if line == "\n" {
+            break;
+        }
+        if line.starts_with('-') || (line.starts_with('@') && line != "@object-format=sha1\n") {
+            return Err(reject());
+        }
+    }
+    Ok(destination)
+}
+
 async fn git(
     directory: &Path,
     args: &[String],
@@ -1524,47 +1625,47 @@ async fn push(
     let workspace = Path::new(&ctx.workspace)
         .canonicalize()
         .map_err(|_| error("action_workspace", "Workspace is unavailable"))?;
-    let actual = git(&workspace, &["rev-parse".into(), "HEAD".into()], None).await?;
-    if String::from_utf8_lossy(&actual).trim() != head {
-        return Err(error(
-            "action_head_changed",
-            "Workspace HEAD differs from requested source",
-        ));
-    }
-    let origin = git(
-        &workspace,
-        &["remote".into(), "get-url".into(), "origin".into()],
-        None,
-    )
-    .await?;
-    let origin = String::from_utf8_lossy(&origin);
     let expected = format!(
         "https://github.com/{}",
         policy["repository"].as_str().expect("repository")
     );
-    if origin.trim().trim_end_matches(".git").to_ascii_lowercase() != expected.to_ascii_lowercase()
-    {
-        return Err(error(
-            "action_origin",
-            "Workspace origin does not match native project repository policy",
-        ));
-    }
-    // The credentialed phase never runs inside the model's repository: local
-    // hooks, helpers, filters and config cannot execute with the native token.
     let scratch = Scratch::create()?;
+    let bundle = snapshot_bundle(&workspace, &text(args, "bundle_path", 4096)?, &scratch)?;
     git(
         &scratch.0,
         &["init".into(), "--bare".into(), ".".into()],
         None,
     )
     .await?;
+    let bundle_path = bundle.to_string_lossy().to_string();
+    git(
+        &scratch.0,
+        &["bundle".into(), "verify".into(), bundle_path.clone()],
+        None,
+    )
+    .await?;
+    let advertised = git(
+        &scratch.0,
+        &["bundle".into(), "list-heads".into(), bundle_path.clone()],
+        None,
+    )
+    .await?;
+    if !String::from_utf8_lossy(&advertised)
+        .lines()
+        .any(|line| line.split_whitespace().next() == Some(head.as_str()))
+    {
+        return Err(error(
+            "action_bundle",
+            "The self-contained bundle must advertise the requested full commit SHA",
+        ));
+    }
     git(
         &scratch.0,
         &[
             "fetch".into(),
             "--no-tags".into(),
             "--no-write-fetch-head".into(),
-            workspace.to_string_lossy().into(),
+            bundle_path,
             head.clone(),
         ],
         None,
@@ -1842,27 +1943,34 @@ async fn inspect(
 ) -> Result<Value, LastDbError> {
     let number = number(args)?;
     let expected = head(args)?;
-    let (pr, discussion, diff) = tokio::try_join!(
-        pr(token, repo, number),
-        current_discussion(token, repo, number),
-        gh(
-            token,
-            &[
-                "pr".into(),
-                "diff".into(),
-                number.to_string(),
-                "-R".into(),
-                repo.into(),
-                "--color".into(),
-                "never".into()
-            ],
-            None
-        )
-    )?;
-    if pr["headRefOid"] != expected {
+    let initial = pr(token, repo, number).await?;
+    if initial["headRefOid"] != expected {
         return Err(error(
             "action_head_changed",
             "PR source changed before full native inspection",
+        ));
+    }
+    let base = initial["baseRefOid"]
+        .as_str()
+        .filter(|v| sha(v))
+        .ok_or_else(|| error("action_external_reply", "PR has no full base commit SHA"))?;
+    // Compare immutable commits, rather than a moving PR diff endpoint. Keep
+    // arguments alive across try_join, and reject a moving base or head below.
+    let diff_args = vec![
+        "api".into(),
+        format!("repos/{repo}/compare/{base}...{expected}"),
+        "-H".into(),
+        "Accept: application/vnd.github.diff".into(),
+    ];
+    let (discussion, diff) = tokio::try_join!(
+        current_discussion(token, repo, number),
+        gh(token, &diff_args, None)
+    )?;
+    let current = pr(token, repo, number).await?;
+    if current["headRefOid"] != expected || current["baseRefOid"] != base {
+        return Err(error(
+            "action_head_changed",
+            "PR source or base changed during full native inspection; inspect again",
         ));
     }
     let diff = String::from_utf8(diff)
@@ -1870,8 +1978,8 @@ async fn inspect(
     let findings = open_findings(&all_actions(db, &ctx.root_agent).await?);
     let finding_ids: Vec<_> = findings.iter().map(|v| v["id"].clone()).collect();
     let snapshot =
-        json!({"pr":pr,"discussion":discussion,"diff":diff,"native_open_findings":findings});
-    let metadata = json!({"kind":"pr","pr":number,"repository":repo,"head_sha":expected,"discussion_digest":digest(&snapshot["discussion"]),"read_findings":finding_ids});
+        json!({"pr":current,"discussion":discussion,"diff":diff,"native_open_findings":findings});
+    let metadata = json!({"kind":"pr","pr":number,"repository":repo,"head_sha":expected,"base_sha":base,"discussion_digest":digest(&snapshot["discussion"]),"read_findings":finding_ids});
     store_read(db, ctx, request, snapshot, metadata).await
 }
 
@@ -2153,11 +2261,12 @@ async fn review(
     let current = current_discussion(token, repo, number).await?;
     let pr = pr(token, repo, number).await?;
     if pr["headRefOid"] != expected
+        || pr["baseRefOid"] != read["base_sha"]
         || digest(&current) != read["discussion_digest"].as_str().unwrap_or("")
     {
         return Err(error(
             "action_review_stale",
-            "PR source or discussion changed; inspect and read it again",
+            "PR source, base or discussion changed; inspect and read it again",
         ));
     }
     let verdict = text(args, "verdict", 16)?;
@@ -2225,7 +2334,7 @@ async fn review(
     {
         return Err(error("action_review","Finding resolutions require bounded evidence_refs; these are context, not trusted workflow proof"));
     }
-    let mut value = json!({"id":request.request_id,"reviewer":ctx.agent_id,"pr":number,"head_sha":expected,"base_sha":pr["baseRefOid"],"repository":repo,
+    let mut value = json!({"id":request.request_id,"reviewer":ctx.agent_id,"pr":number,"head_sha":expected,"base_sha":read["base_sha"],"repository":repo,
         "discussion_digest":read["discussion_digest"],"read_id":id,"verdict":verdict,"summary":summary,"findings":findings,
         "resolves":resolves,"resolution":resolution,"evidence_refs":evidence,"created_at":now_rfc3339()});
     let index_row = agent_tools::doc(db, &ctx.root_agent, INDEX)
@@ -2666,7 +2775,10 @@ async fn merge(
         pr(token, &repo, number),
         current_discussion(token, &repo, number)
     )?;
-    if final_pr["headRefOid"] != head || digest(&final_discussion) != digest(&discussion) {
+    if final_pr["headRefOid"] != head
+        || final_pr["baseRefOid"] != current["baseRefOid"]
+        || digest(&final_discussion) != digest(&discussion)
+    {
         return Err(error(
             "action_review_stale",
             "PR changed during native release verification",
