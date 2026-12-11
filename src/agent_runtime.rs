@@ -1011,6 +1011,17 @@ impl AgentRuntime {
                     "A returned allocation cannot enter a provider wait",
                 ));
             }
+            if started
+                && body["status"] == "waiting"
+                && matches!(
+                    body["wait_kind"].as_str(),
+                    Some("children" | "external" | "owner")
+                )
+            {
+                // The tool can commit before publishing its in-memory effect.
+                // Honor that durable checkpoint on the next loop iteration.
+                return Ok(true);
+            }
             if refund && body["unstarted_turn_refunded_run"].as_str() != Some(run) {
                 if body["status"] != "running" || body["budget_returned"].as_bool() != Some(false) {
                     return Err(error(
