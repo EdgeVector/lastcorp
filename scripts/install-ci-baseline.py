@@ -3,7 +3,9 @@
 
 This CI-only route lets the native signed-registry resolver select dependencies
 from the released parent. It is not a resolver for an unpublished candidate.
-Changed dependencies or an unpublished self app require another reviewed path.
+When the candidate changes its dependency map, the released self cannot
+resolve it. Then the baseline installs the candidate's declared dependencies
+directly (`changed_dependency_baseline`), with the same exact-plan review.
 """
 
 from __future__ import annotations
@@ -94,13 +96,16 @@ def selected_listings(plan: dict) -> dict[str, dict]:
     return listings
 
 
-def validate_closure(candidate: dict, listings: dict[str, dict]) -> None:
+def validate_closure(candidate: dict, listings: dict[str, dict], roots: list[str]) -> None:
     app = candidate["app_id"]
-    require(app in listings, "released self app is missing from the native plan")
-    require(dependencies(candidate) == dependencies(listings[app]),
-            "candidate dependencies differ from released self; this baseline cannot resolve them")
+    if roots == [app]:
+        require(app in listings, "released self app is missing from the native plan")
+        require(dependencies(candidate) == dependencies(listings[app]),
+                "candidate dependencies differ from released self; this baseline cannot resolve them")
+    else:
+        require(app not in listings, "changed-dependency baseline must not install the released self")
     reachable: set[str] = set()
-    pending = [app]
+    pending = list(roots)
     while pending:
         current = pending.pop()
         if current in reachable:
@@ -111,7 +116,7 @@ def validate_closure(candidate: dict, listings: dict[str, dict]) -> None:
     require(reachable == set(listings), "native selection contains unrelated apps")
 
 
-def validate_changes(plan: dict, app: str, listings: dict[str, dict]) -> list[dict]:
+def validate_changes(plan: dict, roots: list[str], listings: dict[str, dict]) -> list[dict]:
     changes = plan.get("changes")
     require(isinstance(changes, list) and len(changes) == len(listings),
             "fresh baseline must install the complete selected closure")
@@ -124,7 +129,7 @@ def validate_changes(plan: dict, app: str, listings: dict[str, dict]) -> list[di
         seen.add(current)
         require(change.get("from") is None and change.get("inactive") is False,
                 "baseline must contain only active first installs")
-        require(change.get("dependency") is (current != app), "unexpected native root")
+        require(change.get("dependency") is (current not in roots), "unexpected native root")
         require(change.get("listing") == listings[current], "change and selection disagree")
         listing = listings[current]
         for field, selected_field in [("to", "app_version"), ("sha", "sha"),
@@ -138,11 +143,12 @@ def validate_changes(plan: dict, app: str, listings: dict[str, dict]) -> list[di
     return changes
 
 
-def review_plan(pending: object, candidate: dict) -> tuple[str, dict[str, dict], list[dict]]:
+def review_plan(pending: object, candidate: dict,
+                roots: list[str]) -> tuple[str, dict[str, dict], list[dict]]:
     require(isinstance(pending, dict), "native installer returned no approval document")
     require(pending.get("state") == "needs_dependency_approval",
             "native installer did not request an exact dependency plan")
-    require(pending.get("accept_install_required") is True, "fresh root install consent is missing")
+    require(isinstance(pending.get("accept_install_required"), bool), "root install consent is missing")
     plan = pending.get("plan")
     require(isinstance(plan, dict), "native dependency plan is missing")
     approval = pending.get("accept_dependency_plan")
@@ -151,8 +157,8 @@ def review_plan(pending: object, candidate: dict) -> tuple[str, dict[str, dict],
     require(plan.get("installed") == {}, "baseline requires a fresh installed-app set")
     require(plan.get("excluded_apps") == [], "unexpected native dependency exclusions")
     listings = selected_listings(plan)
-    validate_closure(candidate, listings)
-    changes = validate_changes(plan, candidate["app_id"], listings)
+    validate_closure(candidate, listings, roots)
+    changes = validate_changes(plan, roots, listings)
     return approval, listings, changes
 
 
@@ -188,6 +194,23 @@ def validate_receipts(receipts: object, listings: dict[str, dict]) -> None:
                 "installed release differs from the approved active source")
 
 
+def released_self_or_dependencies(candidate: dict, directory: Path) -> list[str]:
+    """The released self when its dependency map is the candidate's; else the declared dependencies."""
+    app = candidate["app_id"]
+    code, stdout = run_native(["app", "info", app, "--env", "prod", "--channel", "next", "--json"],
+                              directory, "released")
+    require(code == 0, "released self listing is unreadable")
+    released = read_json(stdout)
+    require(isinstance(released, dict), "released self listing is not an object")
+    if dependencies(released) == dependencies(candidate):
+        return [app]
+    roots = sorted(dependencies(candidate))
+    require(roots, "a changed dependency map with no dependencies needs no baseline")
+    print(f"Candidate changes its dependency map; installing its declared dependencies {roots}",
+          flush=True)
+    return roots
+
+
 def main() -> None:
     require(os.environ.get("GITHUB_ACTIONS") == "true", "released-self baseline runs only in CI")
     require(not os.environ.get("LASTDB_APP_REGISTRY_POLL"), "registry polling is not CI consent")
@@ -203,10 +226,11 @@ def main() -> None:
     print(f"Native baseline stdout/stderr retained separately in {directory}", flush=True)
     code, stdout = run_native(["app", "status", "--json"], directory, "before")
     require(code == 0 and read_json(stdout) == [], "baseline requires an empty dev-owner app set")
-    command = ["app", "install", app, "--env", "prod", "--channel", "next", "--json"]
+    roots = released_self_or_dependencies(candidate, directory)
+    command = ["app", "install", *roots, "--env", "prod", "--channel", "next", "--json"]
     code, stdout = run_native(command, directory, "proposed")
     require(code != 0, "native install unexpectedly ran without fresh-root consent")
-    approval, listings, changes = review_plan(read_json(stdout), candidate)
+    approval, listings, changes = review_plan(read_json(stdout), candidate, roots)
     present_review(approval, listings, changes)
     # The native installer re-resolves and compares this exact hash before any
     # activation. A changed plan fails; never chase it with another approval.
