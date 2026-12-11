@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
@@ -21,6 +21,45 @@ use uuid::Uuid;
 const MAX_WIRE_BYTES: u64 = 48 * 1024;
 const MAX_RESPONSE_BYTES: u64 = 256 * 1024;
 const MAX_REPLY_BYTES: usize = 8 * 1024;
+
+// Owner feedback is work context that must reach the active lead before it can
+// make another external effect. Keep this process-local because a capability
+// sender belongs to this runtime instance; durable delivery remains the inbox.
+type OwnerFeedbackCancelMap = StdMutex<HashMap<String, watch::Sender<bool>>>;
+type OwnerFeedbackInterruptSet = StdMutex<HashSet<String>>;
+
+fn owner_feedback_cancels() -> &'static OwnerFeedbackCancelMap {
+    static CANCELS: OnceLock<OwnerFeedbackCancelMap> = OnceLock::new();
+    CANCELS.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+fn owner_feedback_interrupts() -> &'static OwnerFeedbackInterruptSet {
+    static INTERRUPTS: OnceLock<OwnerFeedbackInterruptSet> = OnceLock::new();
+    INTERRUPTS.get_or_init(|| StdMutex::new(HashSet::new()))
+}
+
+/// Stops an active managed-provider turn after durable owner feedback commits.
+/// The next turn reads that feedback from its normal inbox before continuing.
+pub fn interrupt_for_owner_feedback(agent_id: &str) -> bool {
+    let interrupted = owner_feedback_cancels()
+        .lock()
+        .ok()
+        .and_then(|cancels| cancels.get(agent_id).cloned())
+        .is_some_and(|cancel| cancel.send(true).is_ok());
+    if interrupted {
+        if let Ok(mut interrupts) = owner_feedback_interrupts().lock() {
+            interrupts.insert(agent_id.to_string());
+        }
+    }
+    interrupted
+}
+
+fn take_owner_feedback_interrupt(agent_id: &str) -> bool {
+    owner_feedback_interrupts()
+        .lock()
+        .ok()
+        .is_some_and(|mut interrupts| interrupts.remove(agent_id))
+}
 
 fn error(code: &str, message: impl Into<String>) -> LastDbError {
     LastDbError {
@@ -612,6 +651,9 @@ impl AgentRuntime {
             self.run_record(agent_id, &run_id, "running", "").await?;
             self.turn_outcome(agent_id, &run_id, "running", false, "Provider turn started")
                 .await?;
+            if let Ok(mut cancels) = owner_feedback_cancels().lock() {
+                cancels.insert(agent_id.to_string(), cancel.clone());
+            }
             let result = self
                 .supervisor
                 .router
@@ -624,6 +666,9 @@ impl AgentRuntime {
                     spec.wall_time_secs.clamp(15, 600) * 1000,
                 )
                 .await;
+            if let Ok(mut cancels) = owner_feedback_cancels().lock() {
+                cancels.remove(agent_id);
+            }
             self.tokens.lock().await.remove(&token);
             drop(permit);
             let (outcome, confirmed, outcome_summary) = match &result {
@@ -640,6 +685,16 @@ impl AgentRuntime {
             };
             self.turn_outcome(agent_id, &run_id, outcome, confirmed, &outcome_summary)
                 .await?;
+            if take_owner_feedback_interrupt(agent_id) {
+                self.park_continuation(
+                    agent_id,
+                    &run_id,
+                    "Owner feedback arrived during the provider turn; stopped before further effects",
+                    false,
+                )
+                .await?;
+                continue;
+            }
             if let Err(refusal) = &result {
                 if refusal.code == "operational_provider_unavailable" {
                     // This router code is emitted only before process launch.
