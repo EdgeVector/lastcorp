@@ -119,25 +119,6 @@ pub fn worktree_root() -> PathBuf {
     PathBuf::from(format!("{}/.local/state/lastcorp/worktrees", home_dir()))
 }
 
-/// Directory for out-of-Git generated logs, receipts, and runtime artifacts.
-pub fn artifacts_root() -> PathBuf {
-    if let Ok(explicit) =
-        env::var("LASTCORP_ARTIFACTS_ROOT").or_else(|_| env::var("LAST_STACK_EVIDENCE_ROOT"))
-    {
-        let t = explicit.trim();
-        if !t.is_empty() {
-            return PathBuf::from(t);
-        }
-    }
-    if let Ok(xdg_state) = env::var("XDG_STATE_HOME") {
-        let t = xdg_state.trim();
-        if !t.is_empty() {
-            return PathBuf::from(format!("{}/lastcorp/artifacts", t.trim_end_matches('/')));
-        }
-    }
-    PathBuf::from(format!("{}/.local/state/lastcorp/artifacts", home_dir()))
-}
-
 /// Returns `true` if `path` lies inside our configured worktree root or is a valid isolated git
 /// worktree directory (linked `.git` file under a `worktrees/` parent) outside any install tree.
 pub fn is_managed_worktree_path(path: &Path) -> bool {

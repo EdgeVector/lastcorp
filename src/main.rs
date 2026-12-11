@@ -1,3 +1,5 @@
+mod agent_actions;
+mod agent_context;
 mod agent_owner;
 mod agent_runtime;
 mod agent_tools;
@@ -24,6 +26,7 @@ mod papercut_groomer;
 mod pr_shepherd;
 mod probes;
 mod project;
+mod provider_host;
 mod qualification_runner;
 mod read_gate;
 mod registry_catalog;
@@ -41,6 +44,7 @@ mod verify_and_map;
 mod war_room;
 mod web;
 mod work_index;
+mod work_ownership;
 mod worker;
 
 use company::{default_guardian_spec_for_domain, CompanySupervisor, NewWorkRequest};
@@ -65,6 +69,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if command_help_requested(&args) {
         print_command_help(subcmd);
+        return Ok(());
+    }
+    // The provider host has no database access. It must start outside the app's
+    // Seatbelt so it can give each model's tools their own narrower OS profile.
+    if subcmd == "provider-host" {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&provider_host::command(&args[1..]).await?)?
+        );
         return Ok(());
     }
     // Agent tools are a client of the running coordinator. They never bootstrap
@@ -1254,7 +1267,14 @@ fn command_option_takes_value(command: &str, nested: Option<&str>, option: &str)
                 | "--references-json"
                 | "--message"
                 | "--subject"
+                | "--file"
+                | "--policy-file"
+                | "--hold-id"
+                | "--expected-work-revision"
+                | "--expected-worker-revision"
+                | "--legacy-stop-evidence"
         ),
+        "provider-host" => option == "--data-dir",
         "router" => match nested.unwrap_or_default() {
             "run" => matches!(option, "--tier"),
             _ => false,
@@ -1367,7 +1387,8 @@ fn print_command_help(command: &str) {
         "execute" => println!("usage: lastcorp execute <WORK_ITEM_ID>"),
         "ask" | "chat" => println!("usage: lastcorp ask <AGENT_ID> \"<MESSAGE>\" [--llm]"),
         "project" => println!("usage: lastcorp project list | show <project> | launch <project> [brief] | resume <project> [brief] | conflict <project> <other> <detail> | resolve <project> [brief]"),
-        "agent" => println!("usage: lastcorp agent run|manage --agent <id> --workspace <isolated-path> [--project <yard/slug>] [--goal <goal>] [--max-turns 6] [--timeout-secs 180]\n       lastcorp agent inspect|actions <id>\n       lastcorp agent message --agent <id> --expected-run <run> --request-id <id> --message <feedback>\n       lastcorp agent resume|reconcile|resolve <owner-options>"),
+        "agent" => println!("usage: lastcorp agent run|manage --agent <id> --workspace <isolated-path> [--project <yard/slug>] [--goal <goal>] [--policy-file <JSON>] [--max-turns 6] [--timeout-secs 180]\n       lastcorp agent inspect|actions <id>\n       lastcorp agent message --agent <id> --expected-run <run> --request-id <id> --message <feedback> [--hold-id <blocking-hold>]\n       lastcorp agent policy --agent <root> --expected-run <run|none> --request-id <id> --file <JSON>\n       lastcorp agent hold|clear-hold --agent <root> --expected-run <run|none> --request-id <id> --hold-id <id> --reason <reason>\n       lastcorp agent run --agent <id> --workspace <path> --work <legacy-id> --expected-work-revision <revision> [--expected-worker-revision <revision|absent>] --confirm-legacy-stopped --legacy-stop-evidence <evidence>\n       lastcorp agent resume|reconcile|resolve <owner-options>\nMessages provide context; only native holds block external release actions."),
+        "provider-host" => println!("usage: lastcorp provider-host install|serve --data-dir <private-app-data>\n       lastcorp provider-host status\nInstall from the native registry binary outside the app sandbox. The helper executes isolated Codex turns and never initializes LastDB or release credentials."),
         _ => print_help(),
     }
 }
