@@ -39,4 +39,4 @@ Owner maintenance can request `agent pause` for an exact waiting root/run/coordi
 
 `agent manage` records native management operations without a model. CI context paging, inbox acknowledgement and reconciliation captures do not prove provider isolation, Brain publication or feature delivery. Qualify each outcome on its actual authorized path.
 
-Delegates get the full original assignment. Apply owner amendments; keep tasks and mutable plans separate.
+Keep full acceptance and owner amendments separate from plans. Health failures wait; started turns stay charged.
