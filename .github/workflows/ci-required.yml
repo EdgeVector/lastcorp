@@ -185,6 +185,8 @@ jobs:
       - uses: EdgeVector/.github/app-ci-rules@fd4ca1be458f27c5224464f64fdba285c461786b
         with:
           fail-on-findings: "true"
+      - name: Check that CI points down the layers
+        uses: EdgeVector/.github/repo-layer-check@cdfc526f998ce1961183f4195458a4384356fd6a # warnings only
 
   ci-required:
     name: ci-required

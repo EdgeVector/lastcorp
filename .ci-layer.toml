@@ -1,0 +1,4 @@
+# Place in the CI layer hierarchy (decision-2026-12-11-ci-checks-point-down-layer-hierarchy).
+# depends_on: EdgeVector repositories below this one that CI may use.
+layer = "app"
+depends_on = ["lastdb", "homebrew-lastdb"]
