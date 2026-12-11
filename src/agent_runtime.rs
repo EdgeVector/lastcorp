@@ -1466,6 +1466,29 @@ fn flag(args: &[String], name: &str) -> Option<String> {
         .cloned()
 }
 
+fn bounded_number(
+    args: &[String],
+    name: &str,
+    default: u64,
+    min: u64,
+    max: u64,
+) -> Result<u64, LastDbError> {
+    let invalid = || {
+        error(
+            "usage",
+            format!("{name} must be an integer in {min}..{max}"),
+        )
+    };
+    let value = flag(args, name)
+        .map(|text| text.parse::<u64>().map_err(|_| invalid()))
+        .transpose()?
+        .unwrap_or(default);
+    if !(min..=max).contains(&value) {
+        return Err(invalid());
+    }
+    Ok(value)
+}
+
 pub async fn command(supervisor: CompanySupervisor, args: &[String]) -> Result<Value, LastDbError> {
     if std::env::var_os("LASTCORP_RUN_TOKEN").is_some() {
         return Err(error(
@@ -1568,9 +1591,7 @@ pub async fn command(supervisor: CompanySupervisor, args: &[String]) -> Result<V
         let (runtime, listener) = AgentRuntime::new(
             supervisor,
             true,
-            flag(args, "--concurrency")
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(2),
+            bounded_number(args, "--concurrency", 2, 1, 4)? as usize,
         )
         .await?;
         let listener_task = runtime.listen(listener);
@@ -1634,21 +1655,13 @@ pub async fn command(supervisor: CompanySupervisor, args: &[String]) -> Result<V
         goal: flag(args, "--goal")
             .unwrap_or_else(|| "Manage the selected project and report observed results".into()),
         workspace: workspace.display().to_string(),
-        max_turns: flag(args, "--max-turns")
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(6)
-            .clamp(1, 64),
-        wall_time_secs: flag(args, "--timeout-secs")
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(180)
-            .clamp(15, 600),
+        max_turns: bounded_number(args, "--max-turns", 6, 1, 64)? as u32,
+        wall_time_secs: bounded_number(args, "--timeout-secs", 180, 15, 600)?,
     };
     let (runtime, listener) = AgentRuntime::new(
         supervisor,
         action == "run",
-        flag(args, "--concurrency")
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(2),
+        bounded_number(args, "--concurrency", 2, 1, 4)? as usize,
     )
     .await?;
     let listener_task = runtime.listen(listener);
