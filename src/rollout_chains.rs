@@ -348,6 +348,7 @@ async fn probe_repo_deploy_surface(
                 && r.status.eq_ignore_ascii_case("completed")
                 && !conc.is_empty()
                 && conc != "skipped"
+                && conc != "cancelled"
         }) {
             let conc = run.conclusion.to_ascii_lowercase();
             let detail = if run.url.is_empty() {
@@ -394,7 +395,10 @@ async fn probe_repo_deploy_surface(
     let Some(run) = runs.iter().find(|r| {
         let st = r.get("status").and_then(Value::as_str).unwrap_or("");
         let c = r.get("conclusion").and_then(Value::as_str).unwrap_or("");
-        st.eq_ignore_ascii_case("completed") && !c.is_empty() && !c.eq_ignore_ascii_case("skipped")
+        st.eq_ignore_ascii_case("completed")
+            && !c.is_empty()
+            && !c.eq_ignore_ascii_case("skipped")
+            && !c.eq_ignore_ascii_case("cancelled")
     }) else {
         return (
             false,
