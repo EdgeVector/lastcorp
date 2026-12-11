@@ -46,6 +46,8 @@ Version 0.5.36 adds generic checkpoint/yield and durable owner-action requests, 
 
 Version 0.5.37 reads coordinator birth identity through native process APIs instead of launching `ps`, which the installed app could not execute on an existing native host. Process identifiers still require birth identity to guard against reuse; inaccessible or incompatible identity proof fails closed. It changes no sandbox policy, dependency, schema, key, access grant or engine version.
 
+Version 0.5.38 distinguishes transient CLI backoff from provider quota and checks operational admission before reserving a provider turn. Known cooldowns keep the same agent waiting without consuming a turn or provider slot; unbounded unavailability requires owner attention. A definitive refusal before launch releases only that unspent reservation, while actual started failures retain their execution history and ownership safeguards. It changes no schema, key, dependency, access grant or engine version.
+
 ## Version sources and release evidence
 
 `lastdb-app.json` and `Cargo.toml`'s package version produce the release. Runtime version output derives from `CARGO_PKG_VERSION`. `Cargo.lock` repeats the root version as generated resolution metadata; it is updated with the package rather than defining an independent release. Dependencies and internal data-format versions are independently versioned.
