@@ -1,5 +1,6 @@
 mod agent_actions;
 mod agent_context;
+mod agent_intake;
 mod agent_owner;
 mod agent_runtime;
 mod agent_tools;
@@ -99,6 +100,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let sup = CompanySupervisor::new(db.clone());
 
     match subcmd {
+        "intake" => {
+            let result = agent_intake::command(&db, &args[1..]).await?;
+            println!("{}", serde_json::to_string_pretty(&result)?);
+            Ok(())
+        }
         "agent" => {
             let result = agent_runtime::command(sup, &args[1..]).await?;
             println!("{}", serde_json::to_string_pretty(&result)?);
@@ -448,13 +454,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 std::process::exit(2);
             };
             sup.bootstrap().await?;
-            println!("Driving autonomous pipeline for {} ...", item_id);
-            worker::drive_work_item_pipeline(&sup, item_id, true)
-                .await
-                .map_err(|e| -> Box<dyn std::error::Error> { e.to_string().into() })?;
-            if let Some(run) = db.read_one(SCHEMA_WORKER_RUN, item_id, None).await? {
-                println!("{}", serde_json::to_string_pretty(&run.record)?);
-            }
+            let result = agent_intake::dispatch(&db, item_id).await?;
+            println!("{}", serde_json::to_string_pretty(&result)?);
             Ok(())
         }
         "digest" => {
@@ -1274,6 +1275,7 @@ fn command_option_takes_value(command: &str, nested: Option<&str>, option: &str)
                 | "--expected-worker-revision"
                 | "--legacy-stop-evidence"
         ),
+        "intake" => matches!(option, "--scope" | "--file" | "--request-id"),
         "provider-host" => option == "--data-dir",
         "router" => match nested.unwrap_or_default() {
             "run" => matches!(option, "--tier"),
@@ -1384,7 +1386,8 @@ fn print_command_help(command: &str) {
     match command {
         "hire" => println!("usage: lastcorp hire --domain <REPO_OR_DOMAIN> [--id <AGENT_ID>] [--title <TITLE>]"),
         "propose" => println!("usage: lastcorp propose --title \"...\" --domain \"owner/repo\" --signal \"...\" [--summary \"...\"]"),
-        "execute" => println!("usage: lastcorp execute <WORK_ITEM_ID>"),
+        "intake" => println!("usage: lastcorp intake set-policy --scope <DOMAIN_OR_PROJECT> --file <JSON> --request-id <ID> --confirm-clean-owned-workspace\n       lastcorp intake inspect --scope <DOMAIN_OR_PROJECT>\n       lastcorp intake dispatch <ORIGINAL_WORK_ID>\nTemplates contain schema_version, project, approved_parent, workspace, max_turns, wall_time_secs, concurrency and action_policy. A workspace is reserved for one root and is never automatically reset or recycled."),
+        "execute" => println!("usage: lastcorp execute <ORIGINAL_WORK_ID> (common-runner owner; historical legacy work needs explicit transfer)"),
         "ask" | "chat" => println!("usage: lastcorp ask <AGENT_ID> \"<MESSAGE>\" [--llm]"),
         "project" => println!("usage: lastcorp project list | show <project> | launch <project> [brief] | resume <project> [brief] | conflict <project> <other> <detail> | resolve <project> [brief]"),
         "agent" => println!("usage: lastcorp agent run|manage --agent <id> --workspace <isolated-path> [--project <yard/slug>] [--goal <goal>] [--policy-file <JSON>] [--max-turns 6] [--timeout-secs 180]\n       lastcorp agent inspect|actions <id>\n       lastcorp agent message --agent <id> --expected-run <run> --request-id <id> --message <feedback> [--hold-id <blocking-hold>]\n       lastcorp agent policy --agent <root> --expected-run <run|none> --request-id <id> --file <JSON>\n       lastcorp agent hold|clear-hold --agent <root> --expected-run <run|none> --request-id <id> --hold-id <id> --reason <reason>\n       lastcorp agent run --agent <id> --workspace <path> --work <legacy-id> --expected-work-revision <revision> [--expected-worker-revision <revision|absent>] --confirm-legacy-stopped --legacy-stop-evidence <evidence>\n       lastcorp agent resume|reconcile|resolve <owner-options>\nMessages provide context; only native holds block external release actions."),
@@ -1407,6 +1410,7 @@ fn print_help() {
            lastcorp inspect <AGENT_ID>           Inspect a teammate's charter, docs & ledger\n\
            lastcorp project [list|show|launch|resume|conflict|resolve] Work from registered projects\n\
            lastcorp agent [run|manage|inspect|actions|message|resume|reconcile|resolve]  Capable agents and owner controls\n\
+           lastcorp intake [set-policy|inspect|dispatch] Native policy and original-work intake\n\
            lastcorp tool <operation> --request-id <id>  Run-scoped tool; JSON arguments on stdin\n\
            lastcorp ask <AGENT_ID> \"<MSG>\"       Talk directly to any teammate (--llm for CLI model)\n\
            lastcorp hire --domain <OWNER/REPO>   Register & spawn a new Domain Teammate\n\

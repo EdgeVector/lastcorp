@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1236,24 +1236,27 @@ impl AgentRuntime {
 
     async fn claim_run(&self, agent: &str, run: &str) -> Result<(), LastDbError> {
         use lastdb_app_client::{Key, Write};
-        let row = self
-            .supervisor
-            .db
-            .read_keys(&[(SCHEMA_AGENT_DOC, agent, Some("runtime"))])
-            .await?
-            .into_iter()
-            .next()
-            .flatten()
-            .ok_or_else(|| error("agent_missing", "agent runtime record is missing"))?;
-        let mut record = row.record;
-        let mut body: Value = serde_json::from_str(
-            record
-                .get("body_markdown")
-                .and_then(Value::as_str)
-                .unwrap_or(""),
-        )
-        .map_err(|_| error("runtime_invalid", "agent runtime record is invalid"))?;
-        match body.get("status").and_then(Value::as_str) {
+        // Shared-root children may race on the same ownership fence. Only
+        // these no-effect conditional admissions are retried, never a provider.
+        for _ in 0..8 {
+            let row = self
+                .supervisor
+                .db
+                .read_keys(&[(SCHEMA_AGENT_DOC, agent, Some("runtime"))])
+                .await?
+                .into_iter()
+                .next()
+                .flatten()
+                .ok_or_else(|| error("agent_missing", "agent runtime record is missing"))?;
+            let mut record = row.record;
+            let mut body: Value = serde_json::from_str(
+                record
+                    .get("body_markdown")
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+            )
+            .map_err(|_| error("runtime_invalid", "agent runtime record is invalid"))?;
+            match body.get("status").and_then(Value::as_str) {
             Some("running" | "claiming" | "reconciliation_required") => return Err(error("run_already_active", "an active or interrupted run already owns this agent; inspect its process before recovery")),
             Some("waiting" | "ready") if body["current_run"].is_string() => {
                 let owned = self.owned_runs.lock().await.get(agent).cloned();
@@ -1265,41 +1268,48 @@ impl AgentRuntime {
             Some("ready") if body["current_run"].is_null() => {}
             _ => return Err(error("runtime_invalid", "Agent state cannot be claimed; inspect before recovery")),
         }
-        if body.get("stop_requested").and_then(Value::as_bool) == Some(true) {
-            return Err(error("agent_stopped", "agent has a pending stop"));
-        }
-        body["status"] = json!("claiming");
-        body["current_run"] = json!(run);
-        body["coordinator"] = self.coordinator.clone();
-        body["process_exit_confirmed"] = json!(true);
-        body["owner_attention"] = Value::Null;
-        body["wait_kind"] = Value::Null;
-        body["wait_children"] = json!([]);
-        body["wake_at"] = Value::Null;
-        body["owner_action_id"] = Value::Null;
-        record["body_markdown"] = json!(body.to_string());
-        record["updated_at"] = json!(now_rfc3339());
-        self.supervisor
-            .db
-            .write_list(vec![Write::replace(
+            if body.get("stop_requested").and_then(Value::as_bool) == Some(true) {
+                return Err(error("agent_stopped", "agent has a pending stop"));
+            }
+            let spec: AgentSpec = serde_json::from_value(body["spec"].clone())
+                .map_err(|_| error("runtime_invalid", "Agent spec is invalid"))?;
+            if spec.agent_id != agent {
+                return Err(error("runtime_invalid", "Agent spec identity changed"));
+            }
+            let mut writes =
+                crate::agent_intake::workspace_claim(&self.supervisor.db, &spec).await?;
+            body["status"] = json!("claiming");
+            body["current_run"] = json!(run);
+            body["coordinator"] = self.coordinator.clone();
+            body["process_exit_confirmed"] = json!(true);
+            body["owner_attention"] = Value::Null;
+            body["wait_kind"] = Value::Null;
+            body["wait_children"] = json!([]);
+            body["wake_at"] = Value::Null;
+            body["owner_action_id"] = Value::Null;
+            record["body_markdown"] = json!(body.to_string());
+            record["updated_at"] = json!(now_rfc3339());
+            writes.push(Write::replace(
                 SCHEMA_AGENT_DOC,
                 Key::hash_range(agent, "runtime"),
                 record,
                 &row.revision,
-            )])
-            .await
-            .map_err(|e| {
-                if e.is_conflict() {
-                    error("runtime_claim_conflict", "another caller claimed the agent")
-                } else {
-                    e.into()
-                }
-            })?;
-        self.owned_runs
-            .lock()
-            .await
-            .insert(agent.to_string(), run.to_string());
-        Ok(())
+            ));
+            match self.supervisor.db.write_list(writes).await {
+                Ok(_) => {}
+                Err(e) if e.is_conflict() => continue,
+                Err(e) => return Err(e.into()),
+            }
+            self.owned_runs
+                .lock()
+                .await
+                .insert(agent.to_string(), run.to_string());
+            return Ok(());
+        }
+        Err(error(
+            "runtime_claim_conflict",
+            "Agent or workspace ownership changed during admission; inspect before retrying",
+        ))
     }
 
     async fn close(&self) {
@@ -1449,6 +1459,29 @@ fn flag(args: &[String], name: &str) -> Option<String> {
         .cloned()
 }
 
+fn bounded_number(
+    args: &[String],
+    name: &str,
+    default: u64,
+    min: u64,
+    max: u64,
+) -> Result<u64, LastDbError> {
+    let invalid = || {
+        error(
+            "usage",
+            format!("{name} must be an integer in {min}..{max}"),
+        )
+    };
+    let value = flag(args, name)
+        .map(|text| text.parse::<u64>().map_err(|_| invalid()))
+        .transpose()?
+        .unwrap_or(default);
+    if !(min..=max).contains(&value) {
+        return Err(invalid());
+    }
+    Ok(value)
+}
+
 pub async fn command(supervisor: CompanySupervisor, args: &[String]) -> Result<Value, LastDbError> {
     if std::env::var_os("LASTCORP_RUN_TOKEN").is_some() {
         return Err(error(
@@ -1551,9 +1584,7 @@ pub async fn command(supervisor: CompanySupervisor, args: &[String]) -> Result<V
         let (runtime, listener) = AgentRuntime::new(
             supervisor,
             true,
-            flag(args, "--concurrency")
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(2),
+            bounded_number(args, "--concurrency", 2, 1, 4)? as usize,
         )
         .await?;
         let listener_task = runtime.listen(listener);
@@ -1617,21 +1648,13 @@ pub async fn command(supervisor: CompanySupervisor, args: &[String]) -> Result<V
         goal: flag(args, "--goal")
             .unwrap_or_else(|| "Manage the selected project and report observed results".into()),
         workspace: workspace.display().to_string(),
-        max_turns: flag(args, "--max-turns")
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(6)
-            .clamp(1, 64),
-        wall_time_secs: flag(args, "--timeout-secs")
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(180)
-            .clamp(15, 600),
+        max_turns: bounded_number(args, "--max-turns", 6, 1, 64)? as u32,
+        wall_time_secs: bounded_number(args, "--timeout-secs", 180, 15, 600)?,
     };
     let (runtime, listener) = AgentRuntime::new(
         supervisor,
         action == "run",
-        flag(args, "--concurrency")
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(2),
+        bounded_number(args, "--concurrency", 2, 1, 4)? as usize,
     )
     .await?;
     let listener_task = runtime.listen(listener);
@@ -1754,28 +1777,4 @@ pub async fn command(supervisor: CompanySupervisor, args: &[String]) -> Result<V
     listener_task.abort();
     runtime.close().await;
     result
-}
-
-pub async fn run_project(
-    supervisor: CompanySupervisor,
-    key: &str,
-    goal: &str,
-    workspace: &Path,
-    agent_id: &str,
-) -> Result<Value, LastDbError> {
-    command(
-        supervisor,
-        &[
-            "run".into(),
-            "--agent".into(),
-            agent_id.into(),
-            "--workspace".into(),
-            workspace.display().to_string(),
-            "--project".into(),
-            key.into(),
-            "--goal".into(),
-            goal.into(),
-        ],
-    )
-    .await
 }

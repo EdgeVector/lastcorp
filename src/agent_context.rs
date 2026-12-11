@@ -224,6 +224,50 @@ struct DependencyOutput {
     stdout: Vec<u8>,
 }
 
+/// The native LastDB launcher already binds the declared dependency closure.
+/// The SDK used by some dependency CLIs does not read this map itself: calling
+/// their source launcher without materializing its entry falls back to the
+/// legacy node socket and config directory. Never discover an owner socket.
+fn dependency_binding(dep: &NativeDependency) -> Result<(PathBuf, PathBuf), LastDbError> {
+    let missing = || {
+        error(503, "dependency_binding_missing", "The native launcher has not supplied this declared dependency's scoped binding. Launch the installed app through LastDB with its declared dependencies; no owner-socket fallback is allowed.")
+    };
+    let raw = std::env::var("LASTDB_BOUND_APP_SOCKETS").map_err(|_| missing())?;
+    if raw.len() > 128 * 1024 {
+        return Err(missing());
+    }
+    let bindings: Value = serde_json::from_str(&raw).map_err(|_| missing())?;
+    let entry = &bindings[&dep.app_id];
+    let socket = entry["socket"]
+        .as_str()
+        .map(PathBuf::from)
+        .ok_or_else(missing)?;
+    let data = entry["data_dir"]
+        .as_str()
+        .map(PathBuf::from)
+        .ok_or_else(missing)?;
+    if !socket.is_absolute() || !data.is_absolute() {
+        return Err(missing());
+    }
+    let socket = socket.canonicalize().map_err(|_| missing())?;
+    let data = data.canonicalize().map_err(|_| missing())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        if !std::fs::metadata(&socket).is_ok_and(|m| m.file_type().is_socket()) {
+            return Err(missing());
+        }
+    }
+    let home = std::env::var_os("LASTDB_HOME")
+        .map(PathBuf::from)
+        .and_then(|path| path.canonicalize().ok())
+        .ok_or_else(missing)?;
+    if socket.starts_with(&home) || data.starts_with(&home) || !data.is_dir() {
+        return Err(missing());
+    }
+    Ok((socket, data))
+}
+
 async fn run_dependency(
     dep: &NativeDependency,
     args: &[String],
@@ -238,6 +282,7 @@ async fn run_dependency(
         ));
     }
     let run = async {
+        let (socket, data) = dependency_binding(dep)?;
         let mut command = tokio::process::Command::new(&dep.launcher);
         command
             .args(args)
@@ -257,6 +302,9 @@ async fn run_dependency(
             "LASTDB_SOCKET_PATH",
             "FOLDDB_SOCKET_PATH",
             "LASTDB_APP_DATA",
+            "LASTDB_APP_DATA_DIR",
+            "LASTDB_APP_CAPABILITY_ID",
+            "LASTDB_SOCKET",
             "LASTCORP_RUN_TOKEN",
             "LASTCORP_RUN_ID",
             "LASTCORP_CONTROL_SOCKET",
@@ -266,6 +314,12 @@ async fn run_dependency(
         ] {
             command.env_remove(key);
         }
+        // Materialize the exact native binding for this dependency only. Raw
+        // sockets/data bindings never appear in model prompts or tool replies.
+        command
+            .env("LASTDB_APP", &dep.app_id)
+            .env("LASTDB_SOCKET_PATH", socket)
+            .env("LASTDB_APP_DATA", data);
         let mut child = command.spawn().map_err(|_| {
             error(
                 503,
@@ -378,22 +432,47 @@ async fn knowledge_json(
     args: &[String],
     input: Option<&[u8]>,
 ) -> Result<Value, LastDbError> {
-    let bytes = dependency_output(dep, args, input, OUTPUT_LIMIT).await?;
-    let value: Value = serde_json::from_slice(&bytes).map_err(|_| {
+    let output = run_dependency(dep, args, input, OUTPUT_LIMIT).await?;
+    let value: Value = serde_json::from_slice(&output.stdout).map_err(|_| {
         error(
             502,
             "knowledge_invalid_json",
             "Knowledge dependency returned invalid JSON",
         )
     })?;
-    if value.get("error").is_some() {
-        return Err(error(
-            502,
-            "knowledge_refused",
+    if !output.success || value.get("error").is_some() {
+        return Err(knowledge_refusal(
+            &value,
             "Knowledge operation was refused; no knowledge result is established",
         ));
     }
     Ok(value)
+}
+
+/// Only closed diagnostic labels leave the broker. Dependency errors can
+/// contain record material; never expose arbitrary stdout (especially from the
+/// credential dependency) as an exception message.
+fn knowledge_refusal(value: &Value, message: &str) -> LastDbError {
+    let detail = value["error"].as_str().unwrap_or("");
+    let label = match value["code"].as_str().unwrap_or("") {
+        "config_missing" => "config_missing",
+        "config_invalid" => "config_invalid",
+        "permission_denied" => "permission_denied",
+        "schema_unavailable" => "schema_unavailable",
+        "service_timeout" | "timeout" => "service_timeout",
+        _ if detail.starts_with("Config not found at ") => "config_missing",
+        _ if detail.starts_with("Config at ") => "config_invalid",
+        _ if detail.starts_with("no LastDB socket at ")
+            || detail.starts_with("Node socket ")
+            || detail.starts_with("Could not connect to the LastDB socket") =>
+        {
+            "scoped_socket_unavailable"
+        }
+        _ => "native_dependency_refused",
+    };
+    let mut refusal = error(502, "knowledge_refused", format!("{message} (native knowledge diagnostic: {label}). Inspect the declared dependency's native binding and installed app configuration."));
+    refusal.reason = Some(label.into());
+    refusal
 }
 
 fn record_type(args: &Value) -> Result<String, LastDbError> {
@@ -1093,9 +1172,8 @@ async fn finding_get(dep: &NativeDependency, slug: &str) -> Result<Option<Value>
         return Ok(None);
     }
     if !output.success || value.get("error").is_some() {
-        return Err(error(
-            502,
-            "knowledge_read_refused",
+        return Err(knowledge_refusal(
+            &value,
             "Knowledge record could not be read; absence is not established",
         ));
     }

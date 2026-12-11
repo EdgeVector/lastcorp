@@ -20,6 +20,13 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{watch, Semaphore};
 use uuid::Uuid;
 
+#[path = "native_app_host.rs"]
+mod native_app_host;
+
+pub fn validate_app_delivery_target(target: &Value) -> Result<(), String> {
+    native_app_host::validate_target(target)
+}
+
 const WIRE_LIMIT: usize = 2 * 1024 * 1024;
 const LABEL: &str = "com.lastdb.lastcorp.provider-host";
 const MAX_COORDINATORS: usize = 256;
@@ -65,6 +72,8 @@ struct Request {
     timeout_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     coordinator: Option<Coordinator>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    native: Option<Value>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -81,6 +90,7 @@ struct TrackedCoordinator {
 
 struct Lifecycle {
     coordinators: BTreeMap<u32, TrackedCoordinator>,
+    native_launch_unknown: usize,
     upgrade_pending: bool,
     upgrade_identity_unknown: bool,
     watched_binary: Option<PathBuf>,
@@ -102,6 +112,8 @@ struct Reply {
     #[serde(default)]
     coordinator_unknown: usize,
     #[serde(default)]
+    native_launch_unknown: usize,
+    #[serde(default)]
     upgrade_pending: bool,
     #[serde(default)]
     upgrade_identity_unknown: bool,
@@ -120,6 +132,7 @@ fn reply(kind: &str, code: &str, text: String) -> Reply {
         accepting: true,
         coordinators: 0,
         coordinator_unknown: 0,
+        native_launch_unknown: 0,
         upgrade_pending: false,
         upgrade_identity_unknown: false,
         upgrade_monitored: false,
@@ -350,6 +363,24 @@ impl Lifecycle {
                 );
             }
         }
+        let (owned, native_launch_unknown) = native_app_host::owned_coordinators(
+            private_app_data().ok_or("Native host has no app state binding")?,
+        )?;
+        for (pid, start_marker) in owned {
+            let record = Coordinator { pid, start_marker };
+            if !valid_coordinator(&record) {
+                return Err("Owned native coordinator receipt has invalid identity".into());
+            }
+            coordinators
+                .entry(record.pid)
+                .or_insert(TrackedCoordinator {
+                    start_marker: record.start_marker,
+                    unknown: true,
+                });
+        }
+        if coordinators.len() > MAX_COORDINATORS {
+            return Err("Native coordinator receipts exceed provider capacity".into());
+        }
         let stable = installed_binary();
         let own = std::fs::metadata(&state.executable)
             .map_err(|_| "Cannot identify provider host executable".to_string())?;
@@ -361,6 +392,7 @@ impl Lifecycle {
             .map(|_| stable);
         Ok(Self {
             coordinators,
+            native_launch_unknown,
             upgrade_pending: false,
             upgrade_identity_unknown: false,
             watched_binary,
@@ -430,6 +462,7 @@ impl Lifecycle {
             .values()
             .filter(|record| record.unknown)
             .count();
+        response.native_launch_unknown = self.native_launch_unknown;
         response.upgrade_pending = self.upgrade_pending;
         response.upgrade_identity_unknown = self.upgrade_identity_unknown;
         response.upgrade_monitored = self.watched_binary.is_some();
@@ -796,6 +829,7 @@ pub async fn invoke(
                     )
                 })?,
         }),
+        native: None,
     };
     validate(&request)
         .map_err(|message| OperationalFailure::runtime("operational_turn_failed", message))?;
@@ -832,12 +866,71 @@ impl Drop for Active {
     }
 }
 
+async fn native_call(operation: &str, payload: Value) -> Result<Value, String> {
+    let data = data_dir(&[])?;
+    let state = read_state(&data)?;
+    same_binary(&state)?;
+    let mut stream =
+        tokio::time::timeout(Duration::from_secs(5), UnixStream::connect(&state.socket))
+            .await
+            .map_err(|_| "Native host is unavailable")?
+            .map_err(|_| "Native host is unavailable")?;
+    peer(&stream)?;
+    let pid = std::process::id();
+    let marker = crate::agent_owner::process_marker(pid)
+        .await
+        .map_err(|_| "Native client identity is unknown")?
+        .ok_or("Native client exited")?;
+    let request = Request {
+        auth: state.auth,
+        operation: operation.into(),
+        model: String::new(),
+        prompt: String::new(),
+        cwd: String::new(),
+        extra_env: Vec::new(),
+        timeout_ms: 0,
+        coordinator: Some(Coordinator {
+            pid,
+            start_marker: marker,
+        }),
+        native: Some(payload),
+    };
+    write_frame(&mut stream, &request).await?;
+    let response: Reply = tokio::time::timeout(Duration::from_secs(1800), read_frame(&mut stream))
+        .await
+        .map_err(|_| "Native effect outcome is unknown; observe its durable receipt")??;
+    match response.kind.as_str() {
+        "native_result" => serde_json::from_str(&response.text)
+            .map_err(|_| "Native effect receipt is invalid".into()),
+        "native_error" => Err(response.text),
+        _ => Err("Native effect outcome is unknown; observe its durable receipt".into()),
+    }
+}
+
+/// Trusted broker only. Native effects finish and journal their result even if
+/// this client disconnects; a model never supplies target policy or app argv.
+pub async fn app_delivery(operation: &str, request: &Value) -> Result<Value, String> {
+    if !matches!(operation, "deliver" | "observe") {
+        return Err("Unsupported native app operation".into());
+    }
+    native_call(
+        "app_delivery",
+        json!({"operation":operation,"request":request}),
+    )
+    .await
+}
+
+pub async fn start_coordinator(request: &Value) -> Result<Value, String> {
+    native_call("start_coordinator", request.clone()).await
+}
+
 async fn connection(
     mut stream: UnixStream,
     state: Arc<HostState>,
     accepting: Arc<Mutex<bool>>,
     active: Arc<AtomicUsize>,
     jobs: Arc<Semaphore>,
+    native_jobs: Arc<Semaphore>,
     lifecycle: Arc<Mutex<Lifecycle>>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), String> {
@@ -876,6 +969,109 @@ async fn connection(
             .lock()
             .map_err(|_| "Provider lifecycle lock failed".to_string())?
             .status(&mut response);
+        return write_frame(&mut stream, &response).await;
+    }
+    if matches!(
+        request.operation.as_str(),
+        "app_delivery" | "start_coordinator"
+    ) {
+        let coordinator = request
+            .coordinator
+            .as_ref()
+            .filter(|value| valid_coordinator(value))
+            .ok_or("Native effect client identity is missing")?;
+        if stream
+            .peer_cred()
+            .map_err(|_| "Cannot identify native effect peer")?
+            .pid()
+            .is_some_and(|pid| pid as u32 != coordinator.pid)
+            || crate::agent_owner::process_marker(coordinator.pid)
+                .await
+                .map_err(|_| "Native effect client identity is unknown")?
+                .as_deref()
+                != Some(coordinator.start_marker.as_str())
+        {
+            return Err("Native effect client identity changed".into());
+        }
+        let payload = request
+            .native
+            .as_ref()
+            .filter(|v| v.is_object())
+            .ok_or("Native effect payload is missing")?;
+        let admitted = {
+            let admission = accepting
+                .lock()
+                .map_err(|_| "Native admission lock failed")?;
+            if *admission && !*shutdown.borrow() {
+                active.fetch_add(1, Ordering::SeqCst);
+                true
+            } else {
+                false
+            }
+        };
+        if !admitted {
+            return write_frame(
+                &mut stream,
+                &reply(
+                    "native_error",
+                    "",
+                    "Native host is draining; inspect the durable effect receipt before retrying"
+                        .into(),
+                ),
+            )
+            .await;
+        }
+        let _active = Active(active);
+        // Separate native slots avoid deadlock when model turns await a native
+        // delivery. Active includes queued effects, preventing helper rollover.
+        let _permit = native_jobs
+            .acquire_owned()
+            .await
+            .map_err(|_| "Native effects stopped")?;
+        let data = private_app_data().ok_or("Native host has no app state binding")?;
+        let result = if request.operation == "app_delivery" {
+            native_app_host::delivery(
+                data,
+                payload["operation"].as_str().unwrap_or(""),
+                &payload["request"],
+            )
+            .await
+        } else {
+            let result = native_app_host::start_coordinator(data, payload).await;
+            // A failed response can follow a successful spawn. Reload the
+            // durable native receipts before releasing active admission, and
+            // preserve unknown identities even when the call returned Err.
+            let recovery = native_app_host::owned_coordinators(data);
+            let mut value = lifecycle
+                .lock()
+                .map_err(|_| "Native lifecycle lock failed")?;
+            match recovery {
+                Ok((records, unknown)) => {
+                    value.native_launch_unknown = unknown;
+                    for (pid, start_marker) in records {
+                        if let Err(error) = value.register(&Coordinator { pid, start_marker }) {
+                            value.native_launch_unknown = value.native_launch_unknown.max(1);
+                            return Err(error);
+                        }
+                    }
+                }
+                Err(error) => {
+                    value.native_launch_unknown = value.native_launch_unknown.max(1);
+                    return Err(error);
+                }
+            }
+            result
+        };
+        // Never select on client EOF or shutdown here: privileged effects own
+        // their process/receipt until complete or explicitly uncertain.
+        let response = match result {
+            Ok(value) => reply(
+                "native_result",
+                "",
+                serde_json::to_string(&value).map_err(|_| "Cannot encode native receipt")?,
+            ),
+            Err(error) => reply("native_error", "", error),
+        };
         return write_frame(&mut stream, &response).await;
     }
     if request.operation != "invoke" {
@@ -1032,6 +1228,7 @@ async fn serve(data: PathBuf) -> Result<Value, String> {
     let lifecycle = Arc::new(Mutex::new(Lifecycle::load(&directory, &state)?));
     let active = Arc::new(AtomicUsize::new(0));
     let jobs = Arc::new(Semaphore::new(4));
+    let native_jobs = Arc::new(Semaphore::new(2));
     let connections = Arc::new(Semaphore::new(16));
     let (shutdown, signal) = watch::channel(false);
     let mut tasks = tokio::task::JoinSet::new();
@@ -1050,8 +1247,8 @@ async fn serve(data: PathBuf) -> Result<Value, String> {
             result = listener.accept() => {
                 let (stream, _) = match result { Ok(connection) => connection, Err(_) => break Err("Provider host listener failed".to_string()) };
                 let Ok(permit) = connections.clone().try_acquire_owned() else { continue; };
-                let (state, accepting, active, jobs, lifecycle, signal) = (state.clone(), accepting.clone(), active.clone(), jobs.clone(), lifecycle.clone(), signal.clone());
-                tasks.spawn(async move { let _permit = permit; let _ = connection(stream, state, accepting, active, jobs, lifecycle, signal).await; });
+                let (state, accepting, active, jobs, native_jobs, lifecycle, signal) = (state.clone(), accepting.clone(), active.clone(), jobs.clone(), native_jobs.clone(), lifecycle.clone(), signal.clone());
+                tasks.spawn(async move { let _permit = permit; let _ = connection(stream, state, accepting, active, jobs, native_jobs, lifecycle, signal).await; });
             },
             _ = rollover.tick() => {
                 if refresh_lifecycle(&lifecycle, &state).await.is_err() {
@@ -1061,6 +1258,7 @@ async fn serve(data: PathBuf) -> Result<Value, String> {
                 let mut admission = accepting.lock().map_err(|_| "Provider admission lock failed".to_string())?;
                 let value = lifecycle.lock().map_err(|_| "Provider lifecycle lock failed".to_string())?;
                 if value.upgrade_pending && !value.upgrade_identity_unknown && value.coordinators.is_empty()
+                    && value.native_launch_unknown == 0
                     && active.load(Ordering::SeqCst) == 0 && connections.available_permits() == 16 {
                     *admission = false;
                     break Ok(());
@@ -1095,6 +1293,7 @@ async fn control(data: &Path, operation: &str) -> Result<Reply, String> {
         extra_env: Vec::new(),
         timeout_ms: 0,
         coordinator: None,
+        native: None,
     };
     write_frame(&mut stream, &request).await?;
     tokio::time::timeout(Duration::from_secs(3), read_frame(&mut stream))
@@ -1126,6 +1325,7 @@ async fn readiness_at(data: &Path) -> Result<Value, String> {
     Ok(
         json!({"provider_host":"running","pid":state.pid,"active":status.active,"accepting":status.accepting,
         "matching_binary":same_binary(&state).is_ok(),"coordinators":status.coordinators,"coordinator_unknown":status.coordinator_unknown,
+        "native_launch_unknown":status.native_launch_unknown,
         "upgrade_pending":status.upgrade_pending,"upgrade_identity_unknown":status.upgrade_identity_unknown,
         "upgrade_monitored":status.upgrade_monitored,"lifecycle_protocol":status.lifecycle_protocol}),
     )

@@ -2,7 +2,7 @@ use crate::company::CompanySupervisor;
 use crate::github_budget::{fetch_repos_main_pulse_batched, RepoMainPulse};
 use crate::lastdb::LastDbClient;
 use crate::probes::{invalidate_papercut_probe_cache, probe_papercut_detail};
-use crate::schemas::{SCHEMA_AGENT_DOC, SCHEMA_WORK_ITEM};
+use crate::schemas::SCHEMA_AGENT_DOC;
 use crate::time_util::{now_epoch_secs, now_rfc3339, parse_rfc3339_secs};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -1461,9 +1461,7 @@ pub async fn queue_original_symptom_qualifications(
             "created_at": now,
             "updated_at": now,
         });
-        if sup
-            .db
-            .create_record(SCHEMA_WORK_ITEM, &item_id, None, record)
+        if crate::agent_intake::create(&sup.db, record, true)
             .await
             .is_ok()
         {

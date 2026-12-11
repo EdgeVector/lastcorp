@@ -7,7 +7,7 @@
 use crate::company::CompanySupervisor;
 use crate::lastdb::{LastDbError, StoredRecord};
 use crate::schemas::{SCHEMA_AGENT_DOC, SCHEMA_WORKER_RUN, SCHEMA_WORK_ITEM};
-use crate::time_util::{now_rfc3339, parse_rfc3339_secs};
+use crate::time_util::parse_rfc3339_secs;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -17,7 +17,6 @@ use std::time::{Duration, SystemTime};
 use tokio::process::Command;
 
 const NUDGE_OWNER_ID: &str = "SPECTATOR_NUDGE";
-const NUDGE_MARKER_PREFIX: &str = "[FOUNDER LIVE COURSE-CORRECTION NUDGE]: ";
 const DONE_SESSION_SCAN_LIMIT: usize = 12;
 const MAX_SPECTATOR_SESSIONS: usize = 16;
 const GIT_TIMEOUT_MS: u64 = 2_500;
@@ -85,16 +84,6 @@ fn parse_any_ts_secs(raw: &str) -> Option<u64> {
         return parse_rfc3339_secs(&fixed);
     }
     None
-}
-
-fn truncate_chars(s: &str, max_chars: usize) -> String {
-    let mut chars = s.chars();
-    let prefix: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        format!("{}…", prefix)
-    } else {
-        prefix
-    }
 }
 
 fn is_safe_item_token(item_id: &str) -> bool {
@@ -848,53 +837,6 @@ fn extract_active_nudge(doc: Option<&StoredRecord>) -> (Option<String>, Option<S
     )
 }
 
-fn append_nudge_once(existing_text: &str, guidance: &str) -> String {
-    let note = format!("{}{}", NUDGE_MARKER_PREFIX, guidance);
-    let trimmed = existing_text.trim_end();
-    if trimmed.ends_with(&note) {
-        return trimmed.to_string();
-    }
-    if trimmed.is_empty() {
-        note
-    } else {
-        format!("{}\n\n{}", trimmed, note)
-    }
-}
-
-async fn write_gitdir_nudge_note(wt: &Path, item_id: &str, guidance: &str, now: &str) {
-    if crate::config_env::install_tree_containing(wt).is_some() {
-        return;
-    }
-    let Some(git_dir_out) = run_git_bounded(wt, &["rev-parse", "--git-dir"]).await else {
-        return;
-    };
-    let raw = git_dir_out.trim();
-    if raw.is_empty() {
-        return;
-    }
-    let candidate = PathBuf::from(raw);
-    let resolved = if candidate.is_absolute() {
-        candidate
-    } else {
-        wt.join(candidate)
-    };
-    if crate::config_env::install_tree_containing(&resolved).is_some() {
-        return;
-    }
-    if !tokio::fs::metadata(&resolved)
-        .await
-        .is_ok_and(|m| m.is_dir())
-    {
-        return;
-    }
-    let note_path = resolved.join("lastcorp-founder-nudge.md");
-    let content = format!(
-        "# Founder Live Worktree Course-Correction\n\n- Work Item: `{}`\n- Recorded At: `{}`\n\n## Guidance\n{}\n",
-        item_id, now, guidance
-    );
-    let _ = tokio::fs::write(note_path, content).await;
-}
-
 pub async fn list_spectator_sessions(sup: &CompanySupervisor) -> Result<Value, LastDbError> {
     let (open_res, done_res, discovered_wts) = tokio::join!(
         crate::work_index::open_items(&sup.db),
@@ -1170,182 +1112,28 @@ pub async fn nudge_spectator_item(
     item_id: &str,
     req: SpectatorNudgeReq,
 ) -> Result<Value, LastDbError> {
-    let clean_id = item_id.trim();
-    if clean_id.is_empty() {
-        return Err(bad_request_err("item_id must not be empty"));
-    }
+    let id = item_id.trim();
     let guidance = req.guidance.trim();
-    if guidance.is_empty() {
-        return Err(bad_request_err("nudge guidance must not be empty"));
+    if id.is_empty() || guidance.is_empty() {
+        return Err(bad_request_err("work ID and guidance must not be empty"));
     }
-
-    let keys = [
-        (SCHEMA_WORK_ITEM, clean_id, None),
-        (SCHEMA_WORKER_RUN, clean_id, None),
-    ];
-    let fetched = sup.db.read_keys(&keys).await?;
-    let Some(work_rec) = fetched.first().and_then(Option::as_ref) else {
-        return Err(not_found_err(clean_id));
-    };
-    if crate::agent_tools::is_managed_work(&work_rec.record) {
-        return Err(bad_request_err("managed work uses agent runtime controls"));
+    let work = sup
+        .db
+        .read_one(SCHEMA_WORK_ITEM, id, None)
+        .await?
+        .ok_or_else(|| not_found_err(id))?;
+    if !crate::agent_tools::is_managed_work(&work.record) {
+        return Err(bad_request_err("Historical work requires explicit stopped ownership transfer. Nudge preserves its worker, process and worktree; it does not restart the legacy engine."));
     }
-    let run_rec = fetched.get(1).and_then(Option::as_ref);
-
-    let title = str_field(&work_rec.record, "title").to_string();
-    let prev_status = str_field(&work_rec.record, "work_status").to_string();
-    let raw_owner = str_field(&work_rec.record, "owner_agent").trim();
-    let owner_agent = if raw_owner.is_empty() {
-        "CEO".to_string()
-    } else {
-        raw_owner.to_string()
-    };
-    let recorded_wt = run_rec
-        .map(|r| str_field(&r.record, "worktree_path"))
-        .unwrap_or("")
-        .to_string();
-
-    let restarted =
-        req.restart_now || matches!(prev_status.as_str(), "agent_paused" | "needs_attention");
-    let now = now_rfc3339();
-
-    sup.upsert_doc(
-        NUDGE_OWNER_ID,
-        clean_id,
-        &format!("Founder Nudge for {}", clean_id),
-        "runbook",
-        guidance,
-        "FOUNDER",
+    let outcome = crate::agent_intake::act(
+        &sup.db,
+        id,
+        if req.restart_now { "retry" } else { "message" },
+        Some(guidance),
     )
     .await?;
-
-    sup.db
-        .upsert_with(SCHEMA_WORK_ITEM, clean_id, None, |existing| {
-            let mut rec = existing
-                .map(|e| e.record.clone())
-                .unwrap_or_else(|| work_rec.record.clone());
-            let prev_sum = str_field(&rec, "summary");
-            rec["summary"] = json!(append_nudge_once(prev_sum, guidance));
-            if restarted {
-                rec["work_status"] = json!("active");
-                rec["finished"] = json!(false);
-                rec["finished_at"] = Value::Null;
-            }
-            rec["updated_at"] = json!(now);
-            rec
-        })
-        .await?;
-
-    if run_rec.is_some() || restarted {
-        sup.db
-            .upsert_with(SCHEMA_WORKER_RUN, clean_id, None, |existing| {
-                let mut rec = existing.map(|e| e.record.clone()).unwrap_or_else(|| {
-                    json!({
-                        "item_id": clean_id,
-                        "exec_stage": "queued",
-                        "ceo_brief": "",
-                        "ceo_route": "",
-                        "cto_route": "",
-                        "worker_route": "",
-                        "worktree_path": "",
-                        "branch_name": "",
-                        "commit_sha": "",
-                        "diff_stat": "",
-                        "pr_url": "",
-                        "pr_number": "",
-                        "signal_output": "",
-                        "worker_summary": "",
-                        "last_error": "",
-                        "updated_at": now,
-                    })
-                });
-                let prev_brief = str_field(&rec, "ceo_brief");
-                rec["ceo_brief"] = json!(append_nudge_once(prev_brief, guidance));
-                if restarted {
-                    rec["exec_stage"] = json!("queued");
-                    rec["last_error"] = json!("");
-                }
-                rec["updated_at"] = json!(now);
-                rec
-            })
-            .await?;
-    }
-
-    let (_, wt_path_opt) = resolve_worktree_single(clean_id, &recorded_wt).await;
-    if let Some(wt_dir) = &wt_path_opt {
-        write_gitdir_nudge_note(wt_dir, clean_id, guidance, &now).await;
-    }
-
-    let msg_body = format!(
-        "Founder sent a live worktree course-correction nudge for `{}` ({}):\n\n> {}\n\n{}",
-        clean_id,
-        if title.is_empty() {
-            clean_id
-        } else {
-            title.as_str()
-        },
-        guidance,
-        if restarted {
-            "Work item has been re-queued (`active` / `queued`) for immediate execution with this guidance."
-        } else {
-            "Incorporate this guidance immediately in the current or upcoming execution pass."
-        }
-    );
-    let _ = sup
-        .post_message(
-            &owner_agent,
-            &format!("founder--{}", owner_agent),
-            "FOUNDER",
-            &owner_agent,
-            "chat",
-            "Live Worktree Course-Correction",
-            &msg_body,
-            "unread",
-            clean_id,
-        )
-        .await;
-
-    let summary = if restarted {
-        format!(
-            "Nudged and re-queued `{}` for `{}`: {}",
-            clean_id,
-            owner_agent,
-            truncate_chars(guidance, 120)
-        )
-    } else {
-        format!(
-            "Injected live course-correction nudge into `{}` (`{}`): {}",
-            clean_id,
-            owner_agent,
-            truncate_chars(guidance, 120)
-        )
-    };
-
-    sup.log_ledger(
-        "FOUNDER",
-        "SPECTATOR_WORKER_NUDGED",
-        clean_id,
-        "info",
-        &summary,
-        json!({
-            "item_id": clean_id,
-            "owner_agent": owner_agent,
-            "restarted": restarted,
-            "restart_requested": req.restart_now,
-            "previous_status": prev_status,
-            "guidance": guidance,
-        }),
+    Ok(
+        json!({"ok":true,"item_id":id,"message_delivered":true,"restarted":false,"outcome":outcome,
+        "summary":"Guidance delivered to the common-runner root. Its existing identity and turn budget are preserved."}),
     )
-    .await?;
-
-    if restarted {
-        sup.wake_agent(&owner_agent).await;
-    }
-
-    Ok(json!({
-        "ok": true,
-        "item_id": clean_id,
-        "restarted": restarted,
-        "summary": summary,
-    }))
 }

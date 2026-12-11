@@ -2,9 +2,7 @@ use crate::autonomy::{read_autonomy_state, update_autonomy_state, AutonomyUpdate
 use crate::company::{CompanySupervisor, NewWorkRequest};
 use crate::lastdb::{LastDbClient, LastDbError, StoredRecord};
 use crate::probes::{probe_lastdb_apps, probe_lastdb_node, probe_papercuts};
-use crate::schemas::{
-    SCHEMA_ACTION_LEDGER, SCHEMA_AGENT_DOC, SCHEMA_AGENT_STATE, SCHEMA_WORKER_RUN, SCHEMA_WORK_ITEM,
-};
+use crate::schemas::{SCHEMA_ACTION_LEDGER, SCHEMA_AGENT_DOC, SCHEMA_AGENT_STATE};
 use crate::time_util::{now_epoch_secs, now_rfc3339};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -1768,66 +1766,31 @@ async fn requeue_stalled_work(sup: &CompanySupervisor, target: &str) -> Vec<Stri
         target.trim().to_ascii_lowercase().as_str(),
         "all" | "all_stalled" | "stalled" | "failed" | "*"
     );
-    let now_iso = now_rfc3339();
-    let mut out = Vec::new();
-    let mut owners_to_wake = Vec::new();
-
-    for w in open {
-        if crate::agent_tools::is_managed_work(&w.record) {
-            continue;
-        }
-        let iid = w
-            .record
-            .get("item_id")
-            .and_then(Value::as_str)
-            .unwrap_or(&w.key.hash)
-            .to_string();
-        let status = w
-            .record
-            .get("work_status")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        if status != "needs_attention" {
-            continue;
-        }
-        if !match_all && iid != target.trim() {
-            continue;
-        }
-        let owner = w
-            .record
-            .get("owner_agent")
-            .and_then(Value::as_str)
-            .unwrap_or("LastDBGuardian")
-            .to_string();
-        let _ = sup
-            .db
-            .upsert_with(SCHEMA_WORK_ITEM, &iid, None, |cur| {
-                let mut r = cur.map(|c| c.record.clone()).unwrap_or_else(|| json!({}));
-                r["work_status"] = json!("active");
-                r["updated_at"] = json!(now_iso);
-                r
-            })
-            .await;
-        let _ = sup
-            .db
-            .upsert_with(SCHEMA_WORKER_RUN, &iid, None, |cur| {
-                let mut r = cur.map(|c| c.record.clone()).unwrap_or_else(|| json!({}));
-                r["exec_stage"] = json!("queued");
-                r["last_error"] = json!("");
-                r["updated_at"] = json!(now_iso);
-                r
-            })
-            .await;
-        out.push(iid);
-        if !owners_to_wake.contains(&owner) {
-            owners_to_wake.push(owner);
+    let mut tasks = tokio::task::JoinSet::new();
+    // Bounded existing-owner requests only. Historical WorkerRun records are
+    // never cleared, queued, or used to start the retired pipeline.
+    for work in open
+        .into_iter()
+        .filter(|w| crate::agent_tools::is_managed_work(&w.record))
+        .filter(|w| match_all || crate::work_index::item_id(w) == target.trim())
+        .take(16)
+    {
+        let id = crate::work_index::item_id(&work).to_string();
+        let db = sup.db.clone();
+        tasks.spawn(async move {
+            crate::agent_intake::dispatch(&db, &id)
+                .await
+                .ok()
+                .map(|_| id)
+        });
+    }
+    let mut routed = Vec::new();
+    while let Some(result) = tasks.join_next().await {
+        if let Ok(Some(id)) = result {
+            routed.push(id);
         }
     }
-
-    for owner in owners_to_wake {
-        sup.wake_agent(&owner).await;
-    }
-    out
+    routed
 }
 
 /// Runs any due self-wakeup loops for `agent_id` (or forces a specific `force_loop_id` right now).

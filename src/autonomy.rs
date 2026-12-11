@@ -8,7 +8,7 @@ use crate::schemas::{
     SCHEMA_AGENT_DOC, SCHEMA_AGENT_STATE, SCHEMA_COMPANY_CONFIG, SCHEMA_WORKER_RUN,
     SCHEMA_WORK_ITEM,
 };
-use crate::time_util::{now_epoch_secs, now_rfc3339, parse_rfc3339_secs, today_ymd};
+use crate::time_util::{now_epoch_secs, now_rfc3339, today_ymd};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -904,26 +904,6 @@ pub fn original_symptom_brief(symptom: &str, sightings: &str) -> String {
     out
 }
 
-/// Coarse failure class used in the evidence key (so a new kind of failure counts as new evidence).
-pub fn failure_class(last_error: &str) -> &'static str {
-    let l = last_error.to_ascii_lowercase();
-    if l.is_empty() {
-        "none"
-    } else if l.contains("provider")
-        || l.contains("rate limit")
-        || l.contains("rate_limit")
-        || l.contains("credits")
-    {
-        "provider"
-    } else if l.contains("checkout") || l.contains("worktree") || l.contains("git ") {
-        "repo"
-    } else if l.contains("ci") && (l.contains("fail") || l.contains("check")) {
-        "ci"
-    } else {
-        "other"
-    }
-}
-
 /// Evidence key: FNV-1a hash of latest-sighting marker + runtime version + failure class.
 pub fn papercut_evidence_key(
     latest_sighting: &str,
@@ -954,15 +934,6 @@ pub fn papercut_detail_evidence_key(
         env!("CARGO_PKG_VERSION"),
         failure_class,
     )
-}
-
-/// Reads the `EVIDENCE_KEY:` marker out of a WorkItem summary.
-pub fn evidence_key_from_summary(summary: &str) -> Option<String> {
-    summary
-        .lines()
-        .find_map(|l| l.trim().strip_prefix(EVIDENCE_KEY_PREFIX))
-        .map(|k| k.trim().to_string())
-        .filter(|k| !k.is_empty())
 }
 
 /// Returns `summary` with exactly one `EVIDENCE_KEY:` marker line set to `key`.
@@ -1442,41 +1413,6 @@ pub fn summarize_subsystem_effectiveness(
     lines.join("\n")
 }
 
-fn is_recoverable_worker_error(last_error: &str, signal_output: &str) -> bool {
-    if signal_output.contains("[auto-retry-2]") || signal_output.contains("[transient-retry-2]") {
-        return false;
-    }
-    if crate::worker::is_transient_provider_pause_error(last_error) {
-        return false;
-    }
-    let lower = last_error.to_ascii_lowercase();
-    // Permanent repository / local hook / branch-reference errors never heal by re-running the
-    // exact same command; keep them parked in `needs_attention` until the repo or hook changes.
-    if lower.contains("invalid reference:")
-        || lower.contains("not a git repository")
-        || lower.contains("no such file or directory")
-        || lower.contains("permission denied")
-    {
-        return false;
-    }
-    if lower.contains("providers failed")
-        || lower.contains("out of credits")
-        || lower.contains("rate_limit")
-        || lower.contains("rate limit")
-        || lower.contains("local repository checkout not found")
-        || lower.contains("portal wt start failed")
-        || lower.contains("git worktree add failed")
-    {
-        return true;
-    }
-    // Allow one fresh retry on `without modifying any files` so the upgraded ALREADY_FIXED-aware
-    // worker can inspect `origin/main` cleanly and either close as resolved upstream or apply the fix.
-    if lower.contains("without modifying any files") && !signal_output.contains("[auto-retry-1]") {
-        return true;
-    }
-    false
-}
-
 async fn untriaged_open_p2_slugs(triaged: &[String]) -> Vec<String> {
     probe_open_p2_papercuts(8)
         .await
@@ -1786,14 +1722,12 @@ pub async fn run_autonomous_papercut_intake(
             "updated_at": now,
         });
 
-        if sup
-            .db
-            .create_record(SCHEMA_WORK_ITEM, &item_id, None, record.clone())
-            .await
-            .is_err()
-        {
-            return None;
-        }
+        let managed = match crate::agent_intake::create(&sup.db, record, run_worker).await {
+            Ok(value) => value,
+            Err(_) => return None,
+        };
+        let actual_owner = managed["owner_agent"].as_str().unwrap_or("native-intake");
+        let actual_status = managed["work_status"].as_str().unwrap_or("unknown");
 
         if let Some((ref upstream_id, ref sig)) = deferred_upstream {
             crate::incident_cluster::log_incident_cluster_deferred_once(
@@ -1810,13 +1744,13 @@ pub async fn run_autonomous_papercut_intake(
         let queue_note = if let Some((ref upstream_id, ref sig)) = deferred_upstream {
             format!(" · deferred behind `{}` (`{}`)", upstream_id, sig)
         } else if !can_dispatch_now {
-            " · queued in `active` (repo single-flight / PR cap)".to_string()
+            " · execution deferred by repository/PR scope".to_string()
         } else {
             String::new()
         };
         let msg = format!(
-            "Auto-triaged `{}` ({}) -> `{}` in `{}` (auto_dispatch={}{})",
-            slug, detail.severity, owner, target_repo, run_worker, queue_note
+            "Auto-triaged `{}` ({}) -> `{}` in `{}` (common_runner_status={}{}; start_requested={})",
+            slug, detail.severity, actual_owner, target_repo, actual_status, queue_note, run_worker
         );
         let _ = sup
             .log_ledger(
@@ -1828,17 +1762,15 @@ pub async fn run_autonomous_papercut_intake(
                 json!({
                     "papercut_slug": slug,
                     "item_id": item_id,
-                    "owner_agent": owner,
+                    "owner_agent": actual_owner,
                     "repo": target_repo,
+                    "common_runner_status": actual_status,
+                    "launch": managed["intake"],
                     "auto_dispatch_workers": run_worker,
                     "can_dispatch_now": can_dispatch_now,
                     "deferred_upstream": deferred_upstream.as_ref().map(|(u, s)| json!({ "upstream_item_id": u, "signature": s })),
                 }),
             )
-            .await;
-
-        sup.workers
-            .kick_off_background(sup.clone(), item_id, run_worker)
             .await;
 
         return Some(msg);
@@ -1907,292 +1839,13 @@ pub async fn run_manual_autonomy_pass(sup: &CompanySupervisor) -> Result<Value, 
     }))
 }
 
-/// 24/7 Queued Approved Work Dispatcher:
-/// When `auto_dispatch_workers` is ON, Guardians automatically pick up approved `active` work items
-/// (and bounded-retry transient `needs_attention` failures once provider credits or repo checkouts recover)
-/// in their domain and drive Stage 3 (`Worktree Worker`) -> Stage 4 (`gh pr create --auto --squash`) unattended!
+/// Historical queue rows are drain-only. New producers dispatch their native
+/// intake root directly; a periodic guardian must never reset a legacy worker
+/// or start the former CEO/CTO/coding pipeline.
 pub async fn run_autonomous_approved_work_dispatcher(
-    sup: &CompanySupervisor,
-    guardian_id: &str,
+    _sup: &CompanySupervisor,
+    _guardian_id: &str,
 ) -> Option<String> {
-    if sup.is_managed_agent(guardian_id).await.unwrap_or(true) {
-        return None;
-    }
-    let _ = crate::worker::reconcile_orphaned_and_upstream_resolved_work(sup).await;
-    let credit_mode = read_credit_mode(&sup.db).await;
-    if credit_mode == "lean" {
-        return None;
-    }
-    let st = read_autonomy_state(&sup.db).await;
-    if !st.autonomy_enabled
-        || !st.auto_dispatch_workers
-        || (st.daily_llm_cap > 0 && st.calls_today + 1 > st.daily_llm_cap)
-    {
-        return None;
-    }
-    let now_s = now_epoch_secs();
-    if st.last_external_dispatch_epoch > 0 && now_s < st.last_external_dispatch_epoch + 180 {
-        return None;
-    }
-
-    let Ok(all_work) = crate::work_index::open_items(&sup.db).await else {
-        return None;
-    };
-
-    let mut my_candidates: Vec<&crate::lastdb::StoredRecord> = all_work
-        .iter()
-        .filter(|w| {
-            !crate::agent_tools::is_managed_work(&w.record)
-                && w.record.get("owner_agent").and_then(Value::as_str) == Some(guardian_id)
-        })
-        .collect();
-    // Sort upstream root-cause repos ahead of downstream consumer repos,
-    // fresh `active` items ahead of `needs_attention` retries, and FIFO (`created_at`) within each tier.
-    my_candidates.sort_by(|a, b| {
-        let dom_a = a.record.get("domain").and_then(Value::as_str).unwrap_or("");
-        let dom_b = b.record.get("domain").and_then(Value::as_str).unwrap_or("");
-        let st_a = a
-            .record
-            .get("work_status")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let st_b = b
-            .record
-            .get("work_status")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let retry_a = u8::from(st_a != "active");
-        let retry_b = u8::from(st_b != "active");
-        let ca = a
-            .record
-            .get("created_at")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let cb = b
-            .record
-            .get("created_at")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        crate::incident_cluster::repo_triage_priority(dom_a)
-            .cmp(&crate::incident_cluster::repo_triage_priority(dom_b))
-            .then_with(|| retry_a.cmp(&retry_b))
-            .then_with(|| ca.cmp(cb))
-    });
-    let my_candidate_ids: Vec<&str> = my_candidates
-        .iter()
-        .copied()
-        .map(crate::work_index::item_id)
-        .collect();
-    let runs_by_id = crate::work_index::worker_runs_for(&sup.db, &my_candidate_ids)
-        .await
-        .unwrap_or_default();
-
-    for w in my_candidates {
-        let work_status = w
-            .record
-            .get("work_status")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let cto_verdict = w
-            .record
-            .get("cto_verdict")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        if cto_verdict != "approved" && !(work_status == "active" && cto_verdict != "rejected") {
-            continue;
-        }
-        let item_id = w
-            .record
-            .get("item_id")
-            .and_then(|v| v.as_str())
-            .unwrap_or(&w.key.hash)
-            .to_string();
-
-        let mut retry_stamp: Option<String> = None;
-        let mut new_evidence_key: Option<String> = None;
-        if work_status == "active" {
-            // Ready once cloud incident clustering and per-repo single-flight queue clear
-        } else if matches!(work_status, "agent_paused" | "needs_attention") {
-            let updated_secs = w
-                .record
-                .get("updated_at")
-                .and_then(Value::as_str)
-                .and_then(parse_rfc3339_secs)
-                .unwrap_or(0);
-            if now_s.saturating_sub(updated_secs) < 300 {
-                continue;
-            }
-            let run_rec = runs_by_id.get(&item_id).map(|r| &r.record);
-            let last_err = run_rec
-                .and_then(|r| r.get("last_error"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let sig_out = run_rec
-                .and_then(|r| r.get("signal_output"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            if !is_recoverable_worker_error(last_err, sig_out) {
-                continue;
-            }
-            if item_id.starts_with("pc-") {
-                let item_summary = w
-                    .record
-                    .get("summary")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                if let Some(slug) =
-                    extract_papercut_slug(item_summary, &item_id, &st.triaged_papercuts)
-                {
-                    if let Some(d) = probe_papercut_detail(&slug).await {
-                        let key = papercut_detail_evidence_key(&d, failure_class(last_err));
-                        if evidence_key_from_summary(item_summary).as_deref() == Some(key.as_str())
-                        {
-                            // Same evidence as the last dispatch: stay paused.
-                            continue;
-                        }
-                        new_evidence_key = Some(key);
-                    }
-                }
-            }
-            let next_tag = if sig_out.contains("[auto-retry-1]") {
-                "[auto-retry-2]"
-            } else {
-                "[auto-retry-1]"
-            };
-            retry_stamp = Some(format!("{} {}", next_tag, sig_out).trim().to_string());
-        } else {
-            continue;
-        }
-
-        let domain = w
-            .record
-            .get("domain")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        if domain.is_empty()
-            || (is_last_corp_domain(domain)
-                && !item_id.starts_with("pc-")
-                && !item_id.starts_with("ns-"))
-        {
-            continue;
-        }
-        let title = w.record.get("title").and_then(|v| v.as_str()).unwrap_or("");
-        let summary = w
-            .record
-            .get("summary")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-
-        if let Some((upstream_id, sig)) =
-            crate::incident_cluster::should_defer_downstream_cloud_symptom(
-                domain, title, summary, &all_work, now_s,
-            )
-        {
-            crate::incident_cluster::log_incident_cluster_deferred_once(
-                sup,
-                guardian_id,
-                &item_id,
-                domain,
-                &upstream_id,
-                &sig,
-            )
-            .await;
-            continue;
-        }
-
-        if crate::rollout_chains::check_item_dependencies_ready(sup, summary, &all_work)
-            .await
-            .is_err()
-        {
-            continue;
-        }
-
-        if !crate::incident_cluster::can_dispatch_domain_now(sup, domain, &all_work, title).await {
-            continue;
-        }
-
-        if crate::worker::auto_complete_if_papercut_resolved(sup, &w.record).await {
-            continue;
-        }
-
-        // Atomically claim the 3-minute external dispatch slot
-        let now_iso = now_rfc3339();
-        let mut claimed = false;
-        let _ = sup
-            .db
-            .upsert_with(
-                SCHEMA_AGENT_DOC,
-                AUTONOMY_OWNER,
-                Some(AUTONOMY_SLUG),
-                |existing| {
-                    claimed = false;
-                    let mut cur = parse_autonomy_doc(
-                        existing
-                            .and_then(|e| e.record.get("body_markdown").and_then(|v| v.as_str())),
-                    );
-                    let time_ok = cur.last_external_dispatch_epoch == 0
-                        || now_s >= cur.last_external_dispatch_epoch + 180;
-                    let cap_ok = cur.daily_llm_cap == 0 || cur.calls_today + 1 <= cur.daily_llm_cap;
-                    if cur.autonomy_enabled && cur.auto_dispatch_workers && time_ok && cap_ok {
-                        cur.last_external_dispatch_epoch = now_s;
-                        cur.calls_today += 1;
-                        claimed = true;
-                    }
-                    let body =
-                        serde_json::to_string_pretty(&cur).unwrap_or_else(|_| "{}".to_string());
-                    json!({
-                        "owner_id": AUTONOMY_OWNER,
-                        "doc_slug": AUTONOMY_SLUG,
-                        "title": "Autonomous Guardian Budget & Guardrails",
-                        "doc_kind": "config",
-                        "body_markdown": body,
-                        "updated_by_agent": guardian_id,
-                        "updated_at": now_iso,
-                    })
-                },
-            )
-            .await;
-
-        if !claimed {
-            return None;
-        }
-
-        let _ = sup
-            .db
-            .upsert_with(SCHEMA_WORK_ITEM, &item_id, None, |cur| {
-                let mut r = cur.map(|c| c.record.clone()).unwrap_or_else(|| json!({}));
-                r["work_status"] = json!("executing");
-                r["updated_at"] = json!(now_iso);
-                if let Some(key) = new_evidence_key.as_deref() {
-                    let cur_summary = r.get("summary").and_then(Value::as_str).unwrap_or("");
-                    r["summary"] = json!(with_evidence_key(cur_summary, key));
-                }
-                r
-            })
-            .await;
-
-        if let Some(stamp) = retry_stamp {
-            let _ = sup
-                .db
-                .upsert_with(SCHEMA_WORKER_RUN, &item_id, None, |cur| {
-                    let mut r = cur
-                        .map(|c| c.record.clone())
-                        .unwrap_or_else(|| json!({ "item_id": item_id }));
-                    r["exec_stage"] = json!("queued");
-                    r["last_error"] = json!("");
-                    r["signal_output"] = json!(stamp);
-                    r["updated_at"] = json!(now_iso);
-                    r
-                })
-                .await;
-        }
-
-        sup.workers
-            .kick_off_background(sup.clone(), item_id.clone(), true)
-            .await;
-        return Some(item_id);
-    }
-
     None
 }
 
@@ -2591,9 +2244,7 @@ pub async fn run_ceo_recursive_self_improvement(
         "updated_at": now,
     });
 
-    sup.db
-        .create_record(SCHEMA_WORK_ITEM, &item_id, None, record.clone())
-        .await?;
+    let record = crate::agent_intake::create(&sup.db, record, true).await?;
 
     let _ = sup
         .log_ledger(
@@ -2615,10 +2266,6 @@ pub async fn run_ceo_recursive_self_improvement(
                 "route": route_tag,
             }),
         )
-        .await;
-
-    sup.workers
-        .kick_off_background(sup.clone(), item_id, true)
         .await;
 
     Ok(Some(record))
