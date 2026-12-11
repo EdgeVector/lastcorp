@@ -15,7 +15,7 @@ mod time_util;
 mod tools;
 mod web;
 
-use lastdb::LastDbClient;
+use lastdb::{LastDbClient, LastDbError};
 use serde_json::{json, Value};
 use std::env;
 use std::net::SocketAddr;
@@ -37,7 +37,18 @@ const HELP: &str = "lastcorp: a company of agents on LastDB.
   lastcorp schemas | --version";
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() {
+    if let Err(e) = run().await {
+        // One readable line, not a debug dump: `lastcorp: <code>: <message>`.
+        match e.downcast_ref::<LastDbError>() {
+            Some(e) => eprintln!("lastcorp: {}: {}", e.code, e.message),
+            None => eprintln!("lastcorp: {e}"),
+        }
+        std::process::exit(1);
+    }
+}
+
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
     provider_host::initialize_process_identity().map_err(std::io::Error::other)?;
     let args: Vec<String> = env::args().skip(1).collect();
     let subcmd = args.first().map(|s| s.as_str()).unwrap_or("serve");

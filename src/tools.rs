@@ -142,10 +142,10 @@ pub async fn handle(
         "send" => {
             let to = text(args, "to", 64)?;
             let to = match to.as_str() {
-                "parent" => agent
-                    .parent
-                    .clone()
-                    .unwrap_or_else(|| company::OWNER.into()),
+                "parent" => company::present_ancestor(
+                    &company::list_agents(db).await?,
+                    agent.parent.as_deref(),
+                ),
                 other => other.to_string(),
             };
             if to != company::OWNER {
@@ -295,7 +295,11 @@ pub async fn handle(
                 return Err(error(409, "first_agent_stays", "You are the first agent: the owner talks to you, so you never leave. Report to the owner and rest instead."));
             }
             rt.left_itself(me).await;
-            let parent = agent.parent.clone();
+            let to = company::present_ancestor(
+                &company::list_agents(db).await?,
+                agent.parent.as_deref(),
+            );
+            let parent = (to != company::OWNER).then(|| to.clone());
             let kept = result.clone();
             company::update_agent(db, me, |a| {
                 a.state = LEFT.into();
@@ -317,7 +321,6 @@ pub async fn handle(
                 })
                 .await;
             }
-            let to = parent.unwrap_or_else(|| company::OWNER.into());
             company::send(
                 db,
                 me,

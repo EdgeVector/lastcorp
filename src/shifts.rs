@@ -407,9 +407,13 @@ impl Runtime {
         if agent.state == RESTING && unread.is_empty() {
             return Ok(());
         }
-        let agent = if agent.state != WORKING {
+        // A turn that starts replaces any earlier failure: clear its message and its retry alarm.
+        let stale = agent.last_error.is_some() || agent.alarms.iter().any(|al| al.id == "retry");
+        let agent = if agent.state != WORKING || stale {
             company::update_agent(&self.db, id, |a| {
                 a.state = WORKING.into();
+                a.last_error = None;
+                a.alarms.retain(|al| al.id != "retry");
                 Ok(())
             })
             .await?
@@ -521,10 +525,10 @@ impl Runtime {
                             Ok(())
                         })
                         .await?;
-                        let to = agent
-                            .parent
-                            .clone()
-                            .unwrap_or_else(|| company::OWNER.into());
+                        let to = company::present_ancestor(
+                            &company::list_agents(&self.db).await?,
+                            agent.parent.as_deref(),
+                        );
                         let body = format!("{} ({}) worked several turns in a row with no new mail and did not rest. It rests now until a message arrives. Its last words:\n\n{}", agent.name, agent.id, agent.summary);
                         company::send(
                             &self.db,

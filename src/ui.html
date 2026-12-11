@@ -5,39 +5,49 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>LastCorp</title>
 <style>
-  :root { --ink:#1b1b1b; --muted:#6b6b6b; --line:#e3e1dc; --bg:#faf9f6; --card:#fff; --accent:#2f5d50; --warn:#a33b2b; }
+  /* EdgeVector website tokens (edgevector-website src/marketing/interior.css). */
+  :root { --paper:#f1f2ef; --ink:#181b19; --muted:#626960; --line:#181b1930; --card:#f8f9f6; --lime:#d3ff68; --pink:#ed49c5; --teal:#28dfc5; --hover:#354335; }
   * { box-sizing: border-box; }
-  body { margin:0; font:14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color:var(--ink); background:var(--bg); }
-  header { display:flex; align-items:center; gap:16px; padding:12px 20px; border-bottom:1px solid var(--line); background:var(--card); }
-  header h1 { font-size:16px; margin:0; }
-  header .meta { color:var(--muted); font-size:13px; }
+  body { margin:0; font:15px/1.5 Arial, Helvetica, sans-serif; color:var(--ink); background:var(--paper); font-synthesis:none; }
+  header { display:flex; align-items:center; gap:18px; padding:14px 24px; border-bottom:1px solid var(--line); background:var(--paper); position:sticky; top:0; z-index:2; }
+  header h1 { font-size:22px; font-weight:600; letter-spacing:-.05em; margin:0; }
+  header .meta { color:var(--muted); font:12px/1.5 monospace; letter-spacing:.6px; text-transform:uppercase; }
   header nav { margin-left:auto; display:flex; gap:8px; }
-  button { font:inherit; border:1px solid var(--line); background:var(--card); padding:5px 10px; border-radius:6px; cursor:pointer; }
-  button.primary { background:var(--accent); color:#fff; border-color:var(--accent); }
-  button.danger { color:var(--warn); }
-  main { display:grid; grid-template-columns: 320px 1fr; min-height: calc(100vh - 50px); }
-  #tree { border-right:1px solid var(--line); padding:12px 8px; overflow:auto; }
-  .node { padding:5px 8px; border-radius:6px; cursor:pointer; display:flex; gap:8px; align-items:baseline; }
-  .node:hover { background:#f0eee9; }
-  .node.sel { background:#e6efe9; }
-  .node .name { font-weight:600; }
-  .node .state { font-size:12px; color:var(--muted); }
-  .dot { width:8px; height:8px; border-radius:50%; display:inline-block; flex:none; background:#bbb; }
-  .dot.working { background:#d9a521; } .dot.turn { background:#2f8f5b; } .dot.left { background:#ddd; }
-  .children { margin-left:16px; border-left:1px dashed var(--line); padding-left:4px; }
-  #detail { padding:16px 24px; overflow:auto; }
-  h2 { font-size:18px; margin:0 0 4px; }
-  h3 { font-size:13px; text-transform:uppercase; letter-spacing:.04em; color:var(--muted); margin:20px 0 8px; }
-  .row { display:flex; gap:8px; flex-wrap:wrap; color:var(--muted); font-size:13px; }
-  .card { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:10px 12px; margin-bottom:8px; }
-  .card .head { font-size:12px; color:var(--muted); margin-bottom:4px; }
-  .card.unread { border-left:3px solid var(--accent); }
+  button { font:inherit; font-size:14px; border:1px solid var(--ink); background:transparent; color:var(--ink); padding:7px 18px; border-radius:30px; cursor:pointer; transition:background .2s, color .2s, transform .2s; }
+  button:hover { background:var(--ink); color:var(--paper); }
+  button.primary { background:var(--ink); color:var(--paper); }
+  button.primary:hover { background:var(--hover); transform:translateY(-1px); }
+  button.danger { border-color:var(--pink); color:#b0168f; }
+  button.danger:hover { background:var(--pink); color:var(--ink); }
+  main { display:grid; grid-template-columns: 300px 1fr; min-height: calc(100vh - 62px); }
+  #tree { border-right:1px solid var(--line); padding:16px 10px; overflow:auto; }
+  .node { padding:6px 10px; border-radius:20px; cursor:pointer; display:flex; gap:9px; align-items:center; }
+  .node:hover { background:#e4e6e1; }
+  .node.sel { background:var(--ink); color:var(--paper); }
+  .node.sel .state { color:#c9cdc6; }
+  .node .name { font-weight:600; letter-spacing:-.01em; }
+  .node .state { font:11px/1.4 monospace; letter-spacing:.5px; text-transform:uppercase; color:var(--muted); }
+  .dot { width:9px; height:9px; border-radius:50%; display:inline-block; flex:none; background:#b7bcb4; }
+  .dot.working { background:var(--lime); box-shadow:0 0 0 1px var(--ink); }
+  .dot.turn { background:var(--teal); box-shadow:0 0 0 3px #28dfc540; }
+  .dot.left { background:transparent; box-shadow:inset 0 0 0 1px #b7bcb4; }
+  .children { margin-left:18px; border-left:1px solid var(--line); padding-left:4px; }
+  #detail { padding:26px 34px; overflow:auto; }
+  h2 { font-size:clamp(30px,3.2vw,44px); font-weight:600; letter-spacing:-.06em; line-height:1.05; margin:0 0 8px; }
+  h3 { display:flex; align-items:center; gap:10px; font:12px/1.5 monospace; letter-spacing:1px; text-transform:uppercase; color:var(--ink); margin:28px 0 10px; }
+  h3:before { content:''; width:20px; height:1px; background:currentColor; }
+  .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; color:var(--muted); font-size:13px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:12px 14px; margin-bottom:10px; }
+  .card .head { font:11px/1.5 monospace; letter-spacing:.3px; color:var(--muted); margin-bottom:6px; }
+  .card.unread { border-left:4px solid var(--pink); }
+  code { font:13px/1.4 monospace; background:#e4e6e1; padding:1px 4px; border-radius:4px; }
   pre { white-space:pre-wrap; word-wrap:break-word; margin:0; font:inherit; }
-  textarea, input { width:100%; font:inherit; padding:8px; border:1px solid var(--line); border-radius:6px; background:#fff; }
-  textarea { min-height:90px; }
-  .err { color:var(--warn); }
-  .cols { display:grid; grid-template-columns:1fr 1fr; gap:24px; }
-  @media (max-width: 900px) { main { grid-template-columns:1fr; } .cols { grid-template-columns:1fr; } }
+  textarea, input { width:100%; font:inherit; padding:10px 12px; border:1px solid var(--line); border-radius:10px; background:var(--card); color:var(--ink); }
+  textarea:focus, input:focus { outline:2px solid var(--teal); outline-offset:1px; }
+  textarea { min-height:96px; }
+  .err { color:#b0168f; }
+  .cols { display:grid; grid-template-columns:1fr 1fr; gap:28px; }
+  @media (max-width: 900px) { main { grid-template-columns:1fr; } #tree { border-right:0; border-bottom:1px solid var(--line); } .cols { grid-template-columns:1fr; } #detail { padding:20px; } }
 </style>
 </head>
 <body>
@@ -57,9 +67,20 @@
 "use strict";
 let company = { agents: [] };
 let view = { kind: "agent", id: "ceo" };
+// Unsent text survives the 3-second refresh, keyed by box.
+const drafts = {};
+function keepDraft(el, key) { el.value = drafts[key] ?? el.value; el.oninput = () => { drafts[key] = el.value; }; }
 
 function esc(s) {
   return String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+// Agent text often carries Markdown. Show a link as its target (the full path is what matters)
+// and **bold** as bold; everything else stays plain, escaped text.
+function prose(s) {
+  return esc(s)
+    .replace(/\[([^\]\n]+)\]\(([^)\s]+)\)/g, (m, label, target) => target.endsWith(label) ? target : `${label} (${target})`)
+    .replace(/\*\*([^*\n]+)\*\*/g, "<b>$1</b>")
+    .replace(/`([^`\n]+)`/g, "<code>$1</code>");
 }
 async function api(path, body) {
   const init = body === undefined ? {} : { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) };
@@ -96,35 +117,36 @@ function renderTree() {
 }
 function mailCards(mail) {
   if (!mail.length) return `<div class="row">No mail.</div>`;
-  return mail.map((m) => `<div class="card${m.unread ? " unread" : ""}"><div class="head">${esc(m.sent_at)} · from <b>${esc(m.from)}</b> · ${esc(m.kind)}${m.unread ? " · unread" : ""}</div><div><b>${esc(m.subject)}</b></div><pre>${esc(m.body)}</pre></div>`).join("");
+  return mail.map((m) => `<div class="card${m.unread ? " unread" : ""}"><div class="head">${esc(m.sent_at)} · from <b>${esc(m.from)}</b> · ${esc(m.kind)}${m.unread ? " · unread" : ""}</div><div><b>${esc(m.subject)}</b></div><pre>${prose(m.body)}</pre></div>`).join("");
 }
 async function renderAgent(id) {
   const d = await api(`/api/agents/${encodeURIComponent(id)}`);
   const a = d.agent;
   const alarms = (a.alarms || []).map((x) => `<div class="card"><div class="head">alarm ${esc(x.id)} · ${esc(x.when)}</div>${esc(x.what)}</div>`).join("") +
     (a.watches || []).map((x) => `<div class="card"><div class="head">watch ${esc(x.id)} · ${esc(x.schema)}${x.hash ? " / " + esc(x.hash) : ""}</div>${esc(x.what)}</div>`).join("");
-  const notes = d.notes.slice().reverse().map((n) => `<div class="card"><div class="head">${esc(n.at)}</div><pre>${esc(n.text)}</pre></div>`).join("") || `<div class="row">No notes yet.</div>`;
+  const notes = d.notes.slice().reverse().map((n) => `<div class="card"><div class="head">${esc(n.at)}</div><pre>${prose(n.text)}</pre></div>`).join("") || `<div class="row">No notes yet.</div>`;
   document.getElementById("detail").innerHTML = `
     <h2>${esc(a.name)}</h2>
     <div class="row"><span>${esc(a.id)}</span><span>· ${a.in_turn ? "in a turn" : esc(a.state)}</span><span>· parent ${esc(a.parent || "owner")}</span>
       <span>· ${a.usage.turns} turns, ${a.usage.interrupts} interrupts</span></div>
     ${a.last_error ? `<p class="err">${esc(a.last_error)}</p>` : ""}
-    ${a.result ? `<div class="card"><div class="head">result</div><pre>${esc(a.result)}</pre></div>` : ""}
+    ${a.result ? `<div class="card"><div class="head">result</div><pre>${prose(a.result)}</pre></div>` : ""}
     <h3>Write to ${esc(a.name)}</h3>
     <textarea id="msg" placeholder="A message wakes the agent, or interrupts its turn."></textarea>
     <div class="row" style="margin-top:6px"><button class="primary" id="sendBtn">Send</button>
       ${a.state !== "left" ? `<button class="danger" id="stopBtn">Stop ${esc(a.name)} and everyone under it</button>` : ""}<span id="status"></span></div>
-    <h3>Latest summary</h3><div class="card"><pre>${esc(a.summary || "—")}</pre></div>
+    <h3>Latest summary</h3><div class="card"><pre>${prose(a.summary || "—")}</pre></div>
     <div class="cols">
       <div><h3>Mail</h3>${mailCards(d.mail)}</div>
       <div><h3>Alarms and watches</h3>${alarms || `<div class="row">None.</div>`}<h3>Notes (newest first)</h3>${notes}</div>
     </div>
-    <h3>Instructions</h3><div class="card"><pre>${esc(a.instructions)}</pre></div>
+    <h3>Instructions</h3><div class="card"><pre>${prose(a.instructions)}</pre></div>
     <div class="row">desk ${esc(a.desk)}</div>`;
+  keepDraft(document.getElementById("msg"), "msg:" + id);
   document.getElementById("sendBtn").onclick = async () => {
     const body = document.getElementById("msg").value.trim();
     if (!body) return;
-    try { await api(`/api/agents/${encodeURIComponent(id)}/send`, { body }); document.getElementById("msg").value = ""; refresh(); }
+    try { await api(`/api/agents/${encodeURIComponent(id)}/send`, { body }); delete drafts["msg:" + id]; document.getElementById("msg").value = ""; refresh(); }
     catch (e) { document.getElementById("status").textContent = e.message; }
   };
   const stop = document.getElementById("stopBtn");
@@ -142,8 +164,9 @@ async function renderInbox() {
 async function renderCharter() {
   const d = await api("/api/charter");
   document.getElementById("detail").innerHTML = `<h2>Company charter</h2><div class="row">Every agent reads this at the start of each turn.</div><h3>Charter</h3><textarea id="charter" style="min-height:320px">${esc(d.charter)}</textarea><div class="row" style="margin-top:6px"><button class="primary" id="saveBtn">Save</button><span id="status"></span></div>`;
+  keepDraft(document.getElementById("charter"), "charter");
   document.getElementById("saveBtn").onclick = async () => {
-    try { await api("/api/charter", { text: document.getElementById("charter").value }); document.getElementById("status").textContent = "Saved."; }
+    try { await api("/api/charter", { text: document.getElementById("charter").value }); delete drafts.charter; document.getElementById("status").textContent = "Saved."; }
     catch (e) { document.getElementById("status").textContent = e.message; }
   };
 }
@@ -169,7 +192,8 @@ async function refresh() {
     document.getElementById("meta").textContent = e.message;
   }
   const typing = document.activeElement && ["TEXTAREA", "INPUT"].includes(document.activeElement.tagName);
-  if (!typing) await render(); else renderTree();
+  // The charter view has nothing live in it: leave it alone while it is open.
+  if (!typing && view.kind !== "charter") await render(); else renderTree();
 }
 document.getElementById("inboxBtn").onclick = () => { view = { kind: "inbox" }; render(); };
 document.getElementById("charterBtn").onclick = () => { view = { kind: "charter" }; render(); };

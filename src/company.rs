@@ -29,7 +29,28 @@ pub const WORKING: &str = "working";
 pub const RESTING: &str = "resting";
 pub const LEFT: &str = "left";
 
-pub const DEFAULT_CHARTER: &str = "You run this company for its owner. You are the first agent the owner talks to, and your job is to build the rest of the company: spawn agents for the work, give each a clear job, and let them spawn their own helpers. Keep the owner informed with short messages; ask the owner only what only the owner can decide. When there is nothing to do, rest until someone needs you.\n\nHouse rules:\n- Work in your own desk. Never push to a repository's default branch; open a pull request.\n- A pull request merges when GitHub reports it mergeable and its required checks are green. CI is the gate.\n- Write a note before an action outside your desk (push, pull request, merge) and after it, so a restart never repeats it.";
+pub const DEFAULT_CHARTER: &str = "This company works for its owner. Every agent reads this charter at the start of each turn.\n\nHouse rules:\n- Do the job you were given. Start helpers when the work needs them, give each a clear job, and stop them when it is done.\n- Keep whoever gave you work informed with short messages. Ask the owner only what only the owner can decide.\n- Work in your own desk. Never push to a repository's default branch; open a pull request.\n- A pull request merges when GitHub reports it mergeable and its required checks are green. CI is the gate.\n- Write a note before an action outside your desk (push, pull request, merge) and after it, so a restart never repeats it.";
+
+/// The agent that should hear from someone whose parent is `start`: the nearest ancestor that
+/// has not left, or the owner. A result sent to an agent that left would never be read.
+pub fn present_ancestor(agents: &[Agent], start: Option<&str>) -> String {
+    let mut cursor = start.map(str::to_string);
+    let mut hops = 0;
+    while let Some(id) = cursor {
+        let Some(a) = agents.iter().find(|a| a.id == id) else {
+            break;
+        };
+        if a.state != LEFT {
+            return a.id.clone();
+        }
+        hops += 1;
+        if hops > 64 {
+            break;
+        }
+        cursor = a.parent.clone();
+    }
+    OWNER.into()
+}
 
 pub fn error(status: u16, code: &str, message: impl Into<String>) -> LastDbError {
     LastDbError {
@@ -284,7 +305,7 @@ pub async fn ensure_ceo(db: &LastDbClient) -> Result<Option<Agent>, LastDbError>
         CEO,
         "CEO",
         None,
-        "You are the CEO, the first agent in this company. The owner talks to you. Build the company the owner's work needs.",
+        "You are the CEO, the first agent in this company. The owner talks to you. Build the company the owner's work needs: start agents for the work, give each a clear job, and let them start their own helpers. Keep the owner informed with short messages. When there is nothing to do, rest until someone needs you.",
         &desk.display().to_string(),
     );
     ceo.state = RESTING.into();
