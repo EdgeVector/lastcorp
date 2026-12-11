@@ -2566,7 +2566,7 @@ fn provider_readiness(provider: &Value, now: &str) -> OperationalReadiness {
 }
 
 #[derive(Debug)]
-enum CallFailureKind {
+pub(crate) enum CallFailureKind {
     Exhausted(String),
     RateLimited(String),
     AuthError(String),
@@ -3091,12 +3091,34 @@ impl AgentRouter {
             .await?
             .into_iter()
             .find(|provider| provider["provider_id"].as_str() == Some("codex"));
-        let readiness = provider.as_ref().map_or_else(
+        let mut readiness = provider.as_ref().map_or_else(
             || OperationalReadiness::Unavailable {
                 reason: "The operational runner requires a configured Codex provider".into(),
             },
             |provider| provider_readiness(provider, &now_rfc3339()),
         );
+        if matches!(&readiness, OperationalReadiness::Ready) {
+            readiness = match crate::provider_host::readiness().await {
+                Ok(host)
+                    if host["matching_binary"].as_bool() == Some(true)
+                        && host["accepting"].as_bool() == Some(true) =>
+                {
+                    OperationalReadiness::Ready
+                }
+                Ok(_) => OperationalReadiness::Cooldown {
+                    wake_at: format_rfc3339_secs(now_epoch_secs() + 30),
+                    reason: "The native provider host is draining or changing versions".into(),
+                },
+                Err(_) if crate::provider_host::configured() => OperationalReadiness::Cooldown {
+                    wake_at: format_rfc3339_secs(now_epoch_secs() + 30),
+                    reason: "The configured native provider host is temporarily unavailable".into(),
+                },
+                Err(_) => OperationalReadiness::Unavailable {
+                    reason: "Install the native provider host before running an acting agent"
+                        .into(),
+                },
+            };
+        }
         Ok((provider, readiness))
     }
 
@@ -3269,6 +3291,18 @@ impl AgentRouter {
         write_access: bool,
         timeout_ms: u64,
     ) -> Result<RouteResult, LastDbError> {
+        // Refuse before provider accounting or the legacy failover/reset path.
+        // Existing provider processes keep running; future repairs must use the
+        // scoped common runner and its native action policy.
+        if write_access {
+            return Err(LastDbError {
+                status: 409,
+                code: "legacy_execution_retired".into(),
+                message: "New legacy acting turns are disabled; use the common agent runner with an explicit native project policy".into(),
+                index: None,
+                reason: None,
+            });
+        }
         let providers = self.list_providers().await?;
         let now = now_rfc3339();
         let start_all = Instant::now();
@@ -4009,18 +4043,18 @@ fn portal_git_add_dir_for_write(write_access: bool, cwd: Option<&str>) -> Option
     portal_git_backing_dir(cwd)
 }
 
-enum OperationalReply {
+pub(crate) enum OperationalReply {
     Completed(String),
     Cancelled,
 }
 
-enum OperationalFailure {
+pub(crate) enum OperationalFailure {
     Provider(CallFailureKind),
     Runtime { code: &'static str, message: String },
 }
 
 impl OperationalFailure {
-    fn runtime(code: &'static str, message: impl Into<String>) -> Self {
+    pub(crate) fn runtime(code: &'static str, message: impl Into<String>) -> Self {
         Self::Runtime {
             code,
             message: message.into(),
@@ -4156,6 +4190,15 @@ async fn stop_operational_process(
     Ok(())
 }
 
+pub(crate) async fn stop_owned_command(
+    child: &mut tokio::process::Child,
+    group: Option<u32>,
+) -> Result<(), String> {
+    stop_operational_process(child, group)
+        .await
+        .map_err(|_| "Native command stop could not be confirmed".to_string())
+}
+
 fn redact_operational_credentials(reply: &str, extra_env: &[(String, String)]) -> String {
     let mut clean = reply.to_string();
     for (key, value) in extra_env {
@@ -4173,6 +4216,17 @@ fn redact_operational_credentials(reply: &str, extra_env: &[(String, String)]) -
 }
 
 async fn invoke_operational_codex(
+    model: &str,
+    prompt: &str,
+    cwd: &str,
+    extra_env: &[(String, String)],
+    cancel: tokio::sync::watch::Receiver<bool>,
+    timeout_ms: u64,
+) -> Result<OperationalReply, OperationalFailure> {
+    crate::provider_host::invoke(model, prompt, cwd, extra_env, cancel, timeout_ms).await
+}
+
+pub(crate) async fn invoke_local_operational_codex(
     model: &str,
     prompt: &str,
     cwd: &str,
@@ -4195,24 +4249,38 @@ async fn invoke_operational_codex(
         OperationalFailure::runtime("operational_turn_failed", "Codex CLI binary is missing")
     })?;
     let output = OperationalOutput::create()?;
-    let sandbox = if crate::config_env::in_app_sandbox() {
-        // LastDB's outer Seatbelt remains enforced; nesting Codex Seatbelt fails.
-        "danger-full-access"
-    } else {
-        "workspace-write"
-    };
+    if crate::provider_host::actually_sandboxed().unwrap_or(true) {
+        return Err(OperationalFailure::runtime(
+            "provider_host_required",
+            "The trusted provider launcher must run outside the app sandbox",
+        ));
+    }
     let mut cmd = Command::new(bin);
-    cmd.current_dir(cwd)
+    cmd.env_clear()
+        .current_dir(cwd)
         .env("PATH", standard_path_env())
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    crate::config_env::configure_github_subprocess_env(&mut cmd, false);
+    // OpenAI authorization remains in the native Codex process. Its tools get
+    // an OS-enforced profile that cannot read host credentials or app control.
+    for key in [
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "LANG",
+        "LC_ALL",
+        "CODEX_HOME",
+        "TMPDIR",
+    ] {
+        if let Some(value) = std::env::var_os(key) {
+            cmd.env(key, value);
+        }
+    }
     cmd.envs(extra_env.iter().map(|(key, value)| (key, value)));
-    // Acting sessions manage LastCorp state through the scoped tool bridge. Do not
-    // give their shell the daemon's unrestricted app capability. Preserve the outer
-    // Seatbelt marker; separately bound dependency tools are a later capability.
+    // No native app binding, GitHub token, SSH agent, launcher session or helper
+    // authentication is inherited. Only the actor's scoped bridge is forwarded.
     for key in [
         "LASTDB_APP",
         "LASTDB_APP_ID",
@@ -4233,8 +4301,8 @@ async fn invoke_operational_codex(
         "never",
         "exec",
         "--ephemeral",
-        "--sandbox",
-        sandbox,
+        "--ignore-user-config",
+        "--ignore-rules",
         "--model",
         model,
         "--skip-git-repo-check",
@@ -4255,21 +4323,125 @@ async fn invoke_operational_codex(
         "-c",
         "notify=[]",
         "-c",
-        "sandbox_workspace_write.network_access=true",
+        "shell_environment_policy.inherit=\"all\"",
+        "-c",
+        "shell_environment_policy.ignore_default_excludes=true",
         "-c",
         "model_reasoning_effort=\"medium\"",
-        "--add-dir",
-        cwd,
     ]);
-    if let Some(git_dir) = portal_git_backing_dir(Some(cwd)) {
-        cmd.args(["--add-dir", &git_dir]);
+    let quoted = |value: &str| serde_json::to_string(value).expect("string");
+    let mut filesystem = vec![
+        "\":root\"=\"deny\"".to_string(),
+        "\":minimal\"=\"read\"".to_string(),
+        format!("{}=\"write\"", quoted(cwd)),
+    ];
+    // Read-only toolchains are separate from user homes and mutable app state.
+    for path in [
+        "/bin",
+        "/usr",
+        "/System",
+        "/Library/Developer/CommandLineTools",
+        "/opt/homebrew",
+    ] {
+        filesystem.push(format!("{}=\"read\"", quoted(path)));
+    }
+    // The workspace's .git pointer is model-writable input, not authority to
+    // grant another host path on the following turn. Git roots come only from
+    // the immutable native owner policy supplied by the coordinator.
+    let git_roots: Vec<String> = extra_env
+        .iter()
+        .find(|(key, _)| key == "LASTCORP_GIT_DIRS_JSON")
+        .map(|(_, value)| serde_json::from_str(value))
+        .transpose()
+        .map_err(|_| {
+            OperationalFailure::runtime("provider_git_scope", "Invalid native Git directory scope")
+        })?
+        .unwrap_or_default();
+    if git_roots.len() > 8 {
+        return Err(OperationalFailure::runtime(
+            "provider_git_scope",
+            "Too many native Git directory grants",
+        ));
+    }
+    for git_dir in git_roots {
+        if !Path::new(&git_dir).is_absolute() {
+            return Err(OperationalFailure::runtime(
+                "provider_git_scope",
+                "Native Git paths must be absolute",
+            ));
+        }
+        filesystem.push(format!("{}=\"write\"", quoted(&git_dir)));
+        for protected in [
+            "config",
+            "config.worktree",
+            "commondir",
+            "gitdir",
+            "hooks",
+            "info",
+            "objects/info",
+        ] {
+            filesystem.push(format!(
+                "{}=\"read\"",
+                quoted(&Path::new(&git_dir).join(protected).display().to_string())
+            ));
+        }
+    }
+    let pointer = Path::new(cwd).join(".git");
+    if pointer.is_file() {
+        filesystem.push(format!(
+            "{}=\"read\"",
+            quoted(&pointer.display().to_string())
+        ));
+    } else if pointer.is_dir() {
+        for protected in [
+            "config",
+            "config.worktree",
+            "commondir",
+            "gitdir",
+            "hooks",
+            "info",
+            "objects/info",
+        ] {
+            filesystem.push(format!(
+                "{}=\"read\"",
+                quoted(&pointer.join(protected).display().to_string())
+            ));
+        }
+    }
+    if let Some((_, tool)) = extra_env.iter().find(|(key, _)| key == "LASTCORP_TOOL_BIN") {
+        filesystem.push(format!("{}=\"read\"", quoted(tool)));
     }
     if let Some(socket_parent) = extra_env
         .iter()
         .find(|(key, _)| key == "LASTCORP_CONTROL_SOCKET")
         .and_then(|(_, path)| Path::new(path).parent())
     {
-        cmd.arg("--add-dir").arg(socket_parent);
+        filesystem.push(format!(
+            "{}=\"read\"",
+            quoted(&socket_parent.display().to_string())
+        ));
+    }
+    if let Some(data) = crate::provider_host::private_app_data() {
+        filesystem.push(format!("{}=\"deny\"", quoted(&data.display().to_string())));
+    }
+    let control_socket = extra_env
+        .iter()
+        .find(|(key, _)| key == "LASTCORP_CONTROL_SOCKET")
+        .ok_or_else(|| {
+            OperationalFailure::runtime("provider_bridge_missing", "Scoped tool socket is required")
+        })?;
+    // A whole inline table preserves literal path keys; dotted CLI overrides
+    // would incorrectly retain quote characters in paths on current Codex.
+    for configuration in [
+        "default_permissions=\"lastcorp-agent\"".to_string(),
+        format!("permissions.lastcorp-agent.filesystem={{{}}}", filesystem.join(",")),
+        "permissions.lastcorp-agent.network.enabled=true".to_string(),
+        "features.network_proxy=true".to_string(),
+        "permissions.lastcorp-agent.network.domains={\"*\"=\"allow\",\"localhost\"=\"deny\",\"127.0.0.1\"=\"deny\",\"::1\"=\"deny\",\"*.local\"=\"deny\"}".to_string(),
+        format!("permissions.lastcorp-agent.network.unix_sockets={{{}=\"allow\"}}", quoted(&control_socket.1)),
+        format!("projects={{{}={{trust_level=\"untrusted\"}}}}", quoted(cwd)),
+    ] {
+        cmd.arg("-c").arg(configuration);
     }
     cmd.arg("-o").arg(&output.reply).arg("-");
     let mut child = cmd.spawn().map_err(|_| {
@@ -4392,6 +4564,16 @@ async fn invoke_operational_codex(
     )))
 }
 
+pub(crate) fn legacy_acting_admission() -> Result<(), LastDbError> {
+    Err(LastDbError {
+        status: 409,
+        code: "legacy_execution_retired".into(),
+        message: "New legacy acting turns are disabled; use the scoped common agent runner".into(),
+        index: None,
+        reason: None,
+    })
+}
+
 async fn invoke_provider_cli(
     provider_id: &str,
     model: &str,
@@ -4400,6 +4582,14 @@ async fn invoke_provider_cli(
     write_access: bool,
     timeout_ms: u64,
 ) -> Result<String, CallFailureKind> {
+    if write_access {
+        return Err(CallFailureKind::Transient(
+            "Legacy acting launches are disabled; use the scoped common agent runner".into(),
+        ));
+    }
+    if !matches!(provider_id, "codex" | "claude") {
+        return Err(CallFailureKind::Transient("This provider has no verified tool-less legacy mode; use the scoped common agent runner".into()));
+    }
     let Some(bin) = resolve_binary_path(provider_id) else {
         return Err(CallFailureKind::Transient(format!(
             "binary for '{}' not found",
@@ -4413,23 +4603,29 @@ async fn invoke_provider_cli(
             return Err(CallFailureKind::Transient(e));
         }
     }
-    let home = crate::config_env::home_dir();
-    let cargo_home = format!("{}/.cargo", home);
-    let shared_cargo_target = shared_cargo_target_for_cwd(&home, cwd);
-    let portal_git_dir = portal_git_add_dir_for_write(write_access, cwd);
     let mut cmd = Command::new(&bin);
-    cmd.env("PATH", standard_path_env());
-    cmd.env("CARGO_HOME", &cargo_home);
+    cmd.env_clear().env("PATH", standard_path_env());
+    // Pure synthesis still needs the provider's own login and locale. It must
+    // never inherit LastDB app/bind capabilities, GitHub/SSH credentials, native
+    // helper authentication or another acting agent's scoped bridge.
+    for key in [
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "LANG",
+        "LC_ALL",
+        "CODEX_HOME",
+        "TMPDIR",
+    ] {
+        if let Some(value) = std::env::var_os(key) {
+            cmd.env(key, value);
+        }
+    }
     // Never default to $HOME (avoids macOS TCC protected-folder scans on ~/Documents or ~/Desktop).
     cmd.current_dir(cwd.unwrap_or("/tmp"));
-    if let Some(ref target_dir) = shared_cargo_target {
-        let _ = std::fs::create_dir_all(target_dir);
-        cmd.env("CARGO_TARGET_DIR", target_dir);
-    }
     cmd.stdin(Stdio::piped());
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
-    crate::config_env::configure_github_subprocess_env(&mut cmd, false);
     cmd.kill_on_drop(true);
 
     let mut codex_out_file: Option<std::path::PathBuf> = None;
@@ -4438,32 +4634,17 @@ async fn invoke_provider_cli(
     match provider_id {
         "codex" => {
             let tmp = std::env::temp_dir().join(format!("last-corp-codex-{}.txt", Uuid::new_v4()));
-            let sandbox_mode = if write_access {
-                if crate::config_env::in_app_sandbox() {
-                    // Outer LastDB Seatbelt (`LASTDB_IN_APP_SANDBOX=1`) is already enforced by the
-                    // macOS kernel on this process tree; nested `sandbox-exec` fails with
-                    // `sandbox_apply: Operation not permitted`.
-                    "danger-full-access"
-                } else {
-                    "workspace-write"
-                }
-            } else {
-                "read-only"
-            };
             // Override ~/.codex/config.toml's global `ultra` reasoning effort AND disable desktop MCP / Computer Use
             // notification hooks (`mcp_servers={}`, `notify=[]`, `-a never`) so zero GUI or permission popups ever fire!
-            let reasoning_cfg = if write_access {
-                "model_reasoning_effort=\"medium\""
-            } else {
-                "model_reasoning_effort=\"low\""
-            };
             cmd.args([
                 "-a",
                 "never",
                 "exec",
                 "--ephemeral",
+                "--ignore-user-config",
+                "--ignore-rules",
                 "--sandbox",
-                sandbox_mode,
+                "read-only",
                 "--model",
                 model,
                 "--skip-git-repo-check",
@@ -4478,41 +4659,19 @@ async fn invoke_provider_cli(
                 "-c",
                 "notify=[]",
                 "-c",
-                reasoning_cfg,
+                "model_reasoning_effort=\"low\"",
             ]);
-            if !write_access {
-                // Non-coding synthesis/chat/review/self-loop turns already receive grounded host
-                // telemetry in the prompt; disabling shell execution avoids Seatbelt read-only
-                // socket/network blocks on ~/.lastdb/data/folddb.sock and api.github.com.
-                cmd.args(["--disable", "shell_tool", "--disable", "unified_exec"]);
-            }
-            if let Some(dir) = cwd {
-                cmd.args(["--add-dir", dir]);
-            }
-            if let Some(ref pgit) = portal_git_dir {
-                cmd.args(["--add-dir", pgit]);
-            }
-            if let Some(ref target_dir) = shared_cargo_target {
-                cmd.args(["--add-dir", target_dir]);
-            }
-            if write_access && Path::new(&cargo_home).exists() {
-                cmd.args(["--add-dir", &cargo_home]);
-            }
+            // Grounded reasoning gets telemetry in its prompt and has no tools
+            // or filesystem grants beyond Codex's native read-only baseline.
             cmd.args([
-                "--add-dir",
-                "/tmp",
-                "--add-dir",
-                "/private/tmp",
-                "--add-dir",
-                "/var/folders",
-                "--add-dir",
-                "/private/var/folders",
-                "--add-dir",
-                &format!("{}/.lastdb", home),
-                "--add-dir",
-                &crate::config_env::worktree_root().to_string_lossy(),
-                "--add-dir",
-                &crate::config_env::artifacts_root().to_string_lossy(),
+                "--disable",
+                "shell_tool",
+                "--disable",
+                "unified_exec",
+                "--disable",
+                "multi_agent",
+                "--disable",
+                "multi_agent_v2",
                 "-o",
             ]);
             cmd.arg(&tmp);
@@ -4525,8 +4684,7 @@ async fn invoke_provider_cli(
             if let Some(tok) = resolve_claude_oauth_token().await {
                 cmd.env("CLAUDE_CODE_OAUTH_TOKEN", tok);
             }
-            // Configure unattended headless Claude while keeping CLAUDE.md workspace instructions
-            // and PreToolUse safety hooks (agent-guards) enabled.
+            // Pure reasoning receives no host tools, project settings or MCP.
             cmd.args([
                 "-p",
                 "--no-chrome",
@@ -4534,79 +4692,12 @@ async fn invoke_provider_cli(
                 "--no-session-persistence",
                 "--permission-prompts",
                 "none",
-                "--permission-mode",
-                "bypassPermissions",
-                "--dangerously-skip-permissions",
+                "--tools",
+                "",
+                "--setting-sources",
+                "",
             ]);
-            if write_access {
-                if let Some(dir) = cwd {
-                    cmd.args(["--add-dir", dir]);
-                }
-                if let Some(ref pgit) = portal_git_dir {
-                    cmd.args(["--add-dir", pgit]);
-                }
-                if let Some(ref target_dir) = shared_cargo_target {
-                    cmd.args(["--add-dir", target_dir]);
-                }
-                if Path::new(&cargo_home).exists() {
-                    cmd.args(["--add-dir", &cargo_home]);
-                }
-            } else {
-                // Pure reasoning/executive/chat/review dispatches already receive grounded telemetry
-                // in the prompt, need no host-specific personal settings, and must never spawn shell tools.
-                cmd.args(["--tools", "", "--setting-sources", ""]);
-            }
             cmd.args(["--model", model, "--", prompt]);
-        }
-        "agy" => {
-            let timeout_min = ((timeout_ms / 60_000).max(2)).to_string();
-            let (base_model, effort_opt) = split_agy_model_and_effort(model);
-            cmd.args([
-                "--model",
-                base_model,
-                "--mode",
-                "auto",
-                "--dangerously-skip-permissions",
-                "--disable-slash-commands",
-                "--output-format",
-                "text",
-                "--print-timeout",
-                &format!("{}m", timeout_min),
-            ]);
-            if let Some(eff) = effort_opt {
-                cmd.args(["--effort", eff]);
-            }
-            if let Some(dir) = cwd {
-                cmd.args(["--add-dir", dir]);
-            }
-            if let Some(ref pgit) = portal_git_dir {
-                cmd.args(["--add-dir", pgit]);
-            }
-            if let Some(ref target_dir) = shared_cargo_target {
-                cmd.args(["--add-dir", target_dir]);
-            }
-            if write_access && Path::new(&cargo_home).exists() {
-                cmd.args(["--add-dir", &cargo_home]);
-            }
-            cmd.args(["-p", prompt]);
-        }
-        "grok" => {
-            // Prevent silent no-op if parent shell carried Codex thread vars!
-            cmd.env_remove("CODEX_THREAD_ID");
-            cmd.env_remove("CODEX_SANDBOX_WORKSPACE_DIR");
-            cmd.env_remove("CODEX_SANDBOX_FALLBACK_DIR");
-            cmd.args([
-                "-m",
-                model,
-                "--always-approve",
-                "--permission-mode",
-                "bypassPermissions",
-                "--disable-web-search",
-            ]);
-            if let Some(dir) = cwd {
-                cmd.args(["--cwd", dir]);
-            }
-            cmd.args(["-p", prompt]);
         }
         _ => {
             return Err(CallFailureKind::Transient(format!(

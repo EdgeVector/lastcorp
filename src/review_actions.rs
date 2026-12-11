@@ -194,6 +194,11 @@ async fn run_self_pr_revision(
     initial_followups: &ReviewFollowupState,
     autonomy_json: Option<&serde_json::Value>,
 ) -> Option<String> {
+    // Future coding revisions require the common runner. Do not provision,
+    // reset or clean a retained legacy worktree before discovering that fence.
+    if crate::router::legacy_acting_admission().is_err() {
+        return None;
+    }
     if let Some(aut) = autonomy_json {
         let enabled = aut
             .get("autonomy_enabled")

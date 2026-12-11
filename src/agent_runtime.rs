@@ -4,14 +4,14 @@ use crate::agent_tools::{self, AgentContext, AgentSpec, ToolEffect, ToolRequest}
 use crate::company::CompanySupervisor;
 use crate::lastdb::LastDbError;
 use crate::router::OperationalReadiness;
-use crate::schemas::{SCHEMA_AGENT_DOC, SCHEMA_AGENT_STATE, SCHEMA_COMM_MESSAGE};
+use crate::schemas::{SCHEMA_AGENT_DOC, SCHEMA_AGENT_STATE};
 use crate::time_util::{format_rfc3339_secs, now_epoch_secs, now_rfc3339, parse_rfc3339_secs};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
@@ -21,45 +21,9 @@ use uuid::Uuid;
 const MAX_WIRE_BYTES: u64 = 48 * 1024;
 const MAX_RESPONSE_BYTES: u64 = 256 * 1024;
 const MAX_REPLY_BYTES: usize = 8 * 1024;
-
-// Owner feedback is work context that must reach the active lead before it can
-// make another external effect. Keep this process-local because a capability
-// sender belongs to this runtime instance; durable delivery remains the inbox.
-type OwnerFeedbackCancelMap = StdMutex<HashMap<String, watch::Sender<bool>>>;
-type OwnerFeedbackInterruptSet = StdMutex<HashSet<String>>;
-
-fn owner_feedback_cancels() -> &'static OwnerFeedbackCancelMap {
-    static CANCELS: OnceLock<OwnerFeedbackCancelMap> = OnceLock::new();
-    CANCELS.get_or_init(|| StdMutex::new(HashMap::new()))
-}
-
-fn owner_feedback_interrupts() -> &'static OwnerFeedbackInterruptSet {
-    static INTERRUPTS: OnceLock<OwnerFeedbackInterruptSet> = OnceLock::new();
-    INTERRUPTS.get_or_init(|| StdMutex::new(HashSet::new()))
-}
-
-/// Stops an active managed-provider turn after durable owner feedback commits.
-/// The next turn reads that feedback from its normal inbox before continuing.
-pub fn interrupt_for_owner_feedback(agent_id: &str) -> bool {
-    let interrupted = owner_feedback_cancels()
-        .lock()
-        .ok()
-        .and_then(|cancels| cancels.get(agent_id).cloned())
-        .is_some_and(|cancel| cancel.send(true).is_ok());
-    if interrupted {
-        if let Ok(mut interrupts) = owner_feedback_interrupts().lock() {
-            interrupts.insert(agent_id.to_string());
-        }
-    }
-    interrupted
-}
-
-fn take_owner_feedback_interrupt(agent_id: &str) -> bool {
-    owner_feedback_interrupts()
-        .lock()
-        .ok()
-        .is_some_and(|mut interrupts| interrupts.remove(agent_id))
-}
+const MAX_TOOL_CONNECTIONS: usize = 32;
+const WIRE_IO_TIMEOUT: Duration = Duration::from_secs(10);
+const TOOL_REPLY_TIMEOUT: Duration = Duration::from_secs(600);
 
 fn error(code: &str, message: impl Into<String>) -> LastDbError {
     LastDbError {
@@ -145,11 +109,20 @@ impl AgentRuntime {
     fn listen(self: &Arc<Self>, listener: UnixListener) -> tokio::task::JoinHandle<()> {
         let runtime = self.clone();
         tokio::spawn(async move {
+            // Limit idle/untrusted readers as well as admitted requests. Slow
+            // clients cannot create an unbounded collection of handler tasks.
+            let connections = Arc::new(Semaphore::new(MAX_TOOL_CONNECTIONS));
             while let Ok((stream, _)) = listener.accept().await {
+                let Ok(permit) = connections.clone().try_acquire_owned() else {
+                    continue;
+                };
                 let runtime = runtime.clone();
                 tokio::spawn(async move {
-                    let _ =
-                        tokio::time::timeout(Duration::from_secs(30), runtime.handle(stream)).await;
+                    let _permit = permit;
+                    // The handler bounds framing separately. Once a native
+                    // operation is admitted, disconnecting its client must not
+                    // drop the effect future or its durable completion receipt.
+                    let _ = runtime.handle(stream).await;
                 });
             }
         })
@@ -157,11 +130,15 @@ impl AgentRuntime {
 
     async fn handle(self: &Arc<Self>, mut stream: UnixStream) -> Result<(), LastDbError> {
         let mut bytes = Vec::new();
-        (&mut stream)
-            .take(MAX_WIRE_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .await
-            .map_err(|e| error("tool_transport", e.to_string()))?;
+        tokio::time::timeout(WIRE_IO_TIMEOUT, async {
+            (&mut stream)
+                .take(MAX_WIRE_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .await
+        })
+        .await
+        .map_err(|_| error("tool_wire_timeout", "management request framing timed out"))?
+        .map_err(|e| error("tool_transport", e.to_string()))?;
         let response = if bytes.len() as u64 > MAX_WIRE_BYTES {
             json!({"ok":false,"error":"tool request exceeds the size limit"})
         } else {
@@ -170,16 +147,27 @@ impl AgentRuntime {
                 Err(_) => json!({"ok":false,"error":"invalid tool request"}),
             }
         };
-        let encoded =
+        let mut encoded =
             serde_json::to_vec(&response).map_err(|e| error("tool_reply", e.to_string()))?;
-        stream
-            .write_all(&encoded)
-            .await
-            .map_err(|e| error("tool_transport", e.to_string()))?;
-        stream
-            .shutdown()
-            .await
-            .map_err(|e| error("tool_transport", e.to_string()))?;
+        if encoded.len() as u64 > MAX_RESPONSE_BYTES {
+            encoded = serde_json::to_vec(&json!({"ok":false,"code":"tool_reply_too_large",
+                "error":"management result exceeds the wire limit; inspect its durable receipt with a paged reader"}))
+                .map_err(|e| error("tool_reply", e.to_string()))?;
+        }
+        // This deadline applies only after dispatch has returned and its native
+        // outcome is retained. A dead or non-reading client cannot keep a slot.
+        tokio::time::timeout(WIRE_IO_TIMEOUT, async {
+            stream.write_all(&encoded).await?;
+            stream.shutdown().await
+        })
+        .await
+        .map_err(|_| {
+            error(
+                "tool_wire_timeout",
+                "management reply delivery timed out; its native receipt is retained",
+            )
+        })?
+        .map_err(|e| error("tool_transport", e.to_string()))?;
         Ok(())
     }
 
@@ -569,7 +557,7 @@ impl AgentRuntime {
             self.tokens.lock().await.insert(
                 token.clone(),
                 ActiveTurn {
-                    context,
+                    context: context.clone(),
                     cancel: cancel.clone(),
                     reason: reason.clone(),
                     expires: std::time::Instant::now()
@@ -586,12 +574,22 @@ impl AgentRuntime {
                 .flatten()
                 .map(|r| r.record)
                 .unwrap_or(Value::Null);
-            let inbox = self
-                .supervisor
-                .db
-                .read_range_page(SCHEMA_COMM_MESSAGE, agent_id, None, None, None, 16)
-                .await?;
-            let inbox: Vec<Value> = inbox.records.into_iter().map(|r| r.record).collect();
+            let inbox =
+                crate::agent_context::snapshot_inbox(&self.supervisor.db, agent_id, None, 16)
+                    .await?;
+            let project_context = crate::agent_context::prepare(
+                &self.supervisor.db,
+                &context,
+                &ToolRequest {
+                    request_id: "turn-context".into(),
+                    operation: "get_context".into(),
+                    arguments: json!({"limit":4096}),
+                },
+            )
+            .await?
+            .result;
+            let action_policy =
+                crate::agent_actions::snapshot(&self.supervisor.db, &spec.root_agent).await?;
             let guides = crate::app_skills::context(&spec.goal).await;
             let work = agent_tools::work_snapshot(&self.supervisor.db, agent_id).await?;
             let owner_actions =
@@ -628,14 +626,14 @@ impl AgentRuntime {
                 "deadline_at": format_rfc3339_secs(now_epoch_secs() + spec.wall_time_secs.clamp(15, 600)),
                 "wall_time_secs": spec.wall_time_secs, "turns_remaining": launch_state["turns_remaining"],
                 "last_outcome": launch_state["last_outcome"], "resume_reason": launch_state["resume_reason"],
-                "work": work, "owner_actions": owner_actions,
+                "work": work, "owner_actions": owner_actions, "project_context":project_context, "action_policy":action_policy,
             });
             let prompt = format!(
-                "You are a working LastCorp agent. Act on your assignment using shell/files and the management tools.\nAssignment: {}\nAgent: {}\nProject: {}\nWorkspace: {}\nCheckpoint: {}\nChild results: {}\n{}\nUse the executable in LASTCORP_TOOL_BIN, never another installed version: printf '%s' '<JSON arguments>' | \"$LASTCORP_TOOL_BIN\" tool <operation> --request-id <stable-id>. Do not print or inspect run credentials. Keep request IDs stable on retries. Children share your existing scope and turn budget. To await a child, call wait with a working summary and child IDs. If its reply says waiting=true, immediately end this provider turn with a brief final reply; do not poll or perform more work. The runner releases your slot after you exit and resumes you with child results. When resumed, use those results to continue. Do not claim a working outcome from a PR alone. Follow repository/user instructions; tests are retired. Use isolated owned workspaces and existing merge gates. You may commit, open PRs, and manage your assignment when authorized. Do not alter host automations or primary data. Browser and shared knowledge execution are not advertised in this first runtime.\n{}",
+                "You are a working LastCorp agent. Act on your assignment using shell/files and the management tools.\nAssignment: {}\nAgent: {}\nProject: {}\nWorkspace: {}\nCheckpoint: {}\nChild results: {}\n{}\nUse the executable in LASTCORP_TOOL_BIN, never another installed version: printf '%s' '<JSON arguments>' | \"$LASTCORP_TOOL_BIN\" tool <operation> --request-id <stable-id>. Do not print or inspect run credentials. Keep request IDs stable on retries. Children share your existing scope and turn budget. To await a child, call wait with a working summary and child IDs. If its reply says waiting=true, immediately end this provider turn with a brief final reply; do not poll or perform more work. The runner releases your slot after you exit and resumes you with child results. When resumed, use those results to continue. Do not claim a working outcome from a PR alone. Follow repository/user instructions; tests are retired. Use isolated owned workspaces and existing merge gates. You may commit, open PRs, and manage your assignment when authorized. Do not alter host automations or primary data. Browser control is not integrated; use authorized knowledge tools for shared Brain context.\n{}",
                 spec.goal, spec.agent_id, spec.project, spec.workspace, json!({"checkpoint":checkpoint,"inbox":inbox,"turn":turn_context}), json!(child_results), agent_tools::tool_guide(), guides
             );
             let prompt = format!("{prompt}\nThe turn deadline is absolute. External CI/release/owner waits can outlive a turn: save concrete progress and references, call yield with a suitable resume_after_secs, then finish your reply. Do not spend the turn in a watch command. Request owner actions through request_owner; a file is an artifact, not an owner-control channel. On a confirmed timeout you continue as the SAME agent with remaining budget: reconcile real Git/work/PR/action state before acting again, and never blindly repeat an external effect. Before a root finishes, close every unfinished item from the current work snapshot using observed evidence or an explicit disposition. Prose alone does not complete owned work.\n");
-            let prompt = format!("{prompt}\nRead owner feedback in your turn inbox before further effects. Before enabling PR merge, read all current issue comments and reviews, including comments from the author. Resolve every actionable blocker explicitly. Green CI and a child review do not override unresolved owner feedback. Feedback is work context; privileged action approval/results still require the corresponding resolved owner action.\n");
+            let prompt = format!("{prompt}\nUse native github_* tools for authenticated GitHub actions; your shell has no release credentials. Native policy and source-bound evidence control release eligibility. Owner holds are authoritative state in action_policy, separate from chat feedback. Read the entire relevant inbox using read_inbox pages and explicitly ack_inbox the exact messages you consumed. Use full scoped work/action/context readers when previews are truncated. Authorized Brain operations are knowledge_* tools; publish scoped findings and let children retrieve them. Read current PR comments/reviews before recording an independent review. A passed check, completed assignment, shipped artifact and verified original defect are distinct claims.\n");
             let env = vec![
                 (
                     "LASTCORP_CONTROL_SOCKET".into(),
@@ -644,6 +642,18 @@ impl AgentRuntime {
                 ("LASTCORP_RUN_TOKEN".into(), token.clone()),
                 ("LASTCORP_RUN_ID".into(), run_id.clone()),
                 (
+                    "LASTCORP_GIT_DIRS_JSON".into(),
+                    serde_json::to_string(
+                        &action_policy["policy"]
+                            .get("filesystem_git_dirs")
+                            .cloned()
+                            .unwrap_or_else(|| json!([])),
+                    )
+                    .map_err(|_| {
+                        error("policy_paths", "Invalid native Git directory authorization")
+                    })?,
+                ),
+                (
                     "LASTCORP_TOOL_BIN".into(),
                     self.tool_bin.display().to_string(),
                 ),
@@ -651,9 +661,6 @@ impl AgentRuntime {
             self.run_record(agent_id, &run_id, "running", "").await?;
             self.turn_outcome(agent_id, &run_id, "running", false, "Provider turn started")
                 .await?;
-            if let Ok(mut cancels) = owner_feedback_cancels().lock() {
-                cancels.insert(agent_id.to_string(), cancel.clone());
-            }
             let result = self
                 .supervisor
                 .router
@@ -666,9 +673,6 @@ impl AgentRuntime {
                     spec.wall_time_secs.clamp(15, 600) * 1000,
                 )
                 .await;
-            if let Ok(mut cancels) = owner_feedback_cancels().lock() {
-                cancels.remove(agent_id);
-            }
             self.tokens.lock().await.remove(&token);
             drop(permit);
             let (outcome, confirmed, outcome_summary) = match &result {
@@ -685,16 +689,6 @@ impl AgentRuntime {
             };
             self.turn_outcome(agent_id, &run_id, outcome, confirmed, &outcome_summary)
                 .await?;
-            if take_owner_feedback_interrupt(agent_id) {
-                self.park_continuation(
-                    agent_id,
-                    &run_id,
-                    "Owner feedback arrived during the provider turn; stopped before further effects",
-                    false,
-                )
-                .await?;
-                continue;
-            }
             if let Err(refusal) = &result {
                 if refusal.code == "operational_provider_unavailable" {
                     // This router code is emitted only before process launch.
@@ -845,7 +839,13 @@ impl AgentRuntime {
             {
                 Ok(()) => return Ok(()),
                 Err(e)
-                    if matches!(e.code.as_str(), "unfinished_work" | "pending_owner_actions") =>
+                    if matches!(
+                        e.code.as_str(),
+                        "unfinished_work"
+                            | "pending_owner_actions"
+                            | "action_delivery_incomplete"
+                            | "action_in_flight"
+                    ) =>
                 {
                     self.park_continuation(agent_id, &run_id, &e.message, false)
                         .await?;
@@ -1386,20 +1386,33 @@ pub async fn tool_client(args: &[String]) -> Result<Value, LastDbError> {
 
 async fn send(socket: &str, wire: WireRequest) -> Result<Value, LastDbError> {
     let operation = async {
-        let mut stream = UnixStream::connect(socket).await.map_err(|_| {
-            error(
-                "run_unavailable",
-                "the agent control endpoint is unavailable",
-            )
-        })?;
+        let mut stream = tokio::time::timeout(WIRE_IO_TIMEOUT, UnixStream::connect(socket))
+            .await
+            .map_err(|_| {
+                error(
+                    "run_unavailable",
+                    "the agent control connection timed out before request admission",
+                )
+            })?
+            .map_err(|_| {
+                error(
+                    "run_unavailable",
+                    "the agent control endpoint is unavailable",
+                )
+            })?;
         let payload = serde_json::to_vec(&wire).map_err(|e| error("tool_input", e.to_string()))?;
-        stream
-            .write_all(&payload)
+        if payload.len() as u64 > MAX_WIRE_BYTES {
+            return Err(error(
+                "tool_input",
+                "management request exceeds the wire limit",
+            ));
+        }
+        tokio::time::timeout(WIRE_IO_TIMEOUT, async {
+            stream.write_all(&payload).await?;
+            stream.shutdown().await
+        })
             .await
-            .map_err(|_| error("tool_transport", "could not send the management request"))?;
-        stream
-            .shutdown()
-            .await
+            .map_err(|_| error("tool_wire_timeout", "management request delivery timed out; retry the same request ID to reconcile admission"))?
             .map_err(|_| error("tool_transport", "could not finish the management request"))?;
         let mut bytes = Vec::new();
         (&mut stream)
@@ -1407,15 +1420,24 @@ async fn send(socket: &str, wire: WireRequest) -> Result<Value, LastDbError> {
             .read_to_end(&mut bytes)
             .await
             .map_err(|_| error("tool_transport", "could not read the management result"))?;
+        if bytes.len() as u64 > MAX_RESPONSE_BYTES {
+            return Err(error(
+                "tool_reply_too_large",
+                "management response exceeds the wire limit; use its paged native receipt reader",
+            ));
+        }
         serde_json::from_slice(&bytes)
             .map_err(|_| error("tool_reply", "invalid management response"))
     };
-    tokio::time::timeout(Duration::from_secs(30), operation)
+    // Native commands have their own execution/cleanup deadlines, including
+    // 120-second Git operations and subsequent source-bound readback. This is
+    // a caller wait bound, never permission to cancel an admitted server task.
+    tokio::time::timeout(TOOL_REPLY_TIMEOUT, operation)
         .await
         .map_err(|_| {
             error(
                 "tool_timeout",
-                "management call timed out; retry with the same request ID",
+                "management reply deadline elapsed; native execution may still finish, inspect/reconcile with the same request ID",
             )
         })?
 }
@@ -1444,6 +1466,45 @@ pub async fn command(supervisor: CompanySupervisor, args: &[String]) -> Result<V
     if action == "resolve" {
         return crate::agent_owner::owner_resolve(&supervisor.db, args).await;
     }
+    if matches!(action, "policy" | "hold" | "clear-hold") {
+        let id = flag(args, "--agent").ok_or_else(|| error("usage", "--agent is required"))?;
+        let expected = flag(args, "--expected-run").ok_or_else(|| {
+            error(
+                "usage",
+                "--expected-run is required; use none for a ready root",
+            )
+        })?;
+        let request =
+            flag(args, "--request-id").ok_or_else(|| error("usage", "--request-id is required"))?;
+        return if action == "policy" {
+            let path = flag(args, "--file")
+                .ok_or_else(|| error("usage", "--file must name a native policy JSON file"))?;
+            let bytes = std::fs::read(&path)
+                .map_err(|_| error("policy_file", "Cannot read policy file"))?;
+            if bytes.len() > 16 * 1024 {
+                return Err(error("policy_file", "Policy must fit in 16 KiB"));
+            }
+            let policy: Value = serde_json::from_slice(&bytes)
+                .map_err(|_| error("policy_file", "Policy file must be JSON"))?;
+            crate::agent_actions::owner_policy(&supervisor.db, &id, &expected, &request, policy)
+                .await
+        } else {
+            let hold =
+                flag(args, "--hold-id").ok_or_else(|| error("usage", "--hold-id is required"))?;
+            let reason =
+                flag(args, "--reason").ok_or_else(|| error("usage", "--reason is required"))?;
+            crate::agent_actions::owner_hold(
+                &supervisor.db,
+                &id,
+                &expected,
+                &request,
+                &hold,
+                &reason,
+                action == "clear-hold",
+            )
+            .await
+        };
+    }
     if action == "inspect" {
         let id = args
             .get(1)
@@ -1451,6 +1512,8 @@ pub async fn command(supervisor: CompanySupervisor, args: &[String]) -> Result<V
         let mut state = agent_tools::read_runtime(&supervisor.db, id).await?;
         state["work"] = agent_tools::work_snapshot(&supervisor.db, id).await?;
         state["owner_actions"] = agent_tools::owner_actions_snapshot(&supervisor.db, id).await?;
+        let root = state["spec"]["root_agent"].as_str().unwrap_or(id);
+        state["action_policy"] = crate::agent_actions::snapshot(&supervisor.db, root).await?;
         return Ok(state);
     }
     if action == "actions" {
@@ -1550,7 +1613,7 @@ pub async fn command(supervisor: CompanySupervisor, args: &[String]) -> Result<V
         agent_id: id.clone(),
         parent_agent: None,
         root_agent: id.clone(),
-        project: flag(args, "--project").unwrap_or_default(),
+        project: flag(args, "--project").unwrap_or_else(|| format!("runtime/{id}")),
         goal: flag(args, "--goal")
             .unwrap_or_else(|| "Manage the selected project and report observed results".into()),
         workspace: workspace.display().to_string(),
@@ -1574,6 +1637,49 @@ pub async fn command(supervisor: CompanySupervisor, args: &[String]) -> Result<V
     let listener_task = runtime.listen(listener);
     let result = async {
         agent_tools::create_agent(&runtime.supervisor.db, &spec).await?;
+        if let Some(work_id) = flag(args, "--work") {
+            let work_revision = flag(args, "--expected-work-revision").ok_or_else(|| {
+                error(
+                    "usage",
+                    "--expected-work-revision is required for legacy import",
+                )
+            })?;
+            let worker_revision =
+                flag(args, "--expected-worker-revision").unwrap_or_else(|| "absent".into());
+            let evidence = flag(args, "--legacy-stop-evidence").ok_or_else(|| {
+                error(
+                    "usage",
+                    "--legacy-stop-evidence must identify actual stopped execution/remote state",
+                )
+            })?;
+            agent_tools::adopt_legacy_work(
+                &runtime.supervisor.db,
+                &id,
+                &work_id,
+                &work_revision,
+                &worker_revision,
+                args.iter().any(|v| v == "--confirm-legacy-stopped"),
+                &evidence,
+            )
+            .await?;
+        }
+        if let Some(path) = flag(args, "--policy-file") {
+            let bytes = std::fs::read(path)
+                .map_err(|_| error("policy_file", "Cannot read native policy file"))?;
+            if bytes.len() > 16 * 1024 {
+                return Err(error("policy_file", "Policy must fit in 16 KiB"));
+            }
+            let policy: Value = serde_json::from_slice(&bytes)
+                .map_err(|_| error("policy_file", "Policy file must be JSON"))?;
+            crate::agent_actions::owner_policy(
+                &runtime.supervisor.db,
+                &id,
+                "none",
+                "initial-policy",
+                policy,
+            )
+            .await?;
+        }
         if action == "manage" {
             let state = agent_tools::read_runtime(&runtime.supervisor.db, &id).await?;
             if matches!(

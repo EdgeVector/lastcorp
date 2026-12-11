@@ -232,10 +232,9 @@ impl WorkerCoordinator {
             tokio::spawn(async move {
                 let _active_guard = active_guard;
                 let _in_flight_guard = in_flight_guard;
-                let res = drive_work_item_pipeline(&sup, &item_id, run_coding_worker).await;
-                if let Err(e) = res {
-                    let _ = record_worker_failure(&sup, &item_id, &e.to_string()).await;
-                }
+                // The pipeline owns its cross-process lock through failure
+                // cleanup. A refused admission must not mutate another owner.
+                let _ = drive_work_item_pipeline(&sup, &item_id, run_coding_worker).await;
             });
             true
         })
@@ -1015,6 +1014,24 @@ async fn record_worker_failure(
 }
 
 pub async fn drive_work_item_pipeline(
+    sup: &CompanySupervisor,
+    item_id: &str,
+    run_coding_worker: bool,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    if run_coding_worker {
+        // Refuse before provisioning/resetting a retained legacy worktree or
+        // entering failure cleanup. Already-running processes are unchanged.
+        crate::router::legacy_acting_admission()?;
+    }
+    let _ownership = crate::work_ownership::try_lock(&sup.db, item_id)?;
+    let result = drive_legacy_work_item_pipeline(sup, item_id, run_coding_worker).await;
+    if let Err(ref error) = result {
+        let _ = record_worker_failure(sup, item_id, &error.to_string()).await;
+    }
+    result
+}
+
+async fn drive_legacy_work_item_pipeline(
     sup: &CompanySupervisor,
     item_id: &str,
     run_coding_worker: bool,
@@ -3596,6 +3613,23 @@ pub async fn poll_open_worker_prs(
             prev_signal,
         } = entry;
 
+        // PR observation can progress into merge/cleanup. It shares the same
+        // ownership lock as direct execution and managed import, and rechecks
+        // the current record after taking the lock rather than trusting the
+        // Guardian's earlier snapshot.
+        let Ok(_ownership) = crate::work_ownership::try_lock(&sup.db, &item_id) else {
+            continue;
+        };
+        let Ok(Some(current)) = sup.db.read_one(SCHEMA_WORK_ITEM, &item_id, None).await else {
+            continue;
+        };
+        if crate::agent_tools::is_managed_work(&current.record)
+            || current.record["work_status"] != "pr_open"
+            || current.record["owner_agent"].as_str() != Some(guardian_id)
+        {
+            continue;
+        }
+
         let v = match pr_map.get(&(gh_repo.clone(), pr_num_u64)).cloned() {
             Some(val) => val,
             None => {
@@ -3783,6 +3817,7 @@ pub async fn poll_open_worker_prs(
                     &autonomy_st.triaged_papercuts,
                 );
                 tokio::spawn(async move {
+                    let _ownership = _ownership;
                     let _ = heal_conflicting_worker_pr(
                         &sup_cl,
                         &gid,
@@ -3960,6 +3995,7 @@ pub async fn poll_open_worker_prs(
                         let sup_cl = sup.clone();
                         let gid = guardian_id.to_string();
                         tokio::spawn(async move {
+                            let _ownership = _ownership;
                             let _ = repair_red_worker_pr(
                                 &sup_cl,
                                 &gid,
@@ -3997,6 +4033,7 @@ async fn repair_red_worker_pr(
     checks_summary: &str,
     log_excerpt: &str,
 ) -> Result<(), String> {
+    crate::router::legacy_acting_admission().map_err(|error| error.to_string())?;
     let repair_tag = format!("[ci-repair-attempted-{}]", attempt_num);
     // Mark immediately so duplicate ticks never spawn overlapping repairs
     let _ = upsert_worker_run(
@@ -4187,6 +4224,7 @@ async fn heal_conflicting_worker_pr(
     pr_num: &str,
     head_oid: &str,
 ) -> Result<(), String> {
+    crate::router::legacy_acting_admission().map_err(|error| error.to_string())?;
     let _ = upsert_worker_run(
         sup,
         item_id,

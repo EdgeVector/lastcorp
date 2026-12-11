@@ -294,7 +294,7 @@ pub(crate) fn validate_spec(spec: &AgentSpec) -> Result<(), LastDbError> {
         return Err(error(
             400,
             "invalid_agent_spec",
-            "Use an absolute workspace, a bounded goal, 1-32 turns, and 10-1800 seconds per turn",
+            "Use an absolute workspace, a bounded goal, 1-64 turns, and 10-1800 seconds per turn",
         ));
     }
     Ok(())
@@ -434,6 +434,11 @@ pub async fn descendant_ids(db: &LastDbClient, id: &str) -> Result<Vec<String>, 
 /// Fence every owned provider before cancellation. Terminal status and turn
 /// refunds must wait until the runtime confirms those processes have exited.
 pub async fn request_stop_tree(db: &LastDbClient, id: &str) -> Result<Vec<String>, LastDbError> {
+    let runtime = read_runtime(db, id).await?;
+    let root = runtime["spec"]["root_agent"]
+        .as_str()
+        .ok_or_else(|| error(409, "invalid_runtime_record", "Missing root identity"))?;
+    let _action_guard = crate::agent_actions::management_lock(db, root)?;
     for _ in 0..4 {
         let tree = subtree(db, id).await?;
         let ids = tree.iter().map(|(agent, _, _)| agent.clone()).collect();
@@ -460,6 +465,11 @@ pub async fn request_stop_tree(db: &LastDbClient, id: &str) -> Result<Vec<String
 /// Active providers must be reaped and finalized by their owning runtime first.
 /// Refunds and runtime records are committed together, deepest children first.
 pub async fn stop_tree(db: &LastDbClient, id: &str) -> Result<Vec<String>, LastDbError> {
+    let runtime = read_runtime(db, id).await?;
+    let root = runtime["spec"]["root_agent"]
+        .as_str()
+        .ok_or_else(|| error(409, "invalid_runtime_record", "Missing root identity"))?;
+    let _action_guard = crate::agent_actions::management_lock(db, root)?;
     for _ in 0..4 {
         let tree = subtree(db, id).await?;
         for (agent, _, value) in &tree {
@@ -733,6 +743,19 @@ pub async fn set_status(
     ) {
         return Err(error(400, "invalid_agent_status", "Unknown runtime status"));
     }
+    let before = if status == "completed" {
+        Some(read_runtime(db, id).await?)
+    } else {
+        None
+    };
+    let _completion_guard = if before
+        .as_ref()
+        .is_some_and(|value| value["spec"]["parent_agent"].is_null())
+    {
+        Some(crate::agent_actions::management_lock(db, id)?)
+    } else {
+        None
+    };
     for _ in 0..4 {
         let records = db
             .read_keys(&[
@@ -781,6 +804,7 @@ pub async fn set_status(
             if actions["pending_count"].as_u64().unwrap_or(0) != 0 {
                 return Err(error(409, "pending_owner_actions", "Owner actions are still pending; wait for their resolution or cancel them before completing"));
             }
+            crate::agent_actions::assert_root_completion(db, id).await?;
         }
         if status == "running" && runtime["stop_requested"].as_bool() == Some(true) {
             return Err(error(
@@ -1302,9 +1326,11 @@ async fn owner_actions_snapshot_from_root(
             .collect();
         actions.push(json!({"action_id":id,"agent_id":action["agent_id"],"run_id":action["run_id"],
             "root_agent":root_id,"work_id":action["work_id"],"kind":action["kind"],"status":action["status"],
-            "request":bounded_text(action["request"].as_str().unwrap_or(""),512),"payload":action["payload"],
+            "request":bounded_text(action["request"].as_str().unwrap_or(""),512),
+            "request_truncated":action["request"].as_str().unwrap_or("").len()>512,"payload":action["payload"],
             "outcome":action["outcome"],"result":bounded_text(action["result"].as_str().unwrap_or(""),1024),
-            "references":references,"references_truncated":references_truncated,"resolved_at":action["resolved_at"],"resolved_by":action["resolved_by"]}));
+            "result_truncated":action["result"].as_str().unwrap_or("").len()>1024,
+            "full_reader":"get_owner_action","references":references,"references_truncated":references_truncated,"resolved_at":action["resolved_at"],"resolved_by":action["resolved_by"]}));
     }
     Ok(
         json!({"root_agent":root_id,"pending_count":pending,"total":actions.len(),"actions":actions}),
@@ -1427,7 +1453,29 @@ pub async fn execute(
             "Use a JSON object below 16 KiB",
         ));
     }
+    // Native external actions commit their own admission and effect receipts.
+    // They must never be replayed by the management transaction retry loop.
+    if crate::agent_actions::handles(&req.operation) {
+        return Ok(ToolReply {
+            result: crate::agent_actions::execute(db, ctx, &req).await?,
+            effect: None,
+        });
+    }
+    if crate::agent_context::handles_external(&req.operation) {
+        return Ok(ToolReply {
+            result: crate::agent_context::execute_external(db, ctx, &req).await?,
+            effect: None,
+        });
+    }
     let receipt_slug = format!("runtime-op-{}", req.request_id);
+    let _action_guard = if matches!(
+        req.operation.as_str(),
+        "assign_work" | "update_work" | "stop_agent"
+    ) {
+        Some(crate::agent_actions::management_lock(db, &ctx.root_agent)?)
+    } else {
+        None
+    };
     for _ in 0..4 {
         let rows = db
             .read_keys(&[
@@ -1470,7 +1518,8 @@ pub async fn execute(
             return serde_json::from_value(prior["reply"].clone())
                 .map_err(|_| error(409, "invalid_runtime_record", "Invalid tool receipt"));
         }
-        let read_only = matches!(req.operation.as_str(), "inspect_agent" | "list_work");
+        let read_only = matches!(req.operation.as_str(), "inspect_agent" | "list_work")
+            || crate::agent_context::read_only(&req.operation);
         if !read_only {
             let status = actor["status"].as_str().unwrap_or("");
             if ctx.run_id.starts_with("operator-") {
@@ -1528,6 +1577,11 @@ pub async fn execute(
         let args = &req.arguments;
         let mut effect = None;
         let result = match req.operation.as_str() {
+            operation if crate::agent_context::handles(operation) => {
+                let prepared = crate::agent_context::prepare(db, ctx, &req).await?;
+                writes.extend(prepared.writes);
+                prepared.result
+            }
             "spawn_agent" => {
                 let goal = text(args, "goal", 8000)?;
                 let mut children = strings(actor.get("children"))?;
@@ -1652,6 +1706,18 @@ pub async fn execute(
             }
             "create_work" => {
                 let goal = text(args, "goal", 6000)?;
+                let completion_scope = args["completion_scope"].as_str().unwrap_or("assignment");
+                if !matches!(
+                    completion_scope,
+                    "assignment"
+                        | "implementation"
+                        | "review"
+                        | "feature_qualification"
+                        | "original_symptom_verification"
+                        | "delivery"
+                ) {
+                    return Err(error(400, "invalid_arguments", "Unknown completion_scope"));
+                }
                 let owner = args["owner_agent"]
                     .as_str()
                     .unwrap_or(&ctx.agent_id)
@@ -1703,7 +1769,7 @@ pub async fn execute(
                 crate::work_index::complete_work_fields(SCHEMA_WORK_ITEM, &mut record);
                 writes.push(Write::create(SCHEMA_WORK_ITEM, Key::hash(&id), record));
                 let meta = json!({"id":id,"parent_id":parent,"root_agent":ctx.root_agent,"project":ctx.project,"owner":owner,
-                    "creator":ctx.agent_id,"claim_generation":1,"status":"open","execution_started":false,"next_action":"","result":"","result_links":[],"disposition":null});
+                    "creator":ctx.agent_id,"claim_generation":1,"completion_scope":completion_scope,"status":"open","execution_started":false,"next_action":"","result":"","result_links":[],"disposition":null});
                 writes.push(doc_write(
                     &ctx.root_agent,
                     &work_slug(&id),
@@ -1819,6 +1885,9 @@ pub async fn execute(
                             "invalid_arguments",
                             "Done requires an observed result",
                         ));
+                    }
+                    if status == "done" {
+                        crate::agent_actions::assert_completion(db, ctx, &id, args).await?;
                     }
                     let disposition = args["disposition"].as_str().unwrap_or("completed");
                     if !matches!(
@@ -2224,7 +2293,9 @@ pub async fn execute(
             }
         };
         let reply = ToolReply { result, effect };
-        if matches!(req.operation.as_str(), "inspect_agent" | "list_work") {
+        if matches!(req.operation.as_str(), "inspect_agent" | "list_work")
+            || crate::agent_context::read_only(&req.operation)
+        {
             // Reads stay live: storing their replies would be a second record cache.
             return Ok(reply);
         }
@@ -2273,12 +2344,120 @@ pub async fn execute(
 }
 
 pub fn tool_guide() -> String {
+    format!(
+        "{}\n{}\n{}",
+        management_tool_guide(),
+        crate::agent_context::tool_guide(),
+        crate::agent_actions::tool_guide()
+    )
+}
+
+/// Native transfer into a ready root. The old record keeps its identity and
+/// brief, and the historical WorkerRun is fenced without being rewritten.
+pub async fn adopt_legacy_work(
+    db: &LastDbClient,
+    root_id: &str,
+    work_id: &str,
+    expected_work: &str,
+    expected_worker: &str,
+    confirmed_stopped: bool,
+    stop_evidence: &str,
+) -> Result<Value, LastDbError> {
+    identifier(root_id, "root agent")?;
+    identifier(work_id, "work ID")?;
+    let receipt_slug = format!("runtime-adopt-{work_id}");
+    let rows = db
+        .read_keys(&[
+            (SCHEMA_AGENT_DOC, root_id, Some(RUNTIME_SLUG)),
+            (SCHEMA_AGENT_DOC, root_id, Some(receipt_slug.as_str())),
+        ])
+        .await?;
+    if let Some(receipt) = &rows[1] {
+        let prior = body(receipt)?;
+        if prior["work_id"] != work_id
+            || prior["expected_work_revision"] != expected_work
+            || prior["expected_worker_revision"] != expected_worker
+        {
+            return Err(error(
+                409,
+                "adoption_reused",
+                "Existing transfer receipt names a different snapshot",
+            ));
+        }
+        return Ok(json!({"work_id":work_id,"root_agent":root_id,"replayed":true}));
+    }
+    let root_record = rows[0]
+        .as_ref()
+        .ok_or_else(|| error(404, "agent_not_found", "Ready root is missing"))?;
+    let mut root = body(root_record)?;
+    if root["status"] != "ready"
+        || !root["current_run"].is_null()
+        || root["spec"]["agent_id"] != root_id
+        || !root["spec"]["parent_agent"].is_null()
+        || !root["work_ids"].as_array().is_some_and(|v| v.is_empty())
+        || !root["children"].as_array().is_some_and(|v| v.is_empty())
+    {
+        return Err(error(
+            409,
+            "adoption_root_busy",
+            "Transfer requires a new ready root with no children or work",
+        ));
+    }
+    let import =
+        crate::work_ownership::inspect_import(db, work_id, confirmed_stopped, stop_evidence)
+            .await?;
+    if import.work.revision != expected_work
+        || import
+            .worker_run
+            .as_ref()
+            .map(|r| r.revision.as_str())
+            .unwrap_or("absent")
+            != expected_worker
+    {
+        return Err(error(
+            409,
+            "adoption_snapshot_changed",
+            "Legacy work/worker changed; inspect before retrying",
+        ));
+    }
+    let project = root["spec"]["project"].as_str().unwrap_or("").to_string();
+    let previous = json!({"owner":import.work.record["owner_agent"],"kind":import.work.record["work_kind"],"status":import.work.record["work_status"]});
+    let now = now_rfc3339();
+    let mut work = import.work.record.clone();
+    work["owner_agent"] = json!(root_id);
+    work["work_kind"] = json!(WORK_KIND);
+    work["work_status"] = json!("agent_managed");
+    work["updated_at"] = json!(now);
+    crate::work_index::complete_work_fields(SCHEMA_WORK_ITEM, &mut work);
+    root["work_ids"] = json!([work_id]);
+    let metadata = json!({"id":work_id,"parent_id":"","root_agent":root_id,"project":project,
+        "owner":root_id,"creator":"owner","claim_generation":1,"status":"open",
+        "execution_started":false,"next_action":"Continue the original assignment after reading retained history",
+        "result":"","result_links":[],"disposition":null,"legacy_origin":previous});
+    let audit = json!({"work_id":work_id,"root_agent":root_id,"expected_work_revision":expected_work,
+        "expected_worker_revision":expected_worker,"previous":previous,"stop_evidence":stop_evidence,"created_at":now});
+    let writes = vec![
+        Write::replace(
+            SCHEMA_WORK_ITEM,
+            Key::hash(work_id),
+            work,
+            &import.work.revision,
+        ),
+        doc_write(root_id, RUNTIME_SLUG, &root, "owner", Some(root_record))?,
+        doc_write(root_id, &work_slug(work_id), &metadata, "owner", None)?,
+        doc_write(root_id, &receipt_slug, &audit, "owner", None)?,
+    ];
+    import.commit(db, writes).await?;
+    Ok(json!({"work_id":work_id,"root_agent":root_id,"claim_generation":1,"previous":previous}))
+}
+
+fn management_tool_guide() -> String {
     r#"Use the real shell tool to call `lastcorp tool OP --request-id ID` with one JSON arguments object on stdin. Choose a stable ID per intended operation; reuse it only to retry that same operation. The runtime supplies identity and credentials; never print them. Operations:
 - spawn_agent: {"goal":"bounded assignment","max_turns":1}; optional agent_id and wall_time_secs. Child allocations come from your remaining turns and must leave one turn for your continuation. Give a child >=3 turns if it needs to delegate.
 - inspect_agent: {"agent_id":"ID"}; defaults to yourself. Returns agent status, spec, children, remaining turns, result/summary, and checkpoint.
 - message_agent: {"agent_id":"ID","message":"facts or request"}.
 - stop_agent: {"agent_id":"your child ID"}. Stops owned execution; unfinished work remains.
-- create_work: {"goal":"assignment","owner_agent":"your ID or descendant","parent_id":"optional existing work ID"}. Returns id and claim_generation.
+- create_work: {"goal":"assignment","owner_agent":"your ID or descendant","parent_id":"optional existing work ID","completion_scope":"assignment|implementation|review|feature_qualification|original_symptom_verification|delivery"}. Returns id and claim_generation. Scope states the claim; a qualification result does not verify an unknown original defect.
 - list_work: {"offset":0,"limit":3}. Returns a page of this project's work and runtime metadata, including claim_generation and next_offset; limit is at most 5. inspect_agent/list_work always reread current data rather than caching read replies.
 - assign_work: {"work_id":"ID","owner_agent":"your ID or descendant","claim_generation":1}. Once execution_started is true, stop/reconcile the previous owner and mark doing work blocked before changing ownership. Open work whose execution never started can be reassigned directly.
 - update_work: {"work_id":"ID","claim_generation":1,"status":"doing","next_action":"..."}. Status is open/doing/blocked/done. Blocked requires next_action. Done requires result describing the actual operation/version/environment/observation; optional result_links is an array and disposition is completed/cancelled/superseded/already_satisfied. Read and use the current generation from create_work or list_work.

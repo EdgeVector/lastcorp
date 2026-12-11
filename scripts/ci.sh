@@ -59,7 +59,7 @@ jq -e --arg version "$want_version" '
   .app_id == "lastcorp"
   and .version == $version
   and .audience == "public"
-  and (.dependencies == {"papercuts": "^0.4.1", "shipyard": "^0.1.2"})
+  and (.dependencies == {"brain": "^1.0.6", "lastsecrets": "^1.0.2", "papercuts": "^0.4.1", "shipyard": "^0.1.2"})
   and (.schemas | length == 12)
   and (.schemas | all(. as $s | $s.owner_app_id == "lastcorp" and ($s.fields | all(. as $f | $s.field_types[$f] != null and $s.field_descriptions[$f] != null))))
   and (.schemas | all(.record_keys.alternates == {}))
@@ -72,11 +72,11 @@ jq -e --arg version "$want_version" '
   and (.install.links == [{"source": "dist/lastcorp", "command": "lastcorp"}])
   and ([.install.prepare[], .install.probe[], .install.post_install[]] | all(.timeout_s >= 1 and .timeout_s <= 600))
   and (.install.probe | map(.argv) == [["./dist/lastcorp", "--version"]])
-  and (.access.extensions == ["changes"])
+  and (.access.extensions == ["changes", "app_bind"])
   and (.access.read | length == 12)
   and (.access.write | length == 12)
 ' lastdb-app.json >/dev/null || {
-  echo "lastdb-app.json failed manifest validation (shape, the Papercuts version range, a named alternate key, or the marked fields)" >&2
+  echo "lastdb-app.json failed manifest validation (shape, declared dependency versions, app binding, or marked fields)" >&2
   exit 1
 }
 
