@@ -1,6 +1,7 @@
 //! Native, owner-installed provider host. It has no LastDB client and accepts
 //! only authenticated, same-user requests carrying the scoped runtime bridge.
 //! The host's private authentication state is never an input to the provider.
+use crate::agent_role::AgentRole;
 use crate::provider_outcome;
 use crate::router::{CallFailureKind, OperationalFailure, OperationalReply};
 use serde::{Deserialize, Serialize};
@@ -71,6 +72,35 @@ pub fn startup_executable() -> Result<&'static Path, String> {
     Ok(process_identity()?.executable.as_path())
 }
 
+/// Resolve the orchestrator's sole MCP adapter to the captured native image,
+/// never a model-provided command or the registry's mutable current link.
+pub(crate) fn scoped_mcp_executable(
+    extra_env: &[(String, String)],
+) -> Result<&'static Path, String> {
+    let identity = process_identity()?;
+    let supplied: Vec<_> = extra_env
+        .iter()
+        .filter(|(key, _)| key == "LASTCORP_TOOL_BIN")
+        .collect();
+    if supplied.len() != 1 {
+        return Err("The native MCP adapter requires one scoped tool path".into());
+    }
+    let path = Path::new(&supplied[0].1);
+    let canonical = path
+        .canonicalize()
+        .map_err(|_| "Cannot resolve the native MCP adapter")?;
+    let metadata =
+        std::fs::metadata(&canonical).map_err(|_| "Cannot identify the native MCP adapter")?;
+    if canonical != path
+        || canonical != identity.executable
+        || metadata.dev() != identity.device
+        || metadata.ino() != identity.inode
+    {
+        return Err("The MCP adapter is not the captured canonical native executable".into());
+    }
+    Ok(identity.executable.as_path())
+}
+
 /// The trusted local launcher uses this for deny rules; it is never forwarded
 /// to the model as an environment variable or a provider request field.
 pub fn private_app_data() -> Option<&'static Path> {
@@ -99,6 +129,9 @@ struct HostState {
 struct Request {
     auth: String,
     operation: String,
+    // Older requests omit this field; the enum default grants no worker exec.
+    #[serde(default)]
+    execution_role: AgentRole,
     #[serde(default)]
     model: String,
     #[serde(default)]
@@ -796,6 +829,9 @@ fn validate(request: &Request, own_device: u64, own_inode: u64) -> Result<(), St
     if own_device != tool.dev() || own_inode != tool.ino() {
         return Err("Provider bridge tool is not this installed native binary".into());
     }
+    if request.execution_role.is_orchestrator() {
+        scoped_mcp_executable(&request.extra_env)?;
+    }
     let git_dirs = request
         .extra_env
         .iter()
@@ -855,7 +891,8 @@ fn scope_digest(request: &Request, device: u64, inode: u64) -> Result<String, St
     // Only immutable native scope enters this digest. No prompt, auth value,
     // environment dump, run token, stdout or final reply is retained.
     let scope = json!({"run_id":run_id(request)?,"coordinator":request.coordinator,
-        "model":request.model,"workspace":request.cwd,"tool_device":device,"tool_inode":inode,"git_dirs":git_dirs});
+        "execution_role":request.execution_role,"model":request.model,"workspace":request.cwd,
+        "tool_device":device,"tool_inode":inode,"git_dirs":git_dirs});
     Ok(format!(
         "{:x}",
         Sha256::digest(
@@ -1038,6 +1075,7 @@ fn decode(reply: Reply) -> Result<OperationalReply, OperationalFailure> {
 }
 
 pub async fn invoke(
+    execution_role: AgentRole,
     model: &str,
     prompt: &str,
     cwd: &str,
@@ -1086,6 +1124,7 @@ pub async fn invoke(
     let request = Request {
         auth: state.auth,
         operation: "invoke".into(),
+        execution_role,
         model: model.into(),
         prompt: prompt.into(),
         cwd: cwd.into(),
@@ -1200,6 +1239,7 @@ async fn native_call(operation: &str, payload: Value) -> Result<Value, String> {
     let request = Request {
         auth: state.auth,
         operation: operation.into(),
+        execution_role: AgentRole::Orchestrator,
         model: String::new(),
         prompt: String::new(),
         cwd: String::new(),
@@ -1632,6 +1672,7 @@ async fn connection(
     let (mut input, mut output) = stream.into_split();
     let result = {
         let dispatch = crate::router::invoke_local_operational_codex(
+            request.execution_role,
             &request.model,
             &request.prompt,
             &request.cwd,
@@ -1895,6 +1936,7 @@ async fn control(data: &Path, operation: &str) -> Result<Reply, String> {
     let request = Request {
         auth: state.auth,
         operation: operation.into(),
+        execution_role: AgentRole::Orchestrator,
         model: String::new(),
         prompt: String::new(),
         cwd: String::new(),

@@ -3,6 +3,7 @@ mod agent_context;
 mod agent_intake;
 mod agent_owner;
 mod agent_rename;
+mod agent_role;
 mod agent_runtime;
 mod agent_tools;
 mod app_currency;
@@ -43,6 +44,7 @@ mod schemas;
 mod shipped;
 mod spectator;
 mod time_util;
+mod tool_mcp;
 mod verify_and_map;
 mod war_room;
 mod web;
@@ -86,6 +88,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     // Agent tools are a client of the running coordinator. They never bootstrap
     // another supervisor or inherit direct LastDB execution-record access.
+    if subcmd == "tool-mcp" {
+        if args.len() != 1 {
+            return Err("usage: lastcorp tool-mcp".into());
+        }
+        tool_mcp::serve().await?;
+        return Ok(());
+    }
     if subcmd == "tool" {
         let result = agent_runtime::tool_client(&args[1..]).await?;
         if result.get("ok").and_then(serde_json::Value::as_bool) == Some(false) {
@@ -1410,6 +1419,7 @@ fn print_command_help(command: &str) {
         "project" => println!("usage: lastcorp project list | show <project> | launch <project> [brief] | resume <project> [brief] | conflict <project> <other> <detail> | resolve <project> [brief]"),
         "agent" => println!("usage: lastcorp agent run|manage --agent <id> --workspace <isolated-path> [--project <yard/slug>] [--goal <goal>] [--policy-file <JSON>] [--max-turns 6] [--timeout-secs 180]\n       lastcorp agent inspect|actions <id>\n       lastcorp agent message --agent <id> --expected-run <run> --request-id <id> --message <feedback> [--hold-id <blocking-hold>]\n       lastcorp agent policy --agent <root> --expected-run <run|none> --request-id <id> --file <JSON>\n       lastcorp agent hold|clear-hold --agent <root> --expected-run <run|none> --request-id <id> --hold-id <id> --reason <reason>\n       lastcorp agent run --agent <id> --workspace <path> --work <legacy-id> --expected-work-revision <revision> [--expected-worker-revision <revision|absent>] --confirm-legacy-stopped --legacy-stop-evidence <evidence>\n       lastcorp agent pause --agent <root> --expected-run <run> --expected-coordinator <id> --request-id <id> --reason <evidence>\n       lastcorp agent resume|reconcile|resolve <owner-options>\n       lastcorp agent rename --from <old-id> --to <new-id> [--title <title>] [--mission <text>] [--replace <old=new>]... [--keep <id-prefix>]...\n       lastcorp agent rename-repo --from <owner/old> --to <owner/new>\nMessages provide context; only native holds block external release actions."),
         "provider-host" => println!("usage: lastcorp provider-host install|serve --data-dir <private-app-data>\n       lastcorp provider-host status\n       lastcorp provider-host outcome --run <native-run-id> [--data-dir <private-app-data>]\nInstall from the native registry binary outside the app sandbox. The helper executes isolated Codex turns and never initializes LastDB or release credentials."),
+        "tool-mcp" => println!("usage: lastcorp tool-mcp\nRun the scoped management MCP adapter over stdio. Requires an active native run capability; no database bootstrap or owner credentials."),
         _ => print_help(),
     }
 }
@@ -1430,6 +1440,7 @@ fn print_help() {
            lastcorp agent [run|manage|inspect|actions|message|resume|reconcile|resolve]  Capable agents and owner controls\n\
            lastcorp intake [set-policy|inspect|dispatch] Native policy and original-work intake\n\
            lastcorp tool <operation> --request-id <id>  Run-scoped tool; JSON arguments on stdin\n\
+           lastcorp tool-mcp                      Run-scoped management MCP over stdio\n\
            lastcorp ask <AGENT_ID> \"<MSG>\"       Talk directly to any teammate (--llm for CLI model)\n\
            lastcorp hire --domain <OWNER/REPO>   Register & spawn a new Domain Teammate\n\
            lastcorp propose --title ...          Submit a task through CEO -> CTO gate\n\

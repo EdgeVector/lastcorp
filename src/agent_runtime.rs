@@ -1,5 +1,6 @@
 //! Opt-in, tool-enabled agent sessions. The native provider owns its tool loop;
 //! this module owns scoped management calls, child processes and durable waits.
+use crate::agent_role::AgentRole;
 use crate::agent_tools::{self, AgentContext, AgentSpec, ToolEffect, ToolRequest};
 use crate::company::CompanySupervisor;
 use crate::lastdb::LastDbError;
@@ -483,6 +484,13 @@ impl AgentRuntime {
 
     async fn run_agent(self: &Arc<Self>, agent_id: &str) -> Result<(), LastDbError> {
         let spec = agent_tools::read_spec(&self.supervisor.db, agent_id).await?;
+        let execution_role = spec.execution_role();
+        if execution_role.is_orchestrator() != (spec.agent_id == spec.root_agent) {
+            return Err(error(
+                "runtime_role",
+                "Native agent role and team identity disagree",
+            ));
+        }
         let mut child_results = Vec::<Value>::new();
         loop {
             let state = agent_tools::read_runtime(&self.supervisor.db, agent_id).await?;
@@ -658,7 +666,13 @@ impl AgentRuntime {
             if launch_state.get("stop_requested").and_then(Value::as_bool) == Some(true) {
                 let _ = cancel.send(true);
             }
+            let role_instructions = if execution_role.is_orchestrator() {
+                "You are an employee orchestrator. Plan, spawn and manage worker subagents, manage shared context and Brain, and coordinate independent review and native release. Delegate every hands-on implementation, file edit, command, commit and bundle to workers; do not do their source work. Use the native LastCorp manage MCP tool with {request_id,operation,arguments}. For NEW features, give a worker ownership of a child implementation/delivery work item through native PR, review, proofs and merge; keep your original work and verify team installed delivery before closing it. Existing PR claims remain intact; any new source must come from a worker producer. Workers can spawn further children, including independent reviewers. Allocate enough turns for the full pipeline and retain your own continuation. You have read-only workspace/Git access and no generic command executor."
+            } else {
+                "You are a working subagent. Implement your assigned work using shell/files and native management tools. You may spawn further subagents, manage scoped work and shared context, and obtain a distinct independent review. Keep your claim through native PR/proofs/merge when assigned end-to-end delivery. Use the executable in LASTCORP_TOOL_BIN, never another installed version: printf '%s' '<JSON arguments>' | \"$LASTCORP_TOOL_BIN\" tool <operation> --request-id <stable-id>."
+            };
             let turn_context = json!({
+                "execution_role":execution_role,
                 "run_id": run_id,
                 "deadline_at": format_rfc3339_secs(now_epoch_secs() + spec.wall_time_secs.clamp(15, 600)),
                 "wall_time_secs": spec.wall_time_secs, "turns_remaining": launch_state["turns_remaining"],
@@ -667,11 +681,11 @@ impl AgentRuntime {
                 "work": work, "owner_actions": owner_actions, "project_context":project_context, "action_policy":action_policy,
             });
             let prompt = format!(
-                "You are a working LastCorp agent. Act on your assignment using shell/files and the management tools.\nOriginal assignment and acceptance (immutable native root goal):\n{}\n\nDelegated assignment for this agent:\n{}\nThe original assignment provides the acceptance baseline. Apply explicit owner amendments from native messages and current policy. Your delegated assignment scopes your work; mutable project context is a working plan. Native policy controls permissions.\nAgent: {}\nProject: {}\nWorkspace: {}\nCheckpoint: {}\nChild results: {}\n{}\nUse the executable in LASTCORP_TOOL_BIN, never another installed version: printf '%s' '<JSON arguments>' | \"$LASTCORP_TOOL_BIN\" tool <operation> --request-id <stable-id>. Do not print or inspect run credentials. Keep request IDs stable on retries. Children share your existing scope and turn budget. To await a child, call wait with a working summary and child IDs. If its reply says waiting=true, immediately end this provider turn with a brief final reply; do not poll or perform more work. The runner releases your slot after you exit and resumes you with child results. When resumed, use those results to continue. Do not claim a working outcome from a PR alone. Follow repository/user instructions; tests are retired. Use isolated owned workspaces and existing merge gates. You may commit, open PRs, and manage your assignment when authorized. Do not alter host automations or primary data. Browser control is not integrated; use authorized knowledge tools for shared Brain context.\n{}",
-                original_goal, spec.goal, spec.agent_id, spec.project, spec.workspace, json!({"checkpoint":checkpoint,"inbox":inbox,"turn":turn_context}), json!(child_results), agent_tools::tool_guide(), guides
+                "{}\nOriginal assignment and acceptance (immutable native root goal):\n{}\n\nDelegated assignment for this agent:\n{}\nThe original assignment provides the acceptance baseline. Apply explicit owner amendments from native messages and current policy. Your delegated assignment scopes your work; mutable project context is a working plan. Native policy controls permissions.\nAgent: {}\nProject: {}\nWorkspace: {}\nCheckpoint: {}\nChild results: {}\n{}\nDo not print or inspect run credentials. Keep request IDs stable on retries. Children share your existing scope and turn budget. To await a child, call wait with a working summary and child IDs. If its reply says waiting=true, immediately end this provider turn with a brief final reply; do not poll or perform more work. The runner releases your slot after you exit and resumes you with child results. When resumed, use those results to continue. Do not claim a working outcome from a PR alone. Follow repository/user instructions; tests are retired. Use isolated owned workspaces and existing merge gates. Use only your native role authority; workers may commit and implement while employees orchestrate. Do not alter host automations or primary data. Browser control is not integrated; use authorized knowledge tools for shared Brain context.\n{}",
+                role_instructions, original_goal, spec.goal, spec.agent_id, spec.project, spec.workspace, json!({"checkpoint":checkpoint,"inbox":inbox,"turn":turn_context}), json!(child_results), agent_tools::tool_guide_for(execution_role), guides
             );
             let prompt = format!("{prompt}\nThe turn deadline is absolute. External CI/release/owner waits can outlive a turn: save concrete progress and references, call yield with a suitable resume_after_secs, then finish your reply. Do not spend the turn in a watch command. Request owner actions through request_owner; a file is an artifact, not an owner-control channel. On a confirmed timeout you continue as the SAME agent with remaining budget: reconcile real Git/work/PR/action state before acting again, and never blindly repeat an external effect. Before a root finishes, close every unfinished item from the current work snapshot using observed evidence or an explicit disposition. Prose alone does not complete owned work.\n");
-            let prompt = format!("{prompt}\nUse native github_* tools for authenticated GitHub actions; your shell has no release credentials. Native policy and source-bound evidence control release eligibility. Owner holds are authoritative state in action_policy, separate from chat feedback. Read the entire relevant inbox using read_inbox pages and explicitly ack_inbox the exact messages you consumed. Use full scoped work/action/context readers when previews are truncated. Authorized Brain operations are knowledge_* tools; publish scoped findings and let children retrieve them. Read current PR comments/reviews before recording an independent review. A passed check, completed assignment, shipped artifact and verified original defect are distinct claims.\n");
+            let prompt = format!("{prompt}\nUse native github_* operations for authenticated GitHub actions; employee manage calls and worker shells hold no release credentials. Native policy and source-bound evidence control release eligibility. Owner holds are authoritative state in action_policy, separate from chat feedback. Read the entire relevant inbox using read_inbox pages and explicitly ack_inbox the exact messages you consumed. Use full scoped work/action/context readers when previews are truncated. Authorized Brain operations are knowledge_* tools; publish scoped findings and let children retrieve them. Read current PR comments/reviews before recording an independent review. A passed check, completed assignment, shipped artifact and verified original defect are distinct claims.\n");
             let env = vec![
                 (
                     "LASTCORP_CONTROL_SOCKET".into(),
@@ -696,8 +710,14 @@ impl AgentRuntime {
                     self.tool_bin.display().to_string(),
                 ),
             ];
-            self.run_record(agent_id, &run_id, "running", "", Some(&root_assignment))
-                .await?;
+            self.run_record(
+                agent_id,
+                &run_id,
+                "running",
+                "",
+                Some((&root_assignment, execution_role)),
+            )
+            .await?;
             self.turn_outcome(agent_id, &run_id, "running", false, "Provider turn started")
                 .await?;
             let result = self
@@ -705,6 +725,7 @@ impl AgentRuntime {
                 .router
                 .dispatch_operational(
                     agent_id,
+                    execution_role,
                     &prompt,
                     &spec.workspace,
                     &env,
@@ -1352,12 +1373,12 @@ impl AgentRuntime {
         run: &str,
         status: &str,
         summary: &str,
-        assignment: Option<&Value>,
+        assignment: Option<(&Value, AgentRole)>,
     ) -> Result<(), LastDbError> {
         let slug = format!("runtime-run-{run}");
         let now = now_rfc3339();
         // Retain the identity/digest used by the actual prompt, not its text.
-        let assignment_metadata = assignment.map(|value| {
+        let assignment_metadata = assignment.map(|(value, _)| {
             json!({
                 "root_agent":value["root_agent"],"project":value["project"],
                 "workspace":value["workspace"],"content_digest":value["content_digest"],
@@ -1368,6 +1389,7 @@ impl AgentRuntime {
             let mut body = previous.and_then(|r| r.record.get("body_markdown")).and_then(Value::as_str).and_then(|s| serde_json::from_str::<Value>(s).ok()).unwrap_or_else(|| json!({"run_id":run,"agent_id":agent,"started_at":now}));
             body["status"] = json!(status); body["summary"] = json!(summary); body["updated_at"] = json!(now);
             if let Some(assignment) = &assignment_metadata { body["original_assignment"] = assignment.clone(); }
+            if let Some((_, role)) = assignment { body["execution_role"] = json!(role); }
             json!({"owner_id":agent,"doc_slug":slug,"title":"Agent runtime turn","doc_kind":"runtime","body_markdown":body.to_string(),"updated_by_agent":agent,"updated_at":now})
         }).await?;
         Ok(())
@@ -1507,6 +1529,17 @@ pub async fn tool_client(args: &[String]) -> Result<Value, LastDbError> {
         serde_json::from_slice(&bytes)
             .map_err(|_| error("tool_input", "stdin must contain JSON arguments"))?
     };
+    scoped_tool_request(ToolRequest {
+        request_id,
+        operation: operation.clone(),
+        arguments,
+    })
+    .await
+}
+
+/// Both transport adapters use the same authenticated coordinator capability.
+/// They cannot choose identity, extend scope, or retry an external effect.
+pub(crate) async fn scoped_tool_request(request: ToolRequest) -> Result<Value, LastDbError> {
     let token = std::env::var("LASTCORP_RUN_TOKEN").map_err(|_| {
         error(
             "run_required",
@@ -1519,18 +1552,7 @@ pub async fn tool_client(args: &[String]) -> Result<Value, LastDbError> {
             "management tools require an active scoped agent run",
         )
     })?;
-    send(
-        &socket,
-        WireRequest {
-            token,
-            request: ToolRequest {
-                request_id,
-                operation: operation.clone(),
-                arguments,
-            },
-        },
-    )
-    .await
+    send(&socket, WireRequest { token, request }).await
 }
 
 async fn send(socket: &str, wire: WireRequest) -> Result<Value, LastDbError> {
@@ -1691,6 +1713,9 @@ pub async fn command(supervisor: CompanySupervisor, args: &[String]) -> Result<V
             .get(1)
             .ok_or_else(|| error("usage", "lastcorp agent inspect <agent-id>"))?;
         let mut state = agent_tools::read_runtime(&supervisor.db, id).await?;
+        let spec: AgentSpec = serde_json::from_value(state["spec"].clone())
+            .map_err(|_| error("runtime_invalid", "Stored agent spec is invalid"))?;
+        state["effective_execution_role"] = json!(spec.execution_role());
         state["work"] = agent_tools::work_snapshot(&supervisor.db, id).await?;
         state["owner_actions"] = agent_tools::owner_actions_snapshot(&supervisor.db, id).await?;
         let root = state["spec"]["root_agent"].as_str().unwrap_or(id);
