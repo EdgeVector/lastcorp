@@ -48,9 +48,9 @@
   "audience": "public",
   "dependencies": {
     "brain": "^1.0.6 || ^2.0.0",
-    "lastsecrets": "^1.0.2",
+    "lastsecrets": "^2.0.0",
     "papercuts": "^0.5.0",
-    "shipyard": "^0.1.2"
+    "shipyard": "^0.2.0"
   },
   "access": {
     "read": [
