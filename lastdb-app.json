@@ -1,18 +1,10 @@
 {
   "app_id": "lastcorp",
-  "version": "0.6.1",
+  "version": "0.7.0",
   "skills": {
     "lastcorp-inspect-company": {
       "path": "skills/lastcorp-inspect-company/SKILL.md",
-      "description": "Find out what LastCorp teammates are doing, inspect company health, and review verified work and merged pull requests."
-    },
-    "lastcorp-run-project": {
-      "path": "skills/lastcorp-run-project/SKILL.md",
-      "description": "Launch or resume a LastCorp agent directly on a Shipyard project and read its conversation, outcome, and next decision."
-    },
-    "lastcorp-resolve-project-conflict": {
-      "path": "skills/lastcorp-resolve-project-conflict/SKILL.md",
-      "description": "Escalate incompatible Shipyard projects to LastCorp's CEO and verify the CEO's decision before resuming a project."
+      "description": "Talk to the LastCorp company of agents, find out what its agents are doing, and stop or redirect them."
     }
   },
   "source": "https://github.com/EdgeVector/lastcorp.git",

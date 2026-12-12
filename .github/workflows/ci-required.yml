@@ -122,7 +122,7 @@ jobs:
         run: lastdb dev install owner "$PWD"
       - name: Prepare and probe the checkout using the registry manifest
         run: lastdb dev exec --as-app lastcorp owner -- bash scripts/run-manifest-steps.sh prepare probe
-      - name: Capture native app work-item operations
+      - name: Capture native app operations
         env:
           LASTCORP_BIN: ${{ github.workspace }}/dist/lastcorp
           LASTCORP_OPERATION_CAPTURE: ${{ runner.temp }}/lastcorp-operations

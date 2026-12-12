@@ -1,0 +1,1114 @@
+//! The company runtime, inside `lastcorp serve`.
+//!
+//! - The waker turns due alarms and watched data changes into inbox messages.
+//! - An agent that is working, or resting with unread mail, gets a turn: one provider run with
+//!   its instructions, notes and new mail.
+//! - New mail for an agent in a turn interrupts it: the turn stops and a new one starts with all
+//!   unread mail. Mail is marked read only when a turn finishes.
+//! - A turn ends the agent's shift when the agent called `rest` or `leave`; otherwise it keeps
+//!   working and gets the next turn.
+//! - Agents call their tools through one local socket; a token names the agent for one turn.
+use crate::agent_role::AgentRole;
+use crate::company::{self, error, Agent, Alarm, Mail, LEFT, RESTING, WORKING};
+use crate::lastdb::{LastDbClient, LastDbError};
+use crate::router::AgentRouter as Router;
+use crate::schemas::{SCHEMA_AGENT_DOC, SCHEMA_COMM_MESSAGE};
+use crate::time_util::{now_epoch_secs, parse_rfc3339_secs};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{watch, Mutex, Notify, Semaphore};
+
+const MAX_WIRE_BYTES: u64 = 64 * 1024;
+const MAX_REPLY_BYTES: usize = 256 * 1024;
+const WIRE_IO_TIMEOUT: Duration = Duration::from_secs(10);
+const TOOL_REPLY_TIMEOUT: Duration = Duration::from_secs(900);
+const TICK: Duration = Duration::from_secs(2);
+/// Turns in a row that end with neither `rest` nor `leave` and no new mail before the agent
+/// is rested and its parent told. This stops a confused agent from spinning; it is not a budget.
+const MAX_IDLE_CONTINUES: u32 = 12;
+
+struct Turn {
+    cancel: watch::Sender<bool>,
+    batch: HashSet<String>,
+    interrupted: bool,
+    stopped: bool,
+    /// The agent called `leave` in this turn: let the turn finish.
+    left_itself: bool,
+    tool_calls: u32,
+    /// Mail the secretary holds until this turn ends, and since when (epoch seconds).
+    held: usize,
+    held_since: Option<u64>,
+    /// Unread mail the agent read itself with the `mail` tool during this turn: it counts as
+    /// delivered, so it is marked read with the turn's own mail and not delivered again.
+    seen: Vec<company::Mail>,
+}
+
+#[derive(Deserialize)]
+struct WireRequest {
+    token: String,
+    request: ToolRequest,
+}
+
+#[derive(Deserialize)]
+struct ToolRequest {
+    #[serde(default)]
+    operation: String,
+    #[serde(default)]
+    arguments: Value,
+}
+
+pub struct Runtime {
+    pub db: LastDbClient,
+    pub router: Arc<Router>,
+    socket: PathBuf,
+    tool_bin: String,
+    turns: Mutex<HashMap<String, Turn>>,
+    tokens: Mutex<HashMap<String, String>>,
+    dirty: Mutex<HashSet<String>>,
+    all_dirty: Mutex<bool>,
+    continues: Mutex<HashMap<String, u32>>,
+    wake: Notify,
+    slots: Arc<Semaphore>,
+    own_cursor: Mutex<Option<u64>>,
+    watch_cursor: Mutex<Option<u64>>,
+    /// The secretary's verdict on each unread message it has sorted, by message id.
+    verdicts: Mutex<HashMap<String, crate::secretary::Decision>>,
+    /// Messages the secretary model is reading now.
+    asking: Mutex<HashSet<String>>,
+    /// The secretary's recent decisions for each agent, newest last.
+    decisions: Mutex<HashMap<String, std::collections::VecDeque<crate::secretary::Decision>>>,
+}
+
+fn env_number(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(default)
+}
+
+impl Runtime {
+    pub async fn start(db: LastDbClient, router: Arc<Router>) -> Result<Arc<Self>, LastDbError> {
+        use std::os::unix::fs::PermissionsExt;
+        // /tmp, not TMPDIR: an app sandbox TMPDIR is too long for a socket path.
+        let dir = std::path::Path::new("/tmp").join(format!(
+            "lc-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..12]
+        ));
+        std::fs::create_dir_all(&dir).map_err(|e| error(500, "runtime_socket", e.to_string()))?;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| error(500, "runtime_socket", e.to_string()))?;
+        let dir = dir.canonicalize().unwrap_or(dir);
+        let socket = dir.join("control.sock");
+        let listener =
+            UnixListener::bind(&socket).map_err(|e| error(500, "runtime_socket", e.to_string()))?;
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| error(500, "runtime_socket", e.to_string()))?;
+        let tool_bin = crate::provider_host::startup_executable()
+            .map_err(|e| error(500, "runtime_binary", e))?
+            .display()
+            .to_string();
+        let runtime = Arc::new(Self {
+            db,
+            router,
+            socket,
+            tool_bin,
+            turns: Mutex::new(HashMap::new()),
+            tokens: Mutex::new(HashMap::new()),
+            dirty: Mutex::new(HashSet::new()),
+            all_dirty: Mutex::new(true),
+            continues: Mutex::new(HashMap::new()),
+            wake: Notify::new(),
+            slots: Arc::new(Semaphore::new(env_number("LASTCORP_MAX_ACTIVE", 4) as usize)),
+            own_cursor: Mutex::new(None),
+            watch_cursor: Mutex::new(None),
+            verdicts: Mutex::new(HashMap::new()),
+            asking: Mutex::new(HashSet::new()),
+            decisions: Mutex::new(HashMap::new()),
+        });
+        company::ensure_ceo(&runtime.db).await?;
+        let listen = runtime.clone();
+        tokio::spawn(async move { listen.listen(listener).await });
+        let waker = runtime.clone();
+        tokio::spawn(async move { waker.run().await });
+        Ok(runtime)
+    }
+
+    /// Something changed (an owner message, a stop): check now instead of at the next tick.
+    pub fn nudge(&self, inbox: Option<&str>) {
+        if let Some(inbox) = inbox {
+            if let Ok(mut dirty) = self.dirty.try_lock() {
+                dirty.insert(inbox.to_string());
+            }
+        }
+        self.wake.notify_one();
+    }
+
+    /// The agent left by its own `leave` call; its turn finishes normally.
+    /// The agent read this mail itself during its turn.
+    pub async fn saw(&self, id: &str, mail: &[company::Mail]) {
+        if let Some(turn) = self.turns.lock().await.get_mut(id) {
+            for m in mail.iter().filter(|m| m.unread) {
+                if turn.batch.insert(m.id.clone()) {
+                    turn.seen.push(m.clone());
+                }
+            }
+        }
+    }
+
+    pub async fn left_itself(&self, id: &str) {
+        if let Some(turn) = self.turns.lock().await.get_mut(id) {
+            turn.left_itself = true;
+        }
+    }
+
+    pub async fn active(&self) -> HashSet<String> {
+        self.turns.lock().await.keys().cloned().collect()
+    }
+
+    /// How many messages each agent's secretary holds until its running turn ends.
+    pub async fn held(&self) -> std::collections::HashMap<String, usize> {
+        self.turns
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, t)| t.held > 0)
+            .map(|(id, t)| (id.clone(), t.held))
+            .collect()
+    }
+
+    /// The secretary's recent decisions for one agent, newest first.
+    pub async fn decisions(&self, id: &str) -> Vec<crate::secretary::Decision> {
+        self.decisions
+            .lock()
+            .await
+            .get(id)
+            .map(|d| d.iter().rev().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    async fn decide(&self, d: crate::secretary::Decision) {
+        let mut log = self.decisions.lock().await;
+        let list = log.entry(d.inbox.clone()).or_default();
+        list.push_back(d.clone());
+        while list.len() > 30 {
+            list.pop_front();
+        }
+        drop(log);
+        self.verdicts.lock().await.insert(d.msg_id.clone(), d);
+    }
+
+    /// One fast-model call sorts this held mail into interrupt, high, normal or low.
+    async fn ask_secretary(self: Arc<Self>, agent: Agent, mail: Vec<company::Mail>) {
+        use crate::secretary;
+        let prompt = secretary::prompt(&agent, &mail);
+        let (_tx, rx) = watch::channel(false);
+        let desk = PathBuf::from(&agent.desk)
+            .canonicalize()
+            .unwrap_or_else(|_| PathBuf::from(&agent.desk));
+        // The provider host needs the whole bridge. The run token is one the runtime never
+        // issued, so every tool call is refused: the secretary only reads and answers.
+        let env = vec![
+            (
+                "LASTCORP_CONTROL_SOCKET".to_string(),
+                self.socket.display().to_string(),
+            ),
+            (
+                "LASTCORP_RUN_TOKEN".to_string(),
+                format!("secretary-{}", uuid::Uuid::new_v4().simple()),
+            ),
+            (
+                "LASTCORP_RUN_ID".to_string(),
+                uuid::Uuid::new_v4().to_string(),
+            ),
+            ("LASTCORP_GIT_DIRS_JSON".to_string(), "[]".to_string()),
+            ("LASTCORP_TOOL_BIN".to_string(), self.tool_bin.clone()),
+        ];
+        let started = Instant::now();
+        let reply = self
+            .router
+            .dispatch_operational(
+                &format!("{}/secretary", agent.id),
+                AgentRole::Worker,
+                &prompt,
+                &desk.display().to_string(),
+                &env,
+                rx,
+                120_000,
+                "fast",
+            )
+            .await;
+        let ms = started.elapsed().as_millis();
+        let (parsed, failure) = match &reply {
+            Ok(r) if r.outcome == "ok" => (secretary::parse(&r.reply, &mail), None),
+            Ok(r) => (Vec::new(), Some(r.outcome.clone())),
+            Err(e) => (
+                Vec::new(),
+                Some(format!(
+                    "{}: {}",
+                    e.code,
+                    e.message.chars().take(120).collect::<String>()
+                )),
+            ),
+        };
+        let mut interrupt = false;
+        for m in &mail {
+            let d = match parsed.iter().find(|(id, _, _)| id == &m.id) {
+                Some((_, verdict, why)) => {
+                    secretary::Decision::new(m, verdict, &format!("{why} ({ms} ms)"), "model")
+                }
+                None => secretary::Decision::new(
+                    m,
+                    "normal",
+                    &format!(
+                        "the model gave no answer ({}); it waits",
+                        failure.as_deref().unwrap_or("unreadable reply")
+                    ),
+                    "fallback",
+                ),
+            };
+            interrupt |= d.verdict == secretary::INTERRUPT;
+            self.decide(d).await;
+        }
+        let mut asking = self.asking.lock().await;
+        for m in &mail {
+            asking.remove(&m.id);
+        }
+        drop(asking);
+        if interrupt {
+            self.dirty.lock().await.insert(agent.id.clone());
+            self.wake.notify_one();
+        }
+    }
+
+    async fn run(self: Arc<Self>) {
+        loop {
+            if let Err(e) = self.tick().await {
+                eprintln!("lastcorp: waker: {}: {}", e.code, e.message);
+            }
+            tokio::select! {
+                _ = self.wake.notified() => {}
+                _ = tokio::time::sleep(TICK) => {}
+            }
+        }
+    }
+
+    /// Inboxes and agents written since the last tick, from the change list of our own schemas.
+    async fn read_own_changes(&self) {
+        let schemas = [SCHEMA_COMM_MESSAGE, SCHEMA_AGENT_DOC];
+        let mut cursor = self.own_cursor.lock().await;
+        let after = cursor.unwrap_or(0);
+        let reply = match self.db.changes(after, Some(&schemas), 500).await {
+            Ok(reply) => reply,
+            Err(_) => {
+                *self.all_dirty.lock().await = true;
+                return;
+            }
+        };
+        if cursor.is_none() || reply.gap {
+            *self.all_dirty.lock().await = true;
+            *cursor = Some(reply.head);
+            return;
+        }
+        let mut dirty = self.dirty.lock().await;
+        for change in &reply.changes {
+            if change.schema == SCHEMA_COMM_MESSAGE {
+                if let Some(hash) = &change.key.hash {
+                    dirty.insert(hash.clone());
+                }
+            }
+        }
+        *cursor = Some(reply.through);
+    }
+
+    async fn tick(self: &Arc<Self>) -> Result<(), LastDbError> {
+        self.read_own_changes().await;
+        let mut agents = company::list_agents(&self.db).await?;
+        self.fire_alarms(&mut agents).await;
+        self.deliver_watches(&agents).await;
+        let everyone = std::mem::take(&mut *self.all_dirty.lock().await);
+        let dirty: HashSet<String> = std::mem::take(&mut *self.dirty.lock().await);
+        let mut retry = HashSet::new();
+        for agent in agents {
+            let check = everyone || dirty.contains(&agent.id);
+            let mut turns = self.turns.lock().await;
+            if let Some(turn) = turns.get_mut(&agent.id) {
+                if agent.state == LEFT && !turn.left_itself {
+                    turn.stopped = true;
+                    let _ = turn.cancel.send(true);
+                } else if !turn.interrupted {
+                    // The secretary: mail from the owner, the boss, an alarm or a watch
+                    // interrupts now; the rest waits for the turn to end, at most max_hold.
+                    let mut interrupt = false;
+                    if check {
+                        let unread = company::unread_mail(&self.db, &agent.id, 50)
+                            .await
+                            .unwrap_or_default();
+                        let new: Vec<&company::Mail> = unread
+                            .iter()
+                            .filter(|m| !turn.batch.contains(&m.id))
+                            .collect();
+                        // Rules first; then the secretary model's verdicts; mail it has not
+                        // read yet goes to it in one call and waits meanwhile.
+                        let mut unsorted = Vec::new();
+                        {
+                            let verdicts = self.verdicts.lock().await;
+                            let mut asking = self.asking.lock().await;
+                            for m in &new {
+                                if let Some(d) = verdicts.get(&m.id) {
+                                    interrupt |= d.verdict == crate::secretary::INTERRUPT;
+                                } else if let Some(why) = crate::secretary::rule(&agent, m) {
+                                    interrupt = true;
+                                    unsorted.push(((*m).clone(), Some(why)));
+                                } else if asking.insert(m.id.clone()) {
+                                    unsorted.push(((*m).clone(), None));
+                                }
+                            }
+                        }
+                        let mut ask = Vec::new();
+                        for (m, why) in unsorted {
+                            match why {
+                                Some(why) => {
+                                    self.decide(crate::secretary::Decision::new(
+                                        &m,
+                                        crate::secretary::INTERRUPT,
+                                        why,
+                                        "rule",
+                                    ))
+                                    .await
+                                }
+                                None => ask.push(m),
+                            }
+                        }
+                        if !ask.is_empty() {
+                            tokio::spawn(self.clone().ask_secretary(agent.clone(), ask));
+                        }
+                        if !interrupt && !new.is_empty() {
+                            turn.held = new.len();
+                            turn.held_since.get_or_insert(now_epoch_secs());
+                        } else {
+                            turn.held = 0;
+                            turn.held_since = None;
+                        }
+                    }
+                    if let Some(since) = turn.held_since {
+                        if now_epoch_secs().saturating_sub(since) >= agent.secretary.max_hold() {
+                            interrupt = true;
+                        }
+                    }
+                    if interrupt {
+                        turn.interrupted = true;
+                        let _ = turn.cancel.send(true);
+                    }
+                }
+                continue;
+            }
+            drop(turns);
+            let wants = match agent.state.as_str() {
+                WORKING => true,
+                RESTING if check => {
+                    let unread = company::unread_mail(&self.db, &agent.id, 50)
+                        .await
+                        .unwrap_or_default();
+                    match unread.last() {
+                        None => false,
+                        // Agent mail lets a burst settle first, so it lands in one turn.
+                        Some(newest)
+                            if !unread.iter().any(|m| agent.secretary.interrupts(&agent, m))
+                                && now_epoch_secs().saturating_sub(
+                                    parse_rfc3339_secs(&newest.sent_at).unwrap_or(0),
+                                ) < company::SETTLE_SECS =>
+                        {
+                            retry.insert(agent.id.clone());
+                            false
+                        }
+                        Some(_) => true,
+                    }
+                }
+                _ => false,
+            };
+            if !wants {
+                continue;
+            }
+            match self.slots.clone().try_acquire_owned() {
+                Ok(permit) => {
+                    let runtime = self.clone();
+                    let id = agent.id.clone();
+                    // Register before the turn starts so the next tick never starts a second one.
+                    let (tx, _) = watch::channel(false);
+                    self.turns.lock().await.insert(
+                        id.clone(),
+                        Turn {
+                            cancel: tx,
+                            batch: HashSet::new(),
+                            interrupted: false,
+                            stopped: false,
+                            left_itself: false,
+                            tool_calls: 0,
+                            held: 0,
+                            held_since: None,
+                            seen: Vec::new(),
+                        },
+                    );
+                    tokio::spawn(async move {
+                        runtime.turn(id, permit).await;
+                    });
+                }
+                Err(_) => {
+                    retry.insert(agent.id.clone());
+                }
+            }
+        }
+        if !retry.is_empty() {
+            self.dirty.lock().await.extend(retry);
+        }
+        Ok(())
+    }
+
+    async fn fire_alarms(&self, agents: &mut [Agent]) {
+        let now = now_epoch_secs();
+        for agent in agents.iter_mut().filter(|a| a.state != LEFT) {
+            let due: Vec<Alarm> = agent
+                .alarms
+                .iter()
+                .filter(|a| a.next_at <= now)
+                .cloned()
+                .collect();
+            if due.is_empty() {
+                continue;
+            }
+            let ids: HashSet<String> = due.iter().map(|a| a.id.clone()).collect();
+            let updated = company::update_agent(&self.db, &agent.id, |a| {
+                a.alarms.retain_mut(|alarm| {
+                    if !ids.contains(&alarm.id) {
+                        return true;
+                    }
+                    match alarm.every_secs {
+                        Some(every) => {
+                            while alarm.next_at <= now {
+                                alarm.next_at += every;
+                            }
+                            true
+                        }
+                        None => false,
+                    }
+                });
+                Ok(())
+            })
+            .await;
+            if let Ok(updated) = updated {
+                *agent = updated;
+                for alarm in due {
+                    let body = format!(
+                        "Your alarm `{}` ({}) went off: {}",
+                        alarm.id, alarm.when, alarm.what
+                    );
+                    let _ =
+                        company::send(&self.db, "alarm", &agent.id, "alarm", &alarm.what, &body)
+                            .await;
+                }
+                self.dirty.lock().await.insert(agent.id.clone());
+            }
+        }
+    }
+
+    async fn deliver_watches(&self, agents: &[Agent]) {
+        let watching: Vec<&Agent> = agents
+            .iter()
+            .filter(|a| a.state != LEFT && !a.watches.is_empty())
+            .collect();
+        let mut cursor = self.watch_cursor.lock().await;
+        if watching.is_empty() {
+            *cursor = None;
+            return;
+        }
+        let mut schemas: Vec<&str> = watching
+            .iter()
+            .flat_map(|a| a.watches.iter().map(|w| w.schema.as_str()))
+            .collect();
+        schemas.sort();
+        schemas.dedup();
+        let after = match *cursor {
+            Some(after) => after,
+            None => {
+                // Start watching from now.
+                if let Ok(reply) = self.db.changes(0, Some(&schemas), 1).await {
+                    *cursor = Some(reply.head);
+                }
+                return;
+            }
+        };
+        let Ok(reply) = self.db.changes(after, Some(&schemas), 500).await else {
+            return;
+        };
+        *cursor = Some(reply.through.max(after));
+        if reply.changes.is_empty() {
+            return;
+        }
+        for agent in watching {
+            let mut lines = Vec::new();
+            for change in &reply.changes {
+                for w in &agent.watches {
+                    let hash = change.key.hash.as_deref().unwrap_or("");
+                    if w.schema == change.schema && w.hash.as_deref().is_none_or(|h| h == hash) {
+                        let range = change
+                            .key
+                            .range
+                            .as_deref()
+                            .map(|r| format!(" / {r}"))
+                            .unwrap_or_default();
+                        let verb = if change.deleted { "deleted" } else { "written" };
+                        lines.push(format!(
+                            "- watch `{}` ({}): {} {hash}{range} {verb}",
+                            w.id, w.what, change.schema
+                        ));
+                    }
+                }
+            }
+            if lines.is_empty() {
+                continue;
+            }
+            lines.truncate(100);
+            let body = format!("Data you watch changed:\n{}\nRead the records with the `app` tool if you need them.", lines.join("\n"));
+            let _ = company::send(
+                &self.db,
+                "watch",
+                &agent.id,
+                "watch",
+                "Watched data changed",
+                &body,
+            )
+            .await;
+            self.dirty.lock().await.insert(agent.id.clone());
+        }
+    }
+
+    async fn end_turn(&self, id: &str) -> Option<Turn> {
+        let turn = self.turns.lock().await.remove(id);
+        self.tokens.lock().await.retain(|_, agent| agent != id);
+        turn
+    }
+
+    async fn turn(self: Arc<Self>, id: String, _permit: tokio::sync::OwnedSemaphorePermit) {
+        let result = self.clone().turn_inner(&id).await;
+        let ended = self.end_turn(&id).await;
+        if let Err(e) = result {
+            eprintln!("lastcorp: turn for {id}: {}: {}", e.code, e.message);
+            let _ = company::update_agent(&self.db, &id, |a| {
+                a.last_error = Some(format!("{}: {}", e.code, e.message));
+                Ok(())
+            })
+            .await;
+        }
+        drop(ended);
+        self.dirty.lock().await.insert(id);
+        self.wake.notify_one();
+    }
+
+    async fn turn_inner(self: Arc<Self>, id: &str) -> Result<(), LastDbError> {
+        let Some((agent, _)) = company::read_agent(&self.db, id).await? else {
+            return Ok(());
+        };
+        if agent.state == LEFT {
+            return Ok(());
+        }
+        let unread = company::unread_mail(&self.db, id, 50).await?;
+        if agent.state == RESTING && unread.is_empty() {
+            return Ok(());
+        }
+        // A turn that starts replaces any earlier failure: clear its message and its retry alarm.
+        let stale = agent.last_error.is_some() || agent.alarms.iter().any(|al| al.id == "retry");
+        let agent = if agent.state != WORKING || stale {
+            company::update_agent(&self.db, id, |a| {
+                a.state = WORKING.into();
+                a.last_error = None;
+                a.alarms.retain(|al| al.id != "retry");
+                Ok(())
+            })
+            .await?
+        } else {
+            agent
+        };
+        let (tx, rx) = watch::channel(false);
+        let token = uuid::Uuid::new_v4().to_string();
+        {
+            let mut turns = self.turns.lock().await;
+            let turn = turns.entry(id.to_string()).or_insert(Turn {
+                cancel: tx.clone(),
+                batch: HashSet::new(),
+                interrupted: false,
+                stopped: false,
+                left_itself: false,
+                tool_calls: 0,
+                held: 0,
+                held_since: None,
+                seen: Vec::new(),
+            });
+            turn.cancel = tx;
+            turn.interrupted = false;
+            turn.held = 0;
+            turn.held_since = None;
+            turn.seen.clear();
+            turn.batch = unread.iter().map(|m| m.id.clone()).collect();
+        }
+        self.tokens
+            .lock()
+            .await
+            .insert(token.clone(), id.to_string());
+        let prompt = self.prompt(&agent, &unread).await;
+        std::fs::create_dir_all(&agent.desk).map_err(|e| error(500, "desk", e.to_string()))?;
+        let desk = PathBuf::from(&agent.desk)
+            .canonicalize()
+            .unwrap_or_else(|_| PathBuf::from(&agent.desk));
+        let env = vec![
+            (
+                "LASTCORP_CONTROL_SOCKET".to_string(),
+                self.socket.display().to_string(),
+            ),
+            ("LASTCORP_RUN_TOKEN".to_string(), token),
+            (
+                "LASTCORP_RUN_ID".to_string(),
+                uuid::Uuid::new_v4().to_string(),
+            ),
+            ("LASTCORP_GIT_DIRS_JSON".to_string(), "[]".to_string()),
+            ("LASTCORP_TOOL_BIN".to_string(), self.tool_bin.clone()),
+        ];
+        let started = Instant::now();
+        let timeout_ms = env_number("LASTCORP_TURN_TIMEOUT_SECS", 1800) * 1000;
+        let result = self
+            .router
+            .dispatch_operational(
+                id,
+                AgentRole::Worker,
+                &prompt,
+                &desk.display().to_string(),
+                &env,
+                rx,
+                timeout_ms,
+                "normal",
+            )
+            .await;
+        let secs = started.elapsed().as_secs();
+        let (interrupted, stopped, tool_calls) = {
+            let turns = self.turns.lock().await;
+            turns
+                .get(id)
+                .map(|t| (t.interrupted, t.stopped, t.tool_calls))
+                .unwrap_or_default()
+        };
+        match result {
+            Ok(reply) if reply.outcome == "cancelled" => {
+                if stopped {
+                    return Ok(());
+                }
+                let _ = company::update_agent(&self.db, id, |a| {
+                    a.usage.turns += 1;
+                    a.usage.turn_secs += secs;
+                    if interrupted {
+                        a.usage.interrupts += 1;
+                    }
+                    Ok(())
+                })
+                .await;
+                if interrupted {
+                    let _ = company::add_note(&self.db, id, "[runtime] New mail interrupted this turn. The next turn shows the old and the new mail; check these notes for what you already did.").await;
+                }
+                self.continues.lock().await.remove(id);
+                Ok(())
+            }
+            Ok(reply) => {
+                let seen = self
+                    .turns
+                    .lock()
+                    .await
+                    .get(id)
+                    .map(|t| t.seen.clone())
+                    .unwrap_or_default();
+                let delivered: Vec<company::Mail> = unread.iter().cloned().chain(seen).collect();
+                company::mark_read(&self.db, &delivered).await?;
+                let mut verdicts = self.verdicts.lock().await;
+                for m in &delivered {
+                    verdicts.remove(&m.id);
+                }
+                let summary: String = reply.reply.trim().chars().take(2000).collect();
+                let agent = company::update_agent(&self.db, id, |a| {
+                    a.usage.turns += 1;
+                    a.usage.turn_secs += secs;
+                    if !summary.is_empty() {
+                        a.summary = summary.clone();
+                    }
+                    a.last_error = None;
+                    Ok(())
+                })
+                .await?;
+                let mut continues = self.continues.lock().await;
+                if agent.state == WORKING && unread.is_empty() {
+                    let n = continues.entry(id.to_string()).or_insert(0);
+                    *n += 1;
+                    if *n >= MAX_IDLE_CONTINUES || (tool_calls == 0 && *n >= 3) {
+                        continues.remove(id);
+                        drop(continues);
+                        company::update_agent(&self.db, id, |a| {
+                            a.state = RESTING.into();
+                            Ok(())
+                        })
+                        .await?;
+                        let to = company::present_ancestor(
+                            &company::list_agents(&self.db).await?,
+                            agent.parent.as_deref(),
+                        );
+                        let body = format!("{} ({}) worked several turns in a row with no new mail and did not rest. It rests now until a message arrives. Its last words:\n\n{}", agent.name, agent.id, agent.summary);
+                        company::send(
+                            &self.db,
+                            "runtime",
+                            &to,
+                            "notice",
+                            &format!("{} rests", agent.name),
+                            &body,
+                        )
+                        .await?;
+                    }
+                } else {
+                    continues.remove(id);
+                }
+                Ok(())
+            }
+            Err(e) if e.code == "operational_provider_unavailable" => {
+                let wake = e
+                    .reason
+                    .as_deref()
+                    .and_then(|r| serde_json::from_str::<Value>(r).ok())
+                    .and_then(|v| {
+                        v["wake_at"]
+                            .as_str()
+                            .or(v["Cooldown"]["wake_at"].as_str())
+                            .and_then(parse_rfc3339_secs)
+                    })
+                    .unwrap_or(now_epoch_secs() + 60)
+                    .max(now_epoch_secs() + 30);
+                self.rest_until(
+                    id,
+                    wake,
+                    &format!("The model provider is unavailable: {}", e.message),
+                )
+                .await
+            }
+            Err(e) => {
+                let note = format!("{}: {}", e.code, e.message);
+                self.rest_until(id, now_epoch_secs() + 120, &note).await
+            }
+        }
+    }
+
+    async fn rest_until(&self, id: &str, at: u64, why: &str) -> Result<(), LastDbError> {
+        let why = why.to_string();
+        company::update_agent(&self.db, id, |a| {
+            a.last_error = Some(why.clone());
+            if a.state == WORKING {
+                a.state = RESTING.into();
+            }
+            a.alarms.retain(|al| al.id != "retry");
+            a.alarms.push(Alarm {
+                id: "retry".into(),
+                what: format!("Try again after: {why}"),
+                next_at: at,
+                every_secs: None,
+                when: company::when_label(at),
+            });
+            Ok(())
+        })
+        .await?;
+        Ok(())
+    }
+
+    async fn prompt(&self, agent: &Agent, unread: &[Mail]) -> String {
+        let charter = company::read_charter(&self.db)
+            .await
+            .ok()
+            .flatten()
+            .map(|(t, _)| t)
+            .unwrap_or_else(|| company::DEFAULT_CHARTER.into());
+        let notes = company::recent_notes(&self.db, &agent.id, 25)
+            .await
+            .unwrap_or_default();
+        let agents = company::list_agents(&self.db).await.unwrap_or_default();
+        let parent = agent.parent.clone().unwrap_or_else(|| "the owner".into());
+        let mut team = String::new();
+        for a in agents.iter().filter(|a| a.state != LEFT).take(60) {
+            let rel = if Some(&a.id) == agent.parent.as_ref() {
+                " (your parent)"
+            } else if a.parent.as_deref() == Some(agent.id.as_str()) {
+                " (yours)"
+            } else if a.id == agent.id {
+                " (you)"
+            } else {
+                ""
+            };
+            let summary: String = a
+                .summary
+                .chars()
+                .take(160)
+                .collect::<String>()
+                .replace('\n', " ");
+            team.push_str(&format!(
+                "- {} `{}`{rel}, {}: {}\n",
+                a.name, a.id, a.state, summary
+            ));
+        }
+        let mut alarms = String::new();
+        for a in &agent.alarms {
+            alarms.push_str(&format!(
+                "- `{}` {} (next {}): {}\n",
+                a.id,
+                a.when,
+                company::when_label(a.next_at),
+                a.what
+            ));
+        }
+        for w in &agent.watches {
+            alarms.push_str(&format!(
+                "- watch `{}` on {}{}: {}\n",
+                w.id,
+                w.schema,
+                w.hash
+                    .as_deref()
+                    .map(|h| format!(" hash {h}"))
+                    .unwrap_or_default(),
+                w.what
+            ));
+        }
+        let mut note_text = String::new();
+        for n in &notes {
+            note_text.push_str(&format!("[{}] {}\n", n.at, n.text));
+        }
+        // The secretary's queue order: interrupt, high, normal, low; then oldest first.
+        let verdicts = self.verdicts.lock().await.clone();
+        let mut sorted: Vec<&Mail> = unread.iter().collect();
+        sorted.sort_by_key(|m| {
+            (
+                verdicts
+                    .get(&m.id)
+                    .map(|d| crate::secretary::rank(&d.verdict))
+                    .unwrap_or(2),
+                m.sent_at.clone(),
+            )
+        });
+        let mut mail = String::new();
+        for m in sorted {
+            let tag = match verdicts.get(&m.id) {
+                Some(d) => format!(" [secretary: {}, {}]", d.verdict, d.why),
+                None if !m.priority.is_empty() => format!(" [sender priority: {}]", m.priority),
+                None => String::new(),
+            };
+            mail.push_str(&format!(
+                "--- {} from `{}` ({}) at {}{tag}: {}\n{}\n",
+                m.id, m.from, m.kind, m.sent_at, m.subject, m.body
+            ));
+        }
+        if mail.is_empty() {
+            mail = "(no new mail; you are continuing your own work)\n".into();
+        }
+        let apps: Vec<String> = crate::deps::installed_dependencies()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|d| d.app_id != "lastsecrets")
+            .map(|d| format!("{} {}", d.app_id, d.version))
+            .collect();
+        format!(
+            "You are {name} (agent id `{id}`), an agent in a company that runs on LastDB. Your parent is {parent}. \
+Your desk, where you work, is the current directory.\n\n\
+# Company charter (from the owner)\n{charter}\n\n\
+# Your instructions\n{instructions}\n\n\
+# How you work\n\
+You live in turns. A turn starts when you have new mail (from the owner, an agent, your alarm or data you watch) or when you are still working. \
+Nothing carries over between turns except your notes, your mail and your desk, so write a note of what you did and what comes next before you end a turn. \
+Your secretary sorts new mail that arrives while you work. Mail from the owner, your boss (your parent), an alarm or a watch interrupts your turn at once. Your secretary, a fast model, reads other mail: it interrupts you only for what changes your current work, and queues the rest as high, normal or low until your turn ends (at most 5 minutes); queued mail then arrives together, highest first, tagged with the secretary's verdict. Tell your secretary what matters to you with the `secretary` tool. When you send mail, mark it urgent only when it should stop the recipient's work. You never need an alarm to wait for an agent: its mail wakes you. When you end a turn: call `rest` if you are waiting for something (mail or an alarm), `leave` if your job is done for good, or nothing if you want to go on working right away.{first}\n\n\
+Hire an employee (`spawn` with employee true) for a lasting role, such as a CTO or someone who owns an area; start workers for single jobs. Employees plan and delegate; hands-on work goes to workers. \
+When you start agents, organize them the way your instructions or the owner ask: tell each one who it works with and whom to send its work to (agents can mail each other by id), and stop them when the work is over. \
+When you report a file, give its full path.\n\n\
+Call company tools from the shell. Arguments are JSON on stdin; the reply is JSON:\n\
+  printf '%s' '{{\"to\":\"owner\",\"subject\":\"Status\",\"body\":\"...\"}}' | \"$LASTCORP_TOOL_BIN\" tool send\n\
+Tools:\n{guide}\n\
+Apps you can call with the `app` tool: {apps}.\n\
+Your shell has no GitHub credential: use the github_* tools for clone, push, pull requests and merges.\n\n\
+# The company\n{team}\n\
+# Your alarms and watches\n{alarms}\n\
+# Your notes (oldest first)\n{notes}\n\
+# New mail\n{mail}",
+            name = agent.name,
+            id = agent.id,
+            first = if agent.parent.is_none() { " You are the first agent: the owner talks to you, so you never leave; rest when there is nothing to do." } else { "" },
+            instructions = agent.instructions,
+            guide = crate::tools::GUIDE,
+            apps = if apps.is_empty() { "none".to_string() } else { apps.join(", ") },
+            alarms = if alarms.is_empty() { "(none)\n".to_string() } else { alarms },
+            notes = if note_text.is_empty() { "(none yet)\n".to_string() } else { note_text },
+        )
+    }
+
+    // ------------------------------------------------------------ tool socket
+
+    async fn listen(self: Arc<Self>, listener: UnixListener) {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                continue;
+            };
+            let runtime = self.clone();
+            tokio::spawn(async move {
+                let _ = runtime.connection(stream).await;
+            });
+        }
+    }
+
+    async fn connection(self: Arc<Self>, mut stream: UnixStream) -> std::io::Result<()> {
+        let mut bytes = Vec::new();
+        let read = tokio::time::timeout(
+            WIRE_IO_TIMEOUT,
+            (&mut stream)
+                .take(MAX_WIRE_BYTES + 1)
+                .read_to_end(&mut bytes),
+        )
+        .await;
+        let reply = match read {
+            Ok(Ok(_)) if bytes.len() as u64 <= MAX_WIRE_BYTES => {
+                match serde_json::from_slice::<WireRequest>(&bytes) {
+                    Ok(wire) => self.dispatch(wire).await,
+                    Err(_) => {
+                        json!({"ok": false, "code": "tool_input", "error": "Invalid tool request"})
+                    }
+                }
+            }
+            _ => {
+                json!({"ok": false, "code": "tool_input", "error": "The tool request was too large or too slow"})
+            }
+        };
+        let mut out = serde_json::to_vec(&reply).unwrap_or_default();
+        if out.len() > MAX_REPLY_BYTES {
+            out = serde_json::to_vec(&json!({"ok": false, "code": "reply_too_large", "error": "The reply is too large; ask for less"})).unwrap_or_default();
+        }
+        stream.write_all(&out).await?;
+        stream.shutdown().await
+    }
+
+    async fn dispatch(self: &Arc<Self>, wire: WireRequest) -> Value {
+        let agent = self.tokens.lock().await.get(&wire.token).cloned();
+        let Some(agent) = agent else {
+            return json!({"ok": false, "code": "turn_over", "error": "This turn is over; the tool call was refused"});
+        };
+        if let Some(turn) = self.turns.lock().await.get_mut(&agent) {
+            turn.tool_calls += 1;
+        }
+        let op = wire.request.operation.clone();
+        let result = crate::tools::handle(self, &agent, &op, &wire.request.arguments).await;
+        match result {
+            Ok(Value::Object(mut map)) => {
+                map.insert("ok".into(), json!(true));
+                Value::Object(map)
+            }
+            Ok(other) => json!({"ok": true, "result": other}),
+            Err(e) => json!({"ok": false, "code": e.code, "error": e.message}),
+        }
+    }
+
+    /// Stop an agent and everyone under it: they leave, and a running turn stops.
+    pub async fn stop(&self, id: &str, by: &str) -> Result<Vec<String>, LastDbError> {
+        let stopped = company::stop_tree(&self.db, id, by).await?;
+        let mut turns = self.turns.lock().await;
+        for target in &stopped {
+            if let Some(turn) = turns.get_mut(target) {
+                turn.stopped = true;
+                let _ = turn.cancel.send(true);
+            }
+        }
+        Ok(stopped)
+    }
+}
+
+// ---------------------------------------------------------------- tool client
+
+/// `lastcorp tool <operation>` with JSON arguments on stdin, from inside an agent's turn.
+pub async fn tool_client(args: &[String]) -> Result<Value, LastDbError> {
+    let operation = args.first().ok_or_else(|| {
+        error(
+            400,
+            "usage",
+            "lastcorp tool <operation>; JSON arguments on stdin",
+        )
+    })?;
+    if operation == "help" || operation == "--help" {
+        return Ok(json!({"guide": crate::tools::GUIDE}));
+    }
+    let mut bytes = Vec::new();
+    tokio::io::stdin()
+        .take(MAX_WIRE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|e| error(400, "tool_input", e.to_string()))?;
+    if bytes.len() as u64 > MAX_WIRE_BYTES {
+        return Err(error(400, "tool_input", "The arguments are too large"));
+    }
+    let arguments: Value = if bytes.iter().all(u8::is_ascii_whitespace) {
+        json!({})
+    } else {
+        serde_json::from_slice(&bytes)
+            .map_err(|_| error(400, "tool_input", "stdin must hold JSON arguments"))?
+    };
+    let token = std::env::var("LASTCORP_RUN_TOKEN").map_err(|_| {
+        error(
+            400,
+            "turn_required",
+            "Company tools work only inside an agent's turn",
+        )
+    })?;
+    let socket = std::env::var("LASTCORP_CONTROL_SOCKET").map_err(|_| {
+        error(
+            400,
+            "turn_required",
+            "Company tools work only inside an agent's turn",
+        )
+    })?;
+    let payload = serde_json::to_vec(
+        &json!({"token": token, "request": {"operation": operation, "arguments": arguments}}),
+    )
+    .map_err(|e| error(400, "tool_input", e.to_string()))?;
+    let exchange = async {
+        let mut stream = UnixStream::connect(&socket).await.map_err(|_| {
+            error(
+                503,
+                "runtime_unavailable",
+                "The company runtime is unavailable",
+            )
+        })?;
+        stream
+            .write_all(&payload)
+            .await
+            .map_err(|e| error(503, "tool_transport", e.to_string()))?;
+        stream
+            .shutdown()
+            .await
+            .map_err(|e| error(503, "tool_transport", e.to_string()))?;
+        let mut reply = Vec::new();
+        (&mut stream)
+            .take(MAX_REPLY_BYTES as u64 + 1)
+            .read_to_end(&mut reply)
+            .await
+            .map_err(|e| error(503, "tool_transport", e.to_string()))?;
+        serde_json::from_slice::<Value>(&reply)
+            .map_err(|_| error(502, "tool_reply", "Invalid reply from the company runtime"))
+    };
+    tokio::time::timeout(TOOL_REPLY_TIMEOUT, exchange)
+        .await
+        .map_err(|_| {
+            error(
+                504,
+                "tool_timeout",
+                "The tool did not answer in time; check before you repeat it",
+            )
+        })?
+}

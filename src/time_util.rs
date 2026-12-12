@@ -92,12 +92,6 @@ pub fn parse_rfc3339_secs(s: &str) -> Option<u64> {
     Some(days as u64 * 86_400 + hh * 3600 + mm * 60 + ss)
 }
 
-pub fn today_ymd() -> String {
-    let days = (now_epoch_secs() / 86_400) as i64;
-    let (year, month, day) = civil_from_days(days);
-    format!("{:04}-{:02}-{:02}", year, month, day)
-}
-
 /// Inverted millisecond key so ascending range reads return newest entries first.
 pub fn inv_ts_range_key(epoch_ms: u64, suffix: &str) -> String {
     let inv = INV_MAX_MS.saturating_sub(epoch_ms);

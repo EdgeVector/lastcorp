@@ -10,6 +10,7 @@ directly (`changed_dependency_baseline`), with the same exact-plan review.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -145,15 +146,16 @@ def validate_changes(plan: dict, roots: list[str], listings: dict[str, dict]) ->
 
 def review_plan(pending: object, candidate: dict,
                 roots: list[str]) -> tuple[str, dict[str, dict], list[dict]]:
-    require(isinstance(pending, dict), "native installer returned no approval document")
-    require(pending.get("state") == "needs_dependency_approval",
-            "native installer did not request an exact dependency plan")
-    require(isinstance(pending.get("accept_install_required"), bool), "root install consent is missing")
+    # Since the LastDB release of 2026-12-11 the installer applies dependencies without an
+    # approval hash: a first install asks only for --accept-install on the named roots. The
+    # plan is still reviewed here, and the receipts are checked against it after install.
+    require(isinstance(pending, dict), "native installer returned no consent document")
+    require(pending.get("state") == "needs_install_consent",
+            "native installer did not ask for first-install consent")
+    require(pending.get("accept_install_required") is True, "root install consent is missing")
     plan = pending.get("plan")
-    require(isinstance(plan, dict), "native dependency plan is missing")
-    approval = pending.get("accept_dependency_plan")
-    require(isinstance(approval, str) and SHA64.fullmatch(approval), "invalid dependency approval hash")
-    require(plan.get("plan_hash") == approval, "inner and outer dependency approval hashes differ")
+    require(isinstance(plan, dict), "native install plan is missing")
+    approval = hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()
     require(plan.get("installed") == {}, "baseline requires a fresh installed-app set")
     require(plan.get("excluded_apps") == [], "unexpected native dependency exclusions")
     listings = selected_listings(plan)
@@ -232,10 +234,10 @@ def main() -> None:
     require(code != 0, "native install unexpectedly ran without fresh-root consent")
     approval, listings, changes = review_plan(read_json(stdout), candidate, roots)
     present_review(approval, listings, changes)
-    # The native installer re-resolves and compares this exact hash before any
-    # activation. A changed plan fails; never chase it with another approval.
+    # The receipts must match the reviewed listings exactly; a plan that changed between
+    # the review and the install fails below. Never chase it with another install.
     code, stdout = run_native(
-        [*command, "--accept-install", "--accept-dependency-plan", approval], directory, "accepted",
+        [*command, "--accept-install"], directory, "accepted",
     )
     require(code == 0, "approved native baseline failed or changed; inspect its separate captures")
     validate_receipts(read_json(stdout), listings)
