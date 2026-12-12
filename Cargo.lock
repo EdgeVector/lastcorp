@@ -284,7 +284,7 @@ dependencies = [
 
 [[package]]
 name = "lastcorp"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "axum",
  "lastdb_api",
@@ -299,9 +299,9 @@ dependencies = [
 
 [[package]]
 name = "lastdb_api"
-version = "1.0.0"
+version = "2.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a43fc3f96fa0843119c4516ef4c16220c86353e1d8cbdca9d5403da59a0c535e"
+checksum = "05a9e694717e0af42d1054b27ea5be0cb770f0cd5f2f04abb9d0ffce17d94fd4"
 dependencies = [
  "serde",
  "serde_json",
@@ -309,9 +309,9 @@ dependencies = [
 
 [[package]]
 name = "lastdb_app_client"
-version = "1.0.0"
+version = "2.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cdac23e5f0fcb97da34ecd6312f29504d942b0311fff8bd7de5dd152c7b8f1d4"
+checksum = "9626fdb42fc66ece21d77d7f5907ba1a7f42aac0930195ade75d5bc2987bb238"
 dependencies = [
  "lastdb_api",
  "serde",
