@@ -18,7 +18,7 @@ pub const GUIDE: &str = "\
 - note {text} : write a note for your future turns. notes {limit?} : read them.
 - alarm {when, what} : wake yourself later. when: \"in 10m\", \"every 1h\", \"9am\", \"every day 9am\" or an RFC 3339 time.
 - alarm_cancel {id} : cancel one alarm.
-- watch {schema, hash?, what} : wake when records of a LastDB schema change, for example papercuts/Papercut.
+- watch {schema, hash?, what} : wake when records of a LastDB schema that LastCorp may read change (its own schemas, for example CommMessage).
 - unwatch {id} : stop one watch.
 - rest {until?} : end your shift until mail arrives (or until the time, written like an alarm).
 - secretary {instructions?, interrupt_from?, max_hold?} : configure your secretary. Mail from the owner, your boss, alarms and watches always interrupts. Other mail is read by your secretary, a fast model, which interrupts you or queues the mail as high, normal or low by your instructions (plain words, for example \"interrupt me for build failures; progress reports can wait\"). interrupt_from lists agent ids whose mail always interrupts; max_hold (for example \"2m\", at most \"1h\") is how long queued mail may wait while you work (default 5m). No arguments: read the settings and recent decisions.

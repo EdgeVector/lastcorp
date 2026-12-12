@@ -78,7 +78,7 @@ pub struct Alarm {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Watch {
     pub id: String,
-    /// A LastDB schema, for example `papercuts/Papercut`.
+    /// A LastDB schema LastCorp may read, for example `CommMessage`.
     pub schema: String,
     /// One hash under that schema; absent to watch the whole schema.
     #[serde(default, skip_serializing_if = "Option::is_none")]
