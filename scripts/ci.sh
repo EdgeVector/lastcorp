@@ -55,12 +55,13 @@ echo "== manifest =="
 want_version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
 jq -e --arg version "$want_version" '
   .app_id == "lastcorp"
+  and .app_api_version == 2
   and .version == $version
   and .audience == "public"
-  and (.dependencies == {"brain": "^1.0.6 || ^2.0.0", "lastsecrets": "^1.0.2", "papercuts": "^0.4.1", "shipyard": "^0.1.2"})
+  and (.dependencies == {"brain": "^1.0.6 || ^2.0.0", "lastsecrets": "^1.0.2", "papercuts": "^0.5.0", "shipyard": "^0.1.2"})
   and (.schemas | length == 11)
   and (.schemas | all(. as $s | $s.owner_app_id == "lastcorp" and ($s.fields | all(. as $f | $s.field_types[$f] != null and $s.field_descriptions[$f] != null))))
-  and (.schemas | all(.record_keys.alternates == {}))
+  and (.schemas | all(.record_keys | has("alternates") | not))
   and ([.schemas[] | select(has("field_keys")) | {(.name): .field_keys}] | add == {
         "ActionLedger": {"actor_id": {"alternate_key": true}},
         "CommMessage": {"thread_id": {"alternate_key": {"order_by": [{"field": "sent_at", "order": "largest_first"}]}}},

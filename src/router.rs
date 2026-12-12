@@ -1,11 +1,11 @@
 use crate::agent_role::AgentRole;
+use crate::lastdb::mutation;
 use crate::lastdb::{LastDbClient, LastDbError};
 use crate::schemas::{SCHEMA_ACTION_LEDGER, SCHEMA_PROVIDER_CREDIT, SCHEMA_ROUTE_LOG};
 use crate::time_util::{
     format_rfc3339_secs, inv_ts_range_key, now_epoch_ms, now_epoch_secs, now_rfc3339,
     parse_rfc3339_secs,
 };
-use lastdb_app_client::{Key, Write};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::env;
@@ -527,10 +527,10 @@ impl AgentRouter {
         let record = provider_seed_record(seed, &binary_path, &now_rfc3339());
         match self
             .db
-            .write_list(vec![Write::create(
+            .write_list(vec![mutation::create(
                 SCHEMA_PROVIDER_CREDIT,
-                Key::hash(seed.id),
-                record,
+                mutation::key(seed.id),
+                mutation::object(record)?,
             )])
             .await
         {
@@ -538,7 +538,7 @@ impl AgentRouter {
             // Another session won the conditional create. Never replace its model,
             // enabled flag, or health state with defaults.
             Err(error) if error.is_conflict() => Ok(()),
-            Err(error) => Err(error.into()),
+            Err(error) => Err(error),
         }
     }
 

@@ -1,6 +1,7 @@
 {
   "app_id": "lastcorp",
-  "version": "0.7.0",
+  "app_api_version": 2,
+  "version": "0.7.1",
   "skills": {
     "lastcorp-inspect-company": {
       "path": "skills/lastcorp-inspect-company/SKILL.md",
@@ -48,7 +49,7 @@
   "dependencies": {
     "brain": "^1.0.6 || ^2.0.0",
     "lastsecrets": "^1.0.2",
-    "papercuts": "^0.4.1",
+    "papercuts": "^0.5.0",
     "shipyard": "^0.1.2"
   },
   "access": {
@@ -93,8 +94,7 @@
       "record_keys": {
         "primary": {
           "kind": "hash"
-        },
-        "alternates": {}
+        }
       },
       "fields": [
         "AgentID",
@@ -125,32 +125,6 @@
         "CreatedAt": "RFC 3339 instant when the teammate was registered."
       },
       "field_classifications": {},
-      "field_data_classifications": {
-        "AgentID": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "Role": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "Capabilities": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "DomainOwnership": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "Status": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "CreatedAt": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        }
-      },
       "field_versions": {
         "AgentID": 1,
         "Role": 1,
@@ -169,8 +143,7 @@
       "record_keys": {
         "primary": {
           "kind": "hash"
-        },
-        "alternates": {}
+        }
       },
       "fields": [
         "agent_id",
@@ -221,64 +194,6 @@
         "cycle_count": "Completed autonomous loop cycles as a decimal string."
       },
       "field_classifications": {},
-      "field_data_classifications": {
-        "agent_id": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "title": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "tier": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "manager_id": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "mission": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "current_focus": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "current_workflow": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "health_signal": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "last_signal_summary": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "cadence_seconds": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "peers_json": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "owned_repos_json": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "last_heartbeat_at": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "cycle_count": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        }
-      },
       "field_versions": {
         "agent_id": 1,
         "title": 1,
@@ -306,8 +221,7 @@
         "primary": {
           "kind": "hash_range",
           "range_type": "String"
-        },
-        "alternates": {}
+        }
       },
       "fields": [
         "owner_id",
@@ -337,36 +251,6 @@
         "updated_at": "RFC 3339 UTC timestamp of the update."
       },
       "field_classifications": {},
-      "field_data_classifications": {
-        "owner_id": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "doc_slug": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "title": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "doc_kind": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "body_markdown": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "updated_by_agent": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "updated_at": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        }
-      },
       "field_versions": {
         "owner_id": 1,
         "doc_slug": 1,
@@ -387,8 +271,7 @@
         "primary": {
           "kind": "hash_range",
           "range_type": "String"
-        },
-        "alternates": {}
+        }
       },
       "fields": [
         "msg_id",
@@ -433,56 +316,6 @@
         "sent_at": "UTC instant the message was posted, RFC 3339 with three fraction digits (milliseconds) and a Z, for example 2026-12-01T07:15:02.123Z. Orders a thread's messages."
       },
       "field_classifications": {},
-      "field_data_classifications": {
-        "msg_id": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "thread_id": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "inbox_id": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "sender_id": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "recipient_id": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "msg_kind": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "subject": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "body": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "msg_status": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "related_work_id": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "created_at": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "sent_at": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        }
-      },
       "field_versions": {
         "msg_id": 1,
         "thread_id": 1,
@@ -519,8 +352,7 @@
       "record_keys": {
         "primary": {
           "kind": "hash"
-        },
-        "alternates": {}
+        }
       },
       "fields": [
         "item_id",
@@ -579,68 +411,6 @@
         "finished_at": "The record updated_at (created_at when empty) when finished; null while the item is open."
       },
       "field_classifications": {},
-      "field_data_classifications": {
-        "item_id": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "title": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "work_kind": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "owner_agent": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "requested_by": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "work_status": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "domain": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "summary": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "validation_signal": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "cto_verdict": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "cto_notes": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "created_at": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "updated_at": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "finished": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "finished_at": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        }
-      },
       "field_versions": {
         "item_id": 1,
         "title": 1,
@@ -681,8 +451,7 @@
         "primary": {
           "kind": "hash_range",
           "range_type": "String"
-        },
-        "alternates": {}
+        }
       },
       "fields": [
         "entry_id",
@@ -715,40 +484,6 @@
         "created_at": "RFC 3339 UTC timestamp of the action."
       },
       "field_classifications": {},
-      "field_data_classifications": {
-        "entry_id": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "actor_id": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "action_type": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "target_id": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "verdict": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "summary": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "payload_json": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "created_at": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        }
-      },
       "field_versions": {
         "entry_id": 1,
         "actor_id": 1,
@@ -774,8 +509,7 @@
       "record_keys": {
         "primary": {
           "kind": "hash"
-        },
-        "alternates": {}
+        }
       },
       "fields": [
         "digest_date",
@@ -808,40 +542,6 @@
         "compiled_at": "RFC 3339 UTC timestamp when compiled."
       },
       "field_classifications": {},
-      "field_data_classifications": {
-        "digest_date": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "headline": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "overall_health": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "compiled_by": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "body_markdown": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "metrics_json": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "waiting_on_founder_json": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "compiled_at": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        }
-      },
       "field_versions": {
         "digest_date": 1,
         "headline": 1,
@@ -862,8 +562,7 @@
       "record_keys": {
         "primary": {
           "kind": "hash"
-        },
-        "alternates": {}
+        }
       },
       "fields": [
         "config_key",
@@ -890,32 +589,6 @@
         "updated_at": "RFC 3339 UTC timestamp when updated."
       },
       "field_classifications": {},
-      "field_data_classifications": {
-        "config_key": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "credit_mode": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "active_provider": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "model_chain_json": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "auto_hire_guardians": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "updated_at": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        }
-      },
       "field_versions": {
         "config_key": 1,
         "credit_mode": 1,
@@ -934,8 +607,7 @@
       "record_keys": {
         "primary": {
           "kind": "hash"
-        },
-        "alternates": {}
+        }
       },
       "fields": [
         "provider_id",
@@ -1007,92 +679,6 @@
         "hard_model_mode": "Optional explicit hard-tier model choice mode: auto or pinned. Absence preserves legacy seeded-model compatibility."
       },
       "field_classifications": {},
-      "field_data_classifications": {
-        "provider_id": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "display_name": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "binary_path": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "priority_rank": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "enabled": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "credit_status": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "fast_model": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "normal_model": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "hard_model": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "auth_source": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "remaining_note": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "cooldown_until": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "total_calls": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "success_calls": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "failover_count": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "last_latency_ms": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "last_checked_at": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "last_error": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "fast_model_mode": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "normal_model_mode": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "hard_model_mode": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        }
-      },
       "field_versions": {
         "provider_id": 1,
         "display_name": 1,
@@ -1127,8 +713,7 @@
         "primary": {
           "kind": "hash_range",
           "range_type": "String"
-        },
-        "alternates": {}
+        }
       },
       "fields": [
         "route_id",
@@ -1170,52 +755,6 @@
         "created_at": "RFC 3339 UTC timestamp of the route execution."
       },
       "field_classifications": {},
-      "field_data_classifications": {
-        "route_id": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "caller_agent": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "tier": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "selected_provider": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "selected_model": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "outcome": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "latency_ms": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "attempts_json": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "prompt_preview": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "reply_preview": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "created_at": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        }
-      },
       "field_versions": {
         "route_id": 1,
         "caller_agent": 1,
@@ -1239,8 +778,7 @@
       "record_keys": {
         "primary": {
           "kind": "hash"
-        },
-        "alternates": {}
+        }
       },
       "fields": [
         "run_id",
@@ -1273,40 +811,6 @@
         "updated_at": "UTC time of the last project session update."
       },
       "field_classifications": {},
-      "field_data_classifications": {
-        "run_id": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "agent_id": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "state": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "lease_until": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "route_id": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "conflict_with": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "conflict_detail": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        },
-        "updated_at": {
-          "sensitivity_level": 0,
-          "data_domain": "general"
-        }
-      },
       "field_versions": {
         "run_id": 1,
         "agent_id": 1,
