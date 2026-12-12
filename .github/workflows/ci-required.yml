@@ -7,8 +7,9 @@
 #               (`lastdb dev`). That launcher seeds a company, writes and reads a work
 #               item through each key kind, and captures node status/request metadata.
 #               Actual output is an artifact for review, not a fixed-output fixture suite.
-#               It runs on two released LastDBs: the newest stable release is the gate,
-#               and the newest nightly is a warning that does not fail ci-required.
+#               It runs on two released LastDBs. The newest nightly is a warning
+#               that does not fail ci-required. The stable lane is advisory too
+#               until a stable LastDB with app API 2 ships.
 #               This repo does not build LastDB and has no scheduled run for LastDB changes.
 # package       checks the release asset of the built binary on every run.
 # app-ci-rules  the app CI rules lint, an error for this repo.
@@ -85,8 +86,9 @@ jobs:
       fail-fast: false
       matrix:
         lastdb: [stable, nightly]
-    # The stable LastDB is the gate. The nightly is a warning.
-    continue-on-error: ${{ matrix.lastdb == 'nightly' }}
+    # Stable lane advisory until a stable LastDB with app API 2 ships; re-require it after that release.
+    # Nightly stays a warning and does not fail ci-required.
+    continue-on-error: ${{ matrix.lastdb == 'stable' || matrix.lastdb == 'nightly' }}
     runs-on: macos-15
     timeout-minutes: 10
     steps:
