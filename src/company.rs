@@ -7,13 +7,13 @@
 //!
 //! Every wake-up is a message in the agent's inbox: mail from the owner or another agent, a
 //! child's result, one of its own alarms, or a change in data it watches.
+use crate::lastdb::mutation;
 use crate::lastdb::{LastDbClient, LastDbError, StoredRecord};
 use crate::schemas::{SCHEMA_AGENT_DOC, SCHEMA_COMM_MESSAGE};
 use crate::time_util::{
     format_rfc3339_millis, format_rfc3339_secs, inv_ts_range_key, now_epoch_ms, now_epoch_secs,
     now_rfc3339, parse_rfc3339_secs,
 };
-use lastdb_app_client::{Key, Write};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -254,7 +254,7 @@ pub async fn write_agent(
     agent: &Agent,
     revision: Option<&str>,
 ) -> Result<String, LastDbError> {
-    let key = Key::hash_range(COMPANY, &format!("{AGENT_PREFIX}{}", agent.id));
+    let key = mutation::key_range(COMPANY, &format!("{AGENT_PREFIX}{}", agent.id));
     let body = serde_json::to_string(agent)
         .map_err(|_| error(500, "agent_encode", "Cannot encode the agent"))?;
     let record = doc_record(
@@ -266,8 +266,8 @@ pub async fn write_agent(
         &agent.id,
     );
     let write = match revision {
-        Some(rev) => Write::replace(SCHEMA_AGENT_DOC, key, record, rev),
-        None => Write::create(SCHEMA_AGENT_DOC, key, record),
+        Some(rev) => mutation::replace(SCHEMA_AGENT_DOC, key, mutation::object(record)?, rev),
+        None => mutation::create(SCHEMA_AGENT_DOC, key, mutation::object(record)?),
     };
     Ok(db
         .write_list(vec![write])
@@ -388,11 +388,11 @@ pub async fn write_charter(
     text: &str,
     revision: Option<&str>,
 ) -> Result<(), LastDbError> {
-    let key = Key::hash_range(COMPANY, CHARTER);
+    let key = mutation::key_range(COMPANY, CHARTER);
     let record = doc_record(COMPANY, CHARTER, "charter", "Company charter", text, OWNER);
     let write = match revision {
-        Some(rev) => Write::replace(SCHEMA_AGENT_DOC, key, record, rev),
-        None => Write::create(SCHEMA_AGENT_DOC, key, record),
+        Some(rev) => mutation::replace(SCHEMA_AGENT_DOC, key, mutation::object(record)?, rev),
+        None => mutation::create(SCHEMA_AGENT_DOC, key, mutation::object(record)?),
     };
     db.write_list(vec![write]).await?;
     Ok(())
@@ -520,10 +520,10 @@ pub async fn send_with_priority(
         "created_at": now_rfc3339(),
         "sent_at": format_rfc3339_millis(epoch),
     });
-    db.write_list(vec![Write::create(
+    db.write_list(vec![mutation::create(
         SCHEMA_COMM_MESSAGE,
-        Key::hash_range(to, &range),
-        record,
+        mutation::key_range(to, &range),
+        mutation::object(record)?,
     )])
     .await?;
     Ok(id)
@@ -569,14 +569,14 @@ pub async fn mark_read(db: &LastDbClient, mail: &[Mail]) -> Result<(), LastDbErr
         .map(|m| {
             let mut record = m.record.clone();
             record["msg_status"] = json!("read");
-            Write::replace(
+            Ok(mutation::replace(
                 SCHEMA_COMM_MESSAGE,
-                Key::hash_range(&m.inbox, &m.range),
-                record,
+                mutation::key_range(&m.inbox, &m.range),
+                mutation::object(record)?,
                 &m.revision,
-            )
+            ))
         })
-        .collect();
+        .collect::<Result<_, LastDbError>>()?;
     match db.write_list(writes).await {
         Ok(_) => Ok(()),
         // A message changed meanwhile (it was read elsewhere): mark the rest one by one.
@@ -585,10 +585,10 @@ pub async fn mark_read(db: &LastDbClient, mail: &[Mail]) -> Result<(), LastDbErr
                 let mut record = m.record.clone();
                 record["msg_status"] = json!("read");
                 let _ = db
-                    .write_list(vec![Write::replace(
+                    .write_list(vec![mutation::replace(
                         SCHEMA_COMM_MESSAGE,
-                        Key::hash_range(&m.inbox, &m.range),
-                        record,
+                        mutation::key_range(&m.inbox, &m.range),
+                        mutation::object(record)?,
                         &m.revision,
                     )])
                     .await;
@@ -612,10 +612,10 @@ pub async fn add_note(db: &LastDbClient, agent: &str, text: &str) -> Result<(), 
     let slug = format!("{NOTE_PREFIX}{}", inv_ts_range_key(epoch, &short[..8]));
     let title: String = text.chars().take(80).collect();
     let record = doc_record(agent, &slug, "note", &title, text, agent);
-    db.write_list(vec![Write::create(
+    db.write_list(vec![mutation::create(
         SCHEMA_AGENT_DOC,
-        Key::hash_range(agent, &slug),
-        record,
+        mutation::key_range(agent, &slug),
+        mutation::object(record)?,
     )])
     .await?;
     Ok(())

@@ -1,16 +1,22 @@
 //! The one place lastcorp talks to LastDB: a small async facade over `lastdb_app_client`.
 //!
 //! The crate is blocking, so each call runs in `tokio::task::spawn_blocking` here and nowhere
-//! else. Busy refusals, key-filling waits, request splitting and the typed errors come from
-//! the crate. What stays is lastcorp's own shape: `StoredRecord`/`KeyObj`/`RangePage`, the
-//! keyed and range readers its code is written against, the WorkItem `finished` fields on
-//! every write, the conditional upsert, and the dashboard change counters.
+//! else. Requests, replies and refusals are the `lastdb_api` contract types; the generated
+//! client sends a retryable refusal of a whole request again and splits a long list. What
+//! stays is lastcorp's own shape: `StoredRecord`/`KeyObj`/`RangePage`, the keyed and range
+//! readers its code is written against, the WorkItem `finished` fields on every write, the
+//! conditional upsert, and the dashboard change counters.
 
-use lastdb_app_client::{
-    retry_busy, retry_key_filling, Answer, Changes, Client, Error, Key, Read, Record, Retry, Write,
-    Written, READS_PER_REQUEST,
+use lastdb_api::limits::READS_PER_REQUEST;
+use lastdb_api::{
+    KeyInput, OnlyTrue, OrderValue, Range, RangeAll, RangeFieldPrefix, RangePrefix, RangeSorted,
+    ReadByKey, ReadByRange, ReadKeyList, ReadRecordsPage, Record, SchemaName,
 };
-use serde_json::{json, Value};
+use lastdb_app_client::{
+    ApiError, CallOptions, ChangesRequest, Client, Error, ErrorCode, ReadItem, ReadRequest,
+    ReadResult, Retry, WriteItem, WriteReply, WriteRequest,
+};
+use serde_json::Value;
 use std::fmt;
 use std::time::Duration;
 
@@ -44,31 +50,44 @@ impl fmt::Display for LastDbError {
 
 impl std::error::Error for LastDbError {}
 
+impl LastDbError {
+    /// A write condition did not hold (409 `conflict`, reason `exists`, `absent` or
+    /// `revision`). Read again and decide.
+    pub fn is_conflict(&self) -> bool {
+        self.status == 409 && self.code == ErrorCode::Conflict.as_str()
+    }
+}
+
+impl From<&ApiError> for LastDbError {
+    fn from(api: &ApiError) -> Self {
+        LastDbError {
+            status: api.status,
+            code: api.error.code.as_str().to_string(),
+            message: api.error.message.clone(),
+            index: api.error.index,
+            reason: api.error.reason.map(|reason| reason.as_str().to_string()),
+        }
+    }
+}
+
 impl From<Error> for LastDbError {
     fn from(error: Error) -> Self {
-        let (status, code, index, reason) = match error.api() {
-            Some(api) => (api.status, api.code.clone(), api.index, api.reason.clone()),
-            None => {
-                let (status, code) = match &error {
-                    Error::NoSocket(_) | Error::Transport(_) | Error::NodeTooOld { .. } => {
-                        (503, "socket_error")
-                    }
-                    Error::Request(_) => (400, "request_refused"),
-                    _ => (502, "unexpected_reply"),
-                };
-                (status, code.to_string(), None, None)
+        if let Some(api) = error.api() {
+            return api.into();
+        }
+        let (status, code) = match &error {
+            Error::NoSocket(_) | Error::Transport(_) | Error::VersionMismatch { .. } => {
+                (503, "socket_error")
             }
-        };
-        let message = match error.api() {
-            Some(api) => api.message.clone(),
-            None => error.to_string(),
+            Error::Request(_) => (400, "request_refused"),
+            _ => (502, "unexpected_reply"),
         };
         LastDbError {
             status,
-            code,
-            message,
-            index,
-            reason,
+            code: code.to_string(),
+            message: error.to_string(),
+            index: None,
+            reason: None,
         }
     }
 }
@@ -95,7 +114,7 @@ impl From<Record> for StoredRecord {
                 range: r.key.range,
             },
             revision: r.revision,
-            record: r.record,
+            record: Value::Object(r.record.0),
             created_by: r.created_by,
         }
     }
@@ -108,8 +127,88 @@ pub struct RangePage {
     pub next_cursor: Option<String>,
 }
 
-/// The changes-list reply, as the crate types it.
+/// The changes-list reply, as the contract types it.
 pub use lastdb_app_client::ChangesReply;
+
+/// Constructors of the contract mutation types (`WriteItem`, `KeyInput`). The app sends the
+/// primary key and the complete record; LastDB computes the entries of marked fields.
+pub mod mutation {
+    use lastdb_api::write::{OpCreate, OpReplace};
+    use lastdb_api::{FieldValues, FilePatch, KeyInput, SchemaName, WriteCreate, WriteReplace};
+    use lastdb_app_client::WriteItem;
+    use serde_json::{Map, Value};
+
+    /// The fields of one record: the contract's field map. A record is a JSON object by type.
+    pub type Fields = Map<String, Value>;
+
+    /// The fields of a record held as a JSON value. A record is a JSON object; any other
+    /// value is refused here, before a request is built, and nothing is encoded in its place.
+    pub fn object(record: Value) -> Result<Fields, super::LastDbError> {
+        match record {
+            Value::Object(fields) => Ok(fields),
+            other => Err(super::LastDbError {
+                status: 400,
+                code: "record_not_object".to_string(),
+                message: format!(
+                    "a LastDB record is a JSON object of fields, not {}",
+                    match other {
+                        Value::Null => "null",
+                        Value::Bool(_) => "a boolean",
+                        Value::Number(_) => "a number",
+                        Value::String(_) => "a string",
+                        Value::Array(_) => "an array",
+                        Value::Object(_) => unreachable!(),
+                    }
+                ),
+                index: None,
+                reason: None,
+            }),
+        }
+    }
+
+    /// A key with a hash only.
+    pub fn key(hash: &str) -> KeyInput {
+        KeyInput {
+            hash: hash.to_string(),
+            range: None,
+        }
+    }
+
+    /// A key with a hash and a range.
+    pub fn key_range(hash: &str, range: &str) -> KeyInput {
+        KeyInput {
+            hash: hash.to_string(),
+            range: Some(range.to_string()),
+        }
+    }
+
+    /// `op: create`: the key must be absent.
+    pub fn create(schema: &str, key: KeyInput, record: Fields) -> WriteItem {
+        WriteItem::Create(WriteCreate {
+            database: None,
+            schema: SchemaName(schema.to_string()),
+            op: OpCreate,
+            key,
+            record: FieldValues(record),
+            file: None,
+            inline_file: None,
+        })
+    }
+
+    /// `op: replace` at `revision`.
+    pub fn replace(schema: &str, key: KeyInput, record: Fields, revision: &str) -> WriteItem {
+        WriteItem::Replace(WriteReplace {
+            database: None,
+            schema: SchemaName(schema.to_string()),
+            op: OpReplace,
+            key,
+            record: FieldValues(record),
+            revision: revision.to_string(),
+            file: FilePatch::Absent,
+            inline_file: FilePatch::Absent,
+        })
+    }
+}
 
 /// Batched `/v1/read` calls in flight for one keyed read.
 const READ_CONCURRENCY: usize = 4;
@@ -117,10 +216,72 @@ const READ_CONCURRENCY: usize = 4;
 /// Most runs of one read that LastDB refuses while a marked field is still filling.
 const KEY_FILLING_ATTEMPTS: u32 = 30;
 
-fn key_of(hash: &str, range: Option<&str>) -> Key {
-    match range {
-        Some(r) => Key::hash_range(hash, r),
-        None => Key::hash(hash),
+fn key_of(hash: &str, range: Option<&str>) -> KeyInput {
+    KeyInput {
+        hash: hash.to_string(),
+        range: range.map(str::to_string),
+    }
+}
+
+fn by_key(schema: &str, key: KeyInput) -> ReadItem {
+    ReadItem::ByKey(ReadByKey {
+        database: None,
+        schema: SchemaName(schema.to_string()),
+        key,
+        via: None,
+        limit: None,
+        cursor: None,
+        keys_only: None,
+        file: None,
+        file_dir: None,
+    })
+}
+
+/// One read list on the blocking client. The generated client sends a retryable refusal of
+/// the whole request again (up to `attempts` runs). A read item refused with a retryable
+/// code (a busy node, a key that LastDB is still filling) is answered inside HTTP 200, so
+/// the list is sent again here, up to the same number of runs.
+fn read_blocking(
+    client: &Client,
+    reads: Vec<ReadItem>,
+    attempts: u32,
+) -> Result<Vec<ReadResult>, Error> {
+    let request = ReadRequest { reads };
+    let retry = Retry {
+        attempts,
+        ..Retry::DEFAULT
+    };
+    let options = CallOptions {
+        retry: Some(retry),
+        ..CallOptions::NONE
+    };
+    let mut run = 1u32;
+    loop {
+        let results = client.read(&request, &options)?.results;
+        let refused = results.iter().find_map(|result| match result {
+            ReadResult::Error(envelope) => Some(ApiError::item(envelope)),
+            _ => None,
+        });
+        match refused {
+            Some(api) if api.retryable() && run < attempts => {
+                std::thread::sleep(Duration::from_millis(
+                    Retry::DEFAULT.first_delay.as_millis() as u64 * (1u64 << (run - 1).min(3)),
+                ));
+                run += 1;
+            }
+            _ => return Ok(results),
+        }
+    }
+}
+
+/// The records page of one read answer, or the item's refusal.
+fn records_page(result: ReadResult) -> Result<ReadRecordsPage, Error> {
+    match result {
+        ReadResult::Records(page) => Ok(page),
+        ReadResult::Keys(_) => Err(Error::Unexpected(
+            "a key page answered a record read".to_string(),
+        )),
+        ReadResult::Error(envelope) => Err(Error::Api(Box::new(ApiError::item(&envelope)))),
     }
 }
 
@@ -141,8 +302,8 @@ where
 }
 
 impl LastDbClient {
-    /// The crate finds the socket: `LASTDB_SOCKET_PATH` (the launcher gives the app socket), then
-    /// `FOLDDB_SOCKET_PATH`, then the owner socket in the LastDB home. Nothing is checked until
+    /// The crate finds the socket: `LASTDB_SOCKET_PATH` (the launcher gives the app socket),
+    /// then the owner socket in `LASTDB_HOME` (default `~/.lastdb`). Nothing is checked until
     /// the first call, so `lastcorp help` and `--version` run with no node.
     pub fn from_env() -> Self {
         let socket = lastdb_app_client::socket_path().unwrap_or_default();
@@ -158,10 +319,10 @@ impl LastDbClient {
     /// A read list of any length: 64 reads per call, up to `READ_CONCURRENCY` calls in flight,
     /// one answer per read in order. last-corp keeps no copy of records: every read goes to
     /// LastDB, whose warm set is the only cache.
-    async fn read_list(&self, reads: Vec<Read>) -> Result<Vec<Answer>, LastDbError> {
-        let calls: Vec<Vec<Read>> = reads
+    async fn read_list(&self, reads: Vec<ReadItem>) -> Result<Vec<ReadResult>, LastDbError> {
+        let calls: Vec<Vec<ReadItem>> = reads
             .chunks(READS_PER_REQUEST)
-            .map(<[Read]>::to_vec)
+            .map(<[ReadItem]>::to_vec)
             .collect();
         let mut out = Vec::with_capacity(reads.len());
         for group in calls.chunks(READ_CONCURRENCY) {
@@ -170,7 +331,9 @@ impl LastDbClient {
                 .cloned()
                 .map(|chunk| {
                     let client = self.client.clone();
-                    tokio::task::spawn_blocking(move || client.read_many(&chunk, Retry::default()))
+                    tokio::task::spawn_blocking(move || {
+                        read_blocking(&client, chunk, Retry::DEFAULT.attempts)
+                    })
                 })
                 .collect();
             for task in tasks {
@@ -183,16 +346,17 @@ impl LastDbClient {
     /// Records by key: one entry per key, in key order; `None` when the record does not exist.
     async fn read_keyed(
         &self,
-        keys: Vec<(String, Key)>,
+        keys: Vec<(String, KeyInput)>,
     ) -> Result<Vec<Option<StoredRecord>>, LastDbError> {
-        let reads: Vec<Read> = keys.iter().map(|(s, k)| Read::key(s, k.clone())).collect();
+        let reads: Vec<ReadItem> = keys.into_iter().map(|(s, k)| by_key(&s, k)).collect();
         let mut out = Vec::with_capacity(reads.len());
         for answer in self.read_list(reads).await? {
             match answer {
-                Answer::Error(api) if api.code == "not_found" => out.push(None),
+                ReadResult::Error(envelope) if envelope.error.code == ErrorCode::NotFound => {
+                    out.push(None)
+                }
                 other => out.push(
-                    other
-                        .into_records()
+                    records_page(other)
                         .map_err(LastDbError::from)?
                         .records
                         .into_iter()
@@ -237,14 +401,25 @@ impl LastDbClient {
         let mut out = Vec::new();
         let mut cursor: Option<String> = None;
         loop {
-            let mut read = Read::key_list(schema).limit(500);
-            if let Some(c) = &cursor {
-                read = read.cursor(c);
-            }
+            let read = ReadItem::KeyList(ReadKeyList {
+                database: None,
+                schema: SchemaName(schema.to_string()),
+                keys_only: OnlyTrue,
+                limit: Some(500),
+                cursor: cursor.take(),
+            });
             let Some(first) = self.read_list(vec![read]).await?.into_iter().next() else {
                 break;
             };
-            let page = first.into_keys().map_err(LastDbError::from)?;
+            let page = match first {
+                ReadResult::Keys(page) => page,
+                ReadResult::Records(_) => {
+                    return Err(
+                        Error::Unexpected("a record page answered a key list".to_string()).into(),
+                    )
+                }
+                ReadResult::Error(envelope) => return Err((&ApiError::item(&envelope)).into()),
+            };
             out.extend(page.keys.into_iter().filter_map(|k| {
                 k.hash.map(|hash| KeyObj {
                     hash,
@@ -309,18 +484,15 @@ impl LastDbClient {
             .await
     }
 
-    async fn read_range_item(&self, read: Read) -> Result<RangePage, LastDbError> {
+    async fn read_range_item(&self, read: ReadItem) -> Result<RangePage, LastDbError> {
         let page = blocking(&self.client, move |c| {
-            retry_key_filling(KEY_FILLING_ATTEMPTS, || {
-                match c
-                    .read_many(std::slice::from_ref(&read), Retry::default())?
-                    .into_iter()
-                    .next()
-                {
-                    Some(answer) => answer.into_records().map(Some),
-                    None => Ok(None),
-                }
-            })
+            match read_blocking(&c, vec![read], KEY_FILLING_ATTEMPTS)?
+                .into_iter()
+                .next()
+            {
+                Some(answer) => records_page(answer).map(Some),
+                None => Ok(None),
+            }
         })
         .await?;
         Ok(match page {
@@ -332,18 +504,24 @@ impl LastDbClient {
         })
     }
 
-    /// One conditional write list (all or nothing). The app sends no alternate key values: LastDB computes the entries of marked
-    /// fields. Returns the new revisions. A busy refusal is sent again by the crate.
-    pub(crate) async fn write_list(&self, mutations: Vec<Write>) -> Result<Vec<String>, Error> {
+    /// One conditional write list (all or nothing). The app sends no alternate key values:
+    /// LastDB computes the entries of marked fields. Returns the new revisions. A busy refusal
+    /// is sent again by the generated client; a failed write condition is
+    /// `LastDbError::is_conflict`.
+    pub(crate) async fn write_list(
+        &self,
+        mutations: Vec<WriteItem>,
+    ) -> Result<Vec<String>, LastDbError> {
         let written = blocking(&self.client, move |c| {
-            retry_busy(Retry::default(), || c.write(&mutations, None))
+            c.write(&WriteRequest { mutations }, &CallOptions::NONE)
         })
         .await;
         match written? {
-            Written::Applied { revisions } => Ok(revisions),
-            Written::Pending { .. } => Err(Error::Unexpected(
+            WriteReply::Applied(applied) => Ok(applied.revisions),
+            WriteReply::Pending(_) => Err(Error::Unexpected(
                 "the write became a proposal, not a commit".to_string(),
-            )),
+            )
+            .into()),
         }
     }
 
@@ -355,7 +533,7 @@ impl LastDbClient {
         range: Option<&str>,
         record: Value,
     ) -> Result<String, LastDbError> {
-        let m = Write::create(schema, key_of(hash, range), record);
+        let m = mutation::create(schema, key_of(hash, range), mutation::object(record)?);
         Ok(self
             .write_list(vec![m])
             .await?
@@ -382,8 +560,10 @@ impl LastDbClient {
             let to_write = new_record.clone();
             let key = key_of(hash, range);
             let mutation = match &existing {
-                None => Write::create(schema, key, to_write),
-                Some(cur) => Write::replace(schema, key, to_write, &cur.revision),
+                None => mutation::create(schema, key, mutation::object(to_write)?),
+                Some(cur) => {
+                    mutation::replace(schema, key, mutation::object(to_write)?, &cur.revision)
+                }
             };
             match self.write_list(vec![mutation]).await {
                 Ok(revisions) => {
@@ -403,7 +583,7 @@ impl LastDbClient {
                     tokio::time::sleep(Duration::from_millis(30)).await;
                     continue;
                 }
-                Err(err) => return Err(err.into()),
+                Err(err) => return Err(err),
             }
         }
 
@@ -426,12 +606,14 @@ impl LastDbClient {
         schemas: Option<&[&str]>,
         limit: usize,
     ) -> Result<ChangesReply, LastDbError> {
-        let mut request = Changes::default().after(after).limit(limit.min(500) as u32);
-        if let Some(list) = schemas {
-            request = request.schemas(list);
-        }
+        let request = ChangesRequest {
+            after: Some(after),
+            limit: Some(limit.min(500)),
+            schemas: schemas.map(|list| list.iter().map(|s| s.to_string()).collect()),
+            ..ChangesRequest::default()
+        };
         Ok(blocking(&self.client, move |c| {
-            retry_busy(Retry::default(), || c.changes(&request))
+            c.changes(&request, &CallOptions::NONE)
         })
         .await?)
     }
@@ -448,21 +630,31 @@ fn range_read(
     via: Option<&str>,
     cursor: Option<&str>,
     limit: usize,
-) -> Read {
-    let mut range = serde_json::Map::new();
-    if let Some(h) = hash {
-        range.insert("hash".to_string(), json!(h));
-    }
-    if let Some(p) = prefix.filter(|p| !p.is_empty()) {
-        let value = if via.is_some() { json!([p]) } else { json!(p) };
-        range.insert("prefix".to_string(), value);
-    }
-    let mut read = Read::range(schema, Value::Object(range)).limit(limit.min(1000) as u32);
-    if let Some(v) = via {
-        read = read.via(v);
-    }
-    if let Some(c) = cursor.filter(|c| !c.is_empty()) {
-        read = read.cursor(c);
-    }
-    read
+) -> ReadItem {
+    let prefix = prefix.filter(|p| !p.is_empty());
+    let range = match (hash, prefix, via.is_some()) {
+        (None, _, _) => Range::Sorted(RangeSorted {}),
+        (Some(h), None, _) => Range::All(RangeAll {
+            hash: h.to_string(),
+        }),
+        (Some(h), Some(p), true) => Range::FieldPrefix(RangeFieldPrefix {
+            hash: Some(h.to_string()),
+            prefix: vec![OrderValue::String(p.to_string())],
+        }),
+        (Some(h), Some(p), false) => Range::Prefix(RangePrefix {
+            hash: h.to_string(),
+            prefix: p.to_string(),
+        }),
+    };
+    ReadItem::ByRange(ReadByRange {
+        database: None,
+        schema: SchemaName(schema.to_string()),
+        range,
+        via: via.map(str::to_string),
+        limit: Some(limit.min(1000)),
+        cursor: cursor.filter(|c| !c.is_empty()).map(str::to_string),
+        keys_only: None,
+        file: None,
+        file_dir: None,
+    })
 }
