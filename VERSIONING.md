@@ -44,6 +44,8 @@ Version 0.5.33 repairs the work-repair pipeline: repository existence and reacha
 
 0.7.2 pins those crates to 2.0.0 (`lastdb_api` wire API 62). SDK 1.0.0 speaks API 58 and refuses current LastDB nodes. The manifest stays on app API 2: record keys declare `primary` only, and `record_keys.alternates` and `field_data_classifications` stay omitted. No schema, key layout or stored data format changes. It needs a LastDB that serves app API 2 at wire API 62.
 
+0.7.3 requires `brain: ^3.0.0`, the Brain release on the strict LastDB contract (app API 2). No Brain 2.x release exists at app API 2, so 0.7.2 could not resolve its dependencies on a strict node.
+
 An incompatible public change increments the experimental minor version after compatibility review. Compatible fixes, documentation and release tooling increment the patch. Experimental status does not permit data loss.
 
 Version 0.5.34 adds opt-in agent-owned management and a common Codex runner. The new `agent` and run-scoped `tool` commands use existing AgentDoc/AgentState/AgentRegistry/WorkItem/CommMessage schemas and preserve their primary keys. Management-only native CI captures are separate from actual model delegation evidence. Legacy dispatch, recovery and UI controls refuse managed records; ordinary agents keep the existing execution path. Managed data is never converted back to legacy work automatically. This release is the compatibility floor after managed work is created; do not downgrade that data to 0.5.33. Browser and independently bound Brain execution are not advertised by this initial runner. No engine, SDK, schema, key, primary-data conversion or access grant changes are required.
