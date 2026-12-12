@@ -101,7 +101,7 @@ jobs:
           bun-version: '1.3.14'
       - name: Fetch the newest LastDB ${{ matrix.lastdb }} (programs only)
         id: lastdb
-        uses: EdgeVector/.github/lastdb-node@4f077922ba4692c03e53a440dffd2ed294f39bf8
+        uses: EdgeVector/.github/lastdb-node@a8f003dbf8c78e56dfa5801ea0435be74965c5dc
         with:
           channel: ${{ matrix.lastdb }}
           start: "false"
@@ -176,11 +176,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: EdgeVector/.github/app-ci-rules@fd4ca1be458f27c5224464f64fdba285c461786b
+      - uses: EdgeVector/.github/app-ci-rules@a8f003dbf8c78e56dfa5801ea0435be74965c5dc
         with:
           fail-on-findings: "true"
       - name: Check that CI points down the layers
-        uses: EdgeVector/.github/repo-layer-check@cdfc526f998ce1961183f4195458a4384356fd6a
+        uses: EdgeVector/.github/repo-layer-check@a8f003dbf8c78e56dfa5801ea0435be74965c5dc
         with:
           fail-on-findings: "true"
 
@@ -238,7 +238,7 @@ jobs:
           persist-credentials: false
       - name: Fetch the newest stable LastDB (programs only)
         id: lastdb
-        uses: EdgeVector/.github/lastdb-node@4f077922ba4692c03e53a440dffd2ed294f39bf8
+        uses: EdgeVector/.github/lastdb-node@a8f003dbf8c78e56dfa5801ea0435be74965c5dc
         with:
           start: "false"
       - name: Put the native app launcher on PATH
