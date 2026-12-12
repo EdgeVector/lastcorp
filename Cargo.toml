@@ -18,9 +18,9 @@ serde_json = "1.0"
 tokio = { version = "1.0", features = ["full"] }
 uuid = { version = "1.0", features = ["v4"] }
 axum = "0.8"
-# Not on crates.io yet: the strict contract crates at the LastDB nightly that serves app API 2.
-lastdb_api = { git = "https://github.com/EdgeVector/lastdb.git", rev = "cf305528734433fd03cf3c3c4d82146667be439a" }
-lastdb_app_client = { git = "https://github.com/EdgeVector/lastdb.git", rev = "cf305528734433fd03cf3c3c4d82146667be439a" }
+# Strict contract crates, published as 1.0.0. They require a LastDB that serves app API 2.
+lastdb_api = "1.0.0"
+lastdb_app_client = "1.0.0"
 libc = "0.2"
 sha2 = "0.10"
 

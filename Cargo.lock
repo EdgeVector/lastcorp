@@ -300,7 +300,8 @@ dependencies = [
 [[package]]
 name = "lastdb_api"
 version = "1.0.0"
-source = "git+https://github.com/EdgeVector/lastdb.git?rev=cf305528734433fd03cf3c3c4d82146667be439a#cf305528734433fd03cf3c3c4d82146667be439a"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a43fc3f96fa0843119c4516ef4c16220c86353e1d8cbdca9d5403da59a0c535e"
 dependencies = [
  "serde",
  "serde_json",
@@ -309,7 +310,8 @@ dependencies = [
 [[package]]
 name = "lastdb_app_client"
 version = "1.0.0"
-source = "git+https://github.com/EdgeVector/lastdb.git?rev=cf305528734433fd03cf3c3c4d82146667be439a#cf305528734433fd03cf3c3c4d82146667be439a"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cdac23e5f0fcb97da34ecd6312f29504d942b0311fff8bd7de5dd152c7b8f1d4"
 dependencies = [
  "lastdb_api",
  "serde",
