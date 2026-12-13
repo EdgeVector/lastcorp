@@ -210,7 +210,7 @@ pub mod mutation {
     }
 }
 
-/// Batched `/v1/read` calls in flight for one keyed read.
+/// Batched `/app/read` calls in flight for one keyed read.
 const READ_CONCURRENCY: usize = 4;
 
 /// Most runs of one read that LastDB refuses while a marked field is still filling.
@@ -312,7 +312,7 @@ impl LastDbClient {
         }
     }
 
-    /// Ask the node which app API it serves (`GET /v1/version`) and refuse when it is not the
+    /// Ask the node which app API it serves (`GET /app/version`) and refuse when it is not the
     /// version this binary is built against. Every database command calls this first, so a
     /// node on another app API gets one plain refusal instead of a failure in mid-command.
     pub async fn check_version(&self) -> Result<(), LastDbError> {
@@ -608,7 +608,7 @@ impl LastDbClient {
         })
     }
 
-    /// Read LastDB change stream (`POST /v1/x/changes`).
+    /// Read LastDB change stream (`POST /app/x/changes`).
     pub async fn changes(
         &self,
         after: u64,
