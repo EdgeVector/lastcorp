@@ -6,6 +6,8 @@ from the released parent. It is not a resolver for an unpublished candidate.
 When the candidate changes its dependency map, the released self cannot
 resolve it. Then the baseline installs the candidate's declared dependencies
 directly (`changed_dependency_baseline`), with the same exact-plan review.
+The same route applies when the registry lists no released self for the node's
+app API, which is the case for the first release at a new app API.
 """
 
 from __future__ import annotations
@@ -199,17 +201,26 @@ def validate_receipts(receipts: object, listings: dict[str, dict]) -> None:
 def released_self_or_dependencies(candidate: dict, directory: Path) -> list[str]:
     """The released self when its dependency map is the candidate's; else the declared dependencies."""
     app = candidate["app_id"]
-    code, stdout = run_native(["app", "info", app, "--env", "prod", "--channel", "next", "--json"],
-                              directory, "released")
-    require(code == 0, "released self listing is unreadable")
-    released = read_json(stdout)
-    require(isinstance(released, dict), "released self listing is not an object")
-    if dependencies(released) == dependencies(candidate):
-        return [app]
+    # The registry lists releases per app API. On the first release at a new app API this node
+    # finds no released self: the command exits non-zero and prints no listing. Then the
+    # declared dependencies are the baseline. A registry that cannot be read fails the install
+    # that follows, so this route does not hide an outage.
+    code, stdout = run_native(
+        ["app", "list", app, "--catalog-entry", "--env", "prod", "--channel", "next", "--json"],
+        directory, "released")
+    reason = "Candidate changes its dependency map"
+    if code == 0:
+        released = read_json(stdout)
+        require(isinstance(released, dict), "released self listing is not an object")
+        require(released.get("app_id") == app, "released self listing names another app")
+        if dependencies(released) == dependencies(candidate):
+            return [app]
+    else:
+        require(stdout.stat().st_size == 0, "released self lookup failed with unexpected output")
+        reason = "No released self is listed for this node's app API"
     roots = sorted(dependencies(candidate))
     require(roots, "a changed dependency map with no dependencies needs no baseline")
-    print(f"Candidate changes its dependency map; installing its declared dependencies {roots}",
-          flush=True)
+    print(f"{reason}; installing the candidate's declared dependencies {roots}", flush=True)
     return roots
 
 

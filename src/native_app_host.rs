@@ -451,8 +451,9 @@ async fn channel(request: &Value) -> Result<Value, String> {
         request,
         &[
             "app".into(),
-            "info".into(),
+            "list".into(),
             field(target, "app_id", 100)?,
+            "--catalog-entry".into(),
             "--env".into(),
             field(target, "env", 8)?,
             "--channel".into(),
