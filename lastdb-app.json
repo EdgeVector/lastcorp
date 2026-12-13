@@ -1,7 +1,7 @@
 {
   "app_id": "lastcorp",
-  "app_api_version": 3,
-  "version": "0.8.0",
+  "app_api_version": 5,
+  "version": "0.9.0",
   "skills": {
     "lastcorp-inspect-company": {
       "path": "skills/lastcorp-inspect-company/SKILL.md",
@@ -47,10 +47,10 @@
   },
   "audience": "public",
   "dependencies": {
-    "brain": "^4.0.0",
-    "lastsecrets": "^3.0.0",
-    "papercuts": "^0.6.0",
-    "shipyard": "^0.3.0"
+    "brain": "^5.0.0",
+    "lastsecrets": "^4.0.0",
+    "papercuts": "^0.7.0",
+    "shipyard": "^0.4.0"
   },
   "access": {
     "read": [
