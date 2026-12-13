@@ -89,6 +89,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let db = LastDbClient::from_env();
+    if !matches!(
+        subcmd,
+        "serve" | "agents" | "inspect" | "send" | "chat" | "mail" | "stop" | "charter" | "router"
+    ) {
+        eprintln!("unknown command `{subcmd}`\n\n{HELP}");
+        std::process::exit(2);
+    }
+    db.check_version().await?;
     match subcmd {
         "serve" => serve(db, &args).await,
         "agents" => {

@@ -55,12 +55,13 @@ echo "== manifest =="
 want_version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
 jq -e --arg version "$want_version" '
   .app_id == "lastcorp"
-  and .app_api_version == 2
+  and .app_api_version == 3
   and .version == $version
   and .audience == "public"
-  and (.dependencies == {"brain": "^3.0.0", "lastsecrets": "^2.0.0", "papercuts": "^0.5.0", "shipyard": "^0.2.0"})
+  and (.dependencies == {"brain": "^4.0.0", "lastsecrets": "^3.0.0", "papercuts": "^0.6.0", "shipyard": "^0.3.0"})
   and (.schemas | length == 11)
-  and (.schemas | all(. as $s | $s.owner_app_id == "lastcorp" and ($s.fields | all(. as $f | $s.field_types[$f] != null and $s.field_descriptions[$f] != null))))
+  and (.schemas | all(has("owner_app_id") or has("identity_hash") or has("identity_hash_algo_version") | not))
+  and (.schemas | all(. as $s | ($s.fields | all(. as $f | $s.field_types[$f] != null and $s.field_descriptions[$f] != null))))
   and (.schemas | all(.record_keys | has("alternates") | not))
   and ([.schemas[] | select(has("field_keys")) | {(.name): .field_keys}] | add == {
         "ActionLedger": {"actor_id": {"alternate_key": true}},

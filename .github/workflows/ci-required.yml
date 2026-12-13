@@ -9,7 +9,8 @@
 #               Actual output is an artifact for review, not a fixed-output fixture suite.
 #               It runs on two released LastDBs. The newest nightly is a warning
 #               that does not fail ci-required. The stable lane is advisory too
-#               until a stable LastDB with app API 2 ships.
+#               until a stable LastDB with app API 3 ships.
+#               The nightly lane is the one that speaks app API 3; read its result on each PR.
 #               This repo does not build LastDB and has no scheduled run for LastDB changes.
 # package       checks the release asset of the built binary on every run.
 # app-ci-rules  the app CI rules lint, an error for this repo.
@@ -86,7 +87,7 @@ jobs:
       fail-fast: false
       matrix:
         lastdb: [stable, nightly]
-    # Stable lane advisory until a stable LastDB with app API 2 ships; re-require it after that release.
+    # Stable lane advisory until a stable LastDB with app API 3 ships; re-require it after that release.
     # Nightly stays a warning and does not fail ci-required.
     continue-on-error: ${{ matrix.lastdb == 'stable' || matrix.lastdb == 'nightly' }}
     runs-on: macos-15

@@ -1,7 +1,7 @@
 {
   "app_id": "lastcorp",
-  "app_api_version": 2,
-  "version": "0.7.4",
+  "app_api_version": 3,
+  "version": "0.8.0",
   "skills": {
     "lastcorp-inspect-company": {
       "path": "skills/lastcorp-inspect-company/SKILL.md",
@@ -47,10 +47,10 @@
   },
   "audience": "public",
   "dependencies": {
-    "brain": "^3.0.0",
-    "lastsecrets": "^2.0.0",
-    "papercuts": "^0.5.0",
-    "shipyard": "^0.2.0"
+    "brain": "^4.0.0",
+    "lastsecrets": "^3.0.0",
+    "papercuts": "^0.6.0",
+    "shipyard": "^0.3.0"
   },
   "access": {
     "read": [
@@ -87,7 +87,6 @@
   "schemas": [
     {
       "name": "AgentRegistry",
-      "owner_app_id": "lastcorp",
       "descriptive_name": "AgentRegistry",
       "purpose_statement": "Registered teammates and leadership roles in the autonomous company.",
       "schema_type": "Hash",
@@ -136,7 +135,6 @@
     },
     {
       "name": "AgentState",
-      "owner_app_id": "lastcorp",
       "descriptive_name": "AgentState",
       "purpose_statement": "Live operational state, charter, peer topology, cadence, and signal summary for one teammate.",
       "schema_type": "Hash",
@@ -213,7 +211,6 @@
     },
     {
       "name": "AgentDoc",
-      "owner_app_id": "lastcorp",
       "descriptive_name": "AgentDoc",
       "purpose_statement": "Persistent markdown documents partitioned by owner_id (GLOBAL contracts or per-teammate goals, memory, and runbooks).",
       "schema_type": "HashRange",
@@ -263,7 +260,6 @@
     },
     {
       "name": "CommMessage",
-      "owner_app_id": "lastcorp",
       "descriptive_name": "CommMessage",
       "purpose_statement": "Mailbox and conversation messages partitioned by inbox_id with by_thread alternate key.",
       "schema_type": "HashRange",
@@ -345,7 +341,6 @@
     },
     {
       "name": "WorkItem",
-      "owner_app_id": "lastcorp",
       "descriptive_name": "WorkItem",
       "purpose_statement": "Tracked task, feature delivery, staffing proposal, or bug repair governed by CEO and CTO.",
       "schema_type": "Hash",
@@ -443,7 +438,6 @@
     },
     {
       "name": "ActionLedger",
-      "owner_app_id": "lastcorp",
       "descriptive_name": "ActionLedger",
       "purpose_statement": "Immutable chronological audit log of executive, teammate, and founder actions.",
       "schema_type": "HashRange",
@@ -502,7 +496,6 @@
     },
     {
       "name": "DailyDigest",
-      "owner_app_id": "lastcorp",
       "descriptive_name": "DailyDigest",
       "purpose_statement": "COO daily executive briefing summarizing health, open PRs, and decisions waiting on the founder.",
       "schema_type": "Hash",
@@ -555,7 +548,6 @@
     },
     {
       "name": "CompanyConfig",
-      "owner_app_id": "lastcorp",
       "descriptive_name": "CompanyConfig",
       "purpose_statement": "Global runtime configuration for AI credit posture and autonomous staffing.",
       "schema_type": "Hash",
@@ -600,7 +592,6 @@
     },
     {
       "name": "ProviderCredit",
-      "owner_app_id": "lastcorp",
       "descriptive_name": "ProviderCredit",
       "purpose_statement": "Tracks each local LLM CLI harness, priority rank, credit availability, models, and call counters.",
       "schema_type": "Hash",
@@ -705,7 +696,6 @@
     },
     {
       "name": "RouteDecisionLog",
-      "owner_app_id": "lastcorp",
       "descriptive_name": "RouteDecisionLog",
       "purpose_statement": "Newest-first audit log of LLM routing decisions, attempted legs, and latency.",
       "schema_type": "HashRange",
@@ -771,7 +761,6 @@
     },
     {
       "name": "ProjectRun",
-      "owner_app_id": "lastcorp",
       "descriptive_name": "Project Run",
       "purpose_statement": "Latest LastCorp session for one project. The hash is the project register yard and slug. Conversation history is in CommMessage.",
       "schema_type": "Hash",

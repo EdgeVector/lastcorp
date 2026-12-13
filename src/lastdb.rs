@@ -76,9 +76,9 @@ impl From<Error> for LastDbError {
             return api.into();
         }
         let (status, code) = match &error {
-            Error::NoSocket(_) | Error::Transport(_) | Error::VersionMismatch { .. } => {
-                (503, "socket_error")
-            }
+            Error::NoSocket(_) | Error::Transport(_) => (503, "socket_error"),
+            // A plain refusal: this LastCorp and the node speak different app API versions.
+            Error::VersionMismatch { .. } => (409, "app_api_version_mismatch"),
             Error::Request(_) => (400, "request_refused"),
             _ => (502, "unexpected_reply"),
         };
@@ -310,6 +310,15 @@ impl LastDbClient {
         Self {
             client: Client::at(&socket, "lastcorp"),
         }
+    }
+
+    /// Ask the node which app API it serves (`GET /v1/version`) and refuse when it is not the
+    /// version this binary is built against. Every database command calls this first, so a
+    /// node on another app API gets one plain refusal instead of a failure in mid-command.
+    pub async fn check_version(&self) -> Result<(), LastDbError> {
+        blocking(&self.client, |client| client.check_version().map(|_| ()))
+            .await
+            .map_err(LastDbError::from)
     }
 
     pub fn socket_path(&self) -> String {
