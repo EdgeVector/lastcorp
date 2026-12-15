@@ -68,7 +68,7 @@ pub fn startup_executable() -> Result<&'static Path, String> {
     Ok(process_identity()?.executable.as_path())
 }
 
-/// Resolve the orchestrator's sole MCP adapter to the captured native image,
+/// Resolve the agent's sole MCP adapter to the captured native image,
 /// never a model-provided command or the registry's mutable current link.
 pub(crate) fn scoped_mcp_executable(
     extra_env: &[(String, String)],
@@ -825,9 +825,7 @@ fn validate(request: &Request, own_device: u64, own_inode: u64) -> Result<(), St
     if own_device != tool.dev() || own_inode != tool.ino() {
         return Err("Provider bridge tool is not this installed native binary".into());
     }
-    if request.execution_role.is_orchestrator() {
-        scoped_mcp_executable(&request.extra_env)?;
-    }
+    scoped_mcp_executable(&request.extra_env)?;
     let git_dirs = request
         .extra_env
         .iter()

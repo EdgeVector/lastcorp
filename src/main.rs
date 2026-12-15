@@ -13,6 +13,7 @@ mod schemas;
 mod secretary;
 mod shifts;
 mod time_util;
+mod tool_mcp;
 mod tools;
 mod web;
 
@@ -33,6 +34,7 @@ const HELP: &str = "lastcorp: a company of agents on LastDB.
   lastcorp stop <id>                 stop an agent and everyone under it
   lastcorp charter [--set <file>]    read or replace the company charter
   lastcorp router [status|probe]     the model provider
+  lastcorp tool-mcp                  scoped company tools over stdio
   lastcorp tool <op>                 an agent's tool call (inside a turn only)
   lastcorp provider-host ...         the native helper that runs model turns
   lastcorp schemas | --version";
@@ -77,6 +79,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             return Ok(());
         }
         // An agent's tool call: a client of the running company, never a database client.
+        "tool-mcp" => {
+            if args.len() != 1 {
+                return Err("usage: lastcorp tool-mcp".into());
+            }
+            tool_mcp::serve().await?;
+            return Ok(());
+        }
         "tool" => {
             let result = shifts::tool_client(&args[1..]).await?;
             println!("{}", serde_json::to_string_pretty(&result)?);

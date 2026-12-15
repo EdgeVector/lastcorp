@@ -40,7 +40,8 @@ struct Turn {
     stopped: bool,
     /// The agent called `leave` in this turn: let the turn finish.
     left_itself: bool,
-    tool_calls: u32,
+    token: Option<String>,
+    tool_succeeded: bool,
     /// Mail the secretary holds until this turn ends, and since when (epoch seconds).
     held: usize,
     held_since: Option<u64>,
@@ -69,7 +70,6 @@ pub struct Runtime {
     socket: PathBuf,
     tool_bin: String,
     turns: Mutex<HashMap<String, Turn>>,
-    tokens: Mutex<HashMap<String, String>>,
     dirty: Mutex<HashSet<String>>,
     all_dirty: Mutex<bool>,
     continues: Mutex<HashMap<String, u32>>,
@@ -120,7 +120,6 @@ impl Runtime {
             socket,
             tool_bin,
             turns: Mutex::new(HashMap::new()),
-            tokens: Mutex::new(HashMap::new()),
             dirty: Mutex::new(HashSet::new()),
             all_dirty: Mutex::new(true),
             continues: Mutex::new(HashMap::new()),
@@ -450,7 +449,8 @@ impl Runtime {
                             interrupted: false,
                             stopped: false,
                             left_itself: false,
-                            tool_calls: 0,
+                            token: None,
+                            tool_succeeded: false,
                             held: 0,
                             held_since: None,
                             seen: Vec::new(),
@@ -590,9 +590,7 @@ impl Runtime {
     }
 
     async fn end_turn(&self, id: &str) -> Option<Turn> {
-        let turn = self.turns.lock().await.remove(id);
-        self.tokens.lock().await.retain(|_, agent| agent != id);
-        turn
+        self.turns.lock().await.remove(id)
     }
 
     async fn turn(self: Arc<Self>, id: String, _permit: tokio::sync::OwnedSemaphorePermit) {
@@ -645,11 +643,13 @@ impl Runtime {
                 interrupted: false,
                 stopped: false,
                 left_itself: false,
-                tool_calls: 0,
+                token: None,
+                tool_succeeded: false,
                 held: 0,
                 held_since: None,
                 seen: Vec::new(),
             });
+            turn.token = Some(token.clone());
             turn.cancel = tx;
             turn.interrupted = false;
             turn.held = 0;
@@ -657,10 +657,6 @@ impl Runtime {
             turn.seen.clear();
             turn.batch = unread.iter().map(|m| m.id.clone()).collect();
         }
-        self.tokens
-            .lock()
-            .await
-            .insert(token.clone(), id.to_string());
         let prompt = self.prompt(&agent, &unread).await;
         std::fs::create_dir_all(&agent.desk).map_err(|e| error(500, "desk", e.to_string()))?;
         let desk = PathBuf::from(&agent.desk)
@@ -695,11 +691,14 @@ impl Runtime {
             )
             .await;
         let secs = started.elapsed().as_secs();
-        let (interrupted, stopped, tool_calls) = {
-            let turns = self.turns.lock().await;
+        let (interrupted, stopped, tool_succeeded) = {
+            let mut turns = self.turns.lock().await;
             turns
-                .get(id)
-                .map(|t| (t.interrupted, t.stopped, t.tool_calls))
+                .get_mut(id)
+                .map(|t| {
+                    t.token = None;
+                    (t.interrupted, t.stopped, t.tool_succeeded)
+                })
                 .unwrap_or_default()
         };
         match result {
@@ -736,22 +735,50 @@ impl Runtime {
                 for m in &delivered {
                     verdicts.remove(&m.id);
                 }
+                drop(verdicts);
                 let summary: String = reply.reply.trim().chars().take(2000).collect();
+                // A provider can return prose even when every command was refused.
+                // Acknowledge this batch once, retain the reply for diagnosis and
+                // wait for new mail. Replaying a turn could repeat a side effect.
+                let blocked = !tool_succeeded && !stopped && !interrupted;
+                let reason = "No company tool succeeded during this turn. Check the agent's summary and verify any effects before resuming.";
                 let agent = company::update_agent(&self.db, id, |a| {
                     a.usage.turns += 1;
                     a.usage.turn_secs += secs;
-                    if !summary.is_empty() {
+                    if blocked || !summary.is_empty() {
                         a.summary = summary.clone();
                     }
-                    a.last_error = None;
+                    if blocked && a.state == WORKING {
+                        a.last_error = Some(reason.into());
+                        a.state = RESTING.into();
+                    } else {
+                        a.last_error = None;
+                    }
                     Ok(())
                 })
                 .await?;
+                if blocked && agent.last_error.is_some() {
+                    self.continues.lock().await.remove(id);
+                    let to = company::present_ancestor(
+                        &company::list_agents(&self.db).await?,
+                        agent.parent.as_deref(),
+                    );
+                    return company::send(
+                        &self.db,
+                        "runtime",
+                        &to,
+                        "notice",
+                        &format!("{} needs attention", agent.name),
+                        &format!("{reason}\n\n{}", agent.summary),
+                    )
+                    .await
+                    .map(|_| ());
+                }
                 let mut continues = self.continues.lock().await;
                 if agent.state == WORKING && unread.is_empty() {
                     let n = continues.entry(id.to_string()).or_insert(0);
                     *n += 1;
-                    if *n >= MAX_IDLE_CONTINUES || (tool_calls == 0 && *n >= 3) {
+                    if *n >= MAX_IDLE_CONTINUES {
                         continues.remove(id);
                         drop(continues);
                         company::update_agent(&self.db, id, |a| {
@@ -927,13 +954,13 @@ Your desk, where you work, is the current directory.\n\n\
 # Your instructions\n{instructions}\n\n\
 # How you work\n\
 You live in turns. A turn starts when you have new mail (from the owner, an agent, your alarm or data you watch) or when you are still working. \
-Nothing carries over between turns except your notes, your mail and your desk, so write a note of what you did and what comes next before you end a turn. \
+Nothing carries over between turns except your notes, your mail and your desk, so write a note of what you did and what comes next before you end a turn. If no company tool succeeds, report the exact blocker without secrets and stop. The runtime will rest you and notify your parent. \
 Your secretary sorts new mail that arrives while you work. Mail from the owner, your boss (your parent), an alarm or a watch interrupts your turn at once. Your secretary, a fast model, reads other mail: it interrupts you only for what changes your current work, and queues the rest as high, normal or low until your turn ends (at most 5 minutes); queued mail then arrives together, highest first, tagged with the secretary's verdict. Tell your secretary what matters to you with the `secretary` tool. When you send mail, mark it urgent only when it should stop the recipient's work. You never need an alarm to wait for an agent: its mail wakes you. When you end a turn: call `rest` if you are waiting for something (mail or an alarm), `leave` if your job is done for good, or nothing if you want to go on working right away.{first}\n\n\
 Hire an employee (`spawn` with employee true) for a lasting role, such as a CTO or someone who owns an area; start workers for single jobs. Employees plan and delegate; hands-on work goes to workers. \
 When you start agents, organize them the way your instructions or the owner ask: tell each one who it works with and whom to send its work to (agents can mail each other by id), and stop them when the work is over. \
 When you report a file, give its full path.\n\n\
-Call company tools from the shell. Arguments are JSON on stdin; the reply is JSON:\n\
-  printf '%s' '{{\"to\":\"owner\",\"subject\":\"Status\",\"body\":\"...\"}}' | \"$LASTCORP_TOOL_BIN\" tool send\n\
+Call company tools with the LastCorp MCP tool `manage`, passing operation and arguments. For example:\n\
+  {{\"operation\":\"send\",\"arguments\":{{\"to\":\"owner\",\"subject\":\"Status\",\"body\":\"...\"}}}}\n\
 Tools:\n{guide}\n\
 Apps you can call with the `app` tool: {apps}.\n\
 Your shell has no GitHub credential: use the github_* tools for clone, push, pull requests and merges.\n\n\
@@ -997,15 +1024,29 @@ Your shell has no GitHub credential: use the github_* tools for clone, push, pul
     }
 
     async fn dispatch(self: &Arc<Self>, wire: WireRequest) -> Value {
-        let agent = self.tokens.lock().await.get(&wire.token).cloned();
+        // Authorization and accounting belong to the same live turn. There
+        // are at most as many entries as concurrent model calls.
+        let agent =
+            self.turns.lock().await.iter().find_map(|(id, turn)| {
+                (turn.token.as_ref() == Some(&wire.token)).then(|| id.clone())
+            });
         let Some(agent) = agent else {
             return json!({"ok": false, "code": "turn_over", "error": "This turn is over; the tool call was refused"});
         };
-        if let Some(turn) = self.turns.lock().await.get_mut(&agent) {
-            turn.tool_calls += 1;
-        }
         let op = wire.request.operation.clone();
         let result = crate::tools::handle(self, &agent, &op, &wire.request.arguments).await;
+        if result.is_ok() {
+            // A slow tool can finish after cancellation and a new turn.
+            if let Some(turn) = self
+                .turns
+                .lock()
+                .await
+                .get_mut(&agent)
+                .filter(|turn| turn.token.as_ref() == Some(&wire.token))
+            {
+                turn.tool_succeeded = true;
+            }
+        }
         match result {
             Ok(Value::Object(mut map)) => {
                 map.insert("ok".into(), json!(true));
@@ -1059,6 +1100,11 @@ pub async fn tool_client(args: &[String]) -> Result<Value, LastDbError> {
         serde_json::from_slice(&bytes)
             .map_err(|_| error(400, "tool_input", "stdin must hold JSON arguments"))?
     };
+    call_tool(operation, &arguments).await
+}
+
+/// Share the authenticated wire protocol and response limits across both transports.
+pub(crate) async fn call_tool(operation: &str, arguments: &Value) -> Result<Value, LastDbError> {
     let token = std::env::var("LASTCORP_RUN_TOKEN").map_err(|_| {
         error(
             400,
@@ -1077,6 +1123,9 @@ pub async fn tool_client(args: &[String]) -> Result<Value, LastDbError> {
         &json!({"token": token, "request": {"operation": operation, "arguments": arguments}}),
     )
     .map_err(|e| error(400, "tool_input", e.to_string()))?;
+    if payload.len() as u64 > MAX_WIRE_BYTES {
+        return Err(error(400, "tool_input", "The request is too large"));
+    }
     let exchange = async {
         let mut stream = UnixStream::connect(&socket).await.map_err(|_| {
             error(
@@ -1099,6 +1148,9 @@ pub async fn tool_client(args: &[String]) -> Result<Value, LastDbError> {
             .read_to_end(&mut reply)
             .await
             .map_err(|e| error(503, "tool_transport", e.to_string()))?;
+        if reply.len() > MAX_REPLY_BYTES {
+            return Err(error(502, "tool_reply", "The reply is too large"));
+        }
         serde_json::from_slice::<Value>(&reply)
             .map_err(|_| error(502, "tool_reply", "Invalid reply from the company runtime"))
     };
