@@ -1695,10 +1695,13 @@ async fn invoke_tracked_operational_codex(
         use std::os::unix::process::CommandExt;
         cmd.as_std_mut().process_group(0);
     }
+    // The root CLI parses -a for interactive sessions. Give exec the
+    // noninteractive policy directly. The agent profile below still limits
+    // each command, and an operation outside it cannot request escalation.
     cmd.args([
-        "-a",
-        "never",
         "exec",
+        "-c",
+        r#"approval_policy="never""#,
         "--ephemeral",
         "--ignore-user-config",
         "--ignore-rules",

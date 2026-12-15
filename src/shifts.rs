@@ -40,7 +40,7 @@ struct Turn {
     stopped: bool,
     /// The agent called `leave` in this turn: let the turn finish.
     left_itself: bool,
-    tool_calls: u32,
+    tool_succeeded: bool,
     /// Mail the secretary holds until this turn ends, and since when (epoch seconds).
     held: usize,
     held_since: Option<u64>,
@@ -450,7 +450,7 @@ impl Runtime {
                             interrupted: false,
                             stopped: false,
                             left_itself: false,
-                            tool_calls: 0,
+                            tool_succeeded: false,
                             held: 0,
                             held_since: None,
                             seen: Vec::new(),
@@ -645,7 +645,7 @@ impl Runtime {
                 interrupted: false,
                 stopped: false,
                 left_itself: false,
-                tool_calls: 0,
+                tool_succeeded: false,
                 held: 0,
                 held_since: None,
                 seen: Vec::new(),
@@ -695,11 +695,11 @@ impl Runtime {
             )
             .await;
         let secs = started.elapsed().as_secs();
-        let (interrupted, stopped, tool_calls) = {
+        let (interrupted, stopped, tool_succeeded) = {
             let turns = self.turns.lock().await;
             turns
                 .get(id)
-                .map(|t| (t.interrupted, t.stopped, t.tool_calls))
+                .map(|t| (t.interrupted, t.stopped, t.tool_succeeded))
                 .unwrap_or_default()
         };
         match result {
@@ -736,22 +736,50 @@ impl Runtime {
                 for m in &delivered {
                     verdicts.remove(&m.id);
                 }
+                drop(verdicts);
                 let summary: String = reply.reply.trim().chars().take(2000).collect();
+                // A provider can return prose even when every command was refused.
+                // Acknowledge this batch once, retain the reply for diagnosis and
+                // wait for new mail. Replaying a turn could repeat a side effect.
+                let blocked = !tool_succeeded && !stopped && !interrupted;
+                let reason = "No company tool succeeded during this turn. Check the agent's summary and verify any effects before resuming.";
                 let agent = company::update_agent(&self.db, id, |a| {
                     a.usage.turns += 1;
                     a.usage.turn_secs += secs;
-                    if !summary.is_empty() {
+                    if blocked || !summary.is_empty() {
                         a.summary = summary.clone();
                     }
-                    a.last_error = None;
+                    if blocked && a.state == WORKING {
+                        a.last_error = Some(reason.into());
+                        a.state = RESTING.into();
+                    } else {
+                        a.last_error = None;
+                    }
                     Ok(())
                 })
                 .await?;
+                if blocked && agent.last_error.is_some() {
+                    self.continues.lock().await.remove(id);
+                    let to = company::present_ancestor(
+                        &company::list_agents(&self.db).await?,
+                        agent.parent.as_deref(),
+                    );
+                    return company::send(
+                        &self.db,
+                        "runtime",
+                        &to,
+                        "notice",
+                        &format!("{} needs attention", agent.name),
+                        &format!("{reason}\n\n{}", agent.summary),
+                    )
+                    .await
+                    .map(|_| ());
+                }
                 let mut continues = self.continues.lock().await;
                 if agent.state == WORKING && unread.is_empty() {
                     let n = continues.entry(id.to_string()).or_insert(0);
                     *n += 1;
-                    if *n >= MAX_IDLE_CONTINUES || (tool_calls == 0 && *n >= 3) {
+                    if *n >= MAX_IDLE_CONTINUES {
                         continues.remove(id);
                         drop(continues);
                         company::update_agent(&self.db, id, |a| {
@@ -927,7 +955,7 @@ Your desk, where you work, is the current directory.\n\n\
 # Your instructions\n{instructions}\n\n\
 # How you work\n\
 You live in turns. A turn starts when you have new mail (from the owner, an agent, your alarm or data you watch) or when you are still working. \
-Nothing carries over between turns except your notes, your mail and your desk, so write a note of what you did and what comes next before you end a turn. \
+Nothing carries over between turns except your notes, your mail and your desk, so write a note of what you did and what comes next before you end a turn. If no company tool succeeds, report the exact blocker without secrets and stop. The runtime will rest you and notify your parent. \
 Your secretary sorts new mail that arrives while you work. Mail from the owner, your boss (your parent), an alarm or a watch interrupts your turn at once. Your secretary, a fast model, reads other mail: it interrupts you only for what changes your current work, and queues the rest as high, normal or low until your turn ends (at most 5 minutes); queued mail then arrives together, highest first, tagged with the secretary's verdict. Tell your secretary what matters to you with the `secretary` tool. When you send mail, mark it urgent only when it should stop the recipient's work. You never need an alarm to wait for an agent: its mail wakes you. When you end a turn: call `rest` if you are waiting for something (mail or an alarm), `leave` if your job is done for good, or nothing if you want to go on working right away.{first}\n\n\
 Hire an employee (`spawn` with employee true) for a lasting role, such as a CTO or someone who owns an area; start workers for single jobs. Employees plan and delegate; hands-on work goes to workers. \
 When you start agents, organize them the way your instructions or the owner ask: tell each one who it works with and whom to send its work to (agents can mail each other by id), and stop them when the work is over. \
@@ -1001,11 +1029,13 @@ Your shell has no GitHub credential: use the github_* tools for clone, push, pul
         let Some(agent) = agent else {
             return json!({"ok": false, "code": "turn_over", "error": "This turn is over; the tool call was refused"});
         };
-        if let Some(turn) = self.turns.lock().await.get_mut(&agent) {
-            turn.tool_calls += 1;
-        }
         let op = wire.request.operation.clone();
         let result = crate::tools::handle(self, &agent, &op, &wire.request.arguments).await;
+        if result.is_ok() {
+            if let Some(turn) = self.turns.lock().await.get_mut(&agent) {
+                turn.tool_succeeded = true;
+            }
+        }
         match result {
             Ok(Value::Object(mut map)) => {
                 map.insert("ok".into(), json!(true));
