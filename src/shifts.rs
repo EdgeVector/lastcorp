@@ -40,6 +40,7 @@ struct Turn {
     stopped: bool,
     /// The agent called `leave` in this turn: let the turn finish.
     left_itself: bool,
+    token: Option<String>,
     tool_succeeded: bool,
     /// Mail the secretary holds until this turn ends, and since when (epoch seconds).
     held: usize,
@@ -69,7 +70,6 @@ pub struct Runtime {
     socket: PathBuf,
     tool_bin: String,
     turns: Mutex<HashMap<String, Turn>>,
-    tokens: Mutex<HashMap<String, String>>,
     dirty: Mutex<HashSet<String>>,
     all_dirty: Mutex<bool>,
     continues: Mutex<HashMap<String, u32>>,
@@ -120,7 +120,6 @@ impl Runtime {
             socket,
             tool_bin,
             turns: Mutex::new(HashMap::new()),
-            tokens: Mutex::new(HashMap::new()),
             dirty: Mutex::new(HashSet::new()),
             all_dirty: Mutex::new(true),
             continues: Mutex::new(HashMap::new()),
@@ -450,6 +449,7 @@ impl Runtime {
                             interrupted: false,
                             stopped: false,
                             left_itself: false,
+                            token: None,
                             tool_succeeded: false,
                             held: 0,
                             held_since: None,
@@ -590,9 +590,7 @@ impl Runtime {
     }
 
     async fn end_turn(&self, id: &str) -> Option<Turn> {
-        let turn = self.turns.lock().await.remove(id);
-        self.tokens.lock().await.retain(|_, agent| agent != id);
-        turn
+        self.turns.lock().await.remove(id)
     }
 
     async fn turn(self: Arc<Self>, id: String, _permit: tokio::sync::OwnedSemaphorePermit) {
@@ -645,11 +643,13 @@ impl Runtime {
                 interrupted: false,
                 stopped: false,
                 left_itself: false,
+                token: None,
                 tool_succeeded: false,
                 held: 0,
                 held_since: None,
                 seen: Vec::new(),
             });
+            turn.token = Some(token.clone());
             turn.cancel = tx;
             turn.interrupted = false;
             turn.held = 0;
@@ -657,10 +657,6 @@ impl Runtime {
             turn.seen.clear();
             turn.batch = unread.iter().map(|m| m.id.clone()).collect();
         }
-        self.tokens
-            .lock()
-            .await
-            .insert(token.clone(), id.to_string());
         let prompt = self.prompt(&agent, &unread).await;
         std::fs::create_dir_all(&agent.desk).map_err(|e| error(500, "desk", e.to_string()))?;
         let desk = PathBuf::from(&agent.desk)
@@ -696,10 +692,13 @@ impl Runtime {
             .await;
         let secs = started.elapsed().as_secs();
         let (interrupted, stopped, tool_succeeded) = {
-            let turns = self.turns.lock().await;
+            let mut turns = self.turns.lock().await;
             turns
-                .get(id)
-                .map(|t| (t.interrupted, t.stopped, t.tool_succeeded))
+                .get_mut(id)
+                .map(|t| {
+                    t.token = None;
+                    (t.interrupted, t.stopped, t.tool_succeeded)
+                })
                 .unwrap_or_default()
         };
         match result {
@@ -1025,14 +1024,26 @@ Your shell has no GitHub credential: use the github_* tools for clone, push, pul
     }
 
     async fn dispatch(self: &Arc<Self>, wire: WireRequest) -> Value {
-        let agent = self.tokens.lock().await.get(&wire.token).cloned();
+        // Authorization and accounting belong to the same live turn. There
+        // are at most as many entries as concurrent model calls.
+        let agent =
+            self.turns.lock().await.iter().find_map(|(id, turn)| {
+                (turn.token.as_ref() == Some(&wire.token)).then(|| id.clone())
+            });
         let Some(agent) = agent else {
             return json!({"ok": false, "code": "turn_over", "error": "This turn is over; the tool call was refused"});
         };
         let op = wire.request.operation.clone();
         let result = crate::tools::handle(self, &agent, &op, &wire.request.arguments).await;
         if result.is_ok() {
-            if let Some(turn) = self.turns.lock().await.get_mut(&agent) {
+            // A slow tool can finish after cancellation and a new turn.
+            if let Some(turn) = self
+                .turns
+                .lock()
+                .await
+                .get_mut(&agent)
+                .filter(|turn| turn.token.as_ref() == Some(&wire.token))
+            {
                 turn.tool_succeeded = true;
             }
         }
