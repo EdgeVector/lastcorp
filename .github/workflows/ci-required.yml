@@ -97,11 +97,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: EdgeVector/.github/app-ci-rules@e22b2966208e1fda42e1cee1a8c5ddff53d5bb6b
+      - uses: EdgeVector/.github/app-ci-rules@8f54c28453e3ae2297e7ede874a168ef0c3d68cc
         with:
           fail-on-findings: "true"
       - name: Check that CI points down the layers
-        uses: EdgeVector/.github/repo-layer-check@e22b2966208e1fda42e1cee1a8c5ddff53d5bb6b
+        uses: EdgeVector/.github/repo-layer-check@8f54c28453e3ae2297e7ede874a168ef0c3d68cc
         with:
           fail-on-findings: "true"
 
@@ -130,6 +130,7 @@ jobs:
   release:
     name: release
     needs: [ci-required]
+    # app-ci-rules-ok: only the GitHub release upload is limited to main; package verifies every PR.
     if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -160,7 +161,7 @@ jobs:
           persist-credentials: false
       - name: Fetch the newest stable LastDB (programs only)
         id: lastdb
-        uses: EdgeVector/.github/lastdb-node@e22b2966208e1fda42e1cee1a8c5ddff53d5bb6b
+        uses: EdgeVector/.github/lastdb-node@8f54c28453e3ae2297e7ede874a168ef0c3d68cc
         with:
           start: "false"
       - name: Put the native app launcher on PATH

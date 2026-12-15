@@ -6,6 +6,7 @@ test -n "${LASTDB_BIN:-}"
 export PATH="$LASTDB_BIN:$PATH"
 mkdir -p "$HOME/.local/bin"
 cp "$LASTDB_BIN/lastdb" "$HOME/.local/bin/lastdb"
+cp "$LASTDB_BIN/lastdbd" "$HOME/.local/bin/lastdbd"
 export PATH="$HOME/.local/bin:$PATH"
 
 lastdb dev up --json
