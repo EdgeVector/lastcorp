@@ -1723,7 +1723,9 @@ async fn invoke_tracked_operational_codex(
         "-c",
         "shell_environment_policy.inherit=\"all\"",
         "-c",
-        "shell_environment_policy.ignore_default_excludes=true",
+        r#"shell_environment_policy.exclude=["LASTCORP_*"]"#,
+        "-c",
+        r#"shell_environment_policy.set={GIT_CONFIG_GLOBAL="/dev/null",GIT_CONFIG_NOSYSTEM="1",GIT_TERMINAL_PROMPT="0"}"#,
         "-c",
         "model_reasoning_effort=\"medium\"",
     ]);
@@ -1743,8 +1745,16 @@ async fn invoke_tracked_operational_codex(
         ] {
             cmd.arg("--disable").arg(feature);
         }
-        // MCP calls use Codex's tool-routing host. This grants no registered
-        // shell handler or filesystem write permission to the orchestrator.
+        cmd.arg("-c").arg("web_search=\"disabled\"");
+    } else {
+        cmd.args(["--enable", "shell_tool", "--enable", "unified_exec"]);
+    }
+    // Native calls travel over stdio. The shell has neither the turn token
+    // nor a socket grant. The secretary has no company authority.
+    if !extra_env
+        .iter()
+        .any(|(key, value)| key == "LASTCORP_RUN_TOKEN" && value.starts_with("secretary-"))
+    {
         cmd.args(["--enable", "code_mode_host"]);
         let tool = crate::provider_host::scoped_mcp_executable(extra_env)
             .map_err(|message| OperationalFailure::runtime("provider_bridge_tool", message))?;
@@ -1758,9 +1768,6 @@ async fn invoke_tracked_operational_codex(
         cmd.arg("-c").arg(format!(
             "mcp_servers={{lastcorp={{command={tool},args=[\"tool-mcp\"],env_vars=[\"LASTCORP_RUN_TOKEN\",\"LASTCORP_CONTROL_SOCKET\"],enabled_tools=[\"manage\"],default_tools_approval_mode=\"approve\",required=true,startup_readiness=\"connection\",tool_timeout_sec=600}}}}"
         ));
-        cmd.arg("-c").arg("web_search=\"disabled\"");
-    } else {
-        cmd.args(["--enable", "shell_tool", "--enable", "unified_exec"]);
     }
     let quoted = |value: &str| serde_json::to_string(value).expect("string");
     let workspace_access = if execution_role.is_orchestrator() {
@@ -1846,28 +1853,9 @@ async fn invoke_tracked_operational_codex(
             ));
         }
     }
-    if let Some((_, tool)) = extra_env.iter().find(|(key, _)| key == "LASTCORP_TOOL_BIN") {
-        filesystem.push(format!("{}=\"read\"", quoted(tool)));
-    }
-    if let Some(socket_parent) = extra_env
-        .iter()
-        .find(|(key, _)| key == "LASTCORP_CONTROL_SOCKET")
-        .and_then(|(_, path)| Path::new(path).parent())
-    {
-        filesystem.push(format!(
-            "{}=\"read\"",
-            quoted(&socket_parent.display().to_string())
-        ));
-    }
     if let Some(data) = crate::provider_host::private_app_data() {
         filesystem.push(format!("{}=\"deny\"", quoted(&data.display().to_string())));
     }
-    let control_socket = extra_env
-        .iter()
-        .find(|(key, _)| key == "LASTCORP_CONTROL_SOCKET")
-        .ok_or_else(|| {
-            OperationalFailure::runtime("provider_bridge_missing", "Scoped tool socket is required")
-        })?;
     // A whole inline table preserves literal path keys; dotted CLI overrides
     // would incorrectly retain quote characters in paths on current Codex.
     for configuration in [
@@ -1876,7 +1864,6 @@ async fn invoke_tracked_operational_codex(
         "permissions.lastcorp-agent.network.enabled=true".to_string(),
         "features.network_proxy=true".to_string(),
         "permissions.lastcorp-agent.network.domains={\"*\"=\"allow\",\"localhost\"=\"deny\",\"127.0.0.1\"=\"deny\",\"::1\"=\"deny\",\"*.local\"=\"deny\"}".to_string(),
-        format!("permissions.lastcorp-agent.network.unix_sockets={{{}=\"allow\"}}", quoted(&control_socket.1)),
         format!("projects={{{}={{trust_level=\"untrusted\"}}}}", quoted(cwd)),
     ] {
         cmd.arg("-c").arg(configuration);

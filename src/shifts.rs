@@ -960,8 +960,8 @@ Your secretary sorts new mail that arrives while you work. Mail from the owner, 
 Hire an employee (`spawn` with employee true) for a lasting role, such as a CTO or someone who owns an area; start workers for single jobs. Employees plan and delegate; hands-on work goes to workers. \
 When you start agents, organize them the way your instructions or the owner ask: tell each one who it works with and whom to send its work to (agents can mail each other by id), and stop them when the work is over. \
 When you report a file, give its full path.\n\n\
-Call company tools from the shell. Arguments are JSON on stdin; the reply is JSON:\n\
-  printf '%s' '{{\"to\":\"owner\",\"subject\":\"Status\",\"body\":\"...\"}}' | \"$LASTCORP_TOOL_BIN\" tool send\n\
+Call company tools with the LastCorp MCP tool `manage`, passing operation and arguments. For example:\n\
+  {{\"operation\":\"send\",\"arguments\":{{\"to\":\"owner\",\"subject\":\"Status\",\"body\":\"...\"}}}}\n\
 Tools:\n{guide}\n\
 Apps you can call with the `app` tool: {apps}.\n\
 Your shell has no GitHub credential: use the github_* tools for clone, push, pull requests and merges.\n\n\
@@ -1089,6 +1089,11 @@ pub async fn tool_client(args: &[String]) -> Result<Value, LastDbError> {
         serde_json::from_slice(&bytes)
             .map_err(|_| error(400, "tool_input", "stdin must hold JSON arguments"))?
     };
+    call_tool(operation, &arguments).await
+}
+
+/// Share the authenticated wire protocol and response limits across both transports.
+pub(crate) async fn call_tool(operation: &str, arguments: &Value) -> Result<Value, LastDbError> {
     let token = std::env::var("LASTCORP_RUN_TOKEN").map_err(|_| {
         error(
             400,
@@ -1107,6 +1112,9 @@ pub async fn tool_client(args: &[String]) -> Result<Value, LastDbError> {
         &json!({"token": token, "request": {"operation": operation, "arguments": arguments}}),
     )
     .map_err(|e| error(400, "tool_input", e.to_string()))?;
+    if payload.len() as u64 > MAX_WIRE_BYTES {
+        return Err(error(400, "tool_input", "The request is too large"));
+    }
     let exchange = async {
         let mut stream = UnixStream::connect(&socket).await.map_err(|_| {
             error(
@@ -1129,6 +1137,9 @@ pub async fn tool_client(args: &[String]) -> Result<Value, LastDbError> {
             .read_to_end(&mut reply)
             .await
             .map_err(|e| error(503, "tool_transport", e.to_string()))?;
+        if reply.len() > MAX_REPLY_BYTES {
+            return Err(error(502, "tool_reply", "The reply is too large"));
+        }
         serde_json::from_slice::<Value>(&reply)
             .map_err(|_| error(502, "tool_reply", "Invalid reply from the company runtime"))
     };

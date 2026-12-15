@@ -40,7 +40,7 @@ The page shows the same: the agents as a tree, each with its mail and notes, you
 
 ## Tools
 
-Agents call tools from their shell (`"$LASTCORP_TOOL_BIN" tool <name>` with JSON on stdin): `spawn`, `send`, `mail`, `note`, `notes`, `alarm`, `alarm_cancel`, `watch`, `unwatch`, `rest`, `leave`, `stop`, `secretary`, `agents`, `inspect`, `whoami`, `charter`, `app` (an installed dependency app's command line) and the GitHub tools.
+Agents call the native `manage` MCP tool with an operation and its JSON arguments. Only the adapter receives the turn token and control socket. The available operations are `spawn`, `send`, `mail`, `note`, `notes`, `alarm`, `alarm_cancel`, `watch`, `unwatch`, `rest`, `leave`, `stop`, `secretary`, `agents`, `inspect`, `whoami`, `charter`, `app` (an installed dependency app's command line) and the GitHub tools.
 
 An agent's shell has no GitHub credential. `github_clone`, `github_push`, `github_open_pr`, `github_pr`, `github_merge`, `github_comment` and `github_read` run natively with the token from LastSecrets (`github-token`, or the key named in `LASTCORP_GITHUB_SECRET`). A push never goes to the default branch. A merge happens only when GitHub reports the pull request mergeable and its required checks are green; a branch behind its base is updated instead.
 
