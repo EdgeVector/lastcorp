@@ -1,25 +1,11 @@
 # Gate of record for EdgeVector/lastcorp.
 #
-# gate          scripts/ci.sh on ubuntu: shell and UI syntax, manifest shape,
-#               clippy, release build. The repo has no tests.
-# build-macos   the darwin-arm64 release build, kept as a workflow artifact.
-# app-check     the manifest prepares and probes the candidate checkout on a real node
-#               (`lastdb dev`). That launcher seeds a company, writes and reads a work
-#               item through each key kind, and captures node status/request metadata.
-#               Actual output is an artifact for review, not a fixed-output fixture suite.
-#               It runs on two released LastDBs. The newest nightly is a warning
-#               that does not fail ci-required. The stable lane is advisory too
-#               until a stable LastDB with app API 5 ships.
-#               The nightly lane is the one that speaks app API 5; read its result on each PR.
-#               This repo does not build LastDB and has no scheduled run for LastDB changes.
-# package       checks the release asset of the built binary on every run.
-# app-ci-rules  the app CI rules lint, an error for this repo.
-# ci-required   the required check. It fails unless every job above passed.
-# release       push to main only. Uploads the asset that `package` checked as
-#               the release asset build-<commit>. scripts/registry-prepare.sh
-#               downloads and verifies that asset at an app registry install.
-# asset-install after a release, runs the manifest's prepare step on the stable LastDB
-#               and checks that it installed the release asset, not a source build.
+# gate          scripts/ci.sh on ubuntu
+# build-macos   darwin-arm64 release artifact
+# product-gates shared LastDB dual gates (nightly required, stable waiting)
+# package       verifies the release asset
+# release       main only: GitHub release asset
+# asset-install post-release proof on stable LastDB
 name: ci-required
 
 on:
@@ -81,77 +67,11 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  app-check:
-    name: app-check on LastDB ${{ matrix.lastdb }}
-    strategy:
-      fail-fast: false
-      matrix:
-        lastdb: [stable, nightly]
-    # Stable lane advisory until a stable LastDB with app API 5 ships; re-require it after that release.
-    # Nightly stays a warning and does not fail ci-required.
-    continue-on-error: ${{ matrix.lastdb == 'stable' || matrix.lastdb == 'nightly' }}
-    runs-on: macos-15
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
-        with:
-          bun-version: '1.3.14'
-      - name: Fetch the newest LastDB ${{ matrix.lastdb }} (programs only)
-        id: lastdb
-        uses: EdgeVector/.github/lastdb-node@a8f003dbf8c78e56dfa5801ea0435be74965c5dc
-        with:
-          channel: ${{ matrix.lastdb }}
-          start: "false"
-      - name: Put the native app launcher on PATH
-        env:
-          LASTDB_BIN: ${{ steps.lastdb.outputs.bin }}
-        run: |
-          set -euo pipefail
-          mkdir -p "$HOME/.local/bin"
-          cp "$LASTDB_BIN/lastdb" "$HOME/.local/bin/lastdb"
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          echo "$LASTDB_BIN" >> "$GITHUB_PATH"
-      - name: Start a node
-        run: lastdb dev up --json
-      - name: Install the unchanged released-self dependency baseline
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/install-ci-baseline.py
-      - name: Install the candidate checkout
-        run: lastdb dev install owner "$PWD"
-      - name: Prepare and probe the checkout using the registry manifest
-        run: lastdb dev exec --as-app lastcorp owner -- bash scripts/run-manifest-steps.sh prepare probe
-      - name: Capture native app operations
-        env:
-          LASTCORP_BIN: ${{ github.workspace }}/dist/lastcorp
-          LASTCORP_OPERATION_CAPTURE: ${{ runner.temp }}/lastcorp-operations
-          LASTDB_CHANNEL: ${{ matrix.lastdb }}
-          LASTDB_VERSION: ${{ steps.lastdb.outputs.version }}
-          LASTDB_REVISION: ${{ steps.lastdb.outputs.revision }}
-        run: |
-          set -euo pipefail
-          lastdb dev exec --as-app lastcorp owner -- bash scripts/app-check.sh
-          echo "The capture above ran on LastDB $LASTDB_CHANNEL \`$LASTDB_VERSION\` (\`$LASTDB_REVISION\`)." >> "$GITHUB_STEP_SUMMARY"
-      - name: Retain the actual operation capture
-        if: ${{ always() }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: lastcorp-operations-${{ matrix.lastdb }}-${{ github.sha }}
-          path: ${{ runner.temp }}/lastcorp-operations
-          if-no-files-found: error
-          retention-days: 14
-      - name: Stop the node and delete its session
-        if: ${{ always() }}
-        run: lastdb dev down --delete
-      - name: Warn when the nightly breaks this app
-        if: ${{ failure() && matrix.lastdb == 'nightly' }}
-        shell: bash
-        run: |
-          echo "::warning title=LastDB nightly::LastCorp does not pass on the newest LastDB nightly. This does not block. If the stable job passes, report the behavior LastCorp relies on to EdgeVector/lastdb, so it joins the app contract."
+  product-gates:
+    name: LastDB product gates
+    permissions:
+      contents: read
+    uses: ./.github/workflows/product-gates.yml
 
   package:
     name: package
@@ -177,38 +97,39 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: EdgeVector/.github/app-ci-rules@a8f003dbf8c78e56dfa5801ea0435be74965c5dc
+      - uses: EdgeVector/.github/app-ci-rules@e22b2966208e1fda42e1cee1a8c5ddff53d5bb6b
         with:
           fail-on-findings: "true"
       - name: Check that CI points down the layers
-        uses: EdgeVector/.github/repo-layer-check@a8f003dbf8c78e56dfa5801ea0435be74965c5dc
+        uses: EdgeVector/.github/repo-layer-check@e22b2966208e1fda42e1cee1a8c5ddff53d5bb6b
         with:
           fail-on-findings: "true"
 
   ci-required:
     name: ci-required
     if: ${{ always() }}
-    needs: [gate, build-macos, app-check, package, app-ci-rules]
+    needs: [gate, build-macos, product-gates, package, app-ci-rules]
     runs-on: ubuntu-24.04
     steps:
       - name: Require every needed job to succeed
         env:
           GATE_RESULT: ${{ needs.gate.result }}
           MACOS_RESULT: ${{ needs.build-macos.result }}
-          CHECK_RESULT: ${{ needs.app-check.result }}
+          GATES_RESULT: ${{ needs.product-gates.result }}
           PACKAGE_RESULT: ${{ needs.package.result }}
           RULES_RESULT: ${{ needs.app-ci-rules.result }}
         run: |
-          test "$GATE_RESULT" = "success" || { echo "gate: $GATE_RESULT" >&2; exit 1; }
-          test "$MACOS_RESULT" = "success" || { echo "build-macos: $MACOS_RESULT" >&2; exit 1; }
-          test "$CHECK_RESULT" = "success" || { echo "app-check: $CHECK_RESULT" >&2; exit 1; }
-          test "$PACKAGE_RESULT" = "success" || { echo "package: $PACKAGE_RESULT" >&2; exit 1; }
-          test "$RULES_RESULT" = "success" || { echo "app-ci-rules: $RULES_RESULT" >&2; exit 1; }
+          set -euo pipefail
+          echo "gate=$GATE_RESULT macos=$MACOS_RESULT gates=$GATES_RESULT package=$PACKAGE_RESULT rules=$RULES_RESULT"
+          test "$GATE_RESULT" = success
+          test "$MACOS_RESULT" = success
+          test "$GATES_RESULT" = success
+          test "$PACKAGE_RESULT" = success
+          test "$RULES_RESULT" = success
 
   release:
     name: release
     needs: [ci-required]
-    # app-ci-rules-ok: only the upload is limited to main; the package job runs the same checks on every pull request
     if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -239,7 +160,7 @@ jobs:
           persist-credentials: false
       - name: Fetch the newest stable LastDB (programs only)
         id: lastdb
-        uses: EdgeVector/.github/lastdb-node@a8f003dbf8c78e56dfa5801ea0435be74965c5dc
+        uses: EdgeVector/.github/lastdb-node@e22b2966208e1fda42e1cee1a8c5ddff53d5bb6b
         with:
           start: "false"
       - name: Put the native app launcher on PATH
