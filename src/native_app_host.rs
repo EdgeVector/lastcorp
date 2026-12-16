@@ -385,7 +385,8 @@ fn expected_receipt(receipt: &Value, request: &Value) -> bool {
     let target = &request["target"];
     receipt["app_id"] == target["app_id"]
         && receipt["sha"] == request["merge_sha"]
-        && receipt["version"] == target["expected_version"]
+        && crate::registry_catalog::receipt_app_version(receipt)
+            .is_some_and(|v| target["expected_version"] == v)
         && receipt["publisher"] == target["publisher_key"]
         && receipt["listing"]["publisher_key"] == target["publisher_key"]
         && receipt["listing"]["sha"] == request["merge_sha"]
@@ -393,9 +394,7 @@ fn expected_receipt(receipt: &Value, request: &Value) -> bool {
         && receipt["listing"]["app_version"] == target["expected_version"]
         && receipt["channel"] == target["channel"]
         && receipt["inactive"] == false
-        && receipt["trust"]
-            .as_str()
-            .is_some_and(|s| s.starts_with("pinned:"))
+        && crate::registry_catalog::pinned_receipt(receipt)
         && source_repository(receipt["listing"]["source"].as_str().unwrap_or(""))
             == request["repository"].as_str()
 }
@@ -415,7 +414,7 @@ fn installed_projection(receipt: &Value) -> Value {
         })
         .map(|repository| format!("https://github.com/{repository}.git"));
     // Never retain an index URL, private locator, credential or installer output.
-    json!({"sha":receipt["sha"],"version":receipt["version"],
+    json!({"sha":receipt["sha"],"version":crate::registry_catalog::receipt_app_version(receipt),
         "publisher":receipt["publisher"],"source":source,"observed_at":crate::time_util::now_rfc3339()})
 }
 
@@ -436,6 +435,9 @@ async fn installed(request: &Value) -> Result<Value, String> {
         .ok_or("Native app status has no unambiguous installed receipt")?;
     if values[0]["app"] != request["target"]["app_id"] || values[0]["receipt"].is_null() {
         return Err("App must already be installed; new consent is not automatic".into());
+    }
+    if crate::registry_catalog::receipt_app_version(&values[0]["receipt"]).is_none() {
+        return Err("App has an unsupported or invalid installed receipt".into());
     }
     if values[0]["state"] != "current"
         || values[0]["installed_release"] != values[0]["receipt"]["sha"]

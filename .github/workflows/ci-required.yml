@@ -97,11 +97,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: EdgeVector/.github/app-ci-rules@d449647f04e8ff727484074a7ec23053bc2d6d7e
+      - uses: EdgeVector/.github/app-ci-rules@e3a73e828f3eeea79d84325e860e3db0327c3314
         with:
           fail-on-findings: "true"
       - name: Check that CI points down the layers
-        uses: EdgeVector/.github/repo-layer-check@d449647f04e8ff727484074a7ec23053bc2d6d7e
+        uses: EdgeVector/.github/repo-layer-check@e3a73e828f3eeea79d84325e860e3db0327c3314
         with:
           fail-on-findings: "true"
 
@@ -161,7 +161,7 @@ jobs:
           persist-credentials: false
       - name: Fetch the newest stable LastDB (programs only)
         id: lastdb
-        uses: EdgeVector/.github/lastdb-node@d449647f04e8ff727484074a7ec23053bc2d6d7e
+        uses: EdgeVector/.github/lastdb-node@e3a73e828f3eeea79d84325e860e3db0327c3314
         with:
           start: "false"
       - name: Put the native app launcher on PATH

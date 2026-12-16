@@ -73,10 +73,11 @@ pub fn installed_dependencies() -> Result<Vec<NativeDependency>, LastDbError> {
         if manifest["app_id"].as_str() != Some(id.as_str()) {
             continue;
         }
-        let version = receipt["version"].as_str().unwrap_or("");
+        let Some(version) = crate::registry_catalog::receipt_app_version(&receipt) else {
+            continue;
+        };
         let sha = receipt["sha"].as_str().unwrap_or("");
-        if version.is_empty()
-            || manifest["version"].as_str() != Some(version)
+        if manifest["version"].as_str() != Some(version)
             || sha.len() != 40
             || !sha.bytes().all(|c| c.is_ascii_hexdigit())
         {

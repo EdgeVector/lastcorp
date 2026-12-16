@@ -117,6 +117,17 @@ def validate_closure(candidate: dict, listings: dict[str, dict], roots: list[str
         reachable.add(current)
         pending.extend(dependencies(listings[current]))
     require(reachable == set(listings), "native selection contains unrelated apps")
+    require(all(row.get("api_version") == candidate["app_api_version"] for row in listings.values()),
+            "native selection uses a different app API from the candidate")
+    if roots != [app]:
+        # Bare roots have no incoming constraint from an unpublished candidate.
+        # Check the native plan against that manifest before granting consent.
+        direct = [{"app": dep, "range": constraint, "version": listings[dep]["app_version"]}
+                  for dep, constraint in dependencies(candidate).items()]
+        subprocess.run(
+            ["bun", str(Path(__file__).with_name("validate-dependency-versions.ts"))],
+            input=json.dumps(direct), text=True, check=True, timeout=10,
+        )
 
 
 def validate_changes(plan: dict, roots: list[str], listings: dict[str, dict]) -> list[dict]:
@@ -192,8 +203,11 @@ def validate_receipts(receipts: object, listings: dict[str, dict]) -> None:
         require(isinstance(app, str) and app in listings and app not in seen,
                 "unexpected or duplicate installed receipt")
         seen.add(app)
-        require(receipt.get("sha") == listings[app]["sha"]
-                and receipt.get("version") == listings[app]["app_version"]
+        version = receipt.get("version")
+        if type(version) is int and version == 1:
+            version = receipt.get("app_version")
+        require(isinstance(version, str) and version and receipt.get("sha") == listings[app]["sha"]
+                and version == listings[app]["app_version"]
                 and receipt.get("inactive") is False,
                 "installed release differs from the approved active source")
 

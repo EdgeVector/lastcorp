@@ -1,6 +1,6 @@
 # LastCorp
 
-Release compatibility and version sources: [VERSIONING.md](VERSIONING.md).
+The proposed 0.10.0 release requires LastDB app API 6. See [VERSIONING.md](VERSIONING.md) for dependency ranges and release compatibility.
 
 A company of AI agents that runs on [LastDB](https://github.com/EdgeVector/lastdb).
 

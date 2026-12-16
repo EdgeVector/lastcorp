@@ -1,7 +1,7 @@
 {
   "app_id": "lastcorp",
-  "app_api_version": 5,
-  "version": "0.9.4",
+  "app_api_version": 6,
+  "version": "0.10.0",
   "skills": {
     "lastcorp-inspect-company": {
       "path": "skills/lastcorp-inspect-company/SKILL.md",
@@ -25,7 +25,7 @@
           "bash",
           "scripts/registry-prepare.sh"
         ],
-        "timeout_s": 600
+        "timeout_ms": 600000
       }
     ],
     "probe": [
@@ -34,7 +34,7 @@
           "./dist/lastcorp",
           "--version"
         ],
-        "timeout_s": 15
+        "timeout_ms": 15000
       }
     ],
     "links": [
@@ -47,10 +47,10 @@
   },
   "audience": "public",
   "dependencies": {
-    "brain": "^5.0.0",
-    "lastsecrets": "^4.0.0",
-    "papercuts": "^0.7.0",
-    "shipyard": "^0.4.0"
+    "brain": "^6.0.0",
+    "lastsecrets": "^5.0.0",
+    "papercuts": "^0.8.0",
+    "shipyard": "^0.5.0"
   },
   "access": {
     "read": [
@@ -89,253 +89,258 @@
       "name": "AgentRegistry",
       "descriptive_name": "AgentRegistry",
       "purpose_statement": "Registered teammates and leadership roles in the autonomous company.",
-      "schema_type": "Hash",
       "record_keys": {
         "primary": {
           "kind": "hash"
         }
       },
-      "fields": [
-        "AgentID",
-        "Role",
-        "Capabilities",
-        "DomainOwnership",
-        "Status",
-        "CreatedAt"
-      ],
-      "field_types": {
-        "AgentID": "String",
-        "Role": "String",
+      "fields": {
+        "AgentID": {
+          "type": "string",
+          "description": "Unique teammate identifier; primary key.",
+          "version": 1
+        },
+        "Role": {
+          "type": "string",
+          "description": "Human-readable role title of the teammate.",
+          "version": 1
+        },
         "Capabilities": {
-          "Array": "String"
+          "type": {
+            "array": "string"
+          },
+          "description": "Declared capabilities of the teammate.",
+          "version": 1
         },
         "DomainOwnership": {
-          "Array": "String"
+          "type": {
+            "array": "string"
+          },
+          "description": "Owned operational domains of the teammate.",
+          "version": 1
         },
-        "Status": "String",
-        "CreatedAt": "DateTime"
-      },
-      "field_descriptions": {
-        "AgentID": "Unique teammate identifier; primary key.",
-        "Role": "Human-readable role title of the teammate.",
-        "Capabilities": "Declared capabilities of the teammate.",
-        "DomainOwnership": "Owned operational domains of the teammate.",
-        "Status": "Lifecycle status of the teammate: ACTIVE or PAUSED.",
-        "CreatedAt": "RFC 3339 instant when the teammate was registered."
-      },
-      "field_classifications": {},
-      "field_versions": {
-        "AgentID": 1,
-        "Role": 1,
-        "Capabilities": 1,
-        "DomainOwnership": 1,
-        "Status": 1,
-        "CreatedAt": 1
+        "Status": {
+          "type": "string",
+          "description": "Lifecycle status of the teammate: ACTIVE or PAUSED.",
+          "version": 1
+        },
+        "CreatedAt": {
+          "type": "date_time",
+          "description": "RFC 3339 instant when the teammate was registered.",
+          "version": 1
+        }
       }
     },
     {
       "name": "AgentState",
       "descriptive_name": "AgentState",
       "purpose_statement": "Live operational state, charter, peer topology, cadence, and signal summary for one teammate.",
-      "schema_type": "Hash",
       "record_keys": {
         "primary": {
           "kind": "hash"
         }
       },
-      "fields": [
-        "agent_id",
-        "title",
-        "tier",
-        "manager_id",
-        "mission",
-        "current_focus",
-        "current_workflow",
-        "health_signal",
-        "last_signal_summary",
-        "cadence_seconds",
-        "peers_json",
-        "owned_repos_json",
-        "last_heartbeat_at",
-        "cycle_count"
-      ],
-      "field_types": {
-        "agent_id": "String",
-        "title": "String",
-        "tier": "String",
-        "manager_id": "String",
-        "mission": "String",
-        "current_focus": "String",
-        "current_workflow": "String",
-        "health_signal": "String",
-        "last_signal_summary": "String",
-        "cadence_seconds": "String",
-        "peers_json": "String",
-        "owned_repos_json": "String",
-        "last_heartbeat_at": "String",
-        "cycle_count": "String"
-      },
-      "field_descriptions": {
-        "agent_id": "Unique teammate identifier matching AgentRegistry; primary key.",
-        "title": "Human-readable role title.",
-        "tier": "Teammate tier: executive, guardian, or worker.",
-        "manager_id": "Reporting manager identifier such as FOUNDER or CEO.",
-        "mission": "Standing charter and domain accountability statement.",
-        "current_focus": "What this teammate is actively monitoring or driving.",
-        "current_workflow": "Name of the active autonomous loop or workflow.",
-        "health_signal": "Operational health state: healthy, attention, degraded, or paused.",
-        "last_signal_summary": "Concrete live observation from the latest autonomous cycle.",
-        "cadence_seconds": "Autonomous loop interval in seconds as a decimal string.",
-        "peers_json": "JSON array of peer teammate identifiers.",
-        "owned_repos_json": "JSON array of repositories or systems owned by this teammate.",
-        "last_heartbeat_at": "RFC 3339 UTC timestamp of the most recent completed cycle.",
-        "cycle_count": "Completed autonomous loop cycles as a decimal string."
-      },
-      "field_classifications": {},
-      "field_versions": {
-        "agent_id": 1,
-        "title": 1,
-        "tier": 1,
-        "manager_id": 1,
-        "mission": 1,
-        "current_focus": 1,
-        "current_workflow": 1,
-        "health_signal": 1,
-        "last_signal_summary": 1,
-        "cadence_seconds": 1,
-        "peers_json": 1,
-        "owned_repos_json": 1,
-        "last_heartbeat_at": 1,
-        "cycle_count": 1
+      "fields": {
+        "agent_id": {
+          "type": "string",
+          "description": "Unique teammate identifier matching AgentRegistry; primary key.",
+          "version": 1
+        },
+        "title": {
+          "type": "string",
+          "description": "Human-readable role title.",
+          "version": 1
+        },
+        "tier": {
+          "type": "string",
+          "description": "Teammate tier: executive, guardian, or worker.",
+          "version": 1
+        },
+        "manager_id": {
+          "type": "string",
+          "description": "Reporting manager identifier such as FOUNDER or CEO.",
+          "version": 1
+        },
+        "mission": {
+          "type": "string",
+          "description": "Standing charter and domain accountability statement.",
+          "version": 1
+        },
+        "current_focus": {
+          "type": "string",
+          "description": "What this teammate is actively monitoring or driving.",
+          "version": 1
+        },
+        "current_workflow": {
+          "type": "string",
+          "description": "Name of the active autonomous loop or workflow.",
+          "version": 1
+        },
+        "health_signal": {
+          "type": "string",
+          "description": "Operational health state: healthy, attention, degraded, or paused.",
+          "version": 1
+        },
+        "last_signal_summary": {
+          "type": "string",
+          "description": "Concrete live observation from the latest autonomous cycle.",
+          "version": 1
+        },
+        "cadence_seconds": {
+          "type": "string",
+          "description": "Autonomous loop interval in seconds as a decimal string.",
+          "version": 1
+        },
+        "peers_json": {
+          "type": "string",
+          "description": "JSON array of peer teammate identifiers.",
+          "version": 1
+        },
+        "owned_repos_json": {
+          "type": "string",
+          "description": "JSON array of repositories or systems owned by this teammate.",
+          "version": 1
+        },
+        "last_heartbeat_at": {
+          "type": "string",
+          "description": "RFC 3339 UTC timestamp of the most recent completed cycle.",
+          "version": 1
+        },
+        "cycle_count": {
+          "type": "string",
+          "description": "Completed autonomous loop cycles as a decimal string.",
+          "version": 1
+        }
       }
     },
     {
       "name": "AgentDoc",
       "descriptive_name": "AgentDoc",
       "purpose_statement": "Persistent markdown documents partitioned by owner_id (GLOBAL contracts or per-teammate goals, memory, and runbooks).",
-      "schema_type": "HashRange",
       "record_keys": {
         "primary": {
           "kind": "hash_range",
-          "range_type": "String"
+          "range_type": "string"
         }
       },
-      "fields": [
-        "owner_id",
-        "doc_slug",
-        "title",
-        "doc_kind",
-        "body_markdown",
-        "updated_by_agent",
-        "updated_at"
-      ],
-      "field_types": {
-        "owner_id": "String",
-        "doc_slug": "String",
-        "title": "String",
-        "doc_kind": "String",
-        "body_markdown": "String",
-        "updated_by_agent": "String",
-        "updated_at": "String"
-      },
-      "field_descriptions": {
-        "owner_id": "GLOBAL for company-wide contracts or an agent_id; hash key.",
-        "doc_slug": "Stable document slug under owner_id; range key.",
-        "title": "Document title.",
-        "doc_kind": "Document kind: contract, goals, memory, runbook, config, or architecture.",
-        "body_markdown": "Markdown content of the document.",
-        "updated_by_agent": "Actor that wrote this revision.",
-        "updated_at": "RFC 3339 UTC timestamp of the update."
-      },
-      "field_classifications": {},
-      "field_versions": {
-        "owner_id": 1,
-        "doc_slug": 1,
-        "title": 1,
-        "doc_kind": 1,
-        "body_markdown": 1,
-        "updated_by_agent": 1,
-        "updated_at": 1
+      "fields": {
+        "owner_id": {
+          "type": "string",
+          "description": "GLOBAL for company-wide contracts or an agent_id; hash key.",
+          "version": 1
+        },
+        "doc_slug": {
+          "type": "string",
+          "description": "Stable document slug under owner_id; range key.",
+          "version": 1
+        },
+        "title": {
+          "type": "string",
+          "description": "Document title.",
+          "version": 1
+        },
+        "doc_kind": {
+          "type": "string",
+          "description": "Document kind: contract, goals, memory, runbook, config, or architecture.",
+          "version": 1
+        },
+        "body_markdown": {
+          "type": "string",
+          "description": "Markdown content of the document.",
+          "version": 1
+        },
+        "updated_by_agent": {
+          "type": "string",
+          "description": "Actor that wrote this revision.",
+          "version": 1
+        },
+        "updated_at": {
+          "type": "string",
+          "description": "RFC 3339 UTC timestamp of the update.",
+          "version": 1
+        }
       }
     },
     {
       "name": "CommMessage",
       "descriptive_name": "CommMessage",
       "purpose_statement": "Mailbox and conversation messages partitioned by inbox_id with by_thread alternate key.",
-      "schema_type": "HashRange",
       "record_keys": {
         "primary": {
           "kind": "hash_range",
-          "range_type": "String"
+          "range_type": "string"
         }
       },
-      "fields": [
-        "msg_id",
-        "thread_id",
-        "inbox_id",
-        "sender_id",
-        "recipient_id",
-        "msg_kind",
-        "subject",
-        "body",
-        "msg_status",
-        "related_work_id",
-        "created_at",
-        "sent_at"
-      ],
-      "field_types": {
-        "msg_id": "String",
-        "thread_id": "String",
-        "inbox_id": "String",
-        "sender_id": "String",
-        "recipient_id": "String",
-        "msg_kind": "String",
-        "subject": "String",
-        "body": "String",
-        "msg_status": "String",
-        "related_work_id": "String",
-        "created_at": "String",
-        "sent_at": "DateTime"
-      },
-      "field_descriptions": {
-        "msg_id": "Unique message identifier.",
-        "thread_id": "Conversation thread identifier such as founder--CEO.",
-        "inbox_id": "Primary mailbox owner holding this message; hash key.",
-        "sender_id": "FOUNDER or sending teammate identifier.",
-        "recipient_id": "FOUNDER or target teammate identifier.",
-        "msg_kind": "Message kind: chat, reply, proposal, consultation, escalation, or handoff.",
-        "subject": "Concise message subject line.",
-        "body": "Message markdown body.",
-        "msg_status": "Read status: unread, processed, or archived.",
-        "related_work_id": "Associated WorkItem identifier when applicable, else empty.",
-        "created_at": "RFC 3339 UTC timestamp when sent.",
-        "sent_at": "UTC instant the message was posted, RFC 3339 with three fraction digits (milliseconds) and a Z, for example 2026-12-01T07:15:02.123Z. Orders a thread's messages."
-      },
-      "field_classifications": {},
-      "field_versions": {
-        "msg_id": 1,
-        "thread_id": 1,
-        "inbox_id": 1,
-        "sender_id": 1,
-        "recipient_id": 1,
-        "msg_kind": 1,
-        "subject": 1,
-        "body": 1,
-        "msg_status": 1,
-        "related_work_id": 1,
-        "created_at": 1,
-        "sent_at": 1
-      },
-      "field_keys": {
+      "fields": {
+        "msg_id": {
+          "type": "string",
+          "description": "Unique message identifier.",
+          "version": 1
+        },
         "thread_id": {
-          "alternate_key": {
-            "order_by": [
-              {
-                "field": "sent_at",
-                "order": "largest_first"
-              }
-            ]
-          }
+          "type": "string",
+          "key": {
+            "alternate_key": {
+              "order_by": [
+                {
+                  "field": "sent_at",
+                  "order": "largest_first"
+                }
+              ]
+            }
+          },
+          "description": "Conversation thread identifier such as founder--CEO.",
+          "version": 1
+        },
+        "inbox_id": {
+          "type": "string",
+          "description": "Primary mailbox owner holding this message; hash key.",
+          "version": 1
+        },
+        "sender_id": {
+          "type": "string",
+          "description": "FOUNDER or sending teammate identifier.",
+          "version": 1
+        },
+        "recipient_id": {
+          "type": "string",
+          "description": "FOUNDER or target teammate identifier.",
+          "version": 1
+        },
+        "msg_kind": {
+          "type": "string",
+          "description": "Message kind: chat, reply, proposal, consultation, escalation, or handoff.",
+          "version": 1
+        },
+        "subject": {
+          "type": "string",
+          "description": "Concise message subject line.",
+          "version": 1
+        },
+        "body": {
+          "type": "string",
+          "description": "Message markdown body.",
+          "version": 1
+        },
+        "msg_status": {
+          "type": "string",
+          "description": "Read status: unread, processed, or archived.",
+          "version": 1
+        },
+        "related_work_id": {
+          "type": "string",
+          "description": "Associated WorkItem identifier when applicable, else empty.",
+          "version": 1
+        },
+        "created_at": {
+          "type": "string",
+          "description": "RFC 3339 UTC timestamp when sent.",
+          "version": 1
+        },
+        "sent_at": {
+          "type": "date_time",
+          "description": "UTC instant the message was posted, RFC 3339 with three fraction digits (milliseconds) and a Z, for example 2026-12-01T07:15:02.123Z. Orders a thread's messages.",
+          "version": 1
         }
       }
     },
@@ -343,96 +348,101 @@
       "name": "WorkItem",
       "descriptive_name": "WorkItem",
       "purpose_statement": "Tracked task, feature delivery, staffing proposal, or bug repair governed by CEO and CTO.",
-      "schema_type": "Hash",
       "record_keys": {
         "primary": {
           "kind": "hash"
         }
       },
-      "fields": [
-        "item_id",
-        "title",
-        "work_kind",
-        "owner_agent",
-        "requested_by",
-        "work_status",
-        "domain",
-        "summary",
-        "validation_signal",
-        "cto_verdict",
-        "cto_notes",
-        "created_at",
-        "updated_at",
-        "finished",
-        "finished_at"
-      ],
-      "field_types": {
-        "item_id": "String",
-        "title": "String",
-        "work_kind": "String",
-        "owner_agent": "String",
-        "requested_by": "String",
-        "work_status": "String",
-        "domain": "String",
-        "summary": "String",
-        "validation_signal": "String",
-        "cto_verdict": "String",
-        "cto_notes": "String",
-        "created_at": "String",
-        "updated_at": "String",
-        "finished": "Boolean",
-        "finished_at": {
-          "OneOf": [
-            "DateTime",
-            "Null"
-          ]
-        }
-      },
-      "field_descriptions": {
-        "item_id": "Stable work item identifier; primary key.",
-        "title": "Concise initiative or task title.",
-        "work_kind": "Work kind: feature, hiring_proposal, papercut_fix, self_improvement, or ops_audit.",
-        "owner_agent": "Accountable teammate driving execution.",
-        "requested_by": "FOUNDER or originating teammate identifier.",
-        "work_status": "Lifecycle status: proposed, cto_review, active, executing, pr_open, waiting_on_founder, needs_attention, completed, or rejected.",
-        "domain": "Target repository or operational domain.",
-        "summary": "Detailed scope, context, or specification.",
-        "validation_signal": "Concrete live operational proof required by CTO contract.",
-        "cto_verdict": "CTO contract review verdict: pending, approved, or rejected.",
-        "cto_notes": "CTO architectural contract verification rationale.",
-        "created_at": "RFC 3339 UTC timestamp when created.",
-        "updated_at": "RFC 3339 UTC timestamp when last updated.",
-        "finished": "True when work_status is completed or rejected, else false. Written by the app on every WorkItem write.",
-        "finished_at": "The record updated_at (created_at when empty) when finished; null while the item is open."
-      },
-      "field_classifications": {},
-      "field_versions": {
-        "item_id": 1,
-        "title": 1,
-        "work_kind": 1,
-        "owner_agent": 1,
-        "requested_by": 1,
-        "work_status": 1,
-        "domain": 1,
-        "summary": 1,
-        "validation_signal": 1,
-        "cto_verdict": 1,
-        "cto_notes": 1,
-        "created_at": 1,
-        "updated_at": 1,
-        "finished": 1,
-        "finished_at": 1
-      },
-      "field_keys": {
+      "fields": {
+        "item_id": {
+          "type": "string",
+          "description": "Stable work item identifier; primary key.",
+          "version": 1
+        },
+        "title": {
+          "type": "string",
+          "description": "Concise initiative or task title.",
+          "version": 1
+        },
+        "work_kind": {
+          "type": "string",
+          "description": "Work kind: feature, hiring_proposal, papercut_fix, self_improvement, or ops_audit.",
+          "version": 1
+        },
+        "owner_agent": {
+          "type": "string",
+          "description": "Accountable teammate driving execution.",
+          "version": 1
+        },
+        "requested_by": {
+          "type": "string",
+          "description": "FOUNDER or originating teammate identifier.",
+          "version": 1
+        },
+        "work_status": {
+          "type": "string",
+          "description": "Lifecycle status: proposed, cto_review, active, executing, pr_open, waiting_on_founder, needs_attention, completed, or rejected.",
+          "version": 1
+        },
+        "domain": {
+          "type": "string",
+          "description": "Target repository or operational domain.",
+          "version": 1
+        },
+        "summary": {
+          "type": "string",
+          "description": "Detailed scope, context, or specification.",
+          "version": 1
+        },
+        "validation_signal": {
+          "type": "string",
+          "description": "Concrete live operational proof required by CTO contract.",
+          "version": 1
+        },
+        "cto_verdict": {
+          "type": "string",
+          "description": "CTO contract review verdict: pending, approved, or rejected.",
+          "version": 1
+        },
+        "cto_notes": {
+          "type": "string",
+          "description": "CTO architectural contract verification rationale.",
+          "version": 1
+        },
+        "created_at": {
+          "type": "string",
+          "description": "RFC 3339 UTC timestamp when created.",
+          "version": 1
+        },
+        "updated_at": {
+          "type": "string",
+          "description": "RFC 3339 UTC timestamp when last updated.",
+          "version": 1
+        },
         "finished": {
-          "alternate_key": {
-            "order_by": [
-              "owner_agent"
-            ]
-          }
+          "type": "boolean",
+          "key": {
+            "alternate_key": {
+              "order_by": [
+                "owner_agent"
+              ]
+            }
+          },
+          "description": "True when work_status is completed or rejected, else false. Written by the app on every WorkItem write.",
+          "version": 1
         },
         "finished_at": {
-          "sorted": "largest_first"
+          "type": {
+            "one_of": [
+              "date_time",
+              "null"
+            ]
+          },
+          "key": {
+            "sorted": "largest_first"
+          },
+          "description": "The record updated_at (created_at when empty) when finished; null while the item is open.",
+          "version": 1
         }
       }
     },
@@ -440,57 +450,55 @@
       "name": "ActionLedger",
       "descriptive_name": "ActionLedger",
       "purpose_statement": "Immutable chronological audit log of executive, teammate, and founder actions.",
-      "schema_type": "HashRange",
       "record_keys": {
         "primary": {
           "kind": "hash_range",
-          "range_type": "String"
+          "range_type": "string"
         }
       },
-      "fields": [
-        "entry_id",
-        "actor_id",
-        "action_type",
-        "target_id",
-        "verdict",
-        "summary",
-        "payload_json",
-        "created_at"
-      ],
-      "field_types": {
-        "entry_id": "String",
-        "actor_id": "String",
-        "action_type": "String",
-        "target_id": "String",
-        "verdict": "String",
-        "summary": "String",
-        "payload_json": "String",
-        "created_at": "String"
-      },
-      "field_descriptions": {
-        "entry_id": "Unique ledger entry identifier.",
-        "actor_id": "Teammate identifier or FOUNDER who performed the action.",
-        "action_type": "Structured verb such as CONTRACT_APPROVED, PR_OPENED, or DIGEST_COMPILED.",
-        "target_id": "Subject teammate, work item, repository, or digest slug.",
-        "verdict": "Outcome verdict: ok, approved, rejected, attention, or info.",
-        "summary": "Human-readable one-line audit summary.",
-        "payload_json": "Structured JSON evidence and parameters.",
-        "created_at": "RFC 3339 UTC timestamp of the action."
-      },
-      "field_classifications": {},
-      "field_versions": {
-        "entry_id": 1,
-        "actor_id": 1,
-        "action_type": 1,
-        "target_id": 1,
-        "verdict": 1,
-        "summary": 1,
-        "payload_json": 1,
-        "created_at": 1
-      },
-      "field_keys": {
+      "fields": {
+        "entry_id": {
+          "type": "string",
+          "description": "Unique ledger entry identifier.",
+          "version": 1
+        },
         "actor_id": {
-          "alternate_key": true
+          "type": "string",
+          "key": {
+            "alternate_key": true
+          },
+          "description": "Teammate identifier or FOUNDER who performed the action.",
+          "version": 1
+        },
+        "action_type": {
+          "type": "string",
+          "description": "Structured verb such as CONTRACT_APPROVED, PR_OPENED, or DIGEST_COMPILED.",
+          "version": 1
+        },
+        "target_id": {
+          "type": "string",
+          "description": "Subject teammate, work item, repository, or digest slug.",
+          "version": 1
+        },
+        "verdict": {
+          "type": "string",
+          "description": "Outcome verdict: ok, approved, rejected, attention, or info.",
+          "version": 1
+        },
+        "summary": {
+          "type": "string",
+          "description": "Human-readable one-line audit summary.",
+          "version": 1
+        },
+        "payload_json": {
+          "type": "string",
+          "description": "Structured JSON evidence and parameters.",
+          "version": 1
+        },
+        "created_at": {
+          "type": "string",
+          "description": "RFC 3339 UTC timestamp of the action.",
+          "version": 1
         }
       }
     },
@@ -498,317 +506,331 @@
       "name": "DailyDigest",
       "descriptive_name": "DailyDigest",
       "purpose_statement": "COO daily executive briefing summarizing health, open PRs, and decisions waiting on the founder.",
-      "schema_type": "Hash",
       "record_keys": {
         "primary": {
           "kind": "hash"
         }
       },
-      "fields": [
-        "digest_date",
-        "headline",
-        "overall_health",
-        "compiled_by",
-        "body_markdown",
-        "metrics_json",
-        "waiting_on_founder_json",
-        "compiled_at"
-      ],
-      "field_types": {
-        "digest_date": "String",
-        "headline": "String",
-        "overall_health": "String",
-        "compiled_by": "String",
-        "body_markdown": "String",
-        "metrics_json": "String",
-        "waiting_on_founder_json": "String",
-        "compiled_at": "String"
-      },
-      "field_descriptions": {
-        "digest_date": "YYYY-MM-DD date or LATEST pointer; primary key.",
-        "headline": "Executive one-line status headline.",
-        "overall_health": "Aggregate health: healthy, attention, or degraded.",
-        "compiled_by": "COO or triggering actor.",
-        "body_markdown": "Structured executive briefing in Markdown.",
-        "metrics_json": "Structured JSON snapshot of operational counts.",
-        "waiting_on_founder_json": "JSON array of decisions waiting on the founder.",
-        "compiled_at": "RFC 3339 UTC timestamp when compiled."
-      },
-      "field_classifications": {},
-      "field_versions": {
-        "digest_date": 1,
-        "headline": 1,
-        "overall_health": 1,
-        "compiled_by": 1,
-        "body_markdown": 1,
-        "metrics_json": 1,
-        "waiting_on_founder_json": 1,
-        "compiled_at": 1
+      "fields": {
+        "digest_date": {
+          "type": "string",
+          "description": "YYYY-MM-DD date or LATEST pointer; primary key.",
+          "version": 1
+        },
+        "headline": {
+          "type": "string",
+          "description": "Executive one-line status headline.",
+          "version": 1
+        },
+        "overall_health": {
+          "type": "string",
+          "description": "Aggregate health: healthy, attention, or degraded.",
+          "version": 1
+        },
+        "compiled_by": {
+          "type": "string",
+          "description": "COO or triggering actor.",
+          "version": 1
+        },
+        "body_markdown": {
+          "type": "string",
+          "description": "Structured executive briefing in Markdown.",
+          "version": 1
+        },
+        "metrics_json": {
+          "type": "string",
+          "description": "Structured JSON snapshot of operational counts.",
+          "version": 1
+        },
+        "waiting_on_founder_json": {
+          "type": "string",
+          "description": "JSON array of decisions waiting on the founder.",
+          "version": 1
+        },
+        "compiled_at": {
+          "type": "string",
+          "description": "RFC 3339 UTC timestamp when compiled.",
+          "version": 1
+        }
       }
     },
     {
       "name": "CompanyConfig",
       "descriptive_name": "CompanyConfig",
       "purpose_statement": "Global runtime configuration for AI credit posture and autonomous staffing.",
-      "schema_type": "Hash",
       "record_keys": {
         "primary": {
           "kind": "hash"
         }
       },
-      "fields": [
-        "config_key",
-        "credit_mode",
-        "active_provider",
-        "model_chain_json",
-        "auto_hire_guardians",
-        "updated_at"
-      ],
-      "field_types": {
-        "config_key": "String",
-        "credit_mode": "String",
-        "active_provider": "String",
-        "model_chain_json": "String",
-        "auto_hire_guardians": "String",
-        "updated_at": "String"
-      },
-      "field_descriptions": {
-        "config_key": "Singleton configuration key settings; primary key.",
-        "credit_mode": "AI credit conservation mode: lean, balanced, or full.",
-        "active_provider": "Currently active reasoning provider identifier.",
-        "model_chain_json": "Ordered JSON array of providers for failover.",
-        "auto_hire_guardians": "Whether automatic teammate proposals are enabled: true or false.",
-        "updated_at": "RFC 3339 UTC timestamp when updated."
-      },
-      "field_classifications": {},
-      "field_versions": {
-        "config_key": 1,
-        "credit_mode": 1,
-        "active_provider": 1,
-        "model_chain_json": 1,
-        "auto_hire_guardians": 1,
-        "updated_at": 1
+      "fields": {
+        "config_key": {
+          "type": "string",
+          "description": "Singleton configuration key settings; primary key.",
+          "version": 1
+        },
+        "credit_mode": {
+          "type": "string",
+          "description": "AI credit conservation mode: lean, balanced, or full.",
+          "version": 1
+        },
+        "active_provider": {
+          "type": "string",
+          "description": "Currently active reasoning provider identifier.",
+          "version": 1
+        },
+        "model_chain_json": {
+          "type": "string",
+          "description": "Ordered JSON array of providers for failover.",
+          "version": 1
+        },
+        "auto_hire_guardians": {
+          "type": "string",
+          "description": "Whether automatic teammate proposals are enabled: true or false.",
+          "version": 1
+        },
+        "updated_at": {
+          "type": "string",
+          "description": "RFC 3339 UTC timestamp when updated.",
+          "version": 1
+        }
       }
     },
     {
       "name": "ProviderCredit",
       "descriptive_name": "ProviderCredit",
       "purpose_statement": "Tracks each local LLM CLI harness, priority rank, credit availability, models, and call counters.",
-      "schema_type": "Hash",
       "record_keys": {
         "primary": {
           "kind": "hash"
         }
       },
-      "fields": [
-        "provider_id",
-        "display_name",
-        "binary_path",
-        "priority_rank",
-        "enabled",
-        "credit_status",
-        "fast_model",
-        "fast_model_mode",
-        "normal_model",
-        "normal_model_mode",
-        "hard_model",
-        "hard_model_mode",
-        "auth_source",
-        "remaining_note",
-        "cooldown_until",
-        "total_calls",
-        "success_calls",
-        "failover_count",
-        "last_latency_ms",
-        "last_checked_at",
-        "last_error"
-      ],
-      "field_types": {
-        "provider_id": "String",
-        "display_name": "String",
-        "binary_path": "String",
-        "priority_rank": "String",
-        "enabled": "String",
-        "credit_status": "String",
-        "fast_model": "String",
-        "normal_model": "String",
-        "hard_model": "String",
-        "auth_source": "String",
-        "remaining_note": "String",
-        "cooldown_until": "String",
-        "total_calls": "String",
-        "success_calls": "String",
-        "failover_count": "String",
-        "last_latency_ms": "String",
-        "last_checked_at": "String",
-        "last_error": "String",
-        "fast_model_mode": "String",
-        "normal_model_mode": "String",
-        "hard_model_mode": "String"
-      },
-      "field_descriptions": {
-        "provider_id": "Harness identifier such as codex, claude, agy, or grok; primary key.",
-        "display_name": "Human-readable harness label.",
-        "binary_path": "Resolved local executable path.",
-        "priority_rank": "1-based routing preference order as a decimal string.",
-        "enabled": "Operator enable toggle: true or false.",
-        "credit_status": "Availability state: has_credits, auth_ready, exhausted, rate_limited, auth_error, missing_binary, or disabled.",
-        "fast_model": "Model identifier for fast tier.",
-        "normal_model": "Model identifier for standard tier.",
-        "hard_model": "Model identifier for deep reasoning tier.",
-        "auth_source": "How credentials were resolved.",
-        "remaining_note": "Status summary or quota reset hint.",
-        "cooldown_until": "RFC 3339 UTC timestamp when cooldown expires, or empty.",
-        "total_calls": "Total routed attempts as a decimal string.",
-        "success_calls": "Total succeeded calls as a decimal string.",
-        "failover_count": "Times this provider failed over as a decimal string.",
-        "last_latency_ms": "Wall-clock latency of most recent call in milliseconds.",
-        "last_checked_at": "RFC 3339 UTC timestamp of most recent probe or call.",
-        "last_error": "Sanitized error excerpt from last failure, or empty.",
-        "fast_model_mode": "Optional explicit fast-tier model choice mode: auto or pinned. Absence preserves legacy seeded-model compatibility.",
-        "normal_model_mode": "Optional explicit normal-tier model choice mode: auto or pinned. Absence preserves legacy seeded-model compatibility.",
-        "hard_model_mode": "Optional explicit hard-tier model choice mode: auto or pinned. Absence preserves legacy seeded-model compatibility."
-      },
-      "field_classifications": {},
-      "field_versions": {
-        "provider_id": 1,
-        "display_name": 1,
-        "binary_path": 1,
-        "priority_rank": 1,
-        "enabled": 1,
-        "credit_status": 1,
-        "fast_model": 1,
-        "normal_model": 1,
-        "hard_model": 1,
-        "auth_source": 1,
-        "remaining_note": 1,
-        "cooldown_until": 1,
-        "total_calls": 1,
-        "success_calls": 1,
-        "failover_count": 1,
-        "last_latency_ms": 1,
-        "last_checked_at": 1,
-        "last_error": 1,
-        "fast_model_mode": 1,
-        "normal_model_mode": 1,
-        "hard_model_mode": 1
+      "fields": {
+        "provider_id": {
+          "type": "string",
+          "description": "Harness identifier such as codex, claude, agy, or grok; primary key.",
+          "version": 1
+        },
+        "display_name": {
+          "type": "string",
+          "description": "Human-readable harness label.",
+          "version": 1
+        },
+        "binary_path": {
+          "type": "string",
+          "description": "Resolved local executable path.",
+          "version": 1
+        },
+        "priority_rank": {
+          "type": "string",
+          "description": "1-based routing preference order as a decimal string.",
+          "version": 1
+        },
+        "enabled": {
+          "type": "string",
+          "description": "Operator enable toggle: true or false.",
+          "version": 1
+        },
+        "credit_status": {
+          "type": "string",
+          "description": "Availability state: has_credits, auth_ready, exhausted, rate_limited, auth_error, missing_binary, or disabled.",
+          "version": 1
+        },
+        "fast_model": {
+          "type": "string",
+          "description": "Model identifier for fast tier.",
+          "version": 1
+        },
+        "fast_model_mode": {
+          "type": "string",
+          "description": "Optional explicit fast-tier model choice mode: auto or pinned. Absence preserves legacy seeded-model compatibility.",
+          "version": 1
+        },
+        "normal_model": {
+          "type": "string",
+          "description": "Model identifier for standard tier.",
+          "version": 1
+        },
+        "normal_model_mode": {
+          "type": "string",
+          "description": "Optional explicit normal-tier model choice mode: auto or pinned. Absence preserves legacy seeded-model compatibility.",
+          "version": 1
+        },
+        "hard_model": {
+          "type": "string",
+          "description": "Model identifier for deep reasoning tier.",
+          "version": 1
+        },
+        "hard_model_mode": {
+          "type": "string",
+          "description": "Optional explicit hard-tier model choice mode: auto or pinned. Absence preserves legacy seeded-model compatibility.",
+          "version": 1
+        },
+        "auth_source": {
+          "type": "string",
+          "description": "How credentials were resolved.",
+          "version": 1
+        },
+        "remaining_note": {
+          "type": "string",
+          "description": "Status summary or quota reset hint.",
+          "version": 1
+        },
+        "cooldown_until": {
+          "type": "string",
+          "description": "RFC 3339 UTC timestamp when cooldown expires, or empty.",
+          "version": 1
+        },
+        "total_calls": {
+          "type": "string",
+          "description": "Total routed attempts as a decimal string.",
+          "version": 1
+        },
+        "success_calls": {
+          "type": "string",
+          "description": "Total succeeded calls as a decimal string.",
+          "version": 1
+        },
+        "failover_count": {
+          "type": "string",
+          "description": "Times this provider failed over as a decimal string.",
+          "version": 1
+        },
+        "last_latency_ms": {
+          "type": "string",
+          "description": "Wall-clock latency of most recent call in milliseconds.",
+          "version": 1
+        },
+        "last_checked_at": {
+          "type": "string",
+          "description": "RFC 3339 UTC timestamp of most recent probe or call.",
+          "version": 1
+        },
+        "last_error": {
+          "type": "string",
+          "description": "Sanitized error excerpt from last failure, or empty.",
+          "version": 1
+        }
       }
     },
     {
       "name": "RouteDecisionLog",
       "descriptive_name": "RouteDecisionLog",
       "purpose_statement": "Newest-first audit log of LLM routing decisions, attempted legs, and latency.",
-      "schema_type": "HashRange",
       "record_keys": {
         "primary": {
           "kind": "hash_range",
-          "range_type": "String"
+          "range_type": "string"
         }
       },
-      "fields": [
-        "route_id",
-        "caller_agent",
-        "tier",
-        "selected_provider",
-        "selected_model",
-        "outcome",
-        "latency_ms",
-        "attempts_json",
-        "prompt_preview",
-        "reply_preview",
-        "created_at"
-      ],
-      "field_types": {
-        "route_id": "String",
-        "caller_agent": "String",
-        "tier": "String",
-        "selected_provider": "String",
-        "selected_model": "String",
-        "outcome": "String",
-        "latency_ms": "String",
-        "attempts_json": "String",
-        "prompt_preview": "String",
-        "reply_preview": "String",
-        "created_at": "String"
-      },
-      "field_descriptions": {
-        "route_id": "Unique route execution identifier.",
-        "caller_agent": "Teammate identifier that requested LLM execution.",
-        "tier": "Requested tier: fast, normal, or hard.",
-        "selected_provider": "Provider identifier that answered, or none.",
-        "selected_model": "Model identifier that answered.",
-        "outcome": "Execution outcome: ok, failover_ok, or all_exhausted.",
-        "latency_ms": "End-to-end wall-clock duration in milliseconds.",
-        "attempts_json": "JSON array of attempted legs and outcomes.",
-        "prompt_preview": "Truncated preview of the routed prompt.",
-        "reply_preview": "Truncated preview of the returned answer or error.",
-        "created_at": "RFC 3339 UTC timestamp of the route execution."
-      },
-      "field_classifications": {},
-      "field_versions": {
-        "route_id": 1,
-        "caller_agent": 1,
-        "tier": 1,
-        "selected_provider": 1,
-        "selected_model": 1,
-        "outcome": 1,
-        "latency_ms": 1,
-        "attempts_json": 1,
-        "prompt_preview": 1,
-        "reply_preview": 1,
-        "created_at": 1
+      "fields": {
+        "route_id": {
+          "type": "string",
+          "description": "Unique route execution identifier.",
+          "version": 1
+        },
+        "caller_agent": {
+          "type": "string",
+          "description": "Teammate identifier that requested LLM execution.",
+          "version": 1
+        },
+        "tier": {
+          "type": "string",
+          "description": "Requested tier: fast, normal, or hard.",
+          "version": 1
+        },
+        "selected_provider": {
+          "type": "string",
+          "description": "Provider identifier that answered, or none.",
+          "version": 1
+        },
+        "selected_model": {
+          "type": "string",
+          "description": "Model identifier that answered.",
+          "version": 1
+        },
+        "outcome": {
+          "type": "string",
+          "description": "Execution outcome: ok, failover_ok, or all_exhausted.",
+          "version": 1
+        },
+        "latency_ms": {
+          "type": "string",
+          "description": "End-to-end wall-clock duration in milliseconds.",
+          "version": 1
+        },
+        "attempts_json": {
+          "type": "string",
+          "description": "JSON array of attempted legs and outcomes.",
+          "version": 1
+        },
+        "prompt_preview": {
+          "type": "string",
+          "description": "Truncated preview of the routed prompt.",
+          "version": 1
+        },
+        "reply_preview": {
+          "type": "string",
+          "description": "Truncated preview of the returned answer or error.",
+          "version": 1
+        },
+        "created_at": {
+          "type": "string",
+          "description": "RFC 3339 UTC timestamp of the route execution.",
+          "version": 1
+        }
       }
     },
     {
       "name": "ProjectRun",
       "descriptive_name": "Project Run",
       "purpose_statement": "Latest LastCorp session for one project. The hash is the project register yard and slug. Conversation history is in CommMessage.",
-      "schema_type": "Hash",
       "record_keys": {
         "primary": {
           "kind": "hash"
         }
       },
-      "fields": [
-        "run_id",
-        "agent_id",
-        "state",
-        "lease_until",
-        "route_id",
-        "conflict_with",
-        "conflict_detail",
-        "updated_at"
-      ],
-      "field_types": {
-        "run_id": "String",
-        "agent_id": "String",
-        "state": "String",
-        "lease_until": "String",
-        "route_id": "String",
-        "conflict_with": "String",
-        "conflict_detail": "String",
-        "updated_at": "String"
-      },
-      "field_descriptions": {
-        "run_id": "Unique identifier for the latest project lead or CEO session.",
-        "agent_id": "LastCorp agent assigned to the session.",
-        "state": "Running, completed, failed, or awaiting_ceo.",
-        "lease_until": "UTC deadline after which an interrupted session can be replaced.",
-        "route_id": "Provider routing record for the latest session, when available.",
-        "conflict_with": "Other project identified in a conflict awaiting a CEO decision.",
-        "conflict_detail": "Evidence and decision requested for the conflict awaiting the CEO.",
-        "updated_at": "UTC time of the last project session update."
-      },
-      "field_classifications": {},
-      "field_versions": {
-        "run_id": 1,
-        "agent_id": 1,
-        "state": 1,
-        "lease_until": 1,
-        "route_id": 1,
-        "conflict_with": 1,
-        "conflict_detail": 1,
-        "updated_at": 1
+      "fields": {
+        "run_id": {
+          "type": "string",
+          "description": "Unique identifier for the latest project lead or CEO session.",
+          "version": 1
+        },
+        "agent_id": {
+          "type": "string",
+          "description": "LastCorp agent assigned to the session.",
+          "version": 1
+        },
+        "state": {
+          "type": "string",
+          "description": "Running, completed, failed, or awaiting_ceo.",
+          "version": 1
+        },
+        "lease_until": {
+          "type": "string",
+          "description": "UTC deadline after which an interrupted session can be replaced.",
+          "version": 1
+        },
+        "route_id": {
+          "type": "string",
+          "description": "Provider routing record for the latest session, when available.",
+          "version": 1
+        },
+        "conflict_with": {
+          "type": "string",
+          "description": "Other project identified in a conflict awaiting a CEO decision.",
+          "version": 1
+        },
+        "conflict_detail": {
+          "type": "string",
+          "description": "Evidence and decision requested for the conflict awaiting the CEO.",
+          "version": 1
+        },
+        "updated_at": {
+          "type": "string",
+          "description": "UTC time of the last project session update.",
+          "version": 1
+        }
       }
     }
   ]
