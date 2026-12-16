@@ -55,6 +55,18 @@ def read_items(path: Path) -> list:
     return document["items"]
 
 
+def native_error(document: object) -> str:
+    if not isinstance(document, dict) or document.get("kind") != "error":
+        return "unexpected native response"
+    error = document.get("error")
+    if not isinstance(error, dict):
+        return "invalid native error"
+    message = str(error.get("message", ""))
+    message = re.sub(r"https?://\S+", "[URL omitted]", message)
+    message = re.sub(r"[A-Za-z0-9_-]{32,}", "[identifier omitted]", message)
+    return f"{error.get('code', 'unknown')}: {message[:400]}"
+
+
 def dependencies(listing: dict) -> dict[str, str]:
     value = listing.get("dependencies")
     if value is None:
@@ -269,14 +281,18 @@ def main() -> None:
     command = ["app", "install", *roots, "--env", "prod", "--channel", "next", "--json"]
     code, stdout = run_native(command, directory, "proposed")
     require(code != 0, "native install unexpectedly ran without fresh-root consent")
-    approval, listings, changes = review_plan(read_json(stdout), candidate, roots)
+    proposal = read_json(stdout)
+    require(isinstance(proposal, dict) and proposal.get("state") == "needs_install_consent",
+            f"native installer did not ask for first-install consent ({native_error(proposal)})")
+    approval, listings, changes = review_plan(proposal, candidate, roots)
     present_review(approval, listings, changes)
     # The receipts must match the reviewed listings exactly; a plan that changed between
     # the review and the install fails below. Never chase it with another install.
     code, stdout = run_native(
         [*command, "--accept-install"], directory, "accepted",
     )
-    require(code == 0, "approved native baseline failed or changed; inspect its separate captures")
+    if code != 0:
+        raise ValueError(f"approved native baseline failed or changed ({native_error(read_json(stdout))})")
     validate_receipts(read_items(stdout), listings)
     print("Installed the approved signed released-self dependency baseline; candidate proof follows.")
 
