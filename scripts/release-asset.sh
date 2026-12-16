@@ -28,6 +28,7 @@ if gh release view "$tag" -R "$repo" >/dev/null 2>&1; then
   gh release upload "$tag" -R "$repo" --clobber lastcorp-darwin-arm64 SHA256SUMS
 else
   gh release create "$tag" -R "$repo" --target "$sha" \
+    --prerelease --latest=false \
     --title "lastcorp build ${sha:0:9}" \
     --notes "darwin-arm64 binary built by ci-required run ${GITHUB_RUN_ID:-} from commit $sha." \
     lastcorp-darwin-arm64 SHA256SUMS
