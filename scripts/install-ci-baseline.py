@@ -48,6 +48,13 @@ def read_json(path: Path) -> object:
     return json.loads(path.read_text(), object_pairs_hook=unique_object)
 
 
+def read_items(path: Path) -> list:
+    document = read_json(path)
+    require(isinstance(document, dict) and isinstance(document.get("items"), list),
+            "native CLI list output has no items")
+    return document["items"]
+
+
 def dependencies(listing: dict) -> dict[str, str]:
     value = listing.get("dependencies")
     if value is None:
@@ -252,7 +259,7 @@ def main() -> None:
     directory = Path(tempfile.mkdtemp(prefix="app-ci-baseline-", dir=runner_temp))
     print(f"Native baseline stdout/stderr retained separately in {directory}", flush=True)
     code, stdout = run_native(["app", "status", "--json"], directory, "before")
-    require(code == 0 and read_json(stdout) == [], "baseline requires an empty dev-owner app set")
+    require(code == 0 and read_items(stdout) == [], "baseline requires an empty dev-owner app set")
     roots = released_self_or_dependencies(candidate, directory)
     command = ["app", "install", *roots, "--env", "prod", "--channel", "next", "--json"]
     code, stdout = run_native(command, directory, "proposed")
@@ -265,7 +272,7 @@ def main() -> None:
         [*command, "--accept-install"], directory, "accepted",
     )
     require(code == 0, "approved native baseline failed or changed; inspect its separate captures")
-    validate_receipts(read_json(stdout), listings)
+    validate_receipts(read_items(stdout), listings)
     print("Installed the approved signed released-self dependency baseline; candidate proof follows.")
 
 
