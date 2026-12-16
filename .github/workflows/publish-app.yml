@@ -7,12 +7,6 @@ on:
     branches: [main]
   workflow_dispatch:
     inputs:
-      channel:
-        description: "Target track: auto (next then Homebrew-qualified stable), next, or stable"
-        required: true
-        type: choice
-        options: [auto, next, stable]
-        default: auto
       skip_if_unchanged:
         description: "Skip a channel when the manifest version is already listed on it"
         required: false
@@ -30,16 +24,16 @@ concurrency:
 
 jobs:
   publish:
-    name: Publish and promote
+    name: Publish to next
     # app-ci-rules-ok: registry publish runs only from protected main after compatibility CI passes
     if: ${{ (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.head_repository.full_name == github.repository) || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') }}
-    uses: EdgeVector/.github/.github/workflows/app-publish.yml@d449647f04e8ff727484074a7ec23053bc2d6d7e
+    uses: EdgeVector/.github/.github/workflows/app-publish.yml@e3a73e828f3eeea79d84325e860e3db0327c3314
     with:
       checkout-ref: ${{ github.event.workflow_run.head_sha || github.sha }}
       skip-if-unchanged: ${{ github.event_name != 'workflow_dispatch' || inputs.skip_if_unchanged }}
       require-main-tip: ${{ github.event_name == 'workflow_run' }}
       require-check-name: ci-required
-      publish-next: ${{ github.event_name == 'workflow_run' || inputs.channel == 'auto' || inputs.channel == 'next' }}
-      promote-stable: ${{ github.event_name == 'workflow_run' || inputs.channel == 'auto' || inputs.channel == 'stable' }}
+      publish-next: true
+      promote-stable: false
     secrets:
       publish-key: ${{ secrets.LASTDB_PUBLISH_KEY }}

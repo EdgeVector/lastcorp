@@ -35,3 +35,27 @@ pub fn self_declared_dependencies() -> Vec<String> {
     deps.sort();
     deps
 }
+
+/// Versioned receipts separate the format from the release. Earlier receipts
+/// stored the app release directly as a string in `version`.
+pub(crate) fn receipt_app_version(receipt: &Value) -> Option<&str> {
+    match &receipt["version"] {
+        Value::String(version) => Some(version.as_str()),
+        value if value.as_u64() == Some(1) => receipt["app_version"].as_str(),
+        _ => None,
+    }
+    .filter(|version| !version.is_empty())
+}
+
+pub(crate) fn pinned_receipt(receipt: &Value) -> bool {
+    let key = match &receipt["version"] {
+        Value::String(_) => receipt["trust"]
+            .as_str()
+            .and_then(|s| s.strip_prefix("pinned:")),
+        value if value.as_u64() == Some(1) && receipt["trust"] == "pinned" => {
+            receipt["trust_key"].as_str()
+        }
+        _ => None,
+    };
+    key.is_some_and(|s| !s.trim().is_empty())
+}

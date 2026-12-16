@@ -8,7 +8,7 @@ A `stable` registry channel is a distribution lane. It does not change the app's
 
 The current surface is the documented `lastcorp` command set, options, machine-readable output, web workspace interactions, configuration/environment variables and the manifest's `lastcorp/*` schema identities and keys. Compatible upgrades preserve company, agent, communication, action and work-item records and their key-based access.
 
-The ordinary Papercuts subsystem requires `papercuts: ^0.4.1`; its minimum stays unchanged when a compatible Papercuts patch is released. The optional LastSecrets credential fallback remains optional. Version 0.5.9 removes unsafe automatic interrupted-work requeue from shared bootstrap. Explicit server startup preserves and reports executing work whose owner and children cannot be verified; existing explicit work actions remain available. The release changes no schema, key layout, stored data format, SDK or runtime dependency.
+LastCorp 0.5.9 required `papercuts: ^0.4.1` for the ordinary Papercuts subsystem. The optional LastSecrets credential fallback remains optional. Version 0.5.9 removes unsafe automatic interrupted-work requeue from shared bootstrap. Explicit server startup preserves and reports executing work whose owner and children cannot be verified; existing explicit work actions remain available. The release changes no schema, key layout, stored data format, SDK or runtime dependency.
 
 Version 0.5.11 separates generic CI observations and advisory verification requests from original-symptom qualification. Those observers no longer close papercuts or overwrite work state from stale evidence. Existing explicit native qualification and fresh source-fix records remain available. Existing stored prompts, records, schedules and cadences are not rewritten.
 
@@ -93,3 +93,9 @@ The canonical vendored checker runs in the existing source gate. Retain the real
 ## 0.9.0
 
 This release requires LastDB app API 5. Nodes on earlier app APIs must use the previous compatible release. Required app versions are `brain ^5.0.0`, `lastsecrets ^4.0.0`, `papercuts ^0.7.0`, `shipyard ^0.4.0`.
+
+## 0.10.0 (proposed)
+
+This experimental minor release requires LastDB app API 6 and pins both `lastdb_app_client` and `lastdb_api` to 7.8.0. Keep 0.9.4 on nodes that serve app API 5.
+
+The candidate requires signed releases of `brain ^6.0.0`, `lastsecrets ^5.0.0`, `papercuts ^0.8.0` and `shipyard ^0.5.0` on the API 6 registry. LastCorp accepts both legacy string-version receipts and version 1 receipts with `app_version`. The native host still requires pinned registry trust before confirming delivery. Schema fields, primary keys, alternate keys and stored records are unchanged.

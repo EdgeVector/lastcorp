@@ -9,8 +9,8 @@
 
 use lastdb_api::limits::READS_PER_REQUEST;
 use lastdb_api::{
-    KeyInput, OnlyTrue, OrderValue, Range, RangeAll, RangeFieldPrefix, RangePrefix, RangeSorted,
-    ReadByKey, ReadByRange, ReadKeyList, ReadRecordsPage, Record, SchemaName,
+    KeyInput, OrderValue, Range, RangeAll, RangeFieldPrefix, RangePrefix, RangeSorted, ReadByKey,
+    ReadByRange, ReadKeyList, ReadRecordsPage, Record, SchemaName,
 };
 use lastdb_app_client::{
     ApiError, CallOptions, ChangesRequest, Client, Error, ErrorCode, ReadItem, ReadRequest,
@@ -133,8 +133,7 @@ pub use lastdb_app_client::ChangesReply;
 /// Constructors of the contract mutation types (`WriteItem`, `KeyInput`). The app sends the
 /// primary key and the complete record; LastDB computes the entries of marked fields.
 pub mod mutation {
-    use lastdb_api::write::{OpCreate, OpReplace};
-    use lastdb_api::{FieldValues, FilePatch, KeyInput, SchemaName, WriteCreate, WriteReplace};
+    use lastdb_api::{FieldValues, KeyInput, SchemaName, WriteCreate, WriteReplace};
     use lastdb_app_client::WriteItem;
     use serde_json::{Map, Value};
 
@@ -168,73 +167,48 @@ pub mod mutation {
 
     /// A key with a hash only.
     pub fn key(hash: &str) -> KeyInput {
-        KeyInput {
-            hash: hash.to_string(),
-            range: None,
-        }
+        KeyInput::new(hash.to_owned())
     }
 
     /// A key with a hash and a range.
     pub fn key_range(hash: &str, range: &str) -> KeyInput {
-        KeyInput {
-            hash: hash.to_string(),
-            range: Some(range.to_string()),
-        }
+        super::key_of(hash, Some(range))
     }
 
     /// `op: create`: the key must be absent.
     pub fn create(schema: &str, key: KeyInput, record: Fields) -> WriteItem {
-        WriteItem::Create(WriteCreate {
-            database: None,
-            schema: SchemaName(schema.to_string()),
-            op: OpCreate,
+        WriteItem::Create(WriteCreate::new(
+            SchemaName(schema.to_owned()),
             key,
-            record: FieldValues(record),
-            file: None,
-            inline_file: None,
-        })
+            FieldValues(record),
+        ))
     }
 
     /// `op: replace` at `revision`.
     pub fn replace(schema: &str, key: KeyInput, record: Fields, revision: &str) -> WriteItem {
-        WriteItem::Replace(WriteReplace {
-            database: None,
-            schema: SchemaName(schema.to_string()),
-            op: OpReplace,
+        WriteItem::Replace(WriteReplace::new(
+            SchemaName(schema.to_owned()),
             key,
-            record: FieldValues(record),
-            revision: revision.to_string(),
-            file: FilePatch::Absent,
-            inline_file: FilePatch::Absent,
-        })
+            FieldValues(record),
+            revision.to_owned(),
+        ))
     }
 }
 
-/// Batched `/app/read` calls in flight for one keyed read.
+/// Batched `/app/v6/read` calls in flight for one keyed read.
 const READ_CONCURRENCY: usize = 4;
 
 /// Most runs of one read that LastDB refuses while a marked field is still filling.
 const KEY_FILLING_ATTEMPTS: u32 = 30;
 
 fn key_of(hash: &str, range: Option<&str>) -> KeyInput {
-    KeyInput {
-        hash: hash.to_string(),
-        range: range.map(str::to_string),
-    }
+    let mut key = KeyInput::new(hash.to_owned());
+    key.range = range.map(str::to_owned);
+    key
 }
 
 fn by_key(schema: &str, key: KeyInput) -> ReadItem {
-    ReadItem::ByKey(ReadByKey {
-        database: None,
-        schema: SchemaName(schema.to_string()),
-        key,
-        via: None,
-        limit: None,
-        cursor: None,
-        keys_only: None,
-        file: None,
-        file_dir: None,
-    })
+    ReadItem::ByKey(ReadByKey::new(SchemaName(schema.to_owned()), key))
 }
 
 /// One read list on the blocking client. The generated client sends a retryable refusal of
@@ -246,7 +220,7 @@ fn read_blocking(
     reads: Vec<ReadItem>,
     attempts: u32,
 ) -> Result<Vec<ReadResult>, Error> {
-    let request = ReadRequest { reads };
+    let request = ReadRequest::new(reads);
     let retry = Retry {
         attempts,
         ..Retry::DEFAULT
@@ -282,6 +256,7 @@ fn records_page(result: ReadResult) -> Result<ReadRecordsPage, Error> {
             "a key page answered a record read".to_string(),
         )),
         ReadResult::Error(envelope) => Err(Error::Api(Box::new(ApiError::item(&envelope)))),
+        _ => Err(Error::Unexpected("unknown record read result".to_owned())),
     }
 }
 
@@ -312,7 +287,7 @@ impl LastDbClient {
         }
     }
 
-    /// Ask the node which app API it serves (`GET /app/version`) and refuse when it is not the
+    /// Ask the node which app API it serves (`GET /app/v6/version`) and refuse when it is not the
     /// version this binary is built against. Every database command calls this first, so a
     /// node on another app API gets one plain refusal instead of a failure in mid-command.
     pub async fn check_version(&self) -> Result<(), LastDbError> {
@@ -410,13 +385,10 @@ impl LastDbClient {
         let mut out = Vec::new();
         let mut cursor: Option<String> = None;
         loop {
-            let read = ReadItem::KeyList(ReadKeyList {
-                database: None,
-                schema: SchemaName(schema.to_string()),
-                keys_only: OnlyTrue,
-                limit: Some(500),
-                cursor: cursor.take(),
-            });
+            let mut list = ReadKeyList::new(SchemaName(schema.to_owned()));
+            list.limit = Some(500);
+            list.cursor = cursor.take();
+            let read = ReadItem::KeyList(list);
             let Some(first) = self.read_list(vec![read]).await?.into_iter().next() else {
                 break;
             };
@@ -428,6 +400,7 @@ impl LastDbClient {
                     )
                 }
                 ReadResult::Error(envelope) => return Err((&ApiError::item(&envelope)).into()),
+                _ => return Err(Error::Unexpected("unknown key list result".to_owned()).into()),
             };
             out.extend(page.keys.into_iter().filter_map(|k| {
                 k.hash.map(|hash| KeyObj {
@@ -521,8 +494,13 @@ impl LastDbClient {
         &self,
         mutations: Vec<WriteItem>,
     ) -> Result<Vec<String>, LastDbError> {
+        if mutations.len() > 1024 {
+            return Err(
+                Error::Request("an atomic write cannot exceed 1024 mutations".into()).into(),
+            );
+        }
         let written = blocking(&self.client, move |c| {
-            c.write(&WriteRequest { mutations }, &CallOptions::NONE)
+            c.write(&WriteRequest::new(mutations), &CallOptions::NONE)
         })
         .await;
         match written? {
@@ -531,6 +509,7 @@ impl LastDbClient {
                 "the write became a proposal, not a commit".to_string(),
             )
             .into()),
+            _ => Err(Error::Unexpected("unknown write result".to_owned()).into()),
         }
     }
 
@@ -608,19 +587,17 @@ impl LastDbClient {
         })
     }
 
-    /// Read LastDB change stream (`POST /app/x/changes`).
+    /// Read LastDB change stream (`POST /app/v6/x/changes`).
     pub async fn changes(
         &self,
         after: u64,
         schemas: Option<&[&str]>,
         limit: usize,
     ) -> Result<ChangesReply, LastDbError> {
-        let request = ChangesRequest {
-            after: Some(after),
-            limit: Some(limit.min(500)),
-            schemas: schemas.map(|list| list.iter().map(|s| s.to_string()).collect()),
-            ..ChangesRequest::default()
-        };
+        let mut request = ChangesRequest::new();
+        request.after = Some(after);
+        request.limit = Some(limit.min(500));
+        request.schemas = schemas.map(|list| list.iter().map(|s| s.to_string()).collect());
         Ok(blocking(&self.client, move |c| {
             c.changes(&request, &CallOptions::NONE)
         })
@@ -642,28 +619,18 @@ fn range_read(
 ) -> ReadItem {
     let prefix = prefix.filter(|p| !p.is_empty());
     let range = match (hash, prefix, via.is_some()) {
-        (None, _, _) => Range::Sorted(RangeSorted {}),
-        (Some(h), None, _) => Range::All(RangeAll {
-            hash: h.to_string(),
-        }),
-        (Some(h), Some(p), true) => Range::FieldPrefix(RangeFieldPrefix {
-            hash: Some(h.to_string()),
-            prefix: vec![OrderValue::String(p.to_string())],
-        }),
-        (Some(h), Some(p), false) => Range::Prefix(RangePrefix {
-            hash: h.to_string(),
-            prefix: p.to_string(),
-        }),
+        (None, _, _) => Range::Sorted(RangeSorted::default()),
+        (Some(h), None, _) => Range::All(RangeAll::new(h.to_owned())),
+        (Some(h), Some(p), true) => {
+            let mut part = RangeFieldPrefix::new(vec![OrderValue::String(p.to_owned())]);
+            part.hash = Some(h.to_owned());
+            Range::FieldPrefix(part)
+        }
+        (Some(h), Some(p), false) => Range::Prefix(RangePrefix::new(h.to_owned(), p.to_owned())),
     };
-    ReadItem::ByRange(ReadByRange {
-        database: None,
-        schema: SchemaName(schema.to_string()),
-        range,
-        via: via.map(str::to_string),
-        limit: Some(limit.min(1000)),
-        cursor: cursor.filter(|c| !c.is_empty()).map(str::to_string),
-        keys_only: None,
-        file: None,
-        file_dir: None,
-    })
+    let mut read = ReadByRange::new(SchemaName(schema.to_owned()), range);
+    read.via = via.map(str::to_owned);
+    read.limit = Some(limit.min(1000));
+    read.cursor = cursor.filter(|c| !c.is_empty()).map(str::to_owned);
+    ReadItem::ByRange(read)
 }

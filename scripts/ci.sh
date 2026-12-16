@@ -54,23 +54,25 @@ fi
 echo "== manifest =="
 want_version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
 jq -e --arg version "$want_version" '
-  .app_id == "lastcorp"
-  and .app_api_version == 5
+  def marks: .fields | map_values(select(has("key")) | .key);
+  .app_api_version == 6
+  and (.schemas | all(has("field_keys") == false and (.fields | type == "object" and length > 0
+        and all(.type != null and (.description | type == "string")))))
+  and .app_id == "lastcorp"
   and .version == $version
   and .audience == "public"
-  and (.dependencies == {"brain": "^5.0.0", "lastsecrets": "^4.0.0", "papercuts": "^0.7.0", "shipyard": "^0.4.0"})
+  and (.dependencies == {"brain": "^6.0.0", "lastsecrets": "^5.0.0", "papercuts": "^0.8.0", "shipyard": "^0.5.0"})
   and (.schemas | length == 11)
   and (.schemas | all(has("owner_app_id") or has("identity_hash") or has("identity_hash_algo_version") | not))
-  and (.schemas | all(. as $s | ($s.fields | all(. as $f | $s.field_types[$f] != null and $s.field_descriptions[$f] != null))))
   and (.schemas | all(.record_keys | has("alternates") | not))
-  and ([.schemas[] | select(has("field_keys")) | {(.name): .field_keys}] | add == {
+  and ([.schemas[] | select(marks != {}) | {(.name): marks}] | add == {
         "ActionLedger": {"actor_id": {"alternate_key": true}},
         "CommMessage": {"thread_id": {"alternate_key": {"order_by": [{"field": "sent_at", "order": "largest_first"}]}}},
         "WorkItem": {"finished": {"alternate_key": {"order_by": ["owner_agent"]}}, "finished_at": {"sorted": "largest_first"}}})
-  and ([.schemas[] | select(.name == "CommMessage") | .field_types.sent_at] == ["DateTime"])
-  and ([.schemas[] | select(.name == "WorkItem") | .field_types | [.finished, .finished_at]] == [["Boolean", {"OneOf": ["DateTime", "Null"]}]])
+  and ([.schemas[] | select(.name == "CommMessage") | .fields.sent_at.type] == ["date_time"])
+  and ([.schemas[] | select(.name == "WorkItem") | .fields | [.finished.type, .finished_at.type]] == [["boolean", {"one_of": ["date_time", "null"]}]])
   and (.install.links == [{"source": "dist/lastcorp", "command": "lastcorp"}])
-  and ([.install.prepare[], .install.probe[], .install.post_install[]] | all(.timeout_s >= 1 and .timeout_s <= 600))
+  and ([.install.prepare[], .install.probe[], .install.post_install[]] | all((.timeout_ms | type == "number" and . == floor and . >= 1000 and . <= 600000)))
   and (.install.probe | map(.argv) == [["./dist/lastcorp", "--version"]])
   and (.access.extensions == ["changes", "app_bind"])
   and (.access.read | length == 11)

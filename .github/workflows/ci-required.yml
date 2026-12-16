@@ -97,11 +97,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: EdgeVector/.github/app-ci-rules@d449647f04e8ff727484074a7ec23053bc2d6d7e
+      - uses: EdgeVector/.github/app-ci-rules@e3a73e828f3eeea79d84325e860e3db0327c3314
         with:
           fail-on-findings: "true"
       - name: Check that CI points down the layers
-        uses: EdgeVector/.github/repo-layer-check@d449647f04e8ff727484074a7ec23053bc2d6d7e
+        uses: EdgeVector/.github/repo-layer-check@e3a73e828f3eeea79d84325e860e3db0327c3314
         with:
           fail-on-findings: "true"
 
@@ -150,7 +150,11 @@ jobs:
         run: bash scripts/release-asset.sh "$RUNNER_TEMP/release" publish
 
   asset-install:
-    name: asset-install
+    name: ${{ matrix.lastdb == 'stable' && 'asset-install' || 'asset-install-nightly' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        lastdb: [stable, nightly]
     needs: [release]
     if: ${{ needs.release.result == 'success' }}
     runs-on: macos-15
@@ -159,12 +163,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Fetch the newest stable LastDB (programs only)
+      - name: Fetch the compatible LastDB ${{ matrix.lastdb }} (programs only)
         id: lastdb
-        uses: EdgeVector/.github/lastdb-node@d449647f04e8ff727484074a7ec23053bc2d6d7e
+        uses: EdgeVector/.github/lastdb-node@e3a73e828f3eeea79d84325e860e3db0327c3314
         with:
+          channel: ${{ matrix.lastdb }}
           start: "false"
+      - name: Report the stable compatibility wait
+        if: ${{ steps.lastdb.outputs.waiting == 'true' }}
+        env:
+          WAITING_MESSAGE: ${{ steps.lastdb.outputs.waiting-message }}
+        run: echo "$WAITING_MESSAGE" >> "$GITHUB_STEP_SUMMARY"
       - name: Put the native app launcher on PATH
+        if: ${{ steps.lastdb.outputs.compatible == 'true' }}
         env:
           LASTDB_BIN: ${{ steps.lastdb.outputs.bin }}
         run: |
@@ -174,11 +185,13 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           echo "$LASTDB_BIN" >> "$GITHUB_PATH"
       - name: Start a node and install the app
+        if: ${{ steps.lastdb.outputs.compatible == 'true' }}
         run: |
           set -euo pipefail
           lastdb dev up --json
           lastdb dev install owner "$PWD"
       - name: The manifest's prepare and probe steps install the release asset
+        if: ${{ steps.lastdb.outputs.compatible == 'true' }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -187,5 +200,5 @@ jobs:
           grep -q "dist/lastcorp is the CI release asset build-$GITHUB_SHA" "$RUNNER_TEMP/prepare.out"
           echo "The manifest's prepare step installed the release asset build-$GITHUB_SHA." >> "$GITHUB_STEP_SUMMARY"
       - name: Stop the node and delete its session
-        if: ${{ always() }}
+        if: ${{ always() && steps.lastdb.outputs.compatible == 'true' }}
         run: lastdb dev down --delete

@@ -48,6 +48,25 @@ def read_json(path: Path) -> object:
     return json.loads(path.read_text(), object_pairs_hook=unique_object)
 
 
+def read_items(path: Path) -> list:
+    document = read_json(path)
+    require(isinstance(document, dict) and isinstance(document.get("items"), list),
+            "native CLI list output has no items")
+    return document["items"]
+
+
+def native_error(document: object) -> str:
+    if not isinstance(document, dict) or document.get("kind") != "error":
+        return "unexpected native response"
+    error = document.get("error")
+    if not isinstance(error, dict):
+        return "invalid native error"
+    message = str(error.get("message", ""))
+    message = re.sub(r"https?://\S+", "[URL omitted]", message)
+    message = re.sub(r"[A-Za-z0-9_-]{32,}", "[identifier omitted]", message)
+    return f"{error.get('code', 'unknown')}: {message[:400]}"
+
+
 def dependencies(listing: dict) -> dict[str, str]:
     value = listing.get("dependencies")
     if value is None:
@@ -117,6 +136,17 @@ def validate_closure(candidate: dict, listings: dict[str, dict], roots: list[str
         reachable.add(current)
         pending.extend(dependencies(listings[current]))
     require(reachable == set(listings), "native selection contains unrelated apps")
+    require(all(row.get("api_version") == candidate["app_api_version"] for row in listings.values()),
+            "native selection uses a different app API from the candidate")
+    if roots != [app]:
+        # Bare roots have no incoming constraint from an unpublished candidate.
+        # Check the native plan against that manifest before granting consent.
+        direct = [{"app": dep, "range": constraint, "version": listings[dep]["app_version"]}
+                  for dep, constraint in dependencies(candidate).items()]
+        subprocess.run(
+            ["bun", str(Path(__file__).with_name("validate-dependency-versions.ts"))],
+            input=json.dumps(direct), text=True, check=True, timeout=10,
+        )
 
 
 def validate_changes(plan: dict, roots: list[str], listings: dict[str, dict]) -> list[dict]:
@@ -192,8 +222,11 @@ def validate_receipts(receipts: object, listings: dict[str, dict]) -> None:
         require(isinstance(app, str) and app in listings and app not in seen,
                 "unexpected or duplicate installed receipt")
         seen.add(app)
-        require(receipt.get("sha") == listings[app]["sha"]
-                and receipt.get("version") == listings[app]["app_version"]
+        version = receipt.get("version")
+        if type(version) is int and version == 1:
+            version = receipt.get("app_version")
+        require(isinstance(version, str) and version and receipt.get("sha") == listings[app]["sha"]
+                and version == listings[app]["app_version"]
                 and receipt.get("inactive") is False,
                 "installed release differs from the approved active source")
 
@@ -202,7 +235,7 @@ def released_self_or_dependencies(candidate: dict, directory: Path) -> list[str]
     """The released self when its dependency map is the candidate's; else the declared dependencies."""
     app = candidate["app_id"]
     # The registry lists releases per app API. On the first release at a new app API this node
-    # finds no released self: the command exits non-zero and prints no listing. Then the
+    # finds no released self: the command exits 3 with a not-found envelope. Then the
     # declared dependencies are the baseline. A registry that cannot be read fails the install
     # that follows, so this route does not hide an outage.
     code, stdout = run_native(
@@ -216,7 +249,12 @@ def released_self_or_dependencies(candidate: dict, directory: Path) -> list[str]
         if dependencies(released) == dependencies(candidate):
             return [app]
     else:
-        require(stdout.stat().st_size == 0, "released self lookup failed with unexpected output")
+        failure = read_json(stdout)
+        require(code == 3 and isinstance(failure, dict) and failure.get("kind") == "error"
+                and isinstance(failure.get("error"), dict)
+                and failure["error"].get("code") == "not_found"
+                and failure["error"].get("message", "").startswith(f"No app named '{app}' "),
+                "released self lookup failed for a reason other than a missing app")
         reason = "No released self is listed for this node's app API"
     roots = sorted(dependencies(candidate))
     require(roots, "a changed dependency map with no dependencies needs no baseline")
@@ -238,20 +276,24 @@ def main() -> None:
     directory = Path(tempfile.mkdtemp(prefix="app-ci-baseline-", dir=runner_temp))
     print(f"Native baseline stdout/stderr retained separately in {directory}", flush=True)
     code, stdout = run_native(["app", "status", "--json"], directory, "before")
-    require(code == 0 and read_json(stdout) == [], "baseline requires an empty dev-owner app set")
+    require(code == 0 and read_items(stdout) == [], "baseline requires an empty dev-owner app set")
     roots = released_self_or_dependencies(candidate, directory)
     command = ["app", "install", *roots, "--env", "prod", "--channel", "next", "--json"]
     code, stdout = run_native(command, directory, "proposed")
     require(code != 0, "native install unexpectedly ran without fresh-root consent")
-    approval, listings, changes = review_plan(read_json(stdout), candidate, roots)
+    proposal = read_json(stdout)
+    require(isinstance(proposal, dict) and proposal.get("state") == "needs_install_consent",
+            f"native installer did not ask for first-install consent ({native_error(proposal)})")
+    approval, listings, changes = review_plan(proposal, candidate, roots)
     present_review(approval, listings, changes)
     # The receipts must match the reviewed listings exactly; a plan that changed between
     # the review and the install fails below. Never chase it with another install.
     code, stdout = run_native(
         [*command, "--accept-install"], directory, "accepted",
     )
-    require(code == 0, "approved native baseline failed or changed; inspect its separate captures")
-    validate_receipts(read_json(stdout), listings)
+    if code != 0:
+        raise ValueError(f"approved native baseline failed or changed ({native_error(read_json(stdout))})")
+    validate_receipts(read_items(stdout), listings)
     print("Installed the approved signed released-self dependency baseline; candidate proof follows.")
 
 

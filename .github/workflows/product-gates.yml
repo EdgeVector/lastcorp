@@ -13,7 +13,7 @@ jobs:
     name: LastDB product gates
     permissions:
       contents: read
-    uses: EdgeVector/.github/.github/workflows/app-lastdb-gates.yml@d449647f04e8ff727484074a7ec23053bc2d6d7e
+    uses: EdgeVector/.github/.github/workflows/app-lastdb-gates.yml@e3a73e828f3eeea79d84325e860e3db0327c3314
     with:
       setup-command: bash ci/gates_prepare.sh
       command: bash scripts/product-gate.sh
