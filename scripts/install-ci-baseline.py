@@ -223,7 +223,7 @@ def released_self_or_dependencies(candidate: dict, directory: Path) -> list[str]
     """The released self when its dependency map is the candidate's; else the declared dependencies."""
     app = candidate["app_id"]
     # The registry lists releases per app API. On the first release at a new app API this node
-    # finds no released self: the command exits non-zero and prints no listing. Then the
+    # finds no released self: the command exits 3 with a not-found envelope. Then the
     # declared dependencies are the baseline. A registry that cannot be read fails the install
     # that follows, so this route does not hide an outage.
     code, stdout = run_native(
@@ -237,7 +237,12 @@ def released_self_or_dependencies(candidate: dict, directory: Path) -> list[str]
         if dependencies(released) == dependencies(candidate):
             return [app]
     else:
-        require(stdout.stat().st_size == 0, "released self lookup failed with unexpected output")
+        failure = read_json(stdout)
+        require(code == 3 and isinstance(failure, dict) and failure.get("kind") == "error"
+                and isinstance(failure.get("error"), dict)
+                and failure["error"].get("code") == "not_found"
+                and failure["error"].get("message", "").startswith(f"No app named '{app}' "),
+                "released self lookup failed for a reason other than a missing app")
         reason = "No released self is listed for this node's app API"
     roots = sorted(dependencies(candidate))
     require(roots, "a changed dependency map with no dependencies needs no baseline")
