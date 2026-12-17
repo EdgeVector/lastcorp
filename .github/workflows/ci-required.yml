@@ -101,7 +101,7 @@ jobs:
         with:
           fail-on-findings: "true"
       - name: Check that CI points down the layers
-        uses: EdgeVector/.github/repo-layer-check@e3a73e828f3eeea79d84325e860e3db0327c3314
+        uses: EdgeVector/.github/repo-layer-check@f4a6ca9672e78e6179f741f2f20eb34a37568683
         with:
           fail-on-findings: "true"
 
