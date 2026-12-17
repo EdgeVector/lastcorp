@@ -8,7 +8,7 @@ use axum::http::{header, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
@@ -25,6 +25,7 @@ pub fn build_router(rt: Arc<Runtime>) -> Router {
         .route("/api/agents/{id}/stop", post(stop))
         .route("/api/owner/mail", get(owner_mail))
         .route("/api/owner/mail/read", post(owner_read))
+        .route("/api/owner/mail/{id}/read", post(owner_read_one))
         .route("/api/charter", get(charter).post(set_charter))
         .with_state(rt)
 }
@@ -138,10 +139,42 @@ struct Limit {
     limit: Option<usize>,
 }
 
+#[derive(Serialize)]
+struct OwnerMail<'a> {
+    #[serde(flatten)]
+    mail: &'a company::Mail,
+    range: &'a str,
+}
+
 async fn owner_mail(State(rt): App, Query(q): Query<Limit>) -> Response {
     company::recent_mail(&rt.db, OWNER, q.limit.unwrap_or(50).clamp(1, 200))
         .await
-        .map(|m| ok(json!({"mail": m})))
+        .map(|mail| {
+            let messages: Vec<_> = mail
+                .iter()
+                .map(|m| OwnerMail {
+                    mail: m,
+                    range: &m.range,
+                })
+                .collect();
+            ok(json!({"mail": messages}))
+        })
+        .unwrap_or_else(fail)
+}
+
+#[derive(Deserialize)]
+struct MailKey {
+    range: String,
+}
+
+async fn owner_read_one(
+    State(rt): App,
+    Path(id): Path<String>,
+    Json(key): Json<MailKey>,
+) -> Response {
+    company::mark_owner_mail_read(&rt.db, &key.range, &id)
+        .await
+        .map(|changed| ok(json!({"read": usize::from(changed)})))
         .unwrap_or_else(fail)
 }
 

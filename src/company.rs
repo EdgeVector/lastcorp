@@ -559,6 +559,37 @@ pub async fn unread_mail(
     Ok(unread)
 }
 
+/// Read by the owner's primary key even if new mail has pushed the message off the page.
+pub async fn mark_owner_mail_read(
+    db: &LastDbClient,
+    range: &str,
+    id: &str,
+) -> Result<bool, LastDbError> {
+    let load = || async {
+        db.read_one(SCHEMA_COMM_MESSAGE, OWNER, Some(range))
+            .await?
+            .filter(|row| row.record["msg_id"] == id && row.record["inbox_id"] == OWNER)
+            .ok_or_else(|| error(404, "mail_not_found", "Message not found in your inbox"))
+    };
+    let mut row = load().await?;
+    if row.record["msg_status"] != "unread" {
+        return Ok(false);
+    }
+    row.record["msg_status"] = json!("read");
+    let write = mutation::replace(
+        SCHEMA_COMM_MESSAGE,
+        mutation::key_range(OWNER, range),
+        mutation::object(row.record)?,
+        &row.revision,
+    );
+    match db.write_list(vec![write]).await {
+        Ok(_) => Ok(true),
+        // Another tab or "Mark all read" may have won the race.
+        Err(e) if e.is_conflict() && load().await?.record["msg_status"] == "read" => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// Mark messages read, in one write list.
 pub async fn mark_read(db: &LastDbClient, mail: &[Mail]) -> Result<(), LastDbError> {
     if mail.is_empty() {

@@ -41,6 +41,10 @@
   .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:12px 14px; margin-bottom:10px; }
   .card .head { font:11px/1.5 monospace; letter-spacing:.3px; color:var(--muted); margin-bottom:6px; }
   .card.unread { border-left:4px solid var(--pink); }
+  button.card { display:block; width:100%; font:inherit; text-align:left; color:inherit; }
+  button.card:hover { background:#e4e6e1; border-color:var(--ink); border-left-color:var(--pink); }
+  .card .head, .card .body { display:block; }
+  .card .body { white-space:pre-wrap; overflow-wrap:anywhere; }
   code { font:13px/1.4 monospace; background:#e4e6e1; padding:1px 4px; border-radius:4px; }
   pre { white-space:pre-wrap; word-wrap:break-word; margin:0; font:inherit; }
   textarea, input { width:100%; font:inherit; padding:10px 12px; border:1px solid var(--line); border-radius:10px; background:var(--card); color:var(--ink); }
@@ -132,9 +136,15 @@ function renderTree() {
   const cb = document.getElementById("showLeft");
   if (cb) cb.onchange = renderTree;
 }
-function mailCards(mail) {
+function mailCards(mail, owner = false) {
   if (!mail.length) return `<div class="row">No mail.</div>`;
-  return mail.map((m) => `<div class="card${m.unread ? " unread" : ""}"><div class="head">${esc(m.sent_at)} · from <b>${esc(m.from)}</b> · ${esc(m.kind)}${m.priority ? " · " + esc(m.priority) : ""}${m.unread ? " · unread" : ""}</div><div><b>${esc(m.subject)}</b></div><pre>${prose(m.body)}</pre></div>`).join("");
+  return mail.map((m) => {
+    const content = `<span class="head">${esc(m.sent_at)} · from <b>${esc(m.from)}</b> · ${esc(m.kind)}${m.priority ? " · " + esc(m.priority) : ""}${m.unread ? " · unread" : ""}</span><b>${esc(m.subject)}</b><span class="body">${prose(m.body)}</span>`;
+    if (owner && m.unread) {
+      return `<button type="button" class="card unread" data-id="${esc(m.id)}" data-range="${esc(m.range)}" title="Mark as read">${content}</button>`;
+    }
+    return `<div class="card${m.unread ? " unread" : ""}">${content}</div>`;
+  }).join("");
 }
 function workerRows(id) {
   const all = workersOf(id);
@@ -145,6 +155,7 @@ function workerRows(id) {
 }
 async function renderAgent(id) {
   const d = await api(`/api/agents/${encodeURIComponent(id)}`);
+  if (view.kind !== "agent" || view.id !== id) return;
   const a = d.agent;
   const alarms = (a.alarms || []).map((x) => `<div class="card"><div class="head">alarm ${esc(x.id)} · ${esc(x.when)}</div>${esc(x.what)}</div>`).join("") +
     (a.watches || []).map((x) => `<div class="card"><div class="head">watch ${esc(x.id)} · ${esc(x.schema)}${x.hash ? " / " + esc(x.hash) : ""}</div>${esc(x.what)}</div>`).join("");
@@ -181,13 +192,37 @@ async function renderAgent(id) {
     refresh();
   };
 }
+const pendingReads = new Set();
+let inboxRequest = 0;
 async function renderInbox() {
+  const request = ++inboxRequest;
   const d = await api("/api/owner/mail?limit=100");
-  document.getElementById("detail").innerHTML = `<h2>Your inbox</h2><div class="row"><button id="readBtn">Mark all read</button></div><h3>Mail to the owner</h3>${mailCards(d.mail)}`;
+  if (view.kind !== "inbox" || request !== inboxRequest) return;
+  const detail = document.getElementById("detail");
+  const focused = document.activeElement?.dataset.id;
+  detail.innerHTML = `<h2>Your inbox</h2><div class="row"><button id="readBtn">Mark all read</button><span class="err" role="alert"></span></div><h3>Mail to the owner</h3>${mailCards(d.mail, true)}`;
   document.getElementById("readBtn").onclick = async () => { await api("/api/owner/mail/read", {}); refresh(); };
+  for (const card of detail.querySelectorAll("button.card")) {
+    const { id, range } = card.dataset;
+    if (id === focused) card.focus({ preventScroll: true });
+    card.onclick = async () => {
+      if (pendingReads.has(id)) return;
+      pendingReads.add(id);
+      try {
+        await api(`/api/owner/mail/${encodeURIComponent(id)}/read`, { range });
+        await refresh();
+      } catch (e) {
+        const alert = detail.querySelector('[role="alert"]');
+        if (alert) alert.textContent = e.message;
+      } finally {
+        pendingReads.delete(id);
+      }
+    };
+  }
 }
 async function renderCharter() {
   const d = await api("/api/charter");
+  if (view.kind !== "charter") return;
   document.getElementById("detail").innerHTML = `<h2>Company charter</h2><div class="row">Every agent reads this at the start of each turn.</div><h3>Charter</h3><textarea id="charter" style="min-height:320px">${esc(d.charter)}</textarea><div class="row" style="margin-top:6px"><button class="primary" id="saveBtn">Save</button><span id="status"></span></div>`;
   keepDraft(document.getElementById("charter"), "charter");
   document.getElementById("saveBtn").onclick = async () => {
@@ -205,15 +240,22 @@ async function render() {
     document.getElementById("detail").innerHTML = `<p class="err">${esc(e.message)}</p>`;
   }
 }
+let refreshRequest = 0;
+let lastRefresh = 0;
 async function refresh() {
+  const request = ++refreshRequest;
   try {
-    company = await api("/api/company");
+    const data = await api("/api/company");
+    if (request < lastRefresh) return;
+    lastRefresh = request;
+    company = data;
     const working = company.agents.filter((a) => a.state !== "left");
     const inTurn = company.agents.filter((a) => a.in_turn).length;
     const p = company.provider ? (company.provider.status || "unknown") : "unknown";
     document.getElementById("meta").textContent = `${working.length} ${working.length === 1 ? "agent" : "agents"} · ${inTurn} in a turn · provider ${p}`;
     document.getElementById("inboxBtn").textContent = company.owner_unread ? `Inbox (${company.owner_unread})` : "Inbox";
   } catch (e) {
+    if (request < lastRefresh) return;
     document.getElementById("meta").textContent = e.message;
   }
   const typing = document.activeElement && ["TEXTAREA", "INPUT"].includes(document.activeElement.tagName);
