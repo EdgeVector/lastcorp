@@ -107,3 +107,7 @@ Clicking an unread message in the owner's inbox marks only that message read. Th
 ## 0.10.2
 
 Owners can reply inline to inbox messages. New runtime notices to the owner use the affected agent's ID as the sender and retain the notice kind. Agent inboxes, stored keys, schemas and existing records are unchanged.
+
+## 0.10.3
+
+Adds database-backed agent deliverables, browser preview and download links, and a read-only files viewer. New AgentDoc keys use the company file/ prefix for metadata and a separate per-file hash for inline content. Existing schemas, access grants and stored records stay unchanged. The page labels an active agent Working and one awaiting execution Ready.

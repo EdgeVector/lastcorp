@@ -104,6 +104,7 @@ pub struct StoredRecord {
     pub revision: String,
     pub record: Value,
     pub created_by: Option<String>,
+    pub inline_file: Option<lastdb_api::InlineFileInfo>,
 }
 
 impl From<Record> for StoredRecord {
@@ -116,6 +117,7 @@ impl From<Record> for StoredRecord {
             revision: r.revision,
             record: Value::Object(r.record.0),
             created_by: r.created_by,
+            inline_file: r.inline_file,
         }
     }
 }
@@ -562,6 +564,7 @@ impl LastDbClient {
                         },
                         revision: revisions.into_iter().next().unwrap_or_default(),
                         record: new_record,
+                        inline_file: existing.as_ref().and_then(|e| e.inline_file.clone()),
                         created_by: existing.as_ref().and_then(|e| e.created_by.clone()),
                     };
                     return Ok((stored, existing.is_none()));

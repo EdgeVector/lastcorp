@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Files · LastCorp</title>
+<style>
+body{background:#f1f2ef;color:#181b19;font:16px/1.5 Arial,sans-serif;margin:0 auto;padding:5vw;max-width:920px}
+header,.file{display:flex;align-items:center;gap:18px;flex-wrap:wrap}
+header{border-bottom:1px solid;padding-bottom:12px}
+strong{font-size:22px;letter-spacing:-.04em}
+h1{font-size:clamp(36px,6vw,58px);letter-spacing:-.06em;margin:24px 0 14px}
+input{margin-left:auto;border:1px solid #181b1940;background:#fff;border-radius:18px;padding:9px 15px;max-width:100%;font:inherit}
+.file{background:#f8f9f6;border:1px solid #181b1930;border-radius:12px;padding:15px 18px;margin:10px 0}
+.file div{flex:1;min-width:min(210px,100%);overflow-wrap:anywhere}
+a{color:inherit;text-underline-offset:.2em;font-weight:bold}
+.file>a{font-size:14px;font-weight:normal;border:1px solid;padding:5px 14px;border-radius:22px;text-decoration:none}
+a:hover,a:focus-visible{background:#d3ff68}
+small{display:block;color:#626960;margin-top:4px}
+</style>
+<header><strong>LastCorp</strong><input type="search" aria-label="Filter files" placeholder="Filter by name or agent"></header>
+<h1>Files</h1>
+<main aria-live="polite">Loading files…</main>
+<script>
+const main = document.querySelector("main"), filter = document.querySelector("input");
+function show(files) {
+  main.replaceChildren();
+  for(const f of files) {
+    if(!/^[a-f0-9]{64}$/.test(f.id) || !(f.name+" "+f.agent).toLowerCase().includes(filter.value.toLowerCase())) continue;
+    const row = document.createElement("div"), info = document.createElement("div");
+    const view = document.createElement("a"), save = document.createElement("a"), meta = document.createElement("small");
+    row.className = "file";
+    view.href = "/files/"+f.id;
+    view.target = "_blank"; view.rel = "noopener";
+    view.textContent = f.name;
+    save.href = view.href+"/download"; save.textContent = "Download";
+    meta.textContent = f.agent+" · "+new Date(f.created).toLocaleString()+" · "+f.size.toLocaleString()+" bytes";
+    info.append(view,meta); row.append(info,save); main.append(row);
+  }
+  if(!main.children.length) main.textContent = files.length ? "No matching files." : "No files yet.";
+}
+fetch("/api/files").then(async r => {
+  const data = await r.json();
+  if(!r.ok) throw Error(data.error);
+  const files = data.files.sort((a,b)=>b.created.localeCompare(a.created));
+  filter.oninput = () => show(files);
+  show(files);
+}).catch(e=>{main.textContent = "Unable to load files. "+e.message;});
+</script>
+</html>

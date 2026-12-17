@@ -676,6 +676,7 @@ impl Runtime {
             ("LASTCORP_TOOL_BIN".to_string(), self.tool_bin.clone()),
         ];
         let started = Instant::now();
+        let before = crate::files::snapshot(std::path::Path::new(&agent.desk));
         let timeout_ms = env_number("LASTCORP_TURN_TIMEOUT_SECS", 1800) * 1000;
         let result = self
             .router
@@ -737,6 +738,23 @@ impl Runtime {
                 }
                 drop(verdicts);
                 let summary: String = reply.reply.trim().chars().take(2000).collect();
+                // Never replay a completed turn on a file error. Keep the failure visible.
+                let publication = match before {
+                    Ok(snapshot) => {
+                        crate::files::report(
+                            &self.db,
+                            id,
+                            std::path::Path::new(&agent.desk),
+                            &summary,
+                            Some(&snapshot),
+                        )
+                        .await
+                    }
+                    Err(e) => Err(e),
+                };
+                let summary = publication.unwrap_or_else(|e| {
+                    format!("{summary}\nFile publication failed: {}", e.message)
+                });
                 // A provider can return prose even when every command was refused.
                 // Acknowledge this batch once, retain the reply for diagnosis and
                 // wait for new mail. Replaying a turn could repeat a side effect.
@@ -959,7 +977,7 @@ Nothing carries over between turns except your notes, your mail and your desk, s
 Your secretary sorts new mail that arrives while you work. Mail from the owner, your boss (your parent), an alarm or a watch interrupts your turn at once. Your secretary, a fast model, reads other mail: it interrupts you only for what changes your current work, and queues the rest as high, normal or low until your turn ends (at most 5 minutes); queued mail then arrives together, highest first, tagged with the secretary's verdict. Tell your secretary what matters to you with the `secretary` tool. When you send mail, mark it urgent only when it should stop the recipient's work. You never need an alarm to wait for an agent: its mail wakes you. When you end a turn: call `rest` if you are waiting for something (mail or an alarm), `leave` if your job is done for good, or nothing if you want to go on working right away.{first}\n\n\
 Hire an employee (`spawn` with employee true) for a lasting role, such as a CTO or someone who owns an area; start workers for single jobs. Employees plan and delegate; hands-on work goes to workers. \
 When you start agents, organize them the way your instructions or the owner ask: tell each one who it works with and whom to send its work to (agents can mail each other by id), and stop them when the work is over. \
-When you report a file, give its full path.\n\n\
+Create deliverables with save_file. For binary or long files use publish_file on a standalone output in your desk or deliverables/ directory. Include the exact returned Markdown link in your message or result. Forward links unchanged. Keep scratch work and clones in other subdirectories. Never put secrets in deliverables or report local paths.\n\n\
 Call company tools with the LastCorp MCP tool `manage`, passing operation and arguments. For example:\n\
   {{\"operation\":\"send\",\"arguments\":{{\"to\":\"owner\",\"subject\":\"Status\",\"body\":\"...\"}}}}\n\
 Tools:\n{guide}\n\

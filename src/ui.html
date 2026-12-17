@@ -41,7 +41,15 @@
   .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:12px 14px; margin-bottom:10px; }
   .card .head { font:11px/1.5 monospace; letter-spacing:.3px; color:var(--muted); margin-bottom:6px; }
   .card.unread { border-left:4px solid var(--pink); }
-  .readMail { display:block; width:100%; text-align:left; font:inherit; border:none; border-radius:4px; padding:0; }
+  article.unread { cursor:pointer; }
+  article.unread .reply { cursor:auto; }
+  .readMail { font:inherit; border:none; border-radius:4px; padding:0 3px; }
+  a { color:inherit; text-underline-offset:3px; }
+  .fileLink { font-weight:600; overflow-wrap:anywhere; }
+  .fileSave { font:13px Arial,sans-serif; color:var(--muted); }
+  .fileLink:hover, .fileSave:hover { background:var(--lime); }
+  nav a { border:1px solid; border-radius:30px; text-decoration:none; padding:7px 18px; font-size:14px; }
+  nav a:hover { background:var(--ink); color:var(--paper); }
   .readMail:hover { background:#e4e6e1; color:inherit; }
   .reply { margin-top:10px; }
   .replyBtn { padding:3px 13px; font-size:13px; }
@@ -57,7 +65,7 @@
   textarea { min-height:96px; }
   .err { color:#b0168f; }
   .cols { display:grid; grid-template-columns:1fr 1fr; gap:28px; }
-  @media (max-width: 900px) { main { grid-template-columns:1fr; } #tree { border-right:0; border-bottom:1px solid var(--line); } .cols { grid-template-columns:1fr; } #detail { padding:20px; } }
+  @media (max-width: 900px) { header { flex-wrap:wrap; gap:8px; padding:10px; } header .meta { order:3; flex-basis:100%; } nav a, nav button { padding:5px 10px; } main { grid-template-columns:1fr; } #tree { border-right:0; border-bottom:1px solid var(--line); } .cols { grid-template-columns:1fr; } #detail { padding:20px; } }
 </style>
 </head>
 <body>
@@ -66,6 +74,7 @@
   <span class="meta" id="meta"></span>
   <nav>
     <button id="inboxBtn">Inbox</button>
+    <a href="/files" target="_blank" rel="noopener">Files</a>
     <button id="charterBtn">Charter</button>
   </nav>
 </header>
@@ -84,9 +93,19 @@ function keepDraft(el, key) { el.value = drafts[key] ?? el.value; el.oninput = (
 function esc(s) {
   return String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 }
-// Agent text often carries Markdown. Show a link as its target (the full path is what matters)
-// and **bold** as bold; everything else stays plain, escaped text.
+// Only local, content-addressed LastCorp file links are interactive.
 function prose(s) {
+  const text = String(s ?? "");
+  let html = "", start = 0;
+  for (const match of text.matchAll(/\[([^\[\]\n]+)\]\(\/files\/([a-f0-9]{64})\)/g)) {
+    const href = "/files/" + match[2];
+    html += plain(text.slice(start, match.index)) +
+      `<a class="fileLink" href="${href}" target="_blank" rel="noopener">${esc(match[1])}</a> <a class="fileSave" href="${href}/download" aria-label="Download ${esc(match[1])}">Download</a>`;
+    start = match.index + match[0].length;
+  }
+  return html + plain(text.slice(start));
+}
+function plain(s) {
   return esc(s)
     .replace(/\[([^\]\n]+)\]\(([^)\s]+)\)/g, (m, label, target) => target.endsWith(label) ? target : `${label} (${target})`)
     .replace(/\*\*([^*\n]+)\*\*/g, "<b>$1</b>")
@@ -98,6 +117,10 @@ async function api(path, body) {
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || res.statusText);
   return data;
+}
+function statusLabel(a) {
+  if (a.in_turn) return "Working";
+  return ({ working:"Ready", resting:"Resting", left:"Finished" })[a.state] || a.state;
 }
 function dotClass(a) {
   if (a.in_turn) return "turn";
@@ -129,7 +152,7 @@ function renderTree() {
       .map((a) => {
         const sel = view.kind === "agent" && view.id === a.id ? " sel" : "";
         const busy = workersOf(a.id).filter((w) => w.state !== "left").length;
-        const state = (a.in_turn ? "in a turn" : a.state) + (a.held ? ` · ${a.held} held` : "") + (busy ? ` · ${busy} worker${busy > 1 ? "s" : ""}` : "");
+        const state = statusLabel(a) + (a.held ? ` · ${a.held} held` : "") + (busy ? ` · ${busy} worker${busy > 1 ? "s" : ""}` : "");
         const boss = a.parent ? `<span class="boss">reports to ${esc(names[a.parent] || a.parent)}</span>` : "";
         return `<div class="node${sel}" data-id="${esc(a.id)}"><span class="dot ${dotClass(a)}"></span><span class="name">${esc(a.name)}</span><span class="state">${esc(state)}</span>${boss}</div>`;
       }).join("");
@@ -147,10 +170,10 @@ function mailCards(mail, owner = false) {
     const sender = owner && m.kind === "notice" && m.from !== "runtime"
       ? `runtime notice for <b>${esc(m.from)}</b>`
       : `from <b>${esc(m.from)}</b> · ${esc(m.kind)}`;
-    const content = `<span class="head">${esc(m.sent_at)} · ${sender}${m.priority ? " · " + esc(m.priority) : ""}${m.unread ? '<span class="flag"> · unread</span>' : ""}</span><b>${esc(m.subject)}</b><span class="body">${prose(m.body)}</span>`;
+    const flag = owner ? '<button class="readMail" type="button" title="Mark as read">unread</button>' : "unread";
+    const content = `<span class="head">${esc(m.sent_at)} · ${sender}${m.priority ? " · " + esc(m.priority) : ""}${m.unread ? " " + flag : ""}</span><b>${esc(m.subject)}</b><span class="body">${prose(m.body)}</span>`;
     if (owner) {
-      const message = m.unread ? `<button type="button" class="readMail" title="Mark as read">${content}</button>` : content;
-      return `<article class="card${m.unread ? " unread" : ""}" data-id="${esc(m.id)}">${message}<div class="reply"></div></article>`;
+      return `<article class="card${m.unread ? " unread" : ""}" data-id="${esc(m.id)}">${content}<div class="reply"></div></article>`;
     }
     return `<div class="card${m.unread ? " unread" : ""}">${content}</div>`;
   }).join("");
@@ -159,7 +182,7 @@ function workerRows(id) {
   const all = workersOf(id);
   const now = all.filter((w) => w.state !== "left");
   const done = all.length - now.length;
-  const row = (w) => `<div class="node worker" data-id="${esc(w.id)}"><span class="dot ${dotClass(w)}"></span><span class="name">${esc(w.name)}</span><span class="state">${esc(w.in_turn ? "in a turn" : w.state)}</span></div>`;
+  const row = (w) => `<div class="node worker" data-id="${esc(w.id)}"><span class="dot ${dotClass(w)}"></span><span class="name">${esc(w.name)}</span><span class="state">${esc(statusLabel(w))}</span></div>`;
   return (now.map(row).join("") || `<div class="row">None working now.</div>`) + (done ? `<div class="row muted">${done} finished</div>` : "");
 }
 async function renderAgent(id) {
@@ -171,18 +194,18 @@ async function renderAgent(id) {
   const notes = d.notes.slice().reverse().map((n) => `<div class="card"><div class="head">${esc(n.at)}</div><pre>${prose(n.text)}</pre></div>`).join("") || `<div class="row">No notes yet.</div>`;
   document.getElementById("detail").innerHTML = `
     <h2>${esc(a.name)}</h2>
-    <div class="row"><span>${esc(a.id)}</span><span>· ${a.in_turn ? "in a turn" : esc(a.state)}</span>${a.held ? `<span>· secretary holds ${a.held} until this turn ends</span>` : ""}<span>· ${a.employee ? "employee" : "worker"}</span><span>· reports to ${esc(a.parent ? ((company.agents.find((x) => x.id === a.parent) || {}).name || a.parent) : "you")}</span>
-      <span>· ${a.usage.turns} turns, ${a.usage.interrupts} interrupts</span></div>
+    <div class="row"><span>${esc(a.id)}</span><span>· ${esc(statusLabel(a))}</span>${a.held ? `<span>· ${a.held} messages waiting</span>` : ""}<span>· ${a.employee ? "employee" : "worker"}</span><span>· reports to ${esc(a.parent ? ((company.agents.find((x) => x.id === a.parent) || {}).name || a.parent) : "you")}</span>
+      <span>· ${a.usage.turns} runs, ${a.usage.interrupts} interruptions</span></div>
     ${a.last_error ? `<p class="err">${esc(a.last_error)}</p>` : ""}
     ${a.result ? `<div class="card"><div class="head">result</div><pre>${prose(a.result)}</pre></div>` : ""}
     <h3>Write to ${esc(a.name)}</h3>
-    <textarea id="msg" placeholder="A message wakes the agent, or interrupts its turn."></textarea>
+    <textarea id="msg" placeholder="A message wakes the agent or interrupts its current work."></textarea>
     <div class="row" style="margin-top:6px"><button class="primary" id="sendBtn">Send</button>
       ${a.state !== "left" ? `<button class="danger" id="stopBtn">Stop ${esc(a.name)} and everyone under it</button>` : ""}<span id="status"></span></div>
     <h3>Latest summary</h3><div class="card"><pre>${prose(a.summary || "—")}</pre></div>
     <div class="cols">
       <div><h3>Mail</h3>${mailCards(d.mail)}</div>
-      <div><h3>Workers</h3>${workerRows(a.id)}<h3>Secretary</h3><div class="card"><div class="head">interrupts now</div>you, ${esc(a.parent || "—")} (boss), alarms, watches${(a.secretary?.interrupt_from || []).map((x) => ", " + esc(x)).join("")}<div class="head" style="margin-top:8px">holds the rest until the turn ends, at most</div>${Math.round((a.secretary?.max_hold_secs || 300) / 60)} min<div class="head" style="margin-top:8px">instructions</div>${a.secretary?.instructions ? prose(a.secretary.instructions) : "None: the secretary uses its judgement."}${(a.secretary_log || []).length ? `<div class="head" style="margin-top:8px">recent decisions</div>` + a.secretary_log.slice(0, 12).map((x) => `<div class="row"><b>${esc(x.verdict)}</b><span>· ${esc(x.from)}: ${esc(x.subject)}</span><span class="muted">· ${esc(x.why)} (${esc(x.by)})</span></div>`).join("") : ""}</div><h3>Alarms and watches</h3>${alarms || `<div class="row">None.</div>`}<h3>Notes (newest first)</h3>${notes}</div>
+      <div><h3>Workers</h3>${workerRows(a.id)}<h3>Secretary</h3><div class="card"><div class="head">interrupts now</div>you, ${esc(a.parent || "—")} (boss), alarms, watches${(a.secretary?.interrupt_from || []).map((x) => ", " + esc(x)).join("")}<div class="head" style="margin-top:8px">holds other messages while working for up to</div>${Math.round((a.secretary?.max_hold_secs || 300) / 60)} min<div class="head" style="margin-top:8px">instructions</div>${a.secretary?.instructions ? prose(a.secretary.instructions) : "None: the secretary uses its judgement."}${(a.secretary_log || []).length ? `<div class="head" style="margin-top:8px">recent decisions</div>` + a.secretary_log.slice(0, 12).map((x) => `<div class="row"><b>${esc(x.verdict)}</b><span>· ${esc(x.from)}: ${esc(x.subject)}</span><span class="muted">· ${esc(x.why)} (${esc(x.by)})</span></div>`).join("") : ""}</div><h3>Alarms and watches</h3>${alarms || `<div class="row">None.</div>`}<h3>Notes (newest first)</h3>${notes}</div>
     </div>
     <h3>Instructions</h3><div class="card"><pre>${prose(a.instructions)}</pre></div>
     <div class="row">desk ${esc(a.desk)}</div>`;
@@ -317,7 +340,7 @@ async function renderInbox() {
     }
     if (!read) continue;
     card.onclick = event => {
-      if (event.target === card && read.isConnected) read.click();
+      if (read.isConnected && !event.target.closest(".reply, .readMail")) read.click();
     };
     read.onclick = async () => {
       if (pendingReads.has(id)) return;
@@ -325,8 +348,8 @@ async function renderInbox() {
       try {
         await api(`/api/owner/mail/${encodeURIComponent(id)}/read`, { range });
         card.classList.remove("unread");
-        read.querySelector(".flag")?.remove();
-        read.replaceWith(...read.childNodes);
+        read.remove();
+        card.onclick = null;
         await refresh();
       } catch (e) {
         const alert = detail.querySelector('[role="alert"]');
@@ -340,7 +363,7 @@ async function renderInbox() {
 async function renderCharter() {
   const d = await api("/api/charter");
   if (view.kind !== "charter") return;
-  document.getElementById("detail").innerHTML = `<h2>Company charter</h2><div class="row">Every agent reads this at the start of each turn.</div><h3>Charter</h3><textarea id="charter" style="min-height:320px">${esc(d.charter)}</textarea><div class="row" style="margin-top:6px"><button class="primary" id="saveBtn">Save</button><span id="status"></span></div>`;
+  document.getElementById("detail").innerHTML = `<h2>Company charter</h2><div class="row">Agents read this whenever they start work.</div><h3>Charter</h3><textarea id="charter" style="min-height:320px">${esc(d.charter)}</textarea><div class="row" style="margin-top:6px"><button class="primary" id="saveBtn">Save</button><span id="status"></span></div>`;
   keepDraft(document.getElementById("charter"), "charter");
   document.getElementById("saveBtn").onclick = async () => {
     try { await api("/api/charter", { text: document.getElementById("charter").value }); delete drafts.charter; document.getElementById("status").textContent = "Saved."; }
@@ -369,7 +392,7 @@ async function refresh() {
     const working = company.agents.filter((a) => a.state !== "left");
     const inTurn = company.agents.filter((a) => a.in_turn).length;
     const p = company.provider ? (company.provider.status || "unknown") : "unknown";
-    document.getElementById("meta").textContent = `${working.length} ${working.length === 1 ? "agent" : "agents"} · ${inTurn} in a turn · provider ${p}`;
+    document.getElementById("meta").textContent = `${working.length} ${working.length === 1 ? "agent" : "agents"} · ${inTurn} working · provider ${p}`;
     document.getElementById("inboxBtn").textContent = company.owner_unread ? `Inbox (${company.owner_unread})` : "Inbox";
   } catch (e) {
     if (request < lastRefresh) return;
