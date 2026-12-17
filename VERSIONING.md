@@ -103,3 +103,7 @@ The candidate requires signed releases of `brain ^6.0.0`, `lastsecrets ^5.0.0`, 
 ## 0.10.1
 
 Clicking an unread message in the owner's inbox marks only that message read. The owner mail response includes the message range key for this action. The existing bulk action, agent mail handling, schemas and stored keys are unchanged.
+
+## 0.10.2
+
+Owners can reply inline to inbox messages. New runtime notices to the owner use the affected agent's ID as the sender and retain the notice kind. Agent inboxes, stored keys, schemas and existing records are unchanged.

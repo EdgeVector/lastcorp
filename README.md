@@ -25,7 +25,7 @@ lastcorp stop <id>               # stop an agent and everyone under it
 lastcorp charter --set file.md   # the rules every agent reads at each turn
 ```
 
-The page shows the same: the agents as a tree, each with its mail and notes, your inbox and the charter.
+The page shows the agents, their mail and notes, your inbox and the charter. In **Inbox**, choose **Reply** under a message to answer the sender in place. A runtime notice routes to the agent it concerns. If an older notice has no unique match, choose the recipient before sending. Replying to an agent who has left brings that agent back to work.
 
 ## How an agent works
 
