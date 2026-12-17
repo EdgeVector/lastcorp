@@ -176,7 +176,14 @@ impl Agent {
     }
 }
 
-fn doc_record(owner: &str, slug: &str, kind: &str, title: &str, body: &str, by: &str) -> Value {
+pub(crate) fn doc_record(
+    owner: &str,
+    slug: &str,
+    kind: &str,
+    title: &str,
+    body: &str,
+    by: &str,
+) -> Value {
     json!({"owner_id": owner, "doc_slug": slug, "title": title, "doc_kind": kind,
         "body_markdown": body, "updated_by_agent": by, "updated_at": now_rfc3339()})
 }

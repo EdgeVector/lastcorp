@@ -56,6 +56,35 @@ jq -e '.agent.last_error != null and (.agent.alarms | map(.id) | index("retry") 
 curl -fsS "http://127.0.0.1:$port/" >"$evidence/page.html"
 curl -fsS "http://127.0.0.1:$port/api/agents/ceo" >"$evidence/api-agent-ceo.json"
 capture owner-mail "$bin" mail
+# A second, read-only process sees the same files through LastDB even though it
+# has no access to an original pathname. Include a multi-batch binary and a retry.
+base="http://127.0.0.1:$port"
+printf '# Delivery\n\nShared through LastDB.\n' | "$bin" publish-file 'Progress report.md' >"$evidence/report.json"
+report=$(jq -er '.id' "$evidence/report.json")
+curl -fsS -D "$evidence/report.headers" "$base/files/$report" >"$evidence/report.md"
+grep -iq '^content-type: text/plain' "$evidence/report.headers"
+grep -iq '^content-disposition: inline' "$evidence/report.headers"
+printf '# Delivery\n\nShared through LastDB.\n' | cmp - "$evidence/report.md"
+dd if=/dev/urandom of="$evidence/input.bin" bs=1024 count=540 2>/dev/null
+"$bin" publish-file sample.bin <"$evidence/input.bin" >"$evidence/file.json"
+file_id=$(jq -er '.id' "$evidence/file.json")
+"$bin" publish-file sample.bin <"$evidence/input.bin" | jq -e --arg id "$file_id" '.id == $id' >/dev/null
+digest=$(shasum -a 256 "$evidence/input.bin" | cut -d ' ' -f1)
+rm "$evidence/input.bin"
+"$bin" files --port 3918 >"$evidence/reader.stdout" 2>"$evidence/reader.stderr" &
+reader=$!
+trap 'kill "$reader" "$serve_pid" 2>/dev/null || true' EXIT
+curl -fsS --retry 10 --retry-delay 1 --retry-connrefused http://127.0.0.1:3918/api/files >"$evidence/files.json"
+jq -e --arg id "$file_id" '[.files[] | select(.id==$id)] | length==1' "$evidence/files.json" >/dev/null
+curl -fsS -D "$evidence/file.headers" "http://127.0.0.1:3918/files/$file_id/download" >"$evidence/download.bin"
+grep -iq '^content-disposition: attachment' "$evidence/file.headers"
+test "$(shasum -a 256 "$evidence/download.bin" | cut -d ' ' -f1)" = "$digest"
+test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:3918/api/agents/ceo)" = 404
+test "$(curl -sS -o /dev/null -w '%{http_code}' "$base/files/invalid")" = 404
+kill "$reader"
+wait "$reader" 2>/dev/null || true
+trap 'kill "$serve_pid" 2>/dev/null || true' EXIT
+echo "Verified inline preview, file listing and independent read-only download after source removal."
 capture stop-ceo "$bin" stop ceo
 capture agents-final "$bin" agents
 kill "$serve_pid"

@@ -2,6 +2,7 @@ mod agent_role;
 mod company;
 mod config_env;
 mod deps;
+mod files;
 mod github;
 mod lastdb;
 mod process_identity;
@@ -26,6 +27,8 @@ use std::sync::Arc;
 const HELP: &str = "lastcorp: a company of agents on LastDB.
 
   lastcorp serve [--port 3000]       run the company and the owner's page
+  lastcorp files [--port 3001]       view this database's files without running agents
+  lastcorp publish-file <name>       save a deliverable from standard input
   lastcorp agents                    everyone in the company
   lastcorp inspect <id>              one agent, with its notes and mail
   lastcorp send <id> <text> [--subject <s>]
@@ -100,7 +103,17 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let db = LastDbClient::from_env();
     if !matches!(
         subcmd,
-        "serve" | "agents" | "inspect" | "send" | "chat" | "mail" | "stop" | "charter" | "router"
+        "serve"
+            | "files"
+            | "publish-file"
+            | "agents"
+            | "inspect"
+            | "send"
+            | "chat"
+            | "mail"
+            | "stop"
+            | "charter"
+            | "router"
     ) {
         eprintln!("unknown command `{subcmd}`\n\n{HELP}");
         std::process::exit(2);
@@ -108,6 +121,26 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     db.check_version().await?;
     match subcmd {
         "serve" => serve(db, &args).await,
+        "files" => {
+            let port = flag(&args, "--port")
+                .map(|v| v.parse::<u16>())
+                .transpose()?
+                .unwrap_or(3001);
+            files::serve(db, port).await?;
+            Ok(())
+        }
+        "publish-file" => {
+            use std::io::Read;
+            let name = args
+                .get(1)
+                .ok_or("usage: lastcorp publish-file <name> < input")?;
+            let mut bytes = Vec::new();
+            std::io::stdin()
+                .take((files::MAX_BYTES + 1) as u64)
+                .read_to_end(&mut bytes)?;
+            let doc = files::save(&db, company::OWNER, name, &bytes).await?;
+            print_json(json!({"id": doc.id(), "link":doc.link(), "file":doc}))
+        }
         "agents" => {
             let agents = company::list_agents(&db).await?;
             println!("{:<28} {:<9} {:<20} SUMMARY", "AGENT", "STATE", "PARENT");

@@ -27,10 +27,11 @@ pub fn build_router(rt: Arc<Runtime>) -> Router {
         .route("/api/owner/mail/read", post(owner_read))
         .route("/api/owner/mail/{id}/read", post(owner_read_one))
         .route("/api/charter", get(charter).post(set_charter))
-        .with_state(rt)
+        .with_state(rt.clone())
+        .merge(crate::files::router(rt.db.clone()))
 }
 
-fn fail(e: LastDbError) -> Response {
+pub(crate) fn fail(e: LastDbError) -> Response {
     let status = StatusCode::from_u16(e.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     (
         status,
@@ -40,7 +41,7 @@ fn fail(e: LastDbError) -> Response {
         .into_response()
 }
 
-fn ok(v: Value) -> Response {
+pub(crate) fn ok(v: Value) -> Response {
     ([(header::CACHE_CONTROL, "no-store")], Json(v)).into_response()
 }
 

@@ -13,6 +13,8 @@ pub const GUIDE: &str = "\
 - agents {} : everyone in the company.
 - inspect {id} : one agent, with its notes and latest mail.
 - spawn {name, instructions, desk?, employee?} : start a new agent under you; it starts working at once. employee: true hires a permanent employee (a CTO, a team lead, anyone who owns an area for good): the owner sees it in the company, and it rests between jobs instead of leaving. Default false starts a worker for one job, which leaves when the job is done. desk: \"own\" (default, a new empty directory) or \"mine\" (share your desk).
+- save_file {name, text} : create a text deliverable directly in LastDB. Return the resulting link verbatim in mail, notes or reports.
+- publish_file {path} : save an existing binary or text output (up to 32 MiB) from your desk or its deliverables/ folder in LastDB. Use the returned link, never a local path.
 - send {to, subject?, body, priority?} : mail to an agent id, \"parent\" or \"owner\". priority is urgent, normal (default) or low: a hint to the recipient's secretary, which decides whether the mail interrupts. Mail always wakes a resting recipient.
 - mail {limit?} : your latest mail, read and unread.
 - note {text} : write a note for your future turns. notes {limit?} : read them.
@@ -144,6 +146,19 @@ pub async fn handle(
                 json!({"id": id, "name": name, "desk": child_desk, "state": WORKING, "employee": child.employee}),
             )
         }
+        "save_file" | "publish_file" => {
+            let doc = if op == "save_file" {
+                let name = text(args, "name", 255)?;
+                let content = args["text"]
+                    .as_str()
+                    .ok_or_else(|| error(400, "file_text", "Provide text for the file"))?;
+                crate::files::save(db, me, &name, content.as_bytes()).await?
+            } else {
+                let path = PathBuf::from(text(args, "path", 4096)?);
+                crate::files::publish(db, me, &desk, &path).await?
+            };
+            Ok(json!({"id":doc.id(), "link":doc.link(), "file":doc}))
+        }
         "send" => {
             let to = text(args, "to", 64)?;
             let to = match to.as_str() {
@@ -173,6 +188,7 @@ pub async fn handle(
                 ));
             }
             let body = text(args, "body", 60_000)?;
+            let body = crate::files::report(db, me, &desk, &body, None).await?;
             let subject =
                 optional(args, "subject", 300)?.unwrap_or_else(|| body.chars().take(80).collect());
             let priority = match optional(args, "priority", 10)?.as_deref() {
@@ -192,7 +208,9 @@ pub async fn handle(
             Ok(json!({"mail": mail}))
         }
         "note" => {
-            company::add_note(db, me, &text(args, "text", 20_000)?).await?;
+            let body =
+                crate::files::report(db, me, &desk, &text(args, "text", 20_000)?, None).await?;
+            company::add_note(db, me, &body).await?;
             Ok(json!({"noted": true}))
         }
         "notes" => Ok(json!({"notes": company::recent_notes(db, me, limit(args, 25, 200)).await?})),
@@ -364,6 +382,7 @@ pub async fn handle(
             if agent.parent.is_none() {
                 return Err(error(409, "first_agent_stays", "You are the first agent: the owner talks to you, so you never leave. Report to the owner and rest instead."));
             }
+            let result = crate::files::report(db, me, &desk, &result, None).await?;
             rt.left_itself(me).await;
             let to = company::present_ancestor(
                 &company::list_agents(db).await?,

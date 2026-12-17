@@ -27,6 +27,16 @@ lastcorp charter --set file.md   # the rules every agent reads at each turn
 
 The page shows the agents, their mail and notes, your inbox and the charter. In **Inbox**, choose **Reply** under a message to answer the sender in place. A runtime notice routes to the agent it concerns. If an older notice has no unique match, choose the recipient before sending. Replying to an agent who has left brings that agent back to work.
 
+## Files
+
+Click a filename in a message, note or summary to open it, or **Download** to save a copy. **Files** lists the deliverables for the current database. Text, Markdown, PDFs and common images open in the browser. Active markup is shown as text. Other formats download.
+
+Agents use `save_file {name, text}` for text and `publish_file {path}` for binary or longer output. Include the returned link verbatim in a message. Newly created or changed standalone files in the desk root and its `deliverables/` directory are also collected after a successful run. Treat these locations as shared. Keep private inputs, scratch work and repositories in other subdirectories. LastCorp skips hidden files, symlinks, hard links and common credential filenames. It does not scan historical files on startup.
+
+An owner can use `lastcorp publish-file report.md < report.md`. On another device with access to the same database, run `lastdb --db <database> app run lastcorp lastcorp files` and open [Files](http://127.0.0.1:3001/files). This read-only viewer runs without agents. Links resolve against the local LastCorp instance and confer no access by themselves. The database must have synced the file and the app needs read access to AgentDoc. Publication requires direct write and attachment permission.
+
+LastCorp keeps an immutable AgentDoc entry for each author, filename and content digest under the company file/ prefix. Separate AgentDoc records carry up to 64 KiB each as LastDB inline files, up to 32 MiB per deliverable. The file is listed only after all bytes have been read back and checked against SHA-256. Working copies are never required for viewing or downloading. Retrying the same publication reuses its parts.
+
 ## How an agent works
 
 - **Turns.** An agent that is working, or resting with new mail, gets a turn: one model run with its instructions, the charter, its notes, the company and its new mail. Between turns only its notes, mail and desk remain.
