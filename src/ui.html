@@ -232,7 +232,7 @@ function setupReply(card, m) {
       `<select required aria-label="Reply recipient"><option value="">Choose an agent</option>${company.agents.map(a =>
         `<option value="${esc(a.id)}">${esc(a.name)} (${esc(a.id)})</option>`).join("")}</select>`;
     box.innerHTML = `<form>
-      <div class="row">Reply to ${recipient}${agent?.state === "left" ? " · Sending will bring this agent back to work." : ""}</div>
+      <div class="row">Reply to ${recipient}</div>
       <textarea required aria-label="Reply to ${esc(m.subject)}" placeholder="Write a reply…"></textarea>
       <div class="row"><button class="primary" type="submit">Send reply</button><button type="button">Cancel</button><span class="err" role="alert"></span></div>
     </form>`;
