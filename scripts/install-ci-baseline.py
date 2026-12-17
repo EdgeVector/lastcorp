@@ -227,11 +227,12 @@ def validate_receipts(receipts: object, listings: dict[str, dict]) -> None:
             version = receipt.get("app_version")
         require(isinstance(version, str) and version and receipt.get("sha") == listings[app]["sha"]
                 and version == listings[app]["app_version"]
+                and receipt.get("channel") == listings[app]["channel"]
                 and receipt.get("inactive") is False,
                 "installed release differs from the approved active source")
 
 
-def released_self_or_dependencies(candidate: dict, directory: Path) -> list[str]:
+def released_self_or_dependencies(candidate: dict, directory: Path, channel: str) -> list[str]:
     """The released self when its dependency map is the candidate's; else the declared dependencies."""
     app = candidate["app_id"]
     # The registry lists releases per app API. On the first release at a new app API this node
@@ -239,13 +240,14 @@ def released_self_or_dependencies(candidate: dict, directory: Path) -> list[str]
     # declared dependencies are the baseline. A registry that cannot be read fails the install
     # that follows, so this route does not hide an outage.
     code, stdout = run_native(
-        ["app", "list", app, "--catalog-entry", "--env", "prod", "--channel", "next", "--json"],
+        ["app", "list", app, "--catalog-entry", "--env", "prod", "--channel", channel, "--json"],
         directory, "released")
     reason = "Candidate changes its dependency map"
     if code == 0:
         released = read_json(stdout)
         require(isinstance(released, dict), "released self listing is not an object")
         require(released.get("app_id") == app, "released self listing names another app")
+        require(released.get("channel") == channel, "released self uses another registry channel")
         if dependencies(released) == dependencies(candidate):
             return [app]
     else:
@@ -277,14 +279,20 @@ def main() -> None:
     print(f"Native baseline stdout/stderr retained separately in {directory}", flush=True)
     code, stdout = run_native(["app", "status", "--json"], directory, "before")
     require(code == 0 and read_items(stdout) == [], "baseline requires an empty dev-owner app set")
-    roots = released_self_or_dependencies(candidate, directory)
-    command = ["app", "install", *roots, "--env", "prod", "--channel", "next", "--json"]
+    lane = os.environ.get("LASTDB_CHANNEL")
+    require(lane in ("stable", "nightly"), "expected the stable or nightly LastDB channel")
+    channel = "stable" if lane == "stable" else "next"
+    print(f"Reviewing the signed baseline from PROD {channel}", flush=True)
+    roots = released_self_or_dependencies(candidate, directory, channel)
+    command = ["app", "install", *roots, "--env", "prod", "--channel", channel, "--json"]
     code, stdout = run_native(command, directory, "proposed")
     require(code != 0, "native install unexpectedly ran without fresh-root consent")
     proposal = read_json(stdout)
     require(isinstance(proposal, dict) and proposal.get("state") == "needs_install_consent",
             f"native installer did not ask for first-install consent ({native_error(proposal)})")
     approval, listings, changes = review_plan(proposal, candidate, roots)
+    require(all(row.get("channel") == channel for row in listings.values()),
+            "the native dependency plan selected a different registry channel")
     present_review(approval, listings, changes)
     # The receipts must match the reviewed listings exactly; a plan that changed between
     # the review and the install fails below. Never chase it with another install.
