@@ -763,9 +763,10 @@ impl Runtime {
                         &company::list_agents(&self.db).await?,
                         agent.parent.as_deref(),
                     );
+                    // Owner notices identify the agent to reply to. Parent agents still see runtime mail.
                     return company::send(
                         &self.db,
-                        "runtime",
+                        if to == company::OWNER { id } else { "runtime" },
                         &to,
                         "notice",
                         &format!("{} needs attention", agent.name),
@@ -793,7 +794,7 @@ impl Runtime {
                         let body = format!("{} ({}) worked several turns in a row with no new mail and did not rest. It rests now until a message arrives. Its last words:\n\n{}", agent.name, agent.id, agent.summary);
                         company::send(
                             &self.db,
-                            "runtime",
+                            if to == company::OWNER { id } else { "runtime" },
                             &to,
                             "notice",
                             &format!("{} rests", agent.name),

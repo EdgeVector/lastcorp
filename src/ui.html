@@ -41,8 +41,13 @@
   .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:12px 14px; margin-bottom:10px; }
   .card .head { font:11px/1.5 monospace; letter-spacing:.3px; color:var(--muted); margin-bottom:6px; }
   .card.unread { border-left:4px solid var(--pink); }
-  button.card { display:block; width:100%; font:inherit; text-align:left; color:inherit; }
-  button.card:hover { background:#e4e6e1; border-color:var(--ink); border-left-color:var(--pink); }
+  .readMail { display:block; width:100%; text-align:left; font:inherit; border:none; border-radius:4px; padding:0; }
+  .readMail:hover { background:#e4e6e1; color:inherit; }
+  .reply { margin-top:10px; }
+  .replyBtn { padding:3px 13px; font-size:13px; }
+  .reply textarea { display:block; margin:8px 0; }
+  .reply button:disabled { cursor:default; opacity:.55; }
+  .reply select { max-width:100%; font:inherit; padding:4px; }
   .card .head, .card .body { display:block; }
   .card .body { white-space:pre-wrap; overflow-wrap:anywhere; }
   code { font:13px/1.4 monospace; background:#e4e6e1; padding:1px 4px; border-radius:4px; }
@@ -139,9 +144,13 @@ function renderTree() {
 function mailCards(mail, owner = false) {
   if (!mail.length) return `<div class="row">No mail.</div>`;
   return mail.map((m) => {
-    const content = `<span class="head">${esc(m.sent_at)} · from <b>${esc(m.from)}</b> · ${esc(m.kind)}${m.priority ? " · " + esc(m.priority) : ""}${m.unread ? " · unread" : ""}</span><b>${esc(m.subject)}</b><span class="body">${prose(m.body)}</span>`;
-    if (owner && m.unread) {
-      return `<button type="button" class="card unread" data-id="${esc(m.id)}" data-range="${esc(m.range)}" title="Mark as read">${content}</button>`;
+    const sender = owner && m.kind === "notice" && m.from !== "runtime"
+      ? `runtime notice for <b>${esc(m.from)}</b>`
+      : `from <b>${esc(m.from)}</b> · ${esc(m.kind)}`;
+    const content = `<span class="head">${esc(m.sent_at)} · ${sender}${m.priority ? " · " + esc(m.priority) : ""}${m.unread ? '<span class="flag"> · unread</span>' : ""}</span><b>${esc(m.subject)}</b><span class="body">${prose(m.body)}</span>`;
+    if (owner) {
+      const message = m.unread ? `<button type="button" class="readMail" title="Mark as read">${content}</button>` : content;
+      return `<article class="card${m.unread ? " unread" : ""}" data-id="${esc(m.id)}">${message}<div class="reply"></div></article>`;
     }
     return `<div class="card${m.unread ? " unread" : ""}">${content}</div>`;
   }).join("");
@@ -192,6 +201,98 @@ async function renderAgent(id) {
     refresh();
   };
 }
+// Older runtime notices identified the affected agent only in their text.
+function replyRecipient(m) {
+  if (m.from !== "runtime") return company.agents.find(a => a.id === m.from);
+  if (m.kind !== "notice") return;
+  const matches = company.agents.filter(a =>
+    m.subject === a.name + " needs attention" ||
+    (m.subject === a.name + " rests" && m.body.startsWith(a.name + " (" + a.id + ") ")));
+  if (matches.length === 1) return matches[0];
+}
+
+const replies = new Map();
+function setupReply(card, m) {
+  const box = card.querySelector(".reply");
+  const renderBox = () => {
+    const state = replies.get(m.id);
+    if (!state?.open) {
+      box.innerHTML = `<div class="row"><button type="button" class="replyBtn">Reply</button><span role="status">${esc(state?.sent)}</span></div>`;
+      box.querySelector("button").onclick = () => {
+        const to = replyRecipient(m)?.id;
+        replies.set(m.id, { open: true, to, choose: !to, text: "" });
+        renderBox();
+        card.querySelector(".readMail")?.click();
+        box.querySelector("textarea").focus();
+      };
+      return;
+    }
+    const agent = company.agents.find(a => a.id === state.to);
+    const recipient = agent && !state.choose ? `<b>${esc(agent.name)}</b> (${esc(agent.id)})` :
+      `<select required aria-label="Reply recipient"><option value="">Choose an agent</option>${company.agents.map(a =>
+        `<option value="${esc(a.id)}">${esc(a.name)} (${esc(a.id)})</option>`).join("")}</select>`;
+    box.innerHTML = `<form>
+      <div class="row">Reply to ${recipient}</div>
+      <textarea required aria-label="Reply to ${esc(m.subject)}" placeholder="Write a reply…"></textarea>
+      <div class="row"><button class="primary" type="submit">Send reply</button><button type="button">Cancel</button><span class="err" role="alert"></span></div>
+    </form>`;
+    const form = box.querySelector("form");
+    const input = form.querySelector("textarea");
+    const send = form.querySelector('[type="submit"]');
+    const cancel = form.querySelector('[type="button"]');
+    const error = form.querySelector(".err");
+    const select = form.querySelector("select");
+    if (select) {
+      select.value = agent?.id || "";
+      select.onchange = () => {
+        state.to = select.value;
+        renderBox();
+        box.querySelector("textarea").focus();
+      };
+    }
+    input.value = state.text;
+    error.textContent = state.error || "";
+    function sync() {
+      if (select) select.disabled = !!state.sending;
+      input.disabled = cancel.disabled = !!state.sending;
+      send.disabled = state.sending || !agent || !state.text.trim();
+      send.textContent = state.sending ? "Sending…" : "Send reply";
+    }
+    sync();
+    input.oninput = () => { state.text = input.value; sync(); };
+    cancel.onclick = () => {
+      replies.delete(m.id);
+      renderBox();
+      box.querySelector("button").focus();
+    };
+    form.onsubmit = async (event) => {
+      event.preventDefault();
+      if (send.disabled) return;
+      state.sending = true;
+      state.error = error.textContent = "";
+      sync();
+      const subject = /^re:/i.test(m.subject) ? m.subject : "Re: " + m.subject;
+      const quote = Array.from(m.body).slice(0, 2000).join("");
+      const text = state.text.trim();
+      const context = "\n\nIn reply to " + m.id + " (quoted)\n> " +
+        quote.replaceAll("\n", "\n> ") + (quote.length < m.body.length ? "…" : "");
+      // Keep the full reply when the quote would push it past the owner's send limit.
+      const body = new Blob([text, context]).size <= 60000 ? text + context : text;
+      try {
+        await api(`/api/agents/${encodeURIComponent(agent.id)}/send`, { subject, body });
+        replies.set(m.id, { sent: `Sent to ${agent.name} (${agent.id})` });
+      } catch (e) {
+        state.sending = false;
+        state.error = e.message;
+      }
+      // Polling or a trip to another view can replace the card while sending.
+      const current = Array.from(document.querySelectorAll("#detail article")).find(el => el.dataset.id === m.id);
+      if (current) setupReply(current, m);
+    };
+  };
+  renderBox();
+}
+
 const pendingReads = new Set();
 let inboxRequest = 0;
 async function renderInbox() {
@@ -199,17 +300,33 @@ async function renderInbox() {
   const d = await api("/api/owner/mail?limit=100");
   if (view.kind !== "inbox" || request !== inboxRequest) return;
   const detail = document.getElementById("detail");
-  const focused = document.activeElement?.dataset.id;
+  if (document.activeElement?.closest(".reply form")) return;
+  const focused = document.activeElement;
+  const focusedId = focused?.closest("article")?.dataset.id;
   detail.innerHTML = `<h2>Your inbox</h2><div class="row"><button id="readBtn">Mark all read</button><span class="err" role="alert"></span></div><h3>Mail to the owner</h3>${mailCards(d.mail, true)}`;
   document.getElementById("readBtn").onclick = async () => { await api("/api/owner/mail/read", {}); refresh(); };
-  for (const card of detail.querySelectorAll("button.card")) {
-    const { id, range } = card.dataset;
-    if (id === focused) card.focus({ preventScroll: true });
-    card.onclick = async () => {
+  const cards = detail.querySelectorAll("article");
+  for (const [index, m] of d.mail.entries()) {
+    const card = cards[index];
+    const { id, range } = m;
+    setupReply(card, m);
+    const read = card.querySelector(".readMail");
+    if (id === focusedId) {
+      const target = focused.classList.contains("replyBtn") ? card.querySelector(".replyBtn") : read;
+      target?.focus({ preventScroll: true });
+    }
+    if (!read) continue;
+    card.onclick = event => {
+      if (event.target === card && read.isConnected) read.click();
+    };
+    read.onclick = async () => {
       if (pendingReads.has(id)) return;
       pendingReads.add(id);
       try {
         await api(`/api/owner/mail/${encodeURIComponent(id)}/read`, { range });
+        card.classList.remove("unread");
+        read.querySelector(".flag")?.remove();
+        read.replaceWith(...read.childNodes);
         await refresh();
       } catch (e) {
         const alert = detail.querySelector('[role="alert"]');
