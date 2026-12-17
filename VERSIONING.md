@@ -99,3 +99,7 @@ This release requires LastDB app API 5. Nodes on earlier app APIs must use the p
 This experimental minor release requires LastDB app API 6 and pins both `lastdb_app_client` and `lastdb_api` to 7.8.0. Keep 0.9.4 on nodes that serve app API 5.
 
 The candidate requires signed releases of `brain ^6.0.0`, `lastsecrets ^5.0.0`, `papercuts ^0.8.0` and `shipyard ^0.5.0` on the API 6 registry. LastCorp accepts both legacy string-version receipts and version 1 receipts with `app_version`. The native host still requires pinned registry trust before confirming delivery. Schema fields, primary keys, alternate keys and stored records are unchanged.
+
+## 0.10.1
+
+Clicking an unread message in the owner's inbox marks only that message read. The owner mail response includes the message range key for this action. The existing bulk action, agent mail handling, schemas and stored keys are unchanged.
