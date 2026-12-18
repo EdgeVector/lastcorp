@@ -3,7 +3,14 @@ name: LastCorp product gates
 # Thin caller of shared LastDB dual gates (Tom, 2026-12-15).
 on:
   workflow_call:
+  schedule:
+    - cron: '47 */6 * * *'
   workflow_dispatch:
+    inputs:
+      stable_refresh:
+        description: "Run the stable product gate for the attested Homebrew release"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -13,8 +20,9 @@ jobs:
     name: LastDB product gates
     permissions:
       contents: read
-    uses: EdgeVector/.github/.github/workflows/app-lastdb-gates.yml@e3a73e828f3eeea79d84325e860e3db0327c3314
+    uses: EdgeVector/.github/.github/workflows/app-lastdb-gates.yml@fc6a0f1858d73d9c90bfb2f38333714629510855
     with:
+      stable-refresh: ${{ (github.event_name == 'schedule' && contains(github.workflow_ref, '/.github/workflows/product-gates.yml@')) || (github.event_name == 'workflow_dispatch' && inputs.stable_refresh == true) }}
       setup-command: bash ci/gates_prepare.sh
       command: bash scripts/product-gate.sh
       bun-version: "1.3.14"
