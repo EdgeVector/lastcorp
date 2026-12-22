@@ -1,7 +1,7 @@
 {
   "app_id": "lastcorp",
   "app_api_version": 6,
-  "version": "0.10.3",
+  "version": "0.10.4",
   "skills": {
     "lastcorp-inspect-company": {
       "path": "skills/lastcorp-inspect-company/SKILL.md",

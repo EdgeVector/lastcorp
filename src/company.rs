@@ -155,6 +155,9 @@ pub struct Agent {
     /// page. Other agents are workers started for one job.
     #[serde(default)]
     pub employee: bool,
+    // Preserve top-level agent properties written by newer versions.
+    #[serde(flatten)]
+    extra: serde_json::Map<String, Value>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -219,10 +222,10 @@ pub fn desks_root() -> std::path::PathBuf {
 pub async fn read_agent(
     db: &LastDbClient,
     id: &str,
-) -> Result<Option<(Agent, String)>, LastDbError> {
+) -> Result<Option<(Agent, StoredRecord)>, LastDbError> {
     let key = format!("{AGENT_PREFIX}{id}");
     match db.read_one(SCHEMA_AGENT_DOC, COMPANY, Some(&key)).await? {
-        Some(row) => Ok(Some((agent_from(&row)?, row.revision))),
+        Some(row) => Ok(Some((agent_from(&row)?, row))),
         None => Ok(None),
     }
 }
@@ -255,11 +258,30 @@ pub async fn list_agents(db: &LastDbClient) -> Result<Vec<Agent>, LastDbError> {
     Ok(out)
 }
 
-/// Create (no revision) or replace (at `revision`) one agent record.
+/// Create a document or update only its known fields at the revision we read.
+fn document_write(
+    key: lastdb_api::KeyInput,
+    record: Value,
+    prior: Option<StoredRecord>,
+) -> Result<lastdb_app_client::WriteItem, LastDbError> {
+    let fields = mutation::object(record)?;
+    let Some(row) = prior else {
+        return Ok(mutation::create(SCHEMA_AGENT_DOC, key, fields));
+    };
+    let mut complete = mutation::object(row.record)?;
+    complete.extend(fields);
+    Ok(mutation::replace(
+        SCHEMA_AGENT_DOC,
+        key,
+        complete,
+        &row.revision,
+    ))
+}
+
 pub async fn write_agent(
     db: &LastDbClient,
     agent: &Agent,
-    revision: Option<&str>,
+    prior: Option<StoredRecord>,
 ) -> Result<String, LastDbError> {
     let key = mutation::key_range(COMPANY, &format!("{AGENT_PREFIX}{}", agent.id));
     let body = serde_json::to_string(agent)
@@ -272,10 +294,7 @@ pub async fn write_agent(
         &body,
         &agent.id,
     );
-    let write = match revision {
-        Some(rev) => mutation::replace(SCHEMA_AGENT_DOC, key, mutation::object(record)?, rev),
-        None => mutation::create(SCHEMA_AGENT_DOC, key, mutation::object(record)?),
-    };
+    let write = document_write(key, record, prior)?;
     Ok(db
         .write_list(vec![write])
         .await?
@@ -294,14 +313,17 @@ where
     F: FnMut(&mut Agent) -> Result<(), LastDbError>,
 {
     for _ in 0..6 {
-        let (mut agent, revision) = read_agent(db, id)
+        let (mut agent, prior) = read_agent(db, id)
             .await?
             .ok_or_else(|| error(404, "agent_not_found", format!("No agent {id}")))?;
         change(&mut agent)?;
+        if agent.id != id {
+            return Err(error(400, "agent_id", "An agent edit cannot change its key"));
+        }
         agent.updated_at = now_rfc3339();
-        match write_agent(db, &agent, Some(&revision)).await {
+        match write_agent(db, &agent, Some(prior)).await {
             Ok(_) => return Ok(agent),
-            Err(e) if e.status == 409 => {
+            Err(e) if e.is_conflict() => {
                 tokio::time::sleep(std::time::Duration::from_millis(30)).await;
                 continue;
             }
@@ -338,6 +360,7 @@ pub fn new_agent(
         last_error: None,
         secretary: Secretary::default(),
         employee: parent.is_none(),
+        extra: Default::default(),
         created_at: now.clone(),
         updated_at: now,
     }
@@ -393,21 +416,18 @@ pub async fn read_charter(db: &LastDbClient) -> Result<Option<(String, String)>,
 pub async fn write_charter(
     db: &LastDbClient,
     text: &str,
-    revision: Option<&str>,
+    prior: Option<StoredRecord>,
 ) -> Result<(), LastDbError> {
     let key = mutation::key_range(COMPANY, CHARTER);
     let record = doc_record(COMPANY, CHARTER, "charter", "Company charter", text, OWNER);
-    let write = match revision {
-        Some(rev) => mutation::replace(SCHEMA_AGENT_DOC, key, mutation::object(record)?, rev),
-        None => mutation::create(SCHEMA_AGENT_DOC, key, mutation::object(record)?),
-    };
+    let write = document_write(key, record, prior)?;
     db.write_list(vec![write]).await?;
     Ok(())
 }
 
 pub async fn set_charter(db: &LastDbClient, text: &str) -> Result<(), LastDbError> {
-    let revision = read_charter(db).await?.map(|(_, rev)| rev);
-    write_charter(db, text, revision.as_deref()).await
+    let prior = db.read_one(SCHEMA_AGENT_DOC, COMPANY, Some(CHARTER)).await?;
+    write_charter(db, text, prior).await
 }
 
 /// An agent and everyone under it leave. Returns the agents that left.
@@ -597,42 +617,58 @@ pub async fn mark_owner_mail_read(
     }
 }
 
-/// Mark messages read, in one write list.
+/// Mark messages read together. A concurrent reader may have acknowledged
+/// some of them. Refresh the whole batch before retrying a failed condition.
 pub async fn mark_read(db: &LastDbClient, mail: &[Mail]) -> Result<(), LastDbError> {
-    if mail.is_empty() {
-        return Ok(());
-    }
-    let writes = mail
+    let mut seen = std::collections::BTreeSet::new();
+    let mut pending: Vec<Mail> = mail
         .iter()
-        .map(|m| {
-            let mut record = m.record.clone();
-            record["msg_status"] = json!("read");
-            Ok(mutation::replace(
-                SCHEMA_COMM_MESSAGE,
-                mutation::key_range(&m.inbox, &m.range),
-                mutation::object(record)?,
-                &m.revision,
-            ))
-        })
-        .collect::<Result<_, LastDbError>>()?;
-    match db.write_list(writes).await {
-        Ok(_) => Ok(()),
-        // A message changed meanwhile (it was read elsewhere): mark the rest one by one.
-        Err(_) => {
-            for m in mail {
+        .filter(|&m| m.unread && seen.insert((&m.inbox, &m.range)))
+        .cloned()
+        .collect();
+    let mut retries = 2;
+    loop {
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let writes = pending
+            .iter()
+            .map(|m| {
                 let mut record = m.record.clone();
                 record["msg_status"] = json!("read");
-                let _ = db
-                    .write_list(vec![mutation::replace(
-                        SCHEMA_COMM_MESSAGE,
-                        mutation::key_range(&m.inbox, &m.range),
-                        mutation::object(record)?,
-                        &m.revision,
-                    )])
-                    .await;
-            }
-            Ok(())
+                Ok(mutation::replace(
+                    SCHEMA_COMM_MESSAGE,
+                    mutation::key_range(&m.inbox, &m.range),
+                    mutation::object(record)?,
+                    &m.revision,
+                ))
+            })
+            .collect::<Result<_, LastDbError>>()?;
+        match db.write_list(writes).await {
+            Ok(_) => return Ok(()),
+            Err(e) if e.is_conflict() && retries > 0 => retries -= 1,
+            Err(e) => return Err(e),
         }
+        let keys: Vec<_> = pending
+            .iter()
+            .map(|m| (SCHEMA_COMM_MESSAGE, m.inbox.as_str(), Some(m.range.as_str())))
+            .collect();
+        let rows = db.read_keys(&keys).await?;
+        if rows.len() != pending.len() {
+            return Err(error(502, "mail_read", "Incomplete inbox read"));
+        }
+        pending = rows
+            .into_iter()
+            .zip(&pending)
+            .filter_map(|(row, old)| {
+                let current = mail_from(row?);
+                (current.unread
+                    && current.id == old.id
+                    && current.inbox == old.inbox
+                    && current.range == old.range)
+                    .then_some(current)
+            })
+            .collect();
     }
 }
 
