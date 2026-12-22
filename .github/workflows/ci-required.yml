@@ -97,7 +97,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: EdgeVector/.github/app-ci-rules@e3a73e828f3eeea79d84325e860e3db0327c3314
+      - uses: EdgeVector/.github/app-ci-rules@272223691ebec359581974eb88d3a34e3af11981
         with:
           fail-on-findings: "true"
       - name: Check that CI points down the layers
