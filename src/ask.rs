@@ -139,6 +139,7 @@ pub async fn ask_owner(
             "",
         )
         .await?;
+        rt.wrote_owner(me).await;
         rt.nudge(Some(company::OWNER));
         return Ok(
             json!({"sent": sent, "to": company::OWNER, "next": "Go on with everything that does not need this answer. Nobody goes on a break because of it."}),

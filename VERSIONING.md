@@ -127,3 +127,7 @@ Every agent, workers included, checks Brain before it asks the owner, and saves 
 ## 0.11.3
 
 Agents decide what they can and no longer wait for the owner. `ask_owner` is a new tool and the only way for an agent to ask the owner something: LastCorp first searches Brain and the company's GitHub repositories itself, and sends the question only when the agent repeats it with what it read. `send` to the owner now needs `needs_answer: false`, which marks a report or a reply. `github_search` is a new tool that searches the organization named in `LASTCORP_GITHUB_ORG`. The instructions in each turn say that what is built or documented is decided, that an open question stops only the act it is about, and that nobody takes a break because of one; they also hold for agents that already exist. Schemas, keys, access grants, dependencies and stored records are unchanged.
+
+## 0.11.4
+
+Every 10 minutes (`LASTCORP_BRAIN_CHECK_SECS`) LastCorp looks in Brain for new and changed decisions and preferences and mails the first agent a list of them. The first look covers 7 days. The first agent's record keeps the time of the newest one in a new optional field, `brain_seen`; older versions ignore it. An agent that read the owner's mail and rests without writing back now has the last words of its turn sent to the owner as its answer. Schemas, keys, access grants and dependencies are unchanged.

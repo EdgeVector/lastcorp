@@ -336,6 +336,9 @@ pub async fn handle(
             };
             let id = company::send_with_priority(db, me, &to, "message", &subject, &body, priority)
                 .await?;
+            if to == company::OWNER {
+                rt.wrote_owner(me).await;
+            }
             rt.nudge(Some(&to));
             Ok(json!({"sent": id, "to": to}))
         }
@@ -579,7 +582,7 @@ pub async fn handle(
             Ok(json!({"stopped": rt.stop(&id, me).await?}))
         }
         "charter" => Ok(json!({"charter": company::read_charter(db).await?.map(|(t, _)| t)})),
-        "app" => app(args).await,
+        "app" => app(rt, args).await,
         "github_clone" => crate::github::clone(&desk, me, args).await,
         "github_push" => crate::github::push(&desk, args).await,
         "github_open_pr" => crate::github::open_pr(args).await,
@@ -596,7 +599,7 @@ pub async fn handle(
     }
 }
 
-async fn app(args: &Value) -> Result<Value, LastDbError> {
+async fn app(rt: &Runtime, args: &Value) -> Result<Value, LastDbError> {
     let id = text(args, "app", 64)?;
     if id == "lastsecrets" {
         return Err(error(
@@ -632,6 +635,9 @@ async fn app(args: &Value) -> Result<Value, LastDbError> {
         })?;
     let input = args["stdin"].as_str().map(|s| s.as_bytes().to_vec());
     let out = crate::deps::run_dependency(&dep, &argv, input.as_deref(), 200 * 1024).await?;
+    if out.success && id == "brain" {
+        rt.own_writes.note(&argv).await;
+    }
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
     let parsed = serde_json::from_str::<Value>(&stdout).unwrap_or(Value::String(stdout));
     Ok(json!({"success": out.success, "output": parsed}))

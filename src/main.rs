@@ -6,6 +6,7 @@ mod deps;
 mod files;
 mod github;
 mod lastdb;
+mod news;
 mod process_identity;
 mod provider_host;
 mod provider_outcome;
