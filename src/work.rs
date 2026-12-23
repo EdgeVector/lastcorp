@@ -168,10 +168,10 @@ pub async fn look(agent: &str, args: &Value) -> Result<Value, LastDbError> {
     let now = now_epoch_secs();
     let mine = session(agent);
     let mut in_the_way: Vec<String> = Vec::new();
-    let mut not_read: Vec<&str> = Vec::new();
+    let mut not_read: Vec<String> = Vec::new();
 
     let situation = situation.unwrap_or_else(|e| {
-        not_read.push("situation");
+        not_read.push("situation".into());
         unread("the current situation", e)
     });
 
@@ -181,7 +181,7 @@ pub async fn look(agent: &str, args: &Value) -> Result<Value, LastDbError> {
             json!("Not visible in this company. That stops nothing."),
         ),
         Err(e) => {
-            not_read.push("claims and worktrees");
+            not_read.push("claims and worktrees".into());
             let part = unread("claims and worktrees", e);
             (part.clone(), part)
         }
@@ -206,14 +206,17 @@ pub async fn look(agent: &str, args: &Value) -> Result<Value, LastDbError> {
             for tree in reply["worktrees"].as_array().into_iter().flatten() {
                 let all = strings(&tree["files"]);
                 let files = relevant(&all, &wanted);
-                if files.is_empty() {
+                let cut = tree["more_files"].as_u64().unwrap_or(0) > 0;
+                if files.is_empty() && !cut {
                     continue;
                 }
                 let name = tree["branch"]
                     .as_str()
                     .or(tree["name"].as_str())
                     .unwrap_or("unnamed");
-                if !wanted.is_empty() {
+                if files.is_empty() {
+                    not_read.push(format!("all files of the worktree with branch {name}"));
+                } else if !wanted.is_empty() {
                     in_the_way.push(format!(
                         "unfinished work on this machine, branch {name}, changes {}",
                         short(&files)
@@ -223,14 +226,17 @@ pub async fn look(agent: &str, args: &Value) -> Result<Value, LastDbError> {
                 worktrees.push(
                     json!({"branch": name, "files": &files[..files.len().min(MAX_FILES)],
                     "file_count": files.len(), "hours_ago": now.saturating_sub(touched) / 3600,
-                    "list_is_cut": tree["more_files"].as_u64().unwrap_or(0) > 0}),
+                    "list_is_cut": cut}),
                 );
             }
             if reply["unreadable"]
                 .as_array()
                 .is_some_and(|a| !a.is_empty())
             {
-                worktrees.push(json!({"not_read": reply["unreadable"]}));
+                not_read.push(format!(
+                    "the worktrees {}",
+                    short(&strings(&reply["unreadable"]))
+                ));
             }
             (json!(claims), json!(worktrees))
         }
@@ -238,26 +244,45 @@ pub async fn look(agent: &str, args: &Value) -> Result<Value, LastDbError> {
 
     let pulls = match pulls {
         Err(e) => {
-            not_read.push("open pull requests");
+            not_read.push("open pull requests".into());
             unread("open pull requests", e)
         }
         Ok(list) => {
             let mut rows = Vec::new();
+            let quiet_for = |pull: &Value| {
+                let updated = pull["updatedAt"].as_str().and_then(parse_rfc3339_secs);
+                now.saturating_sub(updated.unwrap_or(now))
+            };
+            // Last changed first: the ones beyond a full page matter only when all are recent.
+            if list.len() >= crate::github::PULLS_PAGE
+                && list.last().is_some_and(|p| quiet_for(p) < QUIET_SECS)
+            {
+                not_read.push(format!("pull requests after the newest {}", list.len()));
+            }
             for pull in &list {
                 let nodes = pull["files"]["nodes"].as_array().into_iter().flatten();
-                let all: Vec<String> = nodes
+                let mut all: Vec<String> = nodes
                     .filter_map(|f| f["path"].as_str().map(str::to_string))
                     .collect();
-                let files = relevant(&all, &wanted);
                 let count = pull["files"]["totalCount"].as_u64().unwrap_or(0);
-                let cut = count > all.len() as u64;
+                let mut cut = count > all.len() as u64;
+                let quiet = quiet_for(pull);
+                let number = &pull["number"];
+                if cut && !wanted.is_empty() && quiet < QUIET_SECS {
+                    let id = number.as_u64().unwrap_or(0);
+                    if let Ok(files) = crate::github::pull_files(&repo, id).await {
+                        cut = count > files.len() as u64;
+                        all = files;
+                    }
+                    if cut {
+                        not_read.push(format!("all files of pull request #{number}"));
+                    }
+                }
+                let files = relevant(&all, &wanted);
                 // A cut list may hide an overlap, so such a pull request is always shown.
                 if files.is_empty() && !cut && !wanted.is_empty() {
                     continue;
                 }
-                let updated = pull["updatedAt"].as_str().and_then(parse_rfc3339_secs);
-                let quiet = now.saturating_sub(updated.unwrap_or(now));
-                let number = &pull["number"];
                 if !files.is_empty() && !wanted.is_empty() && quiet < QUIET_SECS {
                     in_the_way.push(format!("pull request #{number} changes {}", short(&files)));
                 }
@@ -277,7 +302,7 @@ pub async fn look(agent: &str, args: &Value) -> Result<Value, LastDbError> {
     } else if !in_the_way.is_empty() {
         "Someone is working on these files. Leave them alone: take another piece, or narrow yours to files that are free. Look again when they are done."
     } else if !not_read.is_empty() {
-        "Nothing is in the way in what could be read. Try once more in a minute for the rest. If it still fails, go on with a claim, and name the part you could not check in the pull request."
+        "Nothing is in the way in what could be read. Try once more in a minute for the rest. If it still fails, do not wait for it: go on, with a claim if that works, and name the part you could not check in the pull request."
     } else {
         "Nobody is working on these files. If no item in `situation` speaks against it, `claim` them and start; nobody has to confirm that. An older open pull request in the list does not hold its files: read it first, leave its branch alone, and say in yours how they relate."
     };
@@ -309,24 +334,7 @@ fn topic(args: &Value) -> Result<String, LastDbError> {
     Ok(topic)
 }
 
-async fn change(args: Vec<String>) -> Result<Value, LastDbError> {
-    let Some(out) = host(&args).await? else {
-        return Ok(
-            json!({"claimed": false, "note": "This company has no shared claims set up. That stops nothing: go on."}),
-        );
-    };
-    if !out.ok {
-        return Err(error(
-            409,
-            "claim_refused",
-            format!(
-                "{} Another owner's claim is not yours to take: pick another piece, or files that are free. If the program was only busy, try again.",
-                tail(&out.stderr)
-            ),
-        ));
-    }
-    Ok(json!({"done": tail(&out.stdout)}))
-}
+const NO_CLAIMS: &str = "This company has no shared claims set up. That stops nothing: go on.";
 
 /// `claim {repo, topic, paths}`: tell every other agent on this machine who changes these files.
 pub async fn claim(agent: &str, args: &Value) -> Result<Value, LastDbError> {
@@ -339,13 +347,60 @@ pub async fn claim(agent: &str, args: &Value) -> Result<Value, LastDbError> {
             "`paths` lists the files or directories you will change",
         ));
     }
-    let mut argv = vec!["claim".into(), session(agent), repo, topic(args)?];
-    argv.extend(wanted);
-    change(argv).await
+    let topic = topic(args)?;
+    let mine = session(agent);
+    let mut argv = vec!["claim".into(), mine.clone(), repo.clone(), topic.clone()];
+    argv.extend(wanted.iter().cloned());
+    let mut said = String::new();
+    for attempt in 0..2 {
+        match host(&argv).await {
+            Ok(None) => return Ok(json!({"claimed": false, "note": NO_CLAIMS})),
+            Ok(Some(out)) if out.ok => {
+                return Ok(json!({"claimed": true, "claim": tail(&out.stdout)}))
+            }
+            Ok(Some(out)) => said = tail(&out.stderr),
+            Err(e) => said = e.message,
+        }
+        // The program fails in the same way when someone else holds the claim and when it does
+        // not work. The list of claims tells which it is.
+        let Ok(Some(reply)) = on_this_machine(&repo).await else {
+            continue;
+        };
+        let held = reply["claims"].as_array().into_iter().flatten().any(|c| {
+            c["owner"].as_str() != Some(mine.as_str())
+                && (c["topic"].as_str() == Some(topic.as_str())
+                    || !relevant(&strings(&c["paths"]), &wanted).is_empty())
+        });
+        if held {
+            return Err(error(
+                409,
+                "claimed",
+                format!("{said} That claim is not yours to take: pick another piece, or files that are free."),
+            ));
+        }
+        if attempt == 0 {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+    }
+    Ok(
+        json!({"claimed": false, "note": format!("The claims on this machine do not work right now ({said}). Nobody refused you. If `work` shows nobody in the way, go on without a claim and say so in the pull request.")}),
+    )
 }
 
 /// `release {repo, topic}`.
 pub async fn release(agent: &str, args: &Value) -> Result<Value, LastDbError> {
     let repo = crate::github::repository(args)?;
-    change(vec!["release".into(), session(agent), repo, topic(args)?]).await
+    let argv = ["release".into(), session(agent), repo, topic(args)?];
+    match host(&argv).await? {
+        None => Ok(json!({"note": NO_CLAIMS})),
+        Some(out) if out.ok => Ok(json!({"released": tail(&out.stdout)})),
+        Some(out) => Err(error(
+            502,
+            "work_command",
+            format!(
+                "{} The claim ends by itself two hours after it was last renewed.",
+                tail(&out.stderr)
+            ),
+        )),
+    }
 }

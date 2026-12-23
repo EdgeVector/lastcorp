@@ -564,18 +564,36 @@ fn checks(pr: &Value) -> Value {
         "required_failed": required_failed, "required_count": required.len()})
 }
 
+/// The most open pull requests that `open_pulls` returns.
+pub const PULLS_PAGE: usize = 50;
+
+/// Every file a pull request changes, also when they are many (GitHub lists up to 3000).
+pub async fn pull_files(repo: &str, number: u64) -> Result<Vec<String>, LastDbError> {
+    let token = token().await?;
+    let path = format!("repos/{repo}/pulls/{number}/files?per_page=100");
+    let args = ["api", "--paginate", &path, "--jq", ".[].filename"];
+    let out = gh(&token, &args, None).await?;
+    if !out.ok {
+        return Err(refused("reading the files of a pull request", &out));
+    }
+    Ok(out.stdout.lines().map(str::to_string).collect())
+}
+
 /// The open pull requests of a repository with the files they change, last changed first.
 pub async fn open_pulls(repo: &str) -> Result<Vec<Value>, LastDbError> {
     let token = token().await?;
     let (owner, name) = repo.split_once('/').unwrap_or((repo, ""));
-    let query = "query($owner:String!,$name:String!){repository(owner:$owner,name:$name){pullRequests(states:OPEN,first:50,orderBy:{field:UPDATED_AT,direction:DESC}){nodes{number title isDraft headRefName updatedAt author{login} files(first:100){totalCount nodes{path}}}}}}";
+    let query = "query($owner:String!,$name:String!){repository(owner:$owner,name:$name){pullRequests(states:OPEN,first:PULLS_PAGE,orderBy:{field:UPDATED_AT,direction:DESC}){nodes{number title isDraft headRefName updatedAt author{login} files(first:100){totalCount nodes{path}}}}}}";
     let reply = gh_json(
         &token,
         &[
             "api",
             "graphql",
             "-f",
-            &format!("query={query}"),
+            &format!(
+                "query={}",
+                query.replace("PULLS_PAGE", &PULLS_PAGE.to_string())
+            ),
             "-f",
             &format!("owner={owner}"),
             "-f",
