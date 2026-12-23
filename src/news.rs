@@ -21,10 +21,10 @@ const PAGE: usize = 100;
 /// look ran is not missed.
 const OVERLAP_SECS: u64 = 300;
 
-/// The records already mailed, with their times: the overlap does not repeat them. A restart
-/// forgets them, which at worst repeats the last few minutes.
+/// The records already read, with their times: the overlap does not repeat them. `None` until
+/// the first look after a start, which counts everything up to `brain_seen` as read.
 #[derive(Default)]
-pub struct Told(Mutex<HashMap<String, String>>);
+pub struct Told(Mutex<Option<HashMap<String, String>>>);
 
 /// Records this company's agents wrote through the `app` tool, with the time the write ended.
 /// They are not news. A restart forgets them, which at worst repeats a few.
@@ -121,6 +121,14 @@ async fn look(rt: &Runtime) -> Result<(), LastDbError> {
     // All times are UTC in one format, so they compare as text.
     {
         let mut told = rt.told_brain.0.lock().await;
+        let seen = first.brain_seen.as_deref();
+        let told = told.get_or_insert_with(|| {
+            items
+                .iter()
+                .filter(|i| seen.is_some_and(|seen| i.updated_at.as_str() <= seen))
+                .map(|i| (i.slug.clone(), i.updated_at.clone()))
+                .collect()
+        });
         if let Some(since) = &since {
             told.retain(|_, at| at.as_str() >= since.as_str());
         }
@@ -168,6 +176,11 @@ async fn look(rt: &Runtime) -> Result<(), LastDbError> {
         Ok(())
     })
     .await?;
-    rt.told_brain.0.lock().await.extend(read);
+    rt.told_brain
+        .0
+        .lock()
+        .await
+        .get_or_insert_default()
+        .extend(read);
     Ok(())
 }
