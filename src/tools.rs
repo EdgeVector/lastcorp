@@ -339,7 +339,7 @@ pub async fn handle(
             rt.nudge(Some(&to));
             Ok(json!({"sent": id, "to": to}))
         }
-        "ask_owner" => crate::ask::ask_owner(rt, me, args).await,
+        "ask_owner" => crate::ask::ask_owner(rt, me, &desk, args).await,
         "mail" => {
             let mail = company::recent_mail(db, me, limit(args, 20, 100)).await?;
             rt.saw(me, &mail).await;

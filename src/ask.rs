@@ -78,7 +78,12 @@ async fn brain(phrase: &str) -> Result<Option<Vec<Value>>, String> {
 
 /// `ask_owner {question, needs, recommendation, meanwhile, search}` looks first and sends
 /// nothing; the same call with `lookup` and `checked` sends the question.
-pub async fn ask_owner(rt: &Runtime, me: &str, args: &Value) -> Result<Value, LastDbError> {
+pub async fn ask_owner(
+    rt: &Runtime,
+    me: &str,
+    desk: &std::path::Path,
+    args: &Value,
+) -> Result<Value, LastDbError> {
     let question = text(args, "question", 1500)?;
     let recommendation = text(args, "recommendation", 1500)?;
     let meanwhile = text(args, "meanwhile", 1000)?;
@@ -122,6 +127,7 @@ pub async fn ask_owner(rt: &Runtime, me: &str, args: &Value) -> Result<Value, La
                 lookup.problems.join("; ")
             ));
         }
+        let body = crate::files::report(&rt.db, me, desk, &body, None).await?;
         let subject: String = question.chars().take(120).collect();
         let sent = company::send_with_priority(
             &rt.db,
