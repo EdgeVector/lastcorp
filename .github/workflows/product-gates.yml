@@ -1,6 +1,6 @@
 name: LastCorp product gates
 
-# Thin caller of shared LastDB dual gates (Tom, 2026-12-15).
+# Thin caller of shared LastDB dual gates.
 on:
   workflow_call:
   schedule:

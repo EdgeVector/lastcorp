@@ -165,6 +165,9 @@ pub struct Agent {
     /// The boss gave this employee a break: it has no wake-up and works only on mail.
     #[serde(default)]
     pub on_break: bool,
+    /// The newest Brain record the first agent was told about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brain_seen: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -395,6 +398,7 @@ pub fn new_agent(
         secretary: Secretary::default(),
         employee: parent.is_none(),
         on_break: false,
+        brain_seen: None,
         created_at: now.clone(),
         updated_at: now,
     }
@@ -607,7 +611,8 @@ pub async fn recent_mail(
         .collect())
 }
 
-/// Unread messages of an inbox, oldest first (at most `limit`, from the newest 200).
+/// Unread messages of an inbox, oldest first (at most `limit`, from the newest 200). The
+/// owner's messages are always among them, however many others wait.
 pub async fn unread_mail(
     db: &LastDbClient,
     inbox: &str,
@@ -619,7 +624,12 @@ pub async fn unread_mail(
         .filter(|m| m.unread)
         .collect();
     unread.reverse();
-    unread.truncate(limit);
+    if unread.len() > limit {
+        // Both sorts are stable, so each part stays oldest first.
+        unread.sort_by_key(|m| m.from != OWNER);
+        unread.truncate(limit);
+        unread.sort_by(|a, b| a.sent_at.cmp(&b.sent_at));
+    }
     Ok(unread)
 }
 

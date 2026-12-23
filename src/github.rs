@@ -708,3 +708,78 @@ pub async fn read(args: &Value) -> Result<Value, LastDbError> {
     let token = token().await?;
     gh_json(&token, &["api", &path], None).await
 }
+
+/// `github_search {text}`: files in the company's repositories that mention all the words.
+pub async fn search(args: &Value) -> Result<Value, LastDbError> {
+    let hits = search_code(&text(args, "text", 200)?).await?;
+    Ok(json!({"found": hits}))
+}
+
+pub async fn search_code(words: &str) -> Result<Vec<Value>, LastDbError> {
+    let org = std::env::var("LASTCORP_GITHUB_ORG").unwrap_or_default();
+    let org = org.trim();
+    if org.is_empty() || !org.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return Err(error(
+            409,
+            "github_org",
+            "This company has no GitHub organization set (LASTCORP_GITHUB_ORG), so there is no code to search. That blocks nothing: go on without it",
+        ));
+    }
+    // Words only: a qualifier such as `org:` in the text could leave the company.
+    let words: String = words
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                ' '
+            }
+        })
+        .collect();
+    let token = token().await?;
+    let reply = gh_json(
+        &token,
+        &[
+            "api",
+            "-X",
+            "GET",
+            "search/code",
+            "-H",
+            "Accept: application/vnd.github.text-match+json",
+            "-f",
+            &format!("q={} org:{org}", words.trim()),
+            "-f",
+            "per_page=8",
+        ],
+        None,
+    )
+    .await
+    .map_err(|e| {
+        if e.message.contains("rate limit") {
+            error(
+                429,
+                "github_search_busy",
+                "GitHub allows only a few code searches a minute for the whole company. Try again in a minute, or clone the likely repository and search there",
+            )
+        } else {
+            e
+        }
+    })?;
+    Ok(reply["items"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .map(|item| {
+                    let excerpt = item["text_matches"][0]["fragment"].as_str().unwrap_or("");
+                    let excerpt = excerpt.split_whitespace().collect::<Vec<_>>().join(" ");
+                    json!({
+                        "repo": item["repository"]["full_name"],
+                        "path": item["path"],
+                        "excerpt": excerpt.chars().take(300).collect::<String>(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default())
+}

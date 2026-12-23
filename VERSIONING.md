@@ -115,3 +115,19 @@ Adds database-backed agent deliverables, browser preview and download links, and
 ## 0.11.0
 
 Employees have lasting responsibilities and find their own work. The new `assign` tool lets a boss replace an employee's responsibilities, change its regular wake-up or give it a break; the first agent assigns its own. New employees wake up every 4 hours by default. An existing employee gets the default wake-up at its first turn on this release; until then nothing about it changes. The new `read_file` tool returns a saved text file so another agent can check it. The `wake` alarm ID is reserved, and an agent cannot cancel its own. Agent records gain the optional `on_break` value. Schemas, keys, access grants, dependencies and stored records are unchanged.
+
+## 0.11.1
+
+The owner comes first. An agent with new mail from the owner starts its turn even when every slot is taken, and other agents' mail no longer interrupts a turn that answers the owner. The page shows an agent that waits for a free slot. Schemas, keys, access grants, dependencies and stored records are unchanged.
+
+## 0.11.2
+
+Every agent, workers included, checks Brain before it asks the owner, and saves the owner's answer there. This is part of each turn's instructions, so it also holds for agents that already exist. The `app` tool's description names its `stdin` argument. Schemas, keys, access grants, dependencies and stored records are unchanged.
+
+## 0.11.3
+
+Agents decide what they can and no longer wait for the owner. `ask_owner` is a new tool and the only way for an agent to ask the owner something: LastCorp first searches Brain and the company's GitHub repositories itself, and sends the question only when the agent repeats it with what it read. `send` to the owner now needs `needs_answer: false`, which marks a report or a reply. `github_search` is a new tool that searches the organization named in `LASTCORP_GITHUB_ORG`. The instructions in each turn say that what is built or documented is decided, that an open question stops only the act it is about, and that nobody takes a break because of one; they also hold for agents that already exist. Schemas, keys, access grants, dependencies and stored records are unchanged.
+
+## 0.11.4
+
+Every 10 minutes (`LASTCORP_BRAIN_CHECK_SECS`) LastCorp looks in Brain for new and changed decisions and preferences and mails the first agent a list of them. The first look covers 7 days. The first agent's record keeps the time of the newest one in a new optional field, `brain_seen`; older versions ignore it. An agent that read the owner's mail and rests without writing back now has the last words of its turn sent to the owner as its answer. Schemas, keys, access grants and dependencies are unchanged.

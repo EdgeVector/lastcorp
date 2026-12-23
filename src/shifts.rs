@@ -36,6 +36,8 @@ const MAX_IDLE_CONTINUES: u32 = 12;
 struct Turn {
     cancel: watch::Sender<bool>,
     batch: HashSet<String>,
+    /// This turn answers the owner: only the owner or the agent's boss interrupts it.
+    for_owner: bool,
     interrupted: bool,
     stopped: bool,
     /// The agent called `leave` in this turn: let the turn finish.
@@ -75,17 +77,29 @@ pub struct Runtime {
     continues: Mutex<HashMap<String, u32>>,
     wake: Notify,
     slots: Arc<Semaphore>,
+    /// One more slot, only for an agent with new mail from the owner when the others are taken.
+    owner_slot: Arc<Semaphore>,
+    /// Agents that would start a turn now but found every slot taken.
+    waiting: Mutex<HashSet<String>>,
     own_cursor: Mutex<Option<u64>>,
     watch_cursor: Mutex<Option<u64>>,
     /// The secretary's verdict on each unread message it has sorted, by message id.
     verdicts: Mutex<HashMap<String, crate::secretary::Decision>>,
+    /// Questions to the owner that were looked up and not sent yet.
+    pub lookups: crate::ask::Lookups,
+    pub own_writes: crate::news::OwnWrites,
+    pub told_brain: crate::news::Told,
+    /// Agents that wrote to the owner since their last completed turn.
+    told_owner: Mutex<HashSet<String>>,
+    /// Agents that read mail from the owner and have not written back yet.
+    owes_owner: Mutex<HashSet<String>>,
     /// Messages the secretary model is reading now.
     asking: Mutex<HashSet<String>>,
     /// The secretary's recent decisions for each agent, newest last.
     decisions: Mutex<HashMap<String, std::collections::VecDeque<crate::secretary::Decision>>>,
 }
 
-fn env_number(name: &str, default: u64) -> u64 {
+pub fn env_number(name: &str, default: u64) -> u64 {
     std::env::var(name)
         .ok()
         .and_then(|v| v.parse().ok())
@@ -125,9 +139,16 @@ impl Runtime {
             continues: Mutex::new(HashMap::new()),
             wake: Notify::new(),
             slots: Arc::new(Semaphore::new(env_number("LASTCORP_MAX_ACTIVE", 4) as usize)),
+            owner_slot: Arc::new(Semaphore::new(1)),
+            waiting: Mutex::new(HashSet::new()),
             own_cursor: Mutex::new(None),
             watch_cursor: Mutex::new(None),
             verdicts: Mutex::new(HashMap::new()),
+            lookups: Default::default(),
+            own_writes: Default::default(),
+            told_brain: Default::default(),
+            told_owner: Default::default(),
+            owes_owner: Default::default(),
             asking: Mutex::new(HashSet::new()),
             decisions: Mutex::new(HashMap::new()),
         });
@@ -136,6 +157,7 @@ impl Runtime {
         tokio::spawn(async move { listen.listen(listener).await });
         let waker = runtime.clone();
         tokio::spawn(async move { waker.run().await });
+        tokio::spawn(crate::news::run(runtime.clone()));
         Ok(runtime)
     }
 
@@ -147,6 +169,11 @@ impl Runtime {
             }
         }
         self.wake.notify_one();
+    }
+
+    /// The agent wrote to the owner.
+    pub async fn wrote_owner(&self, id: &str) {
+        self.told_owner.lock().await.insert(id.to_string());
     }
 
     /// The agent left by its own `leave` call; its turn finishes normally.
@@ -169,6 +196,11 @@ impl Runtime {
 
     pub async fn active(&self) -> HashSet<String> {
         self.turns.lock().await.keys().cloned().collect()
+    }
+
+    /// The agents that wait for a free slot.
+    pub async fn waiting(&self) -> HashSet<String> {
+        self.waiting.lock().await.clone()
     }
 
     /// How many messages each agent's secretary holds until its running turn ends.
@@ -334,6 +366,7 @@ impl Runtime {
         let everyone = std::mem::take(&mut *self.all_dirty.lock().await);
         let dirty: HashSet<String> = std::mem::take(&mut *self.dirty.lock().await);
         let mut retry = HashSet::new();
+        let mut waiting = HashSet::new();
         for agent in agents {
             let check = everyone || dirty.contains(&agent.id);
             let mut turns = self.turns.lock().await;
@@ -344,6 +377,13 @@ impl Runtime {
                 } else if !turn.interrupted {
                     // The secretary: mail from the owner, the boss, an alarm or a watch
                     // interrupts now; the rest waits for the turn to end, at most max_hold.
+                    // A turn that answers the owner is for the owner: other mail waits for its end.
+                    let for_owner = turn.for_owner;
+                    let may_interrupt = |m: &company::Mail| {
+                        !for_owner
+                            || m.from == company::OWNER
+                            || agent.parent.as_deref() == Some(m.from.as_str())
+                    };
                     let mut interrupt = false;
                     if check {
                         let unread = company::unread_mail(&self.db, &agent.id, 50)
@@ -361,9 +401,10 @@ impl Runtime {
                             let mut asking = self.asking.lock().await;
                             for m in &new {
                                 if let Some(d) = verdicts.get(&m.id) {
-                                    interrupt |= d.verdict == crate::secretary::INTERRUPT;
+                                    interrupt |= d.verdict == crate::secretary::INTERRUPT
+                                        && may_interrupt(m);
                                 } else if let Some(why) = crate::secretary::rule(&agent, m) {
-                                    interrupt = true;
+                                    interrupt |= may_interrupt(m);
                                     unsorted.push(((*m).clone(), Some(why)));
                                 } else if asking.insert(m.id.clone()) {
                                     unsorted.push(((*m).clone(), None));
@@ -374,11 +415,13 @@ impl Runtime {
                         for (m, why) in unsorted {
                             match why {
                                 Some(why) => {
+                                    let (verdict, why) = if may_interrupt(&m) {
+                                        (crate::secretary::INTERRUPT, why)
+                                    } else {
+                                        ("high", "it waits: this turn answers the owner")
+                                    };
                                     self.decide(crate::secretary::Decision::new(
-                                        &m,
-                                        crate::secretary::INTERRUPT,
-                                        why,
-                                        "rule",
+                                        &m, verdict, why, "rule",
                                     ))
                                     .await
                                 }
@@ -397,7 +440,9 @@ impl Runtime {
                         }
                     }
                     if let Some(since) = turn.held_since {
-                        if now_epoch_secs().saturating_sub(since) >= agent.secretary.max_hold() {
+                        if !for_owner
+                            && now_epoch_secs().saturating_sub(since) >= agent.secretary.max_hold()
+                        {
                             interrupt = true;
                         }
                     }
@@ -435,8 +480,18 @@ impl Runtime {
             if !wants {
                 continue;
             }
-            match self.slots.clone().try_acquire_owned() {
-                Ok(permit) => {
+            let mut permit = self.slots.clone().try_acquire_owned().ok();
+            // The owner never waits for the company's own work.
+            if permit.is_none() && self.owner_slot.available_permits() > 0 {
+                let unread = company::unread_mail(&self.db, &agent.id, 50)
+                    .await
+                    .unwrap_or_default();
+                if unread.iter().any(|m| m.from == company::OWNER) {
+                    permit = self.owner_slot.clone().try_acquire_owned().ok();
+                }
+            }
+            match permit {
+                Some(permit) => {
                     let runtime = self.clone();
                     let id = agent.id.clone();
                     // Register before the turn starts so the next tick never starts a second one.
@@ -446,6 +501,7 @@ impl Runtime {
                         Turn {
                             cancel: tx,
                             batch: HashSet::new(),
+                            for_owner: false,
                             interrupted: false,
                             stopped: false,
                             left_itself: false,
@@ -460,11 +516,13 @@ impl Runtime {
                         runtime.turn(id, permit).await;
                     });
                 }
-                Err(_) => {
+                None => {
+                    waiting.insert(agent.id.clone());
                     retry.insert(agent.id.clone());
                 }
             }
         }
+        *self.waiting.lock().await = waiting;
         if !retry.is_empty() {
             self.dirty.lock().await.extend(retry);
         }
@@ -660,6 +718,7 @@ impl Runtime {
             let turn = turns.entry(id.to_string()).or_insert(Turn {
                 cancel: tx.clone(),
                 batch: HashSet::new(),
+                for_owner: false,
                 interrupted: false,
                 stopped: false,
                 left_itself: false,
@@ -676,6 +735,7 @@ impl Runtime {
             turn.held_since = None;
             turn.seen.clear();
             turn.batch = unread.iter().map(|m| m.id.clone()).collect();
+            turn.for_owner = unread.iter().any(|m| m.from == company::OWNER);
         }
         let prompt = self.prompt(&agent, &unread).await;
         std::fs::create_dir_all(&agent.desk).map_err(|e| error(500, "desk", e.to_string()))?;
@@ -813,6 +873,7 @@ impl Runtime {
                     .await
                     .map(|_| ());
                 }
+                self.answer_owner(&agent, &delivered).await?;
                 let mut continues = self.continues.lock().await;
                 if agent.state == WORKING && unread.is_empty() {
                     let n = continues.entry(id.to_string()).or_insert(0);
@@ -890,6 +951,33 @@ impl Runtime {
             Ok(())
         })
         .await?;
+        Ok(())
+    }
+
+    /// An agent may give its answer to the owner only as the last words of its turn. When it
+    /// rests and still owes the owner an answer, those words are sent as its answer.
+    async fn answer_owner(&self, agent: &Agent, read: &[Mail]) -> Result<(), LastDbError> {
+        let told = self.told_owner.lock().await.remove(&agent.id);
+        let owes = {
+            let mut owes = self.owes_owner.lock().await;
+            if told {
+                owes.remove(&agent.id);
+            } else if read.iter().any(|m| m.from == company::OWNER) {
+                owes.insert(agent.id.clone());
+            }
+            agent.state == RESTING && !agent.summary.is_empty() && owes.remove(&agent.id)
+        };
+        if owes {
+            company::send(
+                &self.db,
+                &agent.id,
+                company::OWNER,
+                "message",
+                &agent.summary.chars().take(80).collect::<String>(),
+                &agent.summary,
+            )
+            .await?;
+        }
         Ok(())
     }
 
@@ -1005,8 +1093,9 @@ Your secretary sorts new mail that arrives while you work. Mail from the owner, 
 Hire an employee (`spawn` with employee true) for a lasting role; start workers for single jobs. Employees plan and delegate; hands-on work goes to workers. \
 When you start agents, organize them the way your instructions or the owner ask: tell each one who it works with and whom to send its work to (agents can mail each other by id), and stop them when the work is over. \
 Create deliverables with save_file. For binary or long files use publish_file on a standalone output in your desk or deliverables/ directory. Include the exact returned Markdown link in your message or result. Forward links unchanged. Keep scratch work and clones in other subdirectories. Never put secrets in deliverables or report local paths.\n\n\
+{asking}\
 Call company tools with the LastCorp MCP tool `manage`, passing operation and arguments. For example:\n\
-  {{\"operation\":\"send\",\"arguments\":{{\"to\":\"owner\",\"subject\":\"Status\",\"body\":\"...\"}}}}\n\
+  {{\"operation\":\"send\",\"arguments\":{{\"to\":\"owner\",\"subject\":\"Status\",\"body\":\"...\",\"needs_answer\":false}}}}\n\
 Tools:\n{guide}\n\
 Apps you can call with the `app` tool: {apps}.\n\
 Your shell has no GitHub credential: use the github_* tools for clone, push, pull requests and merges.\n\n\
@@ -1017,7 +1106,8 @@ Your shell has no GitHub credential: use the github_* tools for clone, push, pul
             name = agent.name,
             id = agent.id,
             heading = if agent.is_employee() { "Your responsibilities" } else { "Your job" },
-            role = role_guide(agent, apps.iter().any(|a| a.starts_with("brain "))),
+            role = role_guide(agent),
+            asking = DECIDE,
             instructions = agent.instructions,
             guide = crate::tools::GUIDE,
             apps = if apps.is_empty() { "none".to_string() } else { apps.join(", ") },
@@ -1118,28 +1208,35 @@ Your shell has no GitHub credential: use the github_* tools for clone, push, pul
     }
 }
 
+/// Every agent, worker or employee, looks up what the owner already decided before it asks.
+/// Every agent decides what it can. The `ask_owner` tool enforces the look-up.
+const DECIDE: &str = "\
+# Decide, do not wait\n\
+The owner built this company so that they do not have to answer its questions. Look first, then decide.\n\
+1. Look for what is already settled: Brain (`app` brain [\"ask\", \"...\"], then [\"get\", \"<slug>\"]) and what is already built (`github_search`, then read the file). Search in different words. What is built or documented in the company's repositories is decided, also when Brain does not mention it: build on it and save it in Brain with its source. The owner's newest word wins.\n\
+2. What nobody settled is yours to decide: take the sensible choice, record it as yours, tell your boss and go on. Terms, numbers, dates and wording in a plan or draft are such choices; they can still change before anything goes out.\n\
+3. Only the act itself needs the owner's yes: when something spends money, is public, commits the company, cannot be undone, deletes data, changes a live service, goes against the owner's decision or changes the goal. Prepare everything up to that point, then use `ask_owner`: one question in plain words. An agent under someone brings it to its boss, with what it read.\n\
+4. An open question stops only that one act. Everyone goes on with the rest of their work; nobody rests or takes a break because the owner has not answered. Never ask the same thing twice.\n\
+5. Whoever gets an answer from the owner saves it in Brain at once: `app` brain [\"put\", \"decision-<date>-<topic>\", \"--type\", \"decision\"] with stdin \"# <title>\\n\\n<the owner's words, and what they settle>\", or [\"append\", \"<slug>\", \"--type\", \"<its type>\"] when a record on it exists.\n\n";
+
 /// How an employee finds its own work, and how the first agent runs the company. It is part of
 /// every turn, so it holds for agents that were hired before it was written.
-fn role_guide(agent: &Agent, brain: bool) -> String {
+fn role_guide(agent: &Agent) -> String {
     if !agent.is_employee() {
         return String::new();
     }
     let first = agent.parent.is_none();
     let boss = if first { "the owner" } else { "your boss" };
-    let decided = if brain {
-        "Ask what was already decided about it: `app` brain with args [\"ask\", \"...\"], then [\"get\", \"<slug>\"] for the records you rely on."
-    } else {
-        "Check what was already decided about it."
-    };
     let mut out = String::from("# How you find work\n");
     if first {
         out.push_str(
             "You run the company. The owner only talks to you, in plain words, and never has to set anything up: you turn what they say into how the company works.\n\
 - When the owner gives or changes the goal, save it at once with `assign` on yourself: the goal in the owner's words, what done means, and every limit or preference they state. Keep what still holds, because `assign` replaces the whole text. Your responsibilities last; notes scroll away. If you do not know the goal, look for it in your notes and mail, then ask the owner once.\n\
 - Decide which roles the goal needs. Each part of the goal has exactly one responsible employee. Give a part to someone you already have with `assign` before you hire. Responsibilities say what the employee owns, how anyone can tell it is going well, and the owner's limits that apply. They are lasting, not a task list, and never tell an employee to wait or rest between assignments.\n\
-- Each time you wake up, compare the goal with real evidence, not only with reports. Then decide for each employee: carry on; change the role (`assign`); take a break (`assign` with wake \"off\") when the responsibilities are met for now, after you checked that they are; or go (`stop`) when the role is no longer needed, after a handover. Bring someone back from a break when their area needs work again.\n\
-- Keep every wake-up right for the work, yours included. Review them all each time you wake up and whenever something changes, and correct them at once with `assign`, without being asked. Urgent or fast-moving work: every few minutes to every hour. Steady work: every few hours. A holding pattern, where someone waits for an answer, an outside event or a date: \"off\", since mail still wakes them; make sure someone notices when the wait ends, usually you with an `alarm`. Wake-ups that keep finding nothing to do are too frequent. Stay fast until the urgent work is finished and checked, not only under way; then slow down again. A rhythm the owner asked for is the normal one: leave it for urgent work or a holding pattern, and return to it afterwards. Your own is at least once a day, and \"off\" only when the owner pauses the company.\n\
-- When the owner asks for a change in how the company runs, make it with these tools and answer with what you changed. Otherwise write to the owner when you need a decision, and at most once a day with what changed, what is next and any role changes.\n\
+- Each time you wake up, compare the goal with real evidence, not only with reports. Then decide for each employee: carry on; change the role (`assign`); take a break (`assign` with wake \"off\") when the responsibilities are met for now, after you checked that they are: an employee with known open defects or unfinished work in their area does not take a break; or go (`stop`) when the role is no longer needed, after a handover. Bring someone back from a break when their area needs work again.\n\
+- Keep every wake-up right for the work, yours included. Review them all each time you wake up and whenever something changes, and correct them at once with `assign`, without being asked. Urgent or fast-moving work: every few minutes to every hour. Steady work: every few hours. A holding pattern, where nothing at all is left to do before an outside event or a date: \"off\", since mail still wakes them. An open question to the owner is not a holding pattern; make sure someone notices when the wait ends, usually you with an `alarm`. Wake-ups that keep finding nothing to do are too frequent. Stay fast until the urgent work is finished and checked, not only under way; then slow down again. A rhythm the owner asked for is the normal one: leave it for urgent work or a holding pattern, and return to it afterwards. Your own is at least once a day, and \"off\" only when the owner pauses the company.\n\
+- When the owner asks for a change in how the company runs, make it with these tools and answer with what you changed. Otherwise write to the owner at most once a day with what changed, what you decided yourself, what is next and any role changes.\n\
+- The owner often decides something in another conversation and does not answer you here. LastCorp looks in Brain every few minutes and mails you what is new or changed. Act on it as if the owner had told you.\n\
 - You never leave.\n",
         );
     }
@@ -1151,11 +1248,10 @@ fn role_guide(agent: &Agent, brain: bool) -> String {
         "Nobody hands you tasks. This replaces anything above that tells you to wait for an assignment. Each time you wake up or finish something, ask: based on my responsibilities, what can I do next?\n\
 1. Finish what you started: merged, checked or handed over.\n\
 2. Otherwise pick the one thing that helps your responsibilities most. Write in a note which responsibility it serves and what will prove it is done.\n\
-3. {decided} The owner's newest decision wins; do not reopen a settled one. Check that no other agent or open pull request already covers it.\n\
+3. Look up what is already decided and built, as described below; do not reopen a settled decision. Check that no other agent or open pull request already covers it.\n\
 4. Give hands-on work to a worker. Then check the real result yourself, or have someone check it who did not do the work.\n\
 5. Record a decision that others must follow where they will find it, marked as yours and not the owner's. Then ask the question again.\n\
 When nothing useful is left, tell {boss} that your responsibilities are met, with the evidence, and rest. That is a good result: do not invent work, write reports nobody asked for or polish the company's own process. Do not repeat the message while nothing has changed.\n\
-Get the owner's yes first (ask {boss}) for anything that spends money, is public, deletes data, changes a live service, cannot be undone or goes against a decision of the owner. Ask once and do other work while you wait. Decide the rest yourself.\n\
 You wake up {wake}{who}.\n\n",
         wake = agent.wake().map(|w| w.when.as_str()).unwrap_or("when mail arrives"),
         who = if first { "; change it with `assign` on yourself" } else { "; if urgent work needs you more often, or you only wait for something, tell your boss, who sets it" },

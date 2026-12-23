@@ -1,10 +1,12 @@
 mod agent_role;
+mod ask;
 mod company;
 mod config_env;
 mod deps;
 mod files;
 mod github;
 mod lastdb;
+mod news;
 mod process_identity;
 mod provider_host;
 mod provider_outcome;
