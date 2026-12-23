@@ -85,7 +85,7 @@ pub struct Output {
     pub stderr: String,
 }
 
-async fn run(
+pub(crate) async fn run(
     program: &Path,
     args: &[String],
     input: Option<Vec<u8>>,
@@ -357,7 +357,7 @@ pub async fn clone(desk: &Path, agent: &str, args: &Value) -> Result<Value, Last
         let _ = git(&target, &["config".into(), k.into(), v], None).await?;
     }
     Ok(json!({"path": target, "repo": repo, "cloned": true,
-        "next": "Work and commit in this directory, then call github_push with this path and a new branch."}))
+        "next": "Before you change files here, check `work` with their paths and `claim` them. Work and commit in this directory, then call github_push with this path and a new branch."}))
 }
 
 /// `github_push {path, branch}`: push the committed branch from a clone in the desk. The push
@@ -562,6 +562,32 @@ fn checks(pr: &Value) -> Value {
         .collect();
     json!({"required": required, "other": other, "required_green": required_green,
         "required_failed": required_failed, "required_count": required.len()})
+}
+
+/// The open pull requests of a repository with the files they change, last changed first.
+pub async fn open_pulls(repo: &str) -> Result<Vec<Value>, LastDbError> {
+    let token = token().await?;
+    let (owner, name) = repo.split_once('/').unwrap_or((repo, ""));
+    let query = "query($owner:String!,$name:String!){repository(owner:$owner,name:$name){pullRequests(states:OPEN,first:50,orderBy:{field:UPDATED_AT,direction:DESC}){nodes{number title isDraft headRefName updatedAt author{login} files(first:100){totalCount nodes{path}}}}}}";
+    let reply = gh_json(
+        &token,
+        &[
+            "api",
+            "graphql",
+            "-f",
+            &format!("query={query}"),
+            "-f",
+            &format!("owner={owner}"),
+            "-f",
+            &format!("name={name}"),
+        ],
+        None,
+    )
+    .await?;
+    reply["data"]["repository"]["pullRequests"]["nodes"]
+        .as_array()
+        .cloned()
+        .ok_or_else(|| error(502, "github_reply", "GitHub sent no list of pull requests"))
 }
 
 /// `github_pr {repo, number}`: state, mergeability, checks, latest reviews and comments.

@@ -31,6 +31,8 @@ pub const GUIDE: &str = "\
 - stop {id} : stop an agent under you, and everyone under it.
 - charter {} : read the company charter.
 - app {app, args, stdin?} : run an installed app's command line, for example {\"app\":\"brain\",\"args\":[\"ask\",\"...\"]}.
+- work {repo, paths?} : who else is working on a repository right now: the owner's current situation notes, claims, unfinished work in worktrees on this machine, and open pull requests. With paths (files or directories you want to change) it says whether anyone is in the way.
+- claim {repo, topic, paths} : tell every other agent on this machine that you are changing these files. topic is a short lowercase name for the change. It lasts two hours; repeat it to renew it or add paths. release {repo, topic} : end it when the change is merged or given up.
 - github_clone {repo} : clone owner/name into your desk (or fetch it again).
 - github_push {path, branch, force?} : push a committed branch from a clone in your desk.
 - github_open_pr {repo, branch, title, body, base?, draft?} : open a pull request (returns the open one if it exists).
@@ -583,6 +585,9 @@ pub async fn handle(
         }
         "charter" => Ok(json!({"charter": company::read_charter(db).await?.map(|(t, _)| t)})),
         "app" => app(rt, args).await,
+        "work" => crate::work::look(me, args).await,
+        "claim" => crate::work::claim(me, args).await,
+        "release" => crate::work::release(me, args).await,
         "github_clone" => crate::github::clone(&desk, me, args).await,
         "github_push" => crate::github::push(&desk, args).await,
         "github_open_pr" => crate::github::open_pr(args).await,
