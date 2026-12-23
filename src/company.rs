@@ -185,8 +185,15 @@ impl Agent {
         self.is_employee() && !self.on_break && self.state != LEFT && self.wake().is_none()
     }
 
-    /// Set how often an employee wakes up, or `off` for a break.
+    /// Set how often an employee wakes up, or `off` for a break. Setting the same rhythm again
+    /// keeps the running countdown, so a boss that reviews it often never postpones it.
     pub fn set_wake(&mut self, when: &str) -> Result<(), LastDbError> {
+        if self
+            .wake()
+            .is_some_and(|w| w.when.eq_ignore_ascii_case(when.trim()))
+        {
+            return Ok(());
+        }
         let off = when.trim().eq_ignore_ascii_case("off");
         let alarm = if off {
             None

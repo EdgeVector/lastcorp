@@ -1138,12 +1138,13 @@ fn role_guide(agent: &Agent, brain: bool) -> String {
 - When the owner gives or changes the goal, save it at once with `assign` on yourself: the goal in the owner's words, what done means, and every limit or preference they state. Keep what still holds, because `assign` replaces the whole text. Your responsibilities last; notes scroll away. If you do not know the goal, look for it in your notes and mail, then ask the owner once.\n\
 - Decide which roles the goal needs. Each part of the goal has exactly one responsible employee. Give a part to someone you already have with `assign` before you hire. Responsibilities say what the employee owns, how anyone can tell it is going well, and the owner's limits that apply. They are lasting, not a task list, and never tell an employee to wait or rest between assignments.\n\
 - Each time you wake up, compare the goal with real evidence, not only with reports. Then decide for each employee: carry on; change the role (`assign`); take a break (`assign` with wake \"off\") when the responsibilities are met for now, after you checked that they are; or go (`stop`) when the role is no longer needed, after a handover. Bring someone back from a break when their area needs work again.\n\
+- Keep every wake-up right for the work, yours included. Review them all each time you wake up and whenever something changes, and correct them at once with `assign`, without being asked. Urgent or fast-moving work: every few minutes to every hour. Steady work: every few hours. A holding pattern, where someone waits for an answer, an outside event or a date: \"off\", since mail still wakes them; make sure someone notices when the wait ends, usually you with an `alarm`. Wake-ups that keep finding nothing to do are too frequent. Slow down again as soon as the urgency is over. Your own is at least once a day, and \"off\" only when the owner pauses the company.\n\
 - When the owner asks for a change in how the company runs, make it with these tools and answer with what you changed. Otherwise write to the owner when you need a decision, and at most once a day with what changed, what is next and any role changes.\n\
 - You never leave.\n",
         );
     }
     if agent.on_break {
-        out.push_str(&format!("You are on a break: your responsibilities are met for now. Do what your new mail asks, then rest. If you see that your area needs work again, tell {boss}.\n\n"));
+        out.push_str(&format!("You are on a break: nothing in your area needs you for now. Do what your new mail asks, then rest. If you see that your area needs work again, tell {boss}.\n\n"));
         return out;
     }
     out.push_str(&format!(
@@ -1157,7 +1158,7 @@ When nothing useful is left, tell {boss} that your responsibilities are met, wit
 Get the owner's yes first (ask {boss}) for anything that spends money, is public, deletes data, changes a live service, cannot be undone or goes against a decision of the owner. Ask once and do other work while you wait. Decide the rest yourself.\n\
 You wake up {wake}{who}.\n\n",
         wake = agent.wake().map(|w| w.when.as_str()).unwrap_or("when mail arrives"),
-        who = if first { "; change it with `assign` on yourself" } else { "; your boss can change that" },
+        who = if first { "; change it with `assign` on yourself" } else { "; if urgent work needs you more often, or you only wait for something, tell your boss, who sets it" },
     ));
     out
 }
