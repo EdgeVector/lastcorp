@@ -88,6 +88,11 @@ pub struct Runtime {
     /// Questions to the owner that were looked up and not sent yet.
     pub lookups: crate::ask::Lookups,
     pub own_writes: crate::news::OwnWrites,
+    pub told_brain: crate::news::Told,
+    /// Agents that wrote to the owner since their last completed turn.
+    told_owner: Mutex<HashSet<String>>,
+    /// Agents that read mail from the owner and have not written back yet.
+    owes_owner: Mutex<HashSet<String>>,
     /// Messages the secretary model is reading now.
     asking: Mutex<HashSet<String>>,
     /// The secretary's recent decisions for each agent, newest last.
@@ -141,6 +146,9 @@ impl Runtime {
             verdicts: Mutex::new(HashMap::new()),
             lookups: Default::default(),
             own_writes: Default::default(),
+            told_brain: Default::default(),
+            told_owner: Default::default(),
+            owes_owner: Default::default(),
             asking: Mutex::new(HashSet::new()),
             decisions: Mutex::new(HashMap::new()),
         });
@@ -161,6 +169,11 @@ impl Runtime {
             }
         }
         self.wake.notify_one();
+    }
+
+    /// The agent wrote to the owner.
+    pub async fn wrote_owner(&self, id: &str) {
+        self.told_owner.lock().await.insert(id.to_string());
     }
 
     /// The agent left by its own `leave` call; its turn finishes normally.
@@ -860,6 +873,7 @@ impl Runtime {
                     .await
                     .map(|_| ());
                 }
+                self.answer_owner(&agent, &delivered).await?;
                 let mut continues = self.continues.lock().await;
                 if agent.state == WORKING && unread.is_empty() {
                     let n = continues.entry(id.to_string()).or_insert(0);
@@ -937,6 +951,33 @@ impl Runtime {
             Ok(())
         })
         .await?;
+        Ok(())
+    }
+
+    /// An agent may give its answer to the owner only as the last words of its turn. When it
+    /// rests and still owes the owner an answer, those words are sent as its answer.
+    async fn answer_owner(&self, agent: &Agent, read: &[Mail]) -> Result<(), LastDbError> {
+        let told = self.told_owner.lock().await.remove(&agent.id);
+        let owes = {
+            let mut owes = self.owes_owner.lock().await;
+            if told {
+                owes.remove(&agent.id);
+            } else if read.iter().any(|m| m.from == company::OWNER) {
+                owes.insert(agent.id.clone());
+            }
+            agent.state == RESTING && !agent.summary.is_empty() && owes.remove(&agent.id)
+        };
+        if owes {
+            company::send(
+                &self.db,
+                &agent.id,
+                company::OWNER,
+                "message",
+                &agent.summary.chars().take(80).collect::<String>(),
+                &agent.summary,
+            )
+            .await?;
+        }
         Ok(())
     }
 

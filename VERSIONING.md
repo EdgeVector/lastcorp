@@ -130,4 +130,4 @@ Agents decide what they can and no longer wait for the owner. `ask_owner` is a n
 
 ## 0.11.4
 
-Every 10 minutes (`LASTCORP_BRAIN_CHECK_SECS`) LastCorp looks in Brain for new and changed decisions and preferences and mails the first agent a list of them. The first look covers 7 days. The first agent's record keeps the time of the newest one in a new optional field, `brain_seen`; older versions ignore it. Schemas, keys, access grants and dependencies are unchanged.
+Every 10 minutes (`LASTCORP_BRAIN_CHECK_SECS`) LastCorp looks in Brain for new and changed decisions and preferences and mails the first agent a list of them. The first look covers 7 days. The first agent's record keeps the time of the newest one in a new optional field, `brain_seen`; older versions ignore it. An agent that read the owner's mail and rests without writing back now has the last words of its turn sent to the owner as its answer. Schemas, keys, access grants and dependencies are unchanged.

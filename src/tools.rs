@@ -336,6 +336,9 @@ pub async fn handle(
             };
             let id = company::send_with_priority(db, me, &to, "message", &subject, &body, priority)
                 .await?;
+            if to == company::OWNER {
+                rt.wrote_owner(me).await;
+            }
             rt.nudge(Some(&to));
             Ok(json!({"sent": id, "to": to}))
         }

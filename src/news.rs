@@ -4,6 +4,7 @@
 use crate::company::{self, error};
 use crate::lastdb::LastDbError;
 use crate::shifts::Runtime;
+use crate::time_util::{format_rfc3339_secs, parse_rfc3339_secs};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -14,7 +15,16 @@ use tokio::sync::Mutex;
 const TYPES: [&str; 2] = ["decision", "preference"];
 /// How far back the first look goes.
 const FIRST_LOOK: &str = "7d";
-const MAX_LISTED: usize = 40;
+/// The most records of one type that Brain lists at once.
+const PAGE: usize = 100;
+/// Each look goes back this far before the newest record seen, so a record saved while the last
+/// look ran is not missed.
+const OVERLAP_SECS: u64 = 300;
+
+/// The records already mailed, with their times: the overlap does not repeat them. A restart
+/// forgets them, which at worst repeats the last few minutes.
+#[derive(Default)]
+pub struct Told(Mutex<HashMap<String, String>>);
 
 /// Records this company's agents wrote through the `app` tool, with the time the write ended.
 /// They are not news. A restart forgets them, which at worst repeats a few.
@@ -70,7 +80,13 @@ async fn look(rt: &Runtime) -> Result<(), LastDbError> {
     else {
         return Ok(());
     };
-    let since = first.brain_seen.clone();
+    let since = first
+        .brain_seen
+        .as_deref()
+        // Brain's times carry milliseconds, which the parser does not take.
+        .and_then(|seen| parse_rfc3339_secs(&format!("{}Z", seen.get(..19)?)))
+        .map(|secs| format_rfc3339_secs(secs.saturating_sub(OVERLAP_SECS)));
+    let mut cut: Vec<&str> = Vec::new();
     let mut items: Vec<Item> = Vec::new();
     for kind in TYPES {
         let args = [
@@ -81,7 +97,7 @@ async fn look(rt: &Runtime) -> Result<(), LastDbError> {
             since.as_deref().unwrap_or(FIRST_LOOK),
             "--json",
             "-n",
-            "100",
+            &PAGE.to_string(),
         ]
         .map(str::to_string);
         let out = crate::deps::dependency_output(&brain, &args, None, 512 * 1024).await?;
@@ -90,6 +106,9 @@ async fn look(rt: &Runtime) -> Result<(), LastDbError> {
         let list = reply["items"]
             .as_array()
             .ok_or_else(|| error(502, "brain_reply", "Brain sent a list in an unknown form"))?;
+        if list.len() >= PAGE {
+            cut.push(kind);
+        }
         items.extend(list.iter().filter_map(|item| {
             Some(Item {
                 kind,
@@ -99,11 +118,21 @@ async fn look(rt: &Runtime) -> Result<(), LastDbError> {
             })
         }));
     }
-    // `--updated-since` includes the last record seen; the times are all UTC in one format.
-    items.retain(|i| since.as_deref().is_none_or(|s| i.updated_at.as_str() > s));
+    // All times are UTC in one format, so they compare as text.
+    {
+        let mut told = rt.told_brain.0.lock().await;
+        if let Some(since) = &since {
+            told.retain(|_, at| at.as_str() >= since.as_str());
+        }
+        items.retain(|i| told.get(&i.slug) != Some(&i.updated_at));
+    }
     let Some(newest) = items.iter().map(|i| i.updated_at.clone()).max() else {
         return Ok(());
     };
+    let read: Vec<(String, String)> = items
+        .iter()
+        .map(|i| (i.slug.clone(), i.updated_at.clone()))
+        .collect();
     {
         let own = rt.own_writes.0.lock().await;
         items.retain(|i| own.get(&i.slug).is_none_or(|at| i.updated_at > *at));
@@ -111,16 +140,18 @@ async fn look(rt: &Runtime) -> Result<(), LastDbError> {
     items.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
     if !items.is_empty() {
         let mut body = String::from("New or changed in Brain, newest first:\n");
-        for i in items.iter().take(MAX_LISTED) {
+        for i in items.iter() {
             body.push_str(&format!(
                 "- {} `{}` ({}): {}\n",
-                i.kind, i.slug, i.updated_at, i.title
+                i.kind,
+                i.slug,
+                i.updated_at,
+                i.title.chars().take(200).collect::<String>()
             ));
         }
-        if items.len() > MAX_LISTED {
+        for kind in cut {
             body.push_str(&format!(
-                "- and {} older ones; `app` brain [\"list\", \"--type\", \"decision\", \"--updated-since\", \"7d\"] shows them\n",
-                items.len() - MAX_LISTED
+                "- More than {PAGE} {kind} records changed. The older ones are not listed: search Brain for what your goal and open questions need.\n"
             ));
         }
         body.push_str("\nRead the ones that may concern the company (`app` brain [\"get\", \"<slug>\"]) and act on what the owner settled there as if they had told you: correct the goal, roles, plans and drafts, drop a question it answers, and put the right people to work on it. Ignore the rest. The owner needs no message about this unless something they should know changed.");
@@ -128,9 +159,15 @@ async fn look(rt: &Runtime) -> Result<(), LastDbError> {
         rt.nudge(Some(&first.id));
     }
     company::update_agent(&rt.db, &first.id, |a| {
-        a.brain_seen = Some(newest.clone());
+        if a.brain_seen
+            .as_deref()
+            .is_none_or(|seen| newest.as_str() > seen)
+        {
+            a.brain_seen = Some(newest.clone());
+        }
         Ok(())
     })
     .await?;
+    rt.told_brain.0.lock().await.extend(read);
     Ok(())
 }
