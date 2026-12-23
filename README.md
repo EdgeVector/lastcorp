@@ -60,7 +60,7 @@ Agents call the native `manage` MCP tool with an operation and its JSON argument
 
 An agent's shell has no GitHub credential. `github_clone`, `github_push`, `github_open_pr`, `github_pr`, `github_merge`, `github_comment`, `github_search` and `github_read` run natively with the token from LastSecrets (`github-token`, or the key named in `LASTCORP_GITHUB_SECRET`). A push never goes to the default branch. A merge happens only when GitHub reports the pull request mergeable and its required checks are green; a branch behind its base is updated instead.
 
-Agents share the repositories with you and your other agents. `work` shows an agent who else is busy in a repository: your notes in the Situations app, claims, unfinished worktrees on this machine and open pull requests, and whether any of them touches the files it wants to change. Then it uses `claim`, which your other agents see too, and starts. An open pull request that nobody touched for two days does not hold its files.
+Agents share the repositories with you and your other agents. `work` shows an agent who else is busy in a repository: your notes in the Situations app, claims, unfinished worktrees on this machine and open pull requests, and whether any of them touches the files it wants to change. Then it uses `claim`, which your other agents see too, and starts. A claim covers everyone under the agent that made it. An open pull request that nobody touched for two days does not hold its files.
 
 LastCorp does not know where your machine keeps claims and worktrees. `LASTCORP_WORK_COMMAND` names a program that does:
 
