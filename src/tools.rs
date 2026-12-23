@@ -29,7 +29,7 @@ pub const GUIDE: &str = "\
 - leave {result} : your job is done for good; your parent gets the result, which is your report: do not also send a separate message. Agents under you move to your parent. If more work may still come to you (review fixes, questions, a next round), send your result and rest instead; whoever started you can stop you when it is over.
 - stop {id} : stop an agent under you, and everyone under it.
 - charter {} : read the company charter.
-- app {app, args} : run an installed app's command line, for example {\"app\":\"brain\",\"args\":[\"ask\",\"...\"]}.
+- app {app, args, stdin?} : run an installed app's command line, for example {\"app\":\"brain\",\"args\":[\"ask\",\"...\"]}.
 - github_clone {repo} : clone owner/name into your desk (or fetch it again).
 - github_push {path, branch, force?} : push a committed branch from a clone in your desk.
 - github_open_pr {repo, branch, title, body, base?, draft?} : open a pull request (returns the open one if it exists).
