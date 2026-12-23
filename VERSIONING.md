@@ -115,3 +115,7 @@ Adds database-backed agent deliverables, browser preview and download links, and
 ## 0.11.0
 
 Employees have lasting responsibilities and find their own work. The new `assign` tool lets a boss replace an employee's responsibilities, change its regular wake-up or give it a break; the first agent assigns its own. New employees wake up every 4 hours by default. An existing employee gets the default wake-up at its first turn on this release; until then nothing about it changes. The new `read_file` tool returns a saved text file so another agent can check it. The `wake` alarm ID is reserved, and an agent cannot cancel its own. Agent records gain the optional `on_break` value. Schemas, keys, access grants, dependencies and stored records are unchanged.
+
+## 0.11.1
+
+The owner comes first. An agent with new mail from the owner starts its turn even when every slot is taken, and other agents' mail no longer interrupts a turn that answers the owner. The page shows an agent that waits for a free slot. Schemas, keys, access grants, dependencies and stored records are unchanged.
