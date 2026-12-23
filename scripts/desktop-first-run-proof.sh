@@ -140,6 +140,40 @@ else
 fi
 "$cli" status --json | jq -e '.running == true' >/dev/null || fail "LastDB stopped when the app quit"
 
+echo "== LastCorp already runs: the app shows that server and leaves it running =="
+attach="attach not shown"
+# Give the server that the app started a moment to leave before the owner starts one.
+sleep 5
+"$cli" app run lastcorp lastcorp serve --port 3111 > "$out/owner-serve.log" 2>&1 &
+owner_pid=$!
+for _ in $(seq 1 60); do
+  curl -fsS -m 2 http://127.0.0.1:3111/ -o /dev/null 2>/dev/null && break
+  sleep 1
+done
+curl -fsS -m 5 http://127.0.0.1:3111/ -o /dev/null || fail "the owner's own lastcorp serve did not start on port 3111"
+status2="$out/status-attached.json"
+open -n "$app" --env "LASTCORP_DESKTOP_STATUS_FILE=$status2"
+for _ in $(seq 1 90); do
+  state="$(jq -r '.state // "none"' "$status2" 2>/dev/null || echo none)"
+  case "$state" in
+    ready) break ;;
+    failed) fail "with LastCorp already running the app reported: $(jq -r '.error // "no detail"' "$status2")" ;;
+  esac
+  sleep 2
+done
+jq -e '.state == "ready" and .attached == true and .url == "http://127.0.0.1:3111/"' "$status2" >/dev/null ||
+  fail "the app did not show the LastCorp that was already running: $(jq -c '{state, url, attached, error}' "$status2" 2>/dev/null)"
+if osascript -e 'tell application id "com.edgevector.lastcorp.desktop" to quit' >/dev/null 2>&1; then
+  sleep 5
+else
+  pkill -x lastcorp-desktop || true
+  sleep 5
+fi
+curl -fsS -m 5 http://127.0.0.1:3111/ -o /dev/null || fail "quitting the app stopped a LastCorp server that the app did not start"
+attach="the app showed the running server on port 3111 and left it running"
+kill "$owner_pid" 2>/dev/null || true
+pkill -f 'lastcorp serve --port 3111' 2>/dev/null || true
+
 collect
 {
   echo "### Desktop first run: passed"
@@ -156,6 +190,7 @@ collect
   echo "| LastCorp page | answers on a local port |"
   echo "| \`lastdb ops --json\` | caller \`lastcorp\`, $calls requests |"
   echo "| Quit | $quit; LastDB still running |"
+  echo "| LastCorp already running | $attach |"
   echo "| Time from launch to the page | ${took}s |"
 } >> "$summary"
 echo "passed in ${took}s"

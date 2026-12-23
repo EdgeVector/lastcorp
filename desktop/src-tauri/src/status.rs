@@ -30,6 +30,9 @@ pub struct Status {
     pub error: Option<String>,
     pub url: Option<String>,
     pub port: Option<u16>,
+    /// The page is a LastCorp server that was already running. This app did not start it and
+    /// does not stop it.
+    pub attached: bool,
     /// The LastDB version this app installed, when it installed one.
     pub lastdb_version: Option<String>,
     pub lastdb_installed_by_app: bool,

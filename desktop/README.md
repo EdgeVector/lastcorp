@@ -14,7 +14,7 @@ The app looks at the Mac, takes the one step its state needs, and looks again.
 |---|---|
 | LastDB is not installed | Shows "LastCorp keeps your data in LastDB on this Mac" and an **Install LastDB** button. The button fetches the installer from `https://lastdb.com/install.sh` and runs it. The installer downloads the newest active stable LastDB, checks it, and runs its `lastdb setup --non-interactive --json`. |
 | LastDB is installed and stopped, or the LastCorp listing is not installed | Runs `lastdb setup --app lastcorp --non-interactive --json`. LastDB installs the listing and the apps it depends on. |
-| Ready | Starts `lastdb app run lastcorp lastcorp serve --port <free port>` and loads `http://127.0.0.1:<port>/`. Quitting the app stops that server. LastDB keeps running. |
+| Ready | Starts `lastdb app run lastcorp lastcorp serve --port <free port>` and loads `http://127.0.0.1:<port>/`. Quitting the app stops that server. LastDB keeps running. When LastCorp already serves on this Mac (`lastcorp serve` refuses a second server), the app shows that server's page, starts nothing and stops nothing when it quits. |
 
 After an install that the app started, it shows three notices once, before the page: the
 recovery phrase exists and how to see it (`lastdb identity recovery-phrase`; the app never reads
