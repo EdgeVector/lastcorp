@@ -137,7 +137,7 @@ dock_badge() {
     sed -n 's/.*"label"="\([^"]*\)".*/\1/p'
 }
 wait_native "$status" '.connected == true' "the app did not read the company from its page"
-jq -e '.native | .menu_bar != "" and .menu_bar != "--" and (.menu_bar | startswith(.working | tostring))' "$status" >/dev/null ||
+jq -e '.native | (.working | tostring) as $working | .menu_bar != "--" and (.menu_bar | startswith($working))' "$status" >/dev/null ||
   fail "the menu bar text does not show the working count: $(jq -c '.native' "$status")"
 [ "$(dock_badge)" = "$(jq -r '.native.dock_badge' "$status")" ] ||
   fail "the Dock badge is '$(dock_badge)' but the app reports '$(jq -r '.native.dock_badge' "$status")'"
