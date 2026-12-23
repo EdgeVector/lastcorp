@@ -12,9 +12,11 @@ pub const GUIDE: &str = "\
 - whoami {} : your own record.
 - agents {} : everyone in the company.
 - inspect {id} : one agent, with its notes and latest mail.
-- spawn {name, instructions, desk?, employee?} : start a new agent under you; it starts working at once. employee: true hires a permanent employee (a CTO, a team lead, anyone who owns an area for good): the owner sees it in the company, and it rests between jobs instead of leaving. Default false starts a worker for one job, which leaves when the job is done. desk: \"own\" (default, a new empty directory) or \"mine\" (share your desk).
+- spawn {name, instructions, desk?, employee?, wake?} : start a new agent under you; it starts working at once. employee: true hires a permanent employee: instructions are its responsibilities, and it wakes up regularly (wake, default \"every 4h\") to ask what it can do next. Default false starts a worker for one job, which leaves when the job is done. desk: \"own\" (default, a new empty directory) or \"mine\" (share your desk).
+- assign {id, responsibilities?, wake?} : change an employee under you. responsibilities replaces the whole text and is mailed to it. wake is how often it wakes up by itself (\"every 2h\", \"every day 9am\"), or \"off\" to give it a break: it then works only when mail arrives. New responsibilities or a new wake end a break. The first agent also assigns its own.
 - save_file {name, text} : create a text deliverable directly in LastDB. Return the resulting link verbatim in mail, notes or reports.
 - publish_file {path} : save an existing binary or text output (up to 32 MiB) from your desk or its deliverables/ folder in LastDB. Use the returned link, never a local path.
+- read_file {id} : read a saved text file back (up to 128 KiB). id is the file's id or its /files/ link. Use it to check a deliverable instead of trusting a report.
 - send {to, subject?, body, priority?} : mail to an agent id, \"parent\" or \"owner\". priority is urgent, normal (default) or low: a hint to the recipient's secretary, which decides whether the mail interrupts. Mail always wakes a resting recipient.
 - mail {limit?} : your latest mail, read and unread.
 - note {text} : write a note for your future turns. notes {limit?} : read them.
@@ -76,6 +78,24 @@ fn short_id(prefix: &str) -> String {
     )
 }
 
+/// True when `boss` is above `id`, at any depth.
+fn is_under(agents: &[company::Agent], id: &str, boss: &str) -> bool {
+    let parent = |id: &str| {
+        agents
+            .iter()
+            .find(|a| a.id == id)
+            .and_then(|a| a.parent.clone())
+    };
+    let mut cursor = parent(id);
+    while let Some(p) = cursor {
+        if p == boss {
+            return true;
+        }
+        cursor = parent(&p);
+    }
+    false
+}
+
 pub async fn handle(
     rt: &Arc<Runtime>,
     me: &str,
@@ -97,7 +117,9 @@ pub async fn handle(
                 .map(|a| {
                     let summary: String = a.summary.chars().take(300).collect();
                     json!({"id": a.id, "name": a.name, "parent": a.parent, "state": a.state,
-                        "in_turn": active.contains(&a.id), "summary": summary, "result": a.result})
+                        "in_turn": active.contains(&a.id), "summary": summary, "result": a.result,
+                        "employee": a.is_employee(), "on_break": a.on_break,
+                        "wake": a.wake().map(|w| w.when.as_str())})
                 })
                 .collect();
             Ok(json!({"agents": list}))
@@ -131,6 +153,18 @@ pub async fn handle(
                 &child_desk.display().to_string(),
             );
             child.employee = args["employee"].as_bool().unwrap_or(false);
+            match optional(args, "wake", 100)? {
+                Some(_) if !child.employee => {
+                    return Err(error(
+                        400,
+                        "invalid_arguments",
+                        "Only an employee has a `wake`; a worker does one job and leaves",
+                    ))
+                }
+                Some(when) => child.set_wake(&when)?,
+                None if child.employee => child.set_wake(company::DEFAULT_WAKE)?,
+                None => {}
+            }
             company::write_agent(db, &child, None).await?;
             company::send(
                 db,
@@ -146,6 +180,81 @@ pub async fn handle(
                 json!({"id": id, "name": name, "desk": child_desk, "state": WORKING, "employee": child.employee}),
             )
         }
+        "assign" => {
+            let id = text(args, "id", 64)?;
+            let duties = optional(args, "responsibilities", 20_000)?;
+            let wake = optional(args, "wake", 100)?;
+            if duties.is_none() && wake.is_none() {
+                return Err(error(
+                    400,
+                    "invalid_arguments",
+                    "Give `responsibilities`, `wake` or both",
+                ));
+            }
+            let own = id == me;
+            let allowed = if own {
+                agent.parent.is_none()
+            } else {
+                is_under(&company::list_agents(db).await?, &id, me)
+            };
+            if !allowed {
+                return Err(error(
+                    403,
+                    "not_yours",
+                    "You can assign only employees under you; ask your boss to change your own role",
+                ));
+            }
+            let mut was_on_break = false;
+            let changed = company::update_agent(db, &id, |a| {
+                if a.state == LEFT {
+                    return Err(error(
+                        409,
+                        "agent_left",
+                        format!("{id} has left the company"),
+                    ));
+                }
+                if !a.is_employee() {
+                    return Err(error(
+                        409,
+                        "not_an_employee",
+                        "A worker does one job; hire an employee for a lasting role",
+                    ));
+                }
+                was_on_break = a.on_break;
+                if let Some(duties) = &duties {
+                    a.instructions = duties.clone();
+                    a.on_break = false;
+                }
+                if let Some(when) = &wake {
+                    a.set_wake(when)?;
+                }
+                if a.needs_wake() {
+                    a.set_wake(company::DEFAULT_WAKE)?;
+                }
+                Ok(())
+            })
+            .await?;
+            let back = was_on_break && !changed.on_break;
+            // A resting employee needs no mail about its break: the mail would wake it. A
+            // working one does, because its running turn does not know about the break.
+            let pause = changed.on_break
+                && !was_on_break
+                && (changed.state == WORKING || rt.active().await.contains(&id));
+            if !own && (duties.is_some() || back || pause) {
+                let (subject, body) = match &duties {
+                    Some(duties) => ("Your responsibilities changed", duties.as_str()),
+                    None if back => ("Your break is over", company::WAKE_QUESTION),
+                    None => (
+                        "Take a break now",
+                        "You are on a break from now on. Start nothing new, stop your workers, note what is unfinished, then rest.",
+                    ),
+                };
+                company::send(db, me, &id, "role", subject, body).await?;
+                rt.nudge(Some(&id));
+            }
+            Ok(json!({"id": id, "responsibilities": changed.instructions,
+                "on_break": changed.on_break, "wake": changed.wake()}))
+        }
         "save_file" | "publish_file" => {
             let doc = if op == "save_file" {
                 let name = text(args, "name", 255)?;
@@ -158,6 +267,25 @@ pub async fn handle(
                 crate::files::publish(db, me, &desk, &path).await?
             };
             Ok(json!({"id":doc.id(), "link":doc.link(), "file":doc}))
+        }
+        "read_file" => {
+            let raw = text(args, "id", 1000)?;
+            let id = raw.rsplit('/').next().unwrap_or("").trim_end_matches(')');
+            let (doc, bytes) = crate::files::load(db, id).await?;
+            let content = String::from_utf8(bytes)
+                .ok()
+                .filter(|t| t.len() <= 128 * 1024)
+                .ok_or_else(|| {
+                    error(
+                        415,
+                        "file_not_text",
+                        format!(
+                            "{} exists and is intact ({} bytes), but it is not text of at most 128 KiB",
+                            doc.name, doc.size
+                        ),
+                    )
+                })?;
+            Ok(json!({"file": doc, "text": content}))
         }
         "send" => {
             let to = text(args, "to", 64)?;
@@ -242,6 +370,13 @@ pub async fn handle(
         }
         "alarm_cancel" => {
             let id = text(args, "id", 64)?;
+            if id == company::WAKE {
+                return Err(error(
+                    403,
+                    "wake_is_your_role",
+                    "Your wake-up belongs to your role; your boss changes it with `assign`",
+                ));
+            }
             company::update_agent(db, me, |a| {
                 a.alarms.retain(|al| al.id != id);
                 Ok(())
@@ -424,23 +559,7 @@ pub async fn handle(
         }
         "stop" => {
             let id = text(args, "id", 64)?;
-            let agents = company::list_agents(db).await?;
-            let mut cursor = agents
-                .iter()
-                .find(|a| a.id == id)
-                .and_then(|a| a.parent.clone());
-            let mut under_me = false;
-            while let Some(p) = cursor {
-                if p == me {
-                    under_me = true;
-                    break;
-                }
-                cursor = agents
-                    .iter()
-                    .find(|a| a.id == p)
-                    .and_then(|a| a.parent.clone());
-            }
-            if !under_me {
+            if !is_under(&company::list_agents(db).await?, &id, me) {
                 return Err(error(
                     403,
                     "not_yours",
