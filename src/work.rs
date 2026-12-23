@@ -2,8 +2,8 @@
 //! repositories, and an agent's shell sees none of that. LastCorp looks for it: the current
 //! situation (a declared dependency), the claims and unfinished worktrees on this machine
 //! (the program named in `LASTCORP_WORK_COMMAND`) and the open pull requests.
-use crate::company::error;
-use crate::lastdb::LastDbError;
+use crate::company::{self, error};
+use crate::lastdb::{LastDbClient, LastDbError};
 use crate::time_util::{now_epoch_secs, parse_rfc3339_secs};
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -43,12 +43,14 @@ fn paths(args: &Value) -> Result<Vec<String>, LastDbError> {
 
 /// True when one is the other, or a directory that holds it.
 fn overlap(a: &str, b: &str) -> bool {
-    let (a, b) = (a.to_lowercase(), b.to_lowercase());
-    let holds = |dir: &str, file: &str| {
-        file.strip_prefix(dir)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-    };
-    holds(&a, &b) || holds(&b, &a)
+    within(a, b) || within(b, a)
+}
+
+/// True when `file` is `dir` or lies in it.
+fn within(file: &str, dir: &str) -> bool {
+    file.to_lowercase()
+        .strip_prefix(&dir.to_lowercase())
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 fn strings(value: &Value) -> Vec<String> {
@@ -73,6 +75,25 @@ fn relevant(files: &[String], wanted: &[String]) -> Vec<String> {
 
 fn session(agent: &str) -> String {
     format!("lastcorp-{agent}")
+}
+
+/// The sessions of everyone above an agent, its own boss first. Their claims cover the agent.
+async fn bosses(db: &LastDbClient, agent: &str) -> Result<Vec<String>, LastDbError> {
+    let agents = company::list_agents(db).await?;
+    let mut above: Vec<String> = Vec::new();
+    let mut id = agent.to_string();
+    while let Some(boss) = agents
+        .iter()
+        .find(|a| a.id == id)
+        .and_then(|a| a.parent.clone())
+    {
+        if above.contains(&boss) {
+            break;
+        }
+        above.push(boss.clone());
+        id = boss;
+    }
+    Ok(above.iter().map(|id| session(id)).collect())
 }
 
 fn work_program() -> Option<PathBuf> {
@@ -157,9 +178,10 @@ fn unread(what: &str, e: LastDbError) -> Value {
 }
 
 /// `work {repo, paths?}`.
-pub async fn look(agent: &str, args: &Value) -> Result<Value, LastDbError> {
+pub async fn look(db: &LastDbClient, agent: &str, args: &Value) -> Result<Value, LastDbError> {
     let repo = crate::github::repository(args)?;
     let wanted = paths(args)?;
+    let above = bosses(db, agent).await?;
     let (situation, machine, pulls) = tokio::join!(
         situation(&repo),
         on_this_machine(&repo),
@@ -193,12 +215,13 @@ pub async fn look(agent: &str, args: &Value) -> Result<Value, LastDbError> {
                     continue;
                 }
                 let owner = claim["owner"].as_str().unwrap_or("someone");
-                if owner != mine && !wanted.is_empty() {
+                let covers = above.iter().any(|boss| boss == owner);
+                if owner != mine && !covers && !wanted.is_empty() {
                     in_the_way.push(format!("{owner} claimed {}", files.join(", ")));
                 }
                 let left = claim["until"].as_f64().unwrap_or(0.0) as u64;
                 claims.push(
-                    json!({"owner": owner, "yours": owner == mine, "topic": claim["topic"],
+                    json!({"owner": owner, "yours": owner == mine, "covers_you": covers, "topic": claim["topic"],
                     "paths": files, "minutes_left": left.saturating_sub(now) / 60}),
                 );
             }
@@ -337,7 +360,9 @@ fn topic(args: &Value) -> Result<String, LastDbError> {
 const NO_CLAIMS: &str = "This company has no shared claims set up. That stops nothing: go on.";
 
 /// `claim {repo, topic, paths}`: tell every other agent on this machine who changes these files.
-pub async fn claim(agent: &str, args: &Value) -> Result<Value, LastDbError> {
+/// When someone above the agent already claimed the change, that claim covers the agent: it is
+/// renewed, with any new paths, and nothing has to be handed over.
+pub async fn claim(db: &LastDbClient, agent: &str, args: &Value) -> Result<Value, LastDbError> {
     let repo = crate::github::repository(args)?;
     let wanted = paths(args)?;
     if wanted.is_empty() {
@@ -349,14 +374,43 @@ pub async fn claim(agent: &str, args: &Value) -> Result<Value, LastDbError> {
     }
     let topic = topic(args)?;
     let mine = session(agent);
+    let above = bosses(db, agent).await?;
     let mut argv = vec!["claim".into(), mine.clone(), repo.clone(), topic.clone()];
     argv.extend(wanted.iter().cloned());
+    let mut next = "Release it when the change is merged or given up.".to_string();
+    if let Ok(Some(reply)) = on_this_machine(&repo).await {
+        let claims = reply["claims"].as_array().cloned().unwrap_or_default();
+        let covering = above.iter().find_map(|boss| {
+            claims.iter().find(|c| {
+                c["owner"].as_str() == Some(boss.as_str())
+                    && (c["topic"].as_str() == Some(topic.as_str())
+                        || !relevant(&strings(&c["paths"]), &wanted).is_empty())
+            })
+        });
+        if let Some(cover) = covering {
+            let owner = cover["owner"].as_str().unwrap_or_default();
+            let held = strings(&cover["paths"]);
+            let missing: Vec<String> = wanted
+                .iter()
+                .filter(|w| !held.iter().any(|h| within(w, h)))
+                .cloned()
+                .collect();
+            argv = vec![
+                "claim".into(),
+                owner.into(),
+                repo.clone(),
+                cover["topic"].as_str().unwrap_or_default().into(),
+            ];
+            argv.extend(if missing.is_empty() { held } else { missing });
+            next = format!("The claim of {owner}, who is above you, covers you: start. It also covers others who work under them, so change only the files that are your part. {owner} releases it.");
+        }
+    }
     let mut said = String::new();
     for attempt in 0..2 {
         match host(&argv).await {
             Ok(None) => return Ok(json!({"claimed": false, "note": NO_CLAIMS})),
             Ok(Some(out)) if out.ok => {
-                return Ok(json!({"claimed": true, "claim": tail(&out.stdout)}))
+                return Ok(json!({"claimed": true, "claim": tail(&out.stdout), "next": next}))
             }
             Ok(Some(out)) => said = tail(&out.stderr),
             Err(e) => said = e.message,
@@ -367,7 +421,9 @@ pub async fn claim(agent: &str, args: &Value) -> Result<Value, LastDbError> {
             continue;
         };
         let held = reply["claims"].as_array().into_iter().flatten().any(|c| {
-            c["owner"].as_str() != Some(mine.as_str())
+            let owner = c["owner"].as_str().unwrap_or_default();
+            owner != mine
+                && !above.iter().any(|boss| boss == owner)
                 && (c["topic"].as_str() == Some(topic.as_str())
                     || !relevant(&strings(&c["paths"]), &wanted).is_empty())
         });

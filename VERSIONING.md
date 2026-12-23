@@ -135,3 +135,7 @@ Every 10 minutes (`LASTCORP_BRAIN_CHECK_SECS`) LastCorp looks in Brain for new a
 ## 0.12.0
 
 Agents see who else works on a repository. `work`, `claim` and `release` are new tools. `work` combines the Situations app, a new declared dependency (`situations: ^0.8.0`), open pull requests, and the claims and unfinished worktrees that the program in the new setting `LASTCORP_WORK_COMMAND` reports. Without that setting, those two parts are left out. The instructions in each turn say that a free piece needs no confirmation; they also hold for agents that already exist. Schemas, keys, access grants and stored records are unchanged.
+
+## 0.12.1
+
+A claim covers everyone under the agent that made it. When a worker calls `claim` for a change that someone above it already claimed, LastCorp renews that claim, adds missing paths and lets the worker start. `work` marks such a claim with `covers_you` and does not count it as in the way. Schemas, keys, access grants, dependencies and stored records are unchanged.
