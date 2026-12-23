@@ -2,7 +2,7 @@
 //!
 //! | State of the Mac | Step |
 //! |---|---|
-//! | LastDB is not installed | Wait for the Install button, then download, verify and set up LastDB. |
+//! | LastDB is not installed | Wait for the Install button, then run the installer that LastDB publishes. |
 //! | LastDB is installed and stopped, or the app's listing is not installed | `lastdb setup --app`. |
 //! | Ready | Start `lastcorp serve` through the launcher and show its page. |
 
@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Emitter, Manager, State as Managed};
 
+use crate::installer;
 use crate::lastdb::{self, Probe, APP_COMMAND, APP_ID};
-use crate::release;
 use crate::status::{State, Status};
 
 /// Set to `1` to press Install and Continue without a person. The same functions run as for
@@ -79,21 +79,16 @@ fn marker(app: &AppHandle) -> Result<PathBuf, String> {
 
 fn install_lastdb_now(app: &AppHandle) -> Result<(), String> {
     enter(app, State::Installing, "Installing LastDB");
-    let work = app.path().app_cache_dir().map_err(|e| e.to_string())?;
-    let unpacked =
-        release::fetch_verified(&work, &|message| enter(app, State::Installing, message))?;
-    step_done(app, "lastdb_downloaded_and_verified");
-    enter(app, State::Installing, "Starting LastDB");
-    // Setup copies the two programs into the LastDB home, links the command and starts the
-    // login service. From here on LastDB updates itself.
-    lastdb::setup(&unpacked.cli(), false)?;
+    // The installer downloads and checks the current stable release and runs its
+    // `lastdb setup`. Setup copies the two programs into the LastDB home, links the command
+    // and starts the login service. From here on LastDB updates itself.
+    let version = installer::install(&|message| enter(app, State::Installing, message))?;
     fs::write(marker(app)?, b"1\n").map_err(|e| e.to_string())?;
     update(app, |s| {
-        s.lastdb_version = Some(unpacked.version.clone());
+        s.lastdb_version = Some(version.clone());
         s.lastdb_installed_by_app = true;
-        s.steps.push("lastdb_set_up".to_owned());
+        s.steps.push("lastdb_installed".to_owned());
     });
-    let _ = fs::remove_dir_all(&unpacked.dir);
     Ok(())
 }
 

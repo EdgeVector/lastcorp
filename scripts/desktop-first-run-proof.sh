@@ -91,7 +91,7 @@ done
 took="$(( $(date +%s) - started ))"
 
 echo "== check the result from outside the app =="
-for step in lastdb_downloaded_and_verified lastdb_set_up app_set_up notices_acknowledged company_serving; do
+for step in lastdb_installed app_set_up notices_acknowledged company_serving; do
   jq -e --arg step "$step" '.steps | index($step) != null' "$status" >/dev/null || fail "the app did not record the step $step"
 done
 jq -e '.lastdb_installed_by_app == true' "$status" >/dev/null || fail "the app did not install LastDB itself"
@@ -101,6 +101,12 @@ installed_version="$(jq -r '.lastdb_version' "$status")"
 "$cli" status --json > "$out/lastdb-status.json" || fail "lastdb status failed"
 jq -e '.running == true' "$out/lastdb-status.json" >/dev/null || fail "lastdb status does not report a running database"
 build="$(jq -r '.daemon_build // .cli_build // "unknown"' "$out/lastdb-status.json")"
+[ "$installed_version" = "$build" ] || fail "the app reports LastDB $installed_version but $build is running"
+# The app runs the installer from lastdb.com with the system PATH, so the installer must have
+# downloaded LastDB itself and left this runner's Homebrew alone.
+if command -v brew >/dev/null 2>&1 && brew list --formula 2>/dev/null | grep -qx lastdb; then
+  fail "the Homebrew formula is installed; the installer was expected to download LastDB itself"
+fi
 
 "$cli" app status lastcorp --json > "$out/app-status.json" || fail "lastdb app status lastcorp failed"
 jq -e '.items | any(.app == "lastcorp" and (.installed_release | type == "string") and (.receipt.inactive != true))' \
@@ -144,7 +150,7 @@ collect
   echo "|---|---|"
   echo "| App signature | $signing |"
   echo "| LastDB before the run | not installed |"
-  echo "| LastDB the app downloaded and verified | $installed_version |"
+  echo "| LastDB set up by the installer from lastdb.com | $installed_version, no Homebrew formula |"
   echo "| \`lastdb status --json\` | running, build $build |"
   echo "| \`lastdb app status lastcorp\` | installed: $listing |"
   echo "| LastCorp page | answers on a local port |"

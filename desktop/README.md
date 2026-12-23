@@ -12,7 +12,7 @@ The app looks at the Mac, takes the one step its state needs, and looks again.
 
 | State of the Mac | What the app does |
 |---|---|
-| LastDB is not installed | Shows "LastCorp keeps your data in LastDB on this Mac" and an **Install LastDB** button. The button downloads the newest active stable LastDB, verifies it, and runs its `lastdb setup --non-interactive --json`. |
+| LastDB is not installed | Shows "LastCorp keeps your data in LastDB on this Mac" and an **Install LastDB** button. The button fetches the installer from `https://lastdb.com/install.sh` and runs it. The installer downloads the newest active stable LastDB, checks it, and runs its `lastdb setup --non-interactive --json`. |
 | LastDB is installed and stopped, or the LastCorp listing is not installed | Runs `lastdb setup --app lastcorp --non-interactive --json`. LastDB installs the listing and the apps it depends on. |
 | Ready | Starts `lastdb app run lastcorp lastcorp serve --port <free port>` and loads `http://127.0.0.1:<port>/`. Quitting the app stops that server. LastDB keeps running. |
 
@@ -20,18 +20,23 @@ After an install that the app started, it shows three notices once, before the p
 recovery phrase exists and how to see it (`lastdb identity recovery-phrase`; the app never reads
 it), anonymous usage counts are on by default, and LastDB keeps running as a background service.
 
-## What is verified about the LastDB download
+## How LastDB gets installed
 
-1. The node release list is signed by a pinned LastDB release key, is the stable list for
-   `aarch64-apple-darwin` in production, and has not expired.
-2. The archive has the size and SHA-256 that the signed list states.
-3. `lastdb` and its daemon are regular files with the size and SHA-256 that the signed list states.
-4. Both carry a valid Apple code signature from the LastDB Developer ID team.
+The app holds no download or verification code. It runs the installer that LastDB publishes
+(`src-tauri/src/installer.rs`), the same script as
 
-Not verified: the list's sequence number against an earlier list, the staged rollout percentage
-and the notarization ticket. The index address, the keys and the team id live in
-`src-tauri/src/release.rs`. They are what an installer published by LastDB would carry; this
-app holds them only until LastDB ships one.
+```sh
+curl -fsSL https://lastdb.com/install.sh | sh
+```
+
+The app gives the installer the system `PATH` (`/usr/bin:/bin:/usr/sbin:/sbin`), which is what a
+program started from the Finder has. The installer finds no Homebrew there, so on every Mac it
+downloads the stable release itself and leaves the owner's Homebrew alone. Before it runs
+anything it checks the archive and both programs against the hashes in LastDB's stable release
+list, the Apple Developer ID signature of LastDB's team, and Apple's notarization.
+
+What the app trusts is `https://lastdb.com` over TLS: it runs the script that address returns.
+It pins no key and no hash of the script.
 
 ## What a Mac still needs
 

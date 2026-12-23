@@ -5,7 +5,7 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 
 use serde_json::Value;
 
@@ -128,9 +128,24 @@ pub fn setup(cli: &Path, with_app: bool) -> Result<(), String> {
         .args(["--non-interactive", "--json"])
         .output()
         .map_err(|e| format!("could not run {}: {e}", cli.display()))?;
-    let reply: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
-    if out.status.success() && reply.get("ready").and_then(Value::as_bool) == Some(true) {
-        return Ok(());
+    let tail: String = String::from_utf8_lossy(&out.stderr)
+        .lines()
+        .rev()
+        .take(5)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join("\n");
+    setup_reply(out.status, &out.stdout, &tail).map(|_| ())
+}
+
+/// The JSON object that `lastdb setup --json` wrote, when setup succeeded. Otherwise its
+/// error, or the end of stderr when it wrote none.
+pub fn setup_reply(status: ExitStatus, stdout: &[u8], stderr_tail: &str) -> Result<Value, String> {
+    let reply: Value = serde_json::from_slice(stdout).unwrap_or(Value::Null);
+    if status.success() && reply.get("ready").and_then(Value::as_bool) == Some(true) {
+        return Ok(reply);
     }
     let text = |pointer: &str| {
         reply
@@ -140,17 +155,6 @@ pub fn setup(cli: &Path, with_app: bool) -> Result<(), String> {
     };
     match (text("/error/stage"), text("/error/detail")) {
         (Some(stage), Some(detail)) => Err(format!("LastDB setup stopped at {stage}: {detail}")),
-        _ => {
-            let tail: String = String::from_utf8_lossy(&out.stderr)
-                .lines()
-                .rev()
-                .take(5)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect::<Vec<_>>()
-                .join("\n");
-            Err(format!("LastDB setup failed ({}). {tail}", out.status))
-        }
+        _ => Err(format!("LastDB setup failed ({status}). {stderr_tail}")),
     }
 }

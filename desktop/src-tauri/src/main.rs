@@ -6,8 +6,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod flow;
+mod installer;
 mod lastdb;
-mod release;
 mod status;
 
 use tauri::RunEvent;
