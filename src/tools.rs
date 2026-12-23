@@ -234,12 +234,20 @@ pub async fn handle(
                 Ok(())
             })
             .await?;
-            // A break needs no mail: mail would wake the employee to tell it to rest.
             let back = was_on_break && !changed.on_break;
-            if !own && (duties.is_some() || back) {
+            // A resting employee needs no mail about its break: the mail would wake it. A
+            // working one does, because its running turn does not know about the break.
+            let pause = changed.on_break
+                && !was_on_break
+                && (changed.state == WORKING || rt.active().await.contains(&id));
+            if !own && (duties.is_some() || back || pause) {
                 let (subject, body) = match &duties {
                     Some(duties) => ("Your responsibilities changed", duties.as_str()),
-                    None => ("Your break is over", company::WAKE_QUESTION),
+                    None if back => ("Your break is over", company::WAKE_QUESTION),
+                    None => (
+                        "Take a break now",
+                        "You are on a break from now on. Start nothing new, stop your workers, note what is unfinished, then rest.",
+                    ),
                 };
                 company::send(db, me, &id, "role", subject, body).await?;
                 rt.nudge(Some(&id));
