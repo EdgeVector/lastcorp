@@ -120,6 +120,7 @@ async function api(path, body) {
 }
 function statusLabel(a) {
   if (a.in_turn) return "Working";
+  if (a.waiting) return "Waiting for a free slot";
   if (a.on_break && a.state === "resting") return "On a break";
   return ({ working:"Ready", resting:"Resting", left:"Finished" })[a.state] || a.state;
 }

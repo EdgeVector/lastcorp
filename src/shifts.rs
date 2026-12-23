@@ -36,6 +36,8 @@ const MAX_IDLE_CONTINUES: u32 = 12;
 struct Turn {
     cancel: watch::Sender<bool>,
     batch: HashSet<String>,
+    /// This turn answers the owner: only the owner or the agent's boss interrupts it.
+    for_owner: bool,
     interrupted: bool,
     stopped: bool,
     /// The agent called `leave` in this turn: let the turn finish.
@@ -75,6 +77,10 @@ pub struct Runtime {
     continues: Mutex<HashMap<String, u32>>,
     wake: Notify,
     slots: Arc<Semaphore>,
+    /// One more slot, only for an agent with new mail from the owner when the others are taken.
+    owner_slot: Arc<Semaphore>,
+    /// Agents that would start a turn now but found every slot taken.
+    waiting: Mutex<HashSet<String>>,
     own_cursor: Mutex<Option<u64>>,
     watch_cursor: Mutex<Option<u64>>,
     /// The secretary's verdict on each unread message it has sorted, by message id.
@@ -125,6 +131,8 @@ impl Runtime {
             continues: Mutex::new(HashMap::new()),
             wake: Notify::new(),
             slots: Arc::new(Semaphore::new(env_number("LASTCORP_MAX_ACTIVE", 4) as usize)),
+            owner_slot: Arc::new(Semaphore::new(1)),
+            waiting: Mutex::new(HashSet::new()),
             own_cursor: Mutex::new(None),
             watch_cursor: Mutex::new(None),
             verdicts: Mutex::new(HashMap::new()),
@@ -169,6 +177,11 @@ impl Runtime {
 
     pub async fn active(&self) -> HashSet<String> {
         self.turns.lock().await.keys().cloned().collect()
+    }
+
+    /// The agents that wait for a free slot.
+    pub async fn waiting(&self) -> HashSet<String> {
+        self.waiting.lock().await.clone()
     }
 
     /// How many messages each agent's secretary holds until its running turn ends.
@@ -334,6 +347,7 @@ impl Runtime {
         let everyone = std::mem::take(&mut *self.all_dirty.lock().await);
         let dirty: HashSet<String> = std::mem::take(&mut *self.dirty.lock().await);
         let mut retry = HashSet::new();
+        let mut waiting = HashSet::new();
         for agent in agents {
             let check = everyone || dirty.contains(&agent.id);
             let mut turns = self.turns.lock().await;
@@ -344,6 +358,13 @@ impl Runtime {
                 } else if !turn.interrupted {
                     // The secretary: mail from the owner, the boss, an alarm or a watch
                     // interrupts now; the rest waits for the turn to end, at most max_hold.
+                    // A turn that answers the owner is for the owner: other mail waits for its end.
+                    let for_owner = turn.for_owner;
+                    let may_interrupt = |m: &company::Mail| {
+                        !for_owner
+                            || m.from == company::OWNER
+                            || agent.parent.as_deref() == Some(m.from.as_str())
+                    };
                     let mut interrupt = false;
                     if check {
                         let unread = company::unread_mail(&self.db, &agent.id, 50)
@@ -361,9 +382,10 @@ impl Runtime {
                             let mut asking = self.asking.lock().await;
                             for m in &new {
                                 if let Some(d) = verdicts.get(&m.id) {
-                                    interrupt |= d.verdict == crate::secretary::INTERRUPT;
+                                    interrupt |= d.verdict == crate::secretary::INTERRUPT
+                                        && may_interrupt(m);
                                 } else if let Some(why) = crate::secretary::rule(&agent, m) {
-                                    interrupt = true;
+                                    interrupt |= may_interrupt(m);
                                     unsorted.push(((*m).clone(), Some(why)));
                                 } else if asking.insert(m.id.clone()) {
                                     unsorted.push(((*m).clone(), None));
@@ -374,11 +396,13 @@ impl Runtime {
                         for (m, why) in unsorted {
                             match why {
                                 Some(why) => {
+                                    let (verdict, why) = if may_interrupt(&m) {
+                                        (crate::secretary::INTERRUPT, why)
+                                    } else {
+                                        ("high", "it waits: this turn answers the owner")
+                                    };
                                     self.decide(crate::secretary::Decision::new(
-                                        &m,
-                                        crate::secretary::INTERRUPT,
-                                        why,
-                                        "rule",
+                                        &m, verdict, why, "rule",
                                     ))
                                     .await
                                 }
@@ -397,7 +421,9 @@ impl Runtime {
                         }
                     }
                     if let Some(since) = turn.held_since {
-                        if now_epoch_secs().saturating_sub(since) >= agent.secretary.max_hold() {
+                        if !for_owner
+                            && now_epoch_secs().saturating_sub(since) >= agent.secretary.max_hold()
+                        {
                             interrupt = true;
                         }
                     }
@@ -435,8 +461,18 @@ impl Runtime {
             if !wants {
                 continue;
             }
-            match self.slots.clone().try_acquire_owned() {
-                Ok(permit) => {
+            let mut permit = self.slots.clone().try_acquire_owned().ok();
+            // The owner never waits for the company's own work.
+            if permit.is_none() && self.owner_slot.available_permits() > 0 {
+                let unread = company::unread_mail(&self.db, &agent.id, 50)
+                    .await
+                    .unwrap_or_default();
+                if unread.iter().any(|m| m.from == company::OWNER) {
+                    permit = self.owner_slot.clone().try_acquire_owned().ok();
+                }
+            }
+            match permit {
+                Some(permit) => {
                     let runtime = self.clone();
                     let id = agent.id.clone();
                     // Register before the turn starts so the next tick never starts a second one.
@@ -446,6 +482,7 @@ impl Runtime {
                         Turn {
                             cancel: tx,
                             batch: HashSet::new(),
+                            for_owner: false,
                             interrupted: false,
                             stopped: false,
                             left_itself: false,
@@ -460,11 +497,13 @@ impl Runtime {
                         runtime.turn(id, permit).await;
                     });
                 }
-                Err(_) => {
+                None => {
+                    waiting.insert(agent.id.clone());
                     retry.insert(agent.id.clone());
                 }
             }
         }
+        *self.waiting.lock().await = waiting;
         if !retry.is_empty() {
             self.dirty.lock().await.extend(retry);
         }
@@ -660,6 +699,7 @@ impl Runtime {
             let turn = turns.entry(id.to_string()).or_insert(Turn {
                 cancel: tx.clone(),
                 batch: HashSet::new(),
+                for_owner: false,
                 interrupted: false,
                 stopped: false,
                 left_itself: false,
@@ -676,6 +716,7 @@ impl Runtime {
             turn.held_since = None;
             turn.seen.clear();
             turn.batch = unread.iter().map(|m| m.id.clone()).collect();
+            turn.for_owner = unread.iter().any(|m| m.from == company::OWNER);
         }
         let prompt = self.prompt(&agent, &unread).await;
         std::fs::create_dir_all(&agent.desk).map_err(|e| error(500, "desk", e.to_string()))?;
