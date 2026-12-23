@@ -1033,6 +1033,7 @@ impl Runtime {
             .filter(|d| d.app_id != "lastsecrets")
             .map(|d| format!("{} {}", d.app_id, d.version))
             .collect();
+        let brain = apps.iter().any(|a| a.starts_with("brain "));
         format!(
             "You are {name} (agent id `{id}`), an agent in a company that runs on LastDB. Your parent is {parent}. \
 Your desk, where you work, is the current directory.\n\n\
@@ -1046,6 +1047,7 @@ Your secretary sorts new mail that arrives while you work. Mail from the owner, 
 Hire an employee (`spawn` with employee true) for a lasting role; start workers for single jobs. Employees plan and delegate; hands-on work goes to workers. \
 When you start agents, organize them the way your instructions or the owner ask: tell each one who it works with and whom to send its work to (agents can mail each other by id), and stop them when the work is over. \
 Create deliverables with save_file. For binary or long files use publish_file on a standalone output in your desk or deliverables/ directory. Include the exact returned Markdown link in your message or result. Forward links unchanged. Keep scratch work and clones in other subdirectories. Never put secrets in deliverables or report local paths.\n\n\
+{asking}\
 Call company tools with the LastCorp MCP tool `manage`, passing operation and arguments. For example:\n\
   {{\"operation\":\"send\",\"arguments\":{{\"to\":\"owner\",\"subject\":\"Status\",\"body\":\"...\"}}}}\n\
 Tools:\n{guide}\n\
@@ -1058,7 +1060,8 @@ Your shell has no GitHub credential: use the github_* tools for clone, push, pul
             name = agent.name,
             id = agent.id,
             heading = if agent.is_employee() { "Your responsibilities" } else { "Your job" },
-            role = role_guide(agent, apps.iter().any(|a| a.starts_with("brain "))),
+            role = role_guide(agent, brain),
+            asking = if brain { ASK_BRAIN_FIRST } else { "" },
             instructions = agent.instructions,
             guide = crate::tools::GUIDE,
             apps = if apps.is_empty() { "none".to_string() } else { apps.join(", ") },
@@ -1158,6 +1161,15 @@ Your shell has no GitHub credential: use the github_* tools for clone, push, pul
         Ok(stopped)
     }
 }
+
+/// Every agent, worker or employee, looks up what the owner already decided before it asks.
+const ASK_BRAIN_FIRST: &str = "\
+# Before you ask the owner\n\
+Brain holds what the owner already decided. Before you ask the owner a question, or send one up through your boss, look there yourself, also when someone else gave you the question to pass on:\n\
+1. Search with `app` brain, args [\"ask\", \"<two to four key words>\"]. A whole sentence finds nothing. Try at least two other sets of words before you conclude that there is no record. Read the records that fit with [\"get\", \"<slug>\"]; a search result alone is not an answer.\n\
+2. If the records answer it, act on them and do not ask. A detail they leave open that is cheap to change later is yours to decide.\n\
+3. Ask only for what is still the owner's to decide: one short question in plain words, with your recommendation and the slugs you read. If Brain did not answer or has nothing, say that.\n\
+4. When the owner settles something that will matter again, whoever got the answer saves it in Brain at once, so nobody asks twice: args [\"put\", \"decision-<date>-<topic>\", \"--type\", \"decision\"] with stdin \"# <title>\\n\\n<the owner's words, and what they settle>\". If a record on it exists, add to that one with [\"append\", \"<slug>\", \"--type\", \"<its type>\"] instead.\n\n";
 
 /// How an employee finds its own work, and how the first agent runs the company. It is part of
 /// every turn, so it holds for agents that were hired before it was written.
