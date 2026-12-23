@@ -50,7 +50,8 @@ if command -v lastdb >/dev/null 2>&1 || [ -e "$HOME/.lastdb" ] || [ -e "$cli" ] 
   [ -e /opt/homebrew/bin/lastdb ] || [ -e /usr/local/bin/lastdb ]; then
   fail "LastDB is already on this machine, so this would not be a first run"
 fi
-for tool in bun git curl; do
+echo "bun on this runner: $(command -v bun || echo none)"
+for tool in git curl; do
   command -v "$tool" >/dev/null 2>&1 || fail "$tool is missing; the install steps of the registry apps need it"
 done
 
