@@ -1,0 +1,27 @@
+:root { color-scheme: light dark; }
+body {
+  margin: 0;
+  font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif;
+  background: Canvas;
+  color: CanvasText;
+}
+main { max-width: 620px; margin: 12vh auto 0; padding: 0 28px; }
+h1 { font-size: 22px; font-weight: 600; margin: 0 0 28px; }
+.lead { font-size: 17px; margin: 0 0 12px; }
+.quiet { opacity: 0.65; }
+ol { padding-left: 20px; }
+li { margin-bottom: 14px; }
+code, pre { font: 13px/1.45 ui-monospace, Menlo, monospace; }
+code { padding: 1px 5px; border: 1px solid color-mix(in srgb, CanvasText 20%, transparent); border-radius: 4px; }
+pre { white-space: pre-wrap; padding: 12px; border: 1px solid color-mix(in srgb, CanvasText 20%, transparent); border-radius: 6px; }
+button {
+  margin-top: 16px;
+  font: inherit;
+  padding: 8px 18px;
+  border-radius: 6px;
+  border: 1px solid CanvasText;
+  background: CanvasText;
+  color: Canvas;
+  cursor: pointer;
+}
+button:disabled { opacity: 0.5; cursor: default; }

@@ -1,0 +1,161 @@
+#!/usr/bin/env bash
+# Prove the desktop app's first run on a Mac that has no LastDB.
+#
+# Usage: desktop-first-run-proof.sh <LastCorp.app.zip> <output directory>
+#
+# It starts the built app the way a double-click does (LaunchServices, no terminal
+# environment), lets the app press its own Install and Continue buttons
+# (LASTCORP_DESKTOP_AUTORUN=1 runs the same functions as the buttons), and then checks the
+# result from outside the app. It refuses to run outside GitHub Actions and on a machine that
+# already has LastDB, so it cannot touch a person's database.
+set -euo pipefail
+
+zip="$1"
+out="$2"
+mkdir -p "$out"
+summary="${GITHUB_STEP_SUMMARY:-/dev/stdout}"
+cli="$HOME/.local/bin/lastdb"
+status="$out/status.json"
+wait_seconds="${DESKTOP_PROOF_WAIT_SECONDS:-1200}"
+
+collect() {
+  # Small files that explain a failure. They stay in the runner's temporary directory and
+  # the workflow uploads them as an artifact.
+  cp "$HOME/Library/Logs/com.edgevector.lastcorp.desktop/company.log" "$out/company.log" 2>/dev/null || true
+  for log in "$HOME"/.local/share/lastdb-apps/*/last-steps.log; do
+    [ -f "$log" ] && cp "$log" "$out/$(basename "$(dirname "$log")").last-steps.log"
+  done
+  screencapture -x "$out/screen.png" 2>/dev/null || true
+}
+
+fail() {
+  echo "FAILED: $*" >&2
+  collect
+  {
+    echo "### Desktop first run: failed"
+    echo
+    echo '```'
+    echo "$*"
+    [ -f "$status" ] && jq -c '{state, message, error, steps}' "$status" 2>/dev/null
+    echo '```'
+  } >> "$summary"
+  exit 1
+}
+
+[ "${GITHUB_ACTIONS:-}" = "true" ] || { echo "this proof runs only on a GitHub Actions runner" >&2; exit 2; }
+[ "$(uname -s)-$(uname -m)" = "Darwin-arm64" ] || fail "the runner is not an Apple Silicon Mac"
+
+echo "== the Mac has no LastDB =="
+if command -v lastdb >/dev/null 2>&1 || [ -e "$HOME/.lastdb" ] || [ -e "$cli" ] ||
+  [ -e /opt/homebrew/bin/lastdb ] || [ -e /usr/local/bin/lastdb ]; then
+  fail "LastDB is already on this machine, so this would not be a first run"
+fi
+for tool in bun git curl; do
+  command -v "$tool" >/dev/null 2>&1 || fail "$tool is missing; the install steps of the registry apps need it"
+done
+
+echo "== unpack the built app =="
+ditto -x -k "$zip" "$out/app"
+app="$out/app/LastCorp.app"
+codesign --verify --deep --strict "$app" || fail "the app's code signature does not verify"
+if codesign -dv "$app" 2>&1 | grep -q '^Signature=adhoc'; then
+  signing="ad hoc"
+else
+  # A Developer ID bundle must pass Gatekeeper on this second machine, from its stapled ticket.
+  xcrun stapler validate "$app" || fail "the bundle carries no valid notarization ticket"
+  gatekeeper="$(spctl -a -vv "$app" 2>&1)" || fail "Gatekeeper does not accept the bundle: $gatekeeper"
+  echo "$gatekeeper" | grep -q 'source=Notarized Developer ID' || fail "Gatekeeper does not report a notarized Developer ID bundle"
+  signing="Developer ID, hardened runtime, notarized and stapled; Gatekeeper accepts it"
+fi
+
+echo "== start it as a double-click does =="
+started="$(date +%s)"
+open -n "$app" --env LASTCORP_DESKTOP_AUTORUN=1 --env "LASTCORP_DESKTOP_STATUS_FILE=$status"
+
+seen=""
+while :; do
+  now="$(date +%s)"
+  state="$(jq -r '.state // "none"' "$status" 2>/dev/null || echo none)"
+  line="$state: $(jq -r '.message // ""' "$status" 2>/dev/null || true)"
+  if [ "$line" != "$seen" ]; then
+    echo "  +$((now - started))s $line"
+    seen="$line"
+  fi
+  case "$state" in
+    ready) break ;;
+    failed) fail "the app reported: $(jq -r '.error // "no detail"' "$status")" ;;
+  esac
+  [ $((now - started)) -lt "$wait_seconds" ] || fail "the app was not ready after ${wait_seconds}s (last state: $line)"
+  sleep 2
+done
+took="$(( $(date +%s) - started ))"
+
+echo "== check the result from outside the app =="
+for step in lastdb_installed app_set_up notices_acknowledged company_serving; do
+  jq -e --arg step "$step" '.steps | index($step) != null' "$status" >/dev/null || fail "the app did not record the step $step"
+done
+jq -e '.lastdb_installed_by_app == true' "$status" >/dev/null || fail "the app did not install LastDB itself"
+installed_version="$(jq -r '.lastdb_version' "$status")"
+
+[ -x "$cli" ] || fail "setup did not link the lastdb command"
+"$cli" status --json > "$out/lastdb-status.json" || fail "lastdb status failed"
+jq -e '.running == true' "$out/lastdb-status.json" >/dev/null || fail "lastdb status does not report a running database"
+build="$(jq -r '.daemon_build // .cli_build // "unknown"' "$out/lastdb-status.json")"
+[ "$installed_version" = "$build" ] || fail "the app reports LastDB $installed_version but $build is running"
+# The app runs the installer from lastdb.com with the system PATH, so the installer must have
+# downloaded LastDB itself and left this runner's Homebrew alone.
+if command -v brew >/dev/null 2>&1 && brew list --formula 2>/dev/null | grep -qx lastdb; then
+  fail "the Homebrew formula is installed; the installer was expected to download LastDB itself"
+fi
+
+"$cli" app status lastcorp --json > "$out/app-status.json" || fail "lastdb app status lastcorp failed"
+jq -e '.items | any(.app == "lastcorp" and (.installed_release | type == "string") and (.receipt.inactive != true))' \
+  "$out/app-status.json" >/dev/null || fail "the lastcorp listing is not installed"
+listing="$(jq -r '.items[] | select(.app == "lastcorp") | "\(.receipt.app_version) from \(.receipt.channel), publisher \(.receipt.publisher)"' "$out/app-status.json")"
+
+url="$(jq -r '.url' "$status")"
+curl -fsS -m 20 "$url" -o "$out/page.html" || fail "the LastCorp page does not answer on $url"
+grep -qi "lastcorp" "$out/page.html" || fail "the page on $url is not the LastCorp page"
+
+"$cli" ops --json > "$out/ops.json" || fail "lastdb ops failed"
+jq -e '.calls | any(.caller == "lastcorp")' "$out/ops.json" >/dev/null || fail "lastdb ops has no caller row for lastcorp"
+calls="$(jq -r '[.calls[] | select(.caller == "lastcorp") | .count] | add' "$out/ops.json")"
+
+sleep 3
+screencapture -x "$out/window.png" 2>/dev/null || true
+
+echo "== quit the app; its server stops, LastDB stays =="
+quit="quit not shown"
+if osascript -e 'tell application id "com.edgevector.lastcorp.desktop" to quit' >/dev/null 2>&1; then
+  for _ in $(seq 1 20); do
+    if ! curl -fsS -m 2 "$url" -o /dev/null 2>/dev/null; then
+      quit="the server stopped with the app"
+      break
+    fi
+    sleep 1
+  done
+  [ "$quit" = "the server stopped with the app" ] || fail "the LastCorp server still answers after the app quit"
+else
+  pkill -x lastcorp-desktop || true
+fi
+"$cli" status --json | jq -e '.running == true' >/dev/null || fail "LastDB stopped when the app quit"
+
+collect
+{
+  echo "### Desktop first run: passed"
+  echo
+  echo "A Mac with no LastDB. The built app was started through LaunchServices and did the rest."
+  echo
+  echo "| Check | Result |"
+  echo "|---|---|"
+  echo "| App signature | $signing |"
+  echo "| LastDB before the run | not installed |"
+  echo "| LastDB set up by the installer from lastdb.com | $installed_version, no Homebrew formula |"
+  echo "| \`lastdb status --json\` | running, build $build |"
+  echo "| \`lastdb app status lastcorp\` | installed: $listing |"
+  echo "| LastCorp page | answers on a local port |"
+  echo "| \`lastdb ops --json\` | caller \`lastcorp\`, $calls requests |"
+  echo "| Quit | $quit; LastDB still running |"
+  echo "| Time from launch to the page | ${took}s |"
+} >> "$summary"
+echo "passed in ${took}s"

@@ -1,0 +1,158 @@
+# The desktop app (desktop/): build the Mac bundle, then prove its first run on a clean Mac.
+#
+# desktop-build      format and lint, build LastCorp.app, sign it, upload it
+# desktop-first-run  a runner with no LastDB starts the built app; the app installs LastDB and
+#                    LastCorp and shows the page; the job checks the result from outside
+#
+# Signing: the build gives the bundle an ad-hoc signature. When the run can read the six Apple
+# values, a separate step signs the bundle with the Developer ID and the hardened runtime,
+# notarizes it and staples the ticket (scripts/desktop-sign.sh). A run that cannot read them,
+# such as a pull request from a fork, says so in its summary and keeps the ad-hoc signature.
+# The registry app (the root package) is not built or published here.
+name: desktop
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'desktop/**'
+      - 'scripts/desktop-first-run-proof.sh'
+      - 'scripts/desktop-sign.sh'
+      - '.github/workflows/desktop.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'desktop/**'
+      - 'scripts/desktop-first-run-proof.sh'
+      - 'scripts/desktop-sign.sh'
+      - '.github/workflows/desktop.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: desktop-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: desktop-build
+    runs-on: macos-15
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: desktop/src-tauri
+      - name: Format, lint and syntax
+        working-directory: desktop/src-tauri
+        run: |
+          set -euo pipefail
+          test "$(uname -s)-$(uname -m)" = "Darwin-arm64"
+          cargo fmt --check
+          cargo clippy --locked -- -D warnings
+          node --check ../ui/app.js
+          bash -n ../../scripts/desktop-first-run-proof.sh
+          bash -n ../../scripts/desktop-sign.sh
+      - name: Find the signing credentials
+        id: signing
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          missing=""
+          for name in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_TEAM_ID APPLE_ID APPLE_PASSWORD; do
+            [ -n "${!name:-}" ] || missing="$missing $name"
+          done
+          if [ -z "$missing" ]; then
+            echo "mode=developer-id" >> "$GITHUB_OUTPUT"
+          else
+            echo "mode=ad-hoc" >> "$GITHUB_OUTPUT"
+            echo "Signing: ad hoc. Developer ID signing and notarization were skipped because this run cannot read:$missing." >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Build the bundle
+        working-directory: desktop/src-tauri
+        env:
+          APPLE_SIGNING_IDENTITY: '-'
+        run: npx --yes @tauri-apps/cli@2.13.1 build --bundles app
+      - name: Sign with the Developer ID, notarize and staple
+        if: ${{ steps.signing.outputs.mode == 'developer-id' }}
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+        run: bash scripts/desktop-sign.sh desktop/src-tauri/target/release/bundle/macos/LastCorp.app
+      - name: Package the bundle
+        working-directory: desktop/src-tauri
+        run: |
+          set -euo pipefail
+          app=target/release/bundle/macos/LastCorp.app
+          codesign --verify --deep --strict "$app"
+          mkdir -p "$RUNNER_TEMP/desktop"
+          ditto -c -k --keepParent "$app" "$RUNNER_TEMP/desktop/LastCorp.app.zip"
+          (cd "$RUNNER_TEMP/desktop" && shasum -a 256 LastCorp.app.zip > SHA256SUMS && cat SHA256SUMS)
+          {
+            echo
+            echo '```'
+            codesign -dv "$app" 2>&1 | grep -E '^(Identifier|Signature|CodeDirectory)' || true
+            cat "$RUNNER_TEMP/desktop/SHA256SUMS"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lastcorp-desktop-${{ github.sha }}
+          path: ${{ runner.temp }}/desktop
+          if-no-files-found: error
+          retention-days: 14
+
+  first-run:
+    name: desktop-first-run
+    needs: [build]
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The install steps of the registry apps LastCorp depends on call bun. The desktop app
+      # does not install bun, so the proof states it as a prerequisite.
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: '1.3.10'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: lastcorp-desktop-${{ github.sha }}
+          path: ${{ runner.temp }}/desktop
+      - name: First run on a Mac with no LastDB
+        run: |
+          set -euo pipefail
+          (cd "$RUNNER_TEMP/desktop" && shasum -a 256 -c SHA256SUMS)
+          bash scripts/desktop-first-run-proof.sh "$RUNNER_TEMP/desktop/LastCorp.app.zip" "$RUNNER_TEMP/desktop-proof"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() }}
+        with:
+          name: lastcorp-desktop-first-run-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/desktop-proof/*.json
+            ${{ runner.temp }}/desktop-proof/*.log
+            ${{ runner.temp }}/desktop-proof/*.png
+            ${{ runner.temp }}/desktop-proof/*.html
+          if-no-files-found: warn
+          retention-days: 14

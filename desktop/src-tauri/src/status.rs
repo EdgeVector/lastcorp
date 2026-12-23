@@ -1,0 +1,54 @@
+//! What the window shows, and what the optional status file holds.
+
+use std::path::PathBuf;
+
+use serde::Serialize;
+
+/// When set, every status change is also written to this file as JSON.
+pub const STATUS_FILE_ENV: &str = "LASTCORP_DESKTOP_STATUS_FILE";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum State {
+    #[default]
+    Checking,
+    /// LastDB is not on this Mac. The window waits for the Install button.
+    NeedsLastdb,
+    Installing,
+    SettingUp,
+    /// The app installed LastDB. The window waits for the owner to read the notices.
+    Notices,
+    Starting,
+    Ready,
+    Failed,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct Status {
+    pub state: State,
+    pub message: String,
+    pub error: Option<String>,
+    pub url: Option<String>,
+    pub port: Option<u16>,
+    /// The LastDB version this app installed, when it installed one.
+    pub lastdb_version: Option<String>,
+    pub lastdb_installed_by_app: bool,
+    /// The steps that finished, in order.
+    pub steps: Vec<String>,
+}
+
+impl Status {
+    /// Write the status file through a temporary file, so a reader never sees half of it.
+    pub fn write_file(&self) {
+        let Some(path) = std::env::var_os(STATUS_FILE_ENV).map(PathBuf::from) else {
+            return;
+        };
+        let Ok(body) = serde_json::to_vec_pretty(self) else {
+            return;
+        };
+        let partial = path.with_extension("partial");
+        if std::fs::write(&partial, body).is_ok() {
+            let _ = std::fs::rename(&partial, &path);
+        }
+    }
+}
