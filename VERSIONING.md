@@ -131,3 +131,7 @@ Agents decide what they can and no longer wait for the owner. `ask_owner` is a n
 ## 0.11.4
 
 Every 10 minutes (`LASTCORP_BRAIN_CHECK_SECS`) LastCorp looks in Brain for new and changed decisions and preferences and mails the first agent a list of them. The first look covers 7 days. The first agent's record keeps the time of the newest one in a new optional field, `brain_seen`; older versions ignore it. An agent that read the owner's mail and rests without writing back now has the last words of its turn sent to the owner as its answer. Schemas, keys, access grants and dependencies are unchanged.
+
+## 0.12.0
+
+Agents see who else works on a repository. `work`, `claim` and `release` are new tools. `work` combines the Situations app, a new declared dependency (`situations: ^0.8.0`), open pull requests, and the claims and unfinished worktrees that the program in the new setting `LASTCORP_WORK_COMMAND` reports. Without that setting, those two parts are left out. The instructions in each turn say that a free piece needs no confirmation; they also hold for agents that already exist. Schemas, keys, access grants and stored records are unchanged.

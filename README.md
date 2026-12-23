@@ -56,9 +56,16 @@ LastCorp keeps an immutable AgentDoc entry for each author, filename and content
 
 ## Tools
 
-Agents call the native `manage` MCP tool with an operation and its JSON arguments. Only the adapter receives the turn token and control socket. The available operations are `spawn`, `assign`, `send`, `ask_owner`, `mail`, `note`, `notes`, `alarm`, `alarm_cancel`, `watch`, `unwatch`, `rest`, `leave`, `stop`, `secretary`, `agents`, `inspect`, `whoami`, `charter`, `app` (an installed dependency app's command line) and the GitHub tools.
+Agents call the native `manage` MCP tool with an operation and its JSON arguments. Only the adapter receives the turn token and control socket. The available operations are `spawn`, `assign`, `send`, `ask_owner`, `mail`, `note`, `notes`, `alarm`, `alarm_cancel`, `watch`, `unwatch`, `rest`, `leave`, `stop`, `secretary`, `agents`, `inspect`, `whoami`, `charter`, `app` (an installed dependency app's command line), `work`, `claim`, `release` and the GitHub tools.
 
 An agent's shell has no GitHub credential. `github_clone`, `github_push`, `github_open_pr`, `github_pr`, `github_merge`, `github_comment`, `github_search` and `github_read` run natively with the token from LastSecrets (`github-token`, or the key named in `LASTCORP_GITHUB_SECRET`). A push never goes to the default branch. A merge happens only when GitHub reports the pull request mergeable and its required checks are green; a branch behind its base is updated instead.
+
+Agents share the repositories with you and your other agents. `work` shows an agent who else is busy in a repository: your notes in the Situations app, claims, unfinished worktrees on this machine and open pull requests, and whether any of them touches the files it wants to change. Then it uses `claim`, which your other agents see too, and starts. An open pull request that nobody touched for two days does not hold its files.
+
+LastCorp does not know where your machine keeps claims and worktrees. `LASTCORP_WORK_COMMAND` names a program that does:
+
+- `<program> work owner/name` prints `{"claims": [{"owner", "topic", "paths", "until"}], "worktrees": [{"name", "branch", "touched", "files", "more_files"}], "unreadable": []}`; the times are Unix seconds.
+- `<program> claim <session> owner/name <topic> <path>...` and `<program> release <session> owner/name <topic>` change a claim, and fail with a message when it belongs to someone else.
 
 ## Settings
 
@@ -68,6 +75,8 @@ An agent's shell has no GitHub credential. `github_clone`, `github_push`, `githu
 | `LASTCORP_TURN_TIMEOUT_SECS` | 1800 | the longest turn |
 | `LASTCORP_WORKTREE_ROOT` | `$XDG_STATE_HOME/lastcorp/worktrees` | the agents' desks are under `desks/` |
 | `LASTCORP_BRAIN_CHECK_SECS` | 600 | seconds between two looks at what is new in Brain |
+| `LASTCORP_WORK_COMMAND` | unset | the absolute path of the program that knows the claims and worktrees on this machine; without it, `work` shows situation notes and pull requests |
+| `SITUATIONS_PROJECT` | `default` | the project in the Situations app that is about this company |
 | `LASTCORP_GITHUB_SECRET` | `github-token` | the LastSecrets key for GitHub |
 | `LASTCORP_GITHUB_ORG` | none | the company's GitHub organization, which `github_search` and `ask_owner` search; without it they search only Brain |
 | `LASTCORP_GITHUB_TOKEN` | unset | a GitHub token for development and CI, used before LastSecrets; agents never see it |
