@@ -4,7 +4,7 @@ The proposed 0.10.0 release requires LastDB app API 6. See [VERSIONING.md](VERSI
 
 A company of AI agents that runs on [LastDB](https://github.com/EdgeVector/lastdb).
 
-A new company has one agent, the CEO. You talk to the CEO; the CEO builds the rest of the company by starting agents, and those agents start their own. Every agent is a LastDB record with instructions, a desk (a directory), mail, notes, alarms and watches. Agents run themselves: they work, rest until something needs them and leave when their job is done.
+A new company has one agent, the CEO. You tell the CEO your goal in plain words. The CEO saves it, decides which roles it needs, hires employees with lasting responsibilities, changes or pauses roles as the work changes, and reports to you. There is nothing else to set up. Every agent is a LastDB record with instructions, a desk (a directory), mail, notes, alarms and watches. Agents run themselves: they work, rest until something needs them and leave when their job is done.
 
 ## Install and run
 
@@ -17,7 +17,8 @@ lastcorp serve --port 3000       # the company and the owner's page on http://12
 ## Talk to the company
 
 ```bash
-lastcorp send ceo "Keep the papercuts in my repos fixed; open PRs and merge them when CI is green."
+lastcorp send ceo "Our goal is a developer alpha. Done means a new developer can install it and build an app. Ask me before anything goes public."
+lastcorp send ceo "Pause everyone except engineering until Monday."
 lastcorp agents                  # everyone, with their state
 lastcorp inspect <id>            # one agent: notes, mail, alarms, watches
 lastcorp mail                    # your inbox: what agents write to you
@@ -45,12 +46,13 @@ LastCorp keeps an immutable AgentDoc entry for each author, filename and content
 - **Interrupts.** An interrupted turn stops; the next turn shows the old and the new mail. Mail is marked read only when a turn finishes, together with any unread mail the agent read itself with `mail`.
 - **Rest and leave.** An agent calls `rest` when it waits for something and `leave` when its job is done; its parent gets the result, which is its report. Otherwise it keeps working.
 - **Blocked turns.** Every turn should record progress through a company tool such as `note`, `rest` or `leave`. If a model finishes without any successful company tool call, the agent rests with a visible error and the runtime notifies its parent or the owner. Check its summary and any external effects before sending new mail.
-- **Employees and workers.** An agent starts others with `spawn`. With `employee: true` it hires a permanent employee (a CTO, a team lead) who rests between jobs; otherwise it starts a worker for one job, which leaves when done. The CEO is always an employee. The page lists all employees side by side; each employee's page shows its workers.
+- **Responsibilities.** An employee has lasting responsibilities instead of a task list. It wakes up regularly (every 4 hours unless its boss changes that) and asks what it can do next: finish open work, else pick the most useful thing, check earlier decisions, delegate it and check the result. When nothing useful is left it tells its boss and rests. Its boss changes responsibilities and wake-ups with `assign`, or sets the wake-up to `off` for a break. A wake-up never interrupts an employee that is already working.
+- **Employees and workers.** An agent starts others with `spawn`. With `employee: true` it hires a permanent employee; otherwise it starts a worker for one job, which leaves when done. The CEO is always an employee. The page lists all employees side by side; each employee's page shows its workers.
 - **No permissions between agents.** Any agent can start agents under it, write to anyone and stop agents under it. You can stop any agent.
 
 ## Tools
 
-Agents call the native `manage` MCP tool with an operation and its JSON arguments. Only the adapter receives the turn token and control socket. The available operations are `spawn`, `send`, `mail`, `note`, `notes`, `alarm`, `alarm_cancel`, `watch`, `unwatch`, `rest`, `leave`, `stop`, `secretary`, `agents`, `inspect`, `whoami`, `charter`, `app` (an installed dependency app's command line) and the GitHub tools.
+Agents call the native `manage` MCP tool with an operation and its JSON arguments. Only the adapter receives the turn token and control socket. The available operations are `spawn`, `assign`, `send`, `mail`, `note`, `notes`, `alarm`, `alarm_cancel`, `watch`, `unwatch`, `rest`, `leave`, `stop`, `secretary`, `agents`, `inspect`, `whoami`, `charter`, `app` (an installed dependency app's command line) and the GitHub tools.
 
 An agent's shell has no GitHub credential. `github_clone`, `github_push`, `github_open_pr`, `github_pr`, `github_merge`, `github_comment` and `github_read` run natively with the token from LastSecrets (`github-token`, or the key named in `LASTCORP_GITHUB_SECRET`). A push never goes to the default branch. A merge happens only when GitHub reports the pull request mergeable and its required checks are green; a branch behind its base is updated instead.
 

@@ -29,6 +29,12 @@ pub const WORKING: &str = "working";
 pub const RESTING: &str = "resting";
 pub const LEFT: &str = "left";
 
+/// The alarm that wakes an employee to look for its next work. Its boss sets it; the agent
+/// cannot cancel it.
+pub const WAKE: &str = "wake";
+pub const DEFAULT_WAKE: &str = "every 4h";
+pub const WAKE_QUESTION: &str = "Based on your responsibilities, what can you do next?";
+
 pub const DEFAULT_CHARTER: &str = "This company works for its owner. Every agent reads this charter at the start of each turn.\n\nHouse rules:\n- Do the job you were given. Start helpers when the work needs them, give each a clear job, and stop them when it is done.\n- Keep whoever gave you work informed with short messages. Ask the owner only what only the owner can decide.\n- Work in your own desk. Never push to a repository's default branch; open a pull request.\n- A pull request merges when GitHub reports it mergeable and its required checks are green. CI is the gate.\n- Write a note before an action outside your desk (push, pull request, merge) and after it, so a restart never repeats it.";
 
 /// The agent that should hear from someone whose parent is `start`: the nearest ancestor that
@@ -134,6 +140,7 @@ pub struct Agent {
     pub name: String,
     #[serde(default)]
     pub parent: Option<String>,
+    /// An employee's responsibilities, or a worker's job.
     pub instructions: String,
     pub desk: String,
     pub state: String,
@@ -155,6 +162,9 @@ pub struct Agent {
     /// page. Other agents are workers started for one job.
     #[serde(default)]
     pub employee: bool,
+    /// The boss gave this employee a break: it has no wake-up and works only on mail.
+    #[serde(default)]
+    pub on_break: bool,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -165,12 +175,51 @@ impl Agent {
         self.employee || self.parent.is_none()
     }
 
+    pub fn wake(&self) -> Option<&Alarm> {
+        self.alarms.iter().find(|a| a.id == WAKE)
+    }
+
+    /// An employee that is not on a break always has a wake-up, so it never goes quiet
+    /// because someone forgot to set one.
+    pub fn needs_wake(&self) -> bool {
+        self.is_employee() && !self.on_break && self.state != LEFT && self.wake().is_none()
+    }
+
+    /// Set how often an employee wakes up, or `off` for a break.
+    pub fn set_wake(&mut self, when: &str) -> Result<(), LastDbError> {
+        let off = when.trim().eq_ignore_ascii_case("off");
+        let alarm = if off {
+            None
+        } else {
+            let (next_at, every_secs) = parse_when(when)?;
+            if every_secs.is_none() {
+                return Err(error(
+                    400,
+                    "wake_invalid",
+                    "`wake` repeats: use `every 4h`, `every day 9am` or `off`",
+                ));
+            }
+            Some(Alarm {
+                id: WAKE.into(),
+                what: WAKE_QUESTION.into(),
+                next_at,
+                every_secs,
+                when: when.trim().into(),
+            })
+        };
+        self.on_break = off;
+        self.alarms.retain(|a| a.id != WAKE);
+        self.alarms.extend(alarm);
+        Ok(())
+    }
+
     pub fn view(&self) -> Value {
         json!({
             "id": self.id, "name": self.name, "parent": self.parent, "state": self.state,
             "instructions": self.instructions, "desk": self.desk, "alarms": self.alarms,
             "watches": self.watches, "result": self.result, "usage": self.usage,
             "summary": self.summary, "last_error": self.last_error, "secretary": self.secretary, "employee": self.is_employee(),
+            "on_break": self.on_break,
             "created_at": self.created_at, "updated_at": self.updated_at,
         })
     }
@@ -338,6 +387,7 @@ pub fn new_agent(
         last_error: None,
         secretary: Secretary::default(),
         employee: parent.is_none(),
+        on_break: false,
         created_at: now.clone(),
         updated_at: now,
     }
@@ -360,7 +410,7 @@ pub async fn ensure_ceo(db: &LastDbClient) -> Result<Option<Agent>, LastDbError>
         CEO,
         "CEO",
         None,
-        "You are the CEO, the first agent in this company. The owner talks to you. Build the company the owner's work needs: start agents for the work, give each a clear job, and let them start their own helpers. Keep the owner informed with short messages. When there is nothing to do, rest until someone needs you.",
+        "You are the CEO, the first agent in this company. The owner talks to you. Build and run the company the owner's goal needs. The owner has not told you the goal yet.",
         &desk.display().to_string(),
     );
     ceo.state = RESTING.into();

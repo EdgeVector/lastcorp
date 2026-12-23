@@ -111,3 +111,7 @@ Owners can reply inline to inbox messages. New runtime notices to the owner use 
 ## 0.10.3
 
 Adds database-backed agent deliverables, browser preview and download links, and a read-only files viewer. New AgentDoc keys use the company file/ prefix for metadata and a separate per-file hash for inline content. Existing schemas, access grants and stored records stay unchanged. The page labels an active agent Working and one awaiting execution Ready.
+
+## 0.11.0
+
+Employees have lasting responsibilities and find their own work. The new `assign` tool lets a boss replace an employee's responsibilities, change its regular wake-up or give it a break; the first agent assigns its own. New employees wake up every 4 hours by default. An existing employee gets the default wake-up at its first turn on this release; until then nothing about it changes. The `wake` alarm ID is reserved, and an agent cannot cancel its own. Agent records gain the optional `on_break` value. Schemas, keys, access grants, dependencies and stored records are unchanged.

@@ -120,6 +120,7 @@ async function api(path, body) {
 }
 function statusLabel(a) {
   if (a.in_turn) return "Working";
+  if (a.on_break && a.state === "resting") return "On a break";
   return ({ working:"Ready", resting:"Resting", left:"Finished" })[a.state] || a.state;
 }
 function dotClass(a) {
@@ -189,6 +190,7 @@ async function renderAgent(id) {
   const d = await api(`/api/agents/${encodeURIComponent(id)}`);
   if (view.kind !== "agent" || view.id !== id) return;
   const a = d.agent;
+  const wake = (a.alarms || []).find((x) => x.id === "wake");
   const alarms = (a.alarms || []).map((x) => `<div class="card"><div class="head">alarm ${esc(x.id)} · ${esc(x.when)}</div>${esc(x.what)}</div>`).join("") +
     (a.watches || []).map((x) => `<div class="card"><div class="head">watch ${esc(x.id)} · ${esc(x.schema)}${x.hash ? " / " + esc(x.hash) : ""}</div>${esc(x.what)}</div>`).join("");
   const notes = d.notes.slice().reverse().map((n) => `<div class="card"><div class="head">${esc(n.at)}</div><pre>${prose(n.text)}</pre></div>`).join("") || `<div class="row">No notes yet.</div>`;
@@ -198,8 +200,9 @@ async function renderAgent(id) {
       <span>· ${a.usage.turns} runs, ${a.usage.interrupts} interruptions</span></div>
     ${a.last_error ? `<p class="err">${esc(a.last_error)}</p>` : ""}
     ${a.result ? `<div class="card"><div class="head">result</div><pre>${prose(a.result)}</pre></div>` : ""}
+    ${a.employee ? `<h3>Responsibilities</h3><div class="card"><div class="head">${wake ? `wakes up ${esc(wake.when)}` : a.on_break ? "on a break: works only when mail arrives" : "no wake-up yet"}</div><pre>${prose(a.instructions)}</pre></div>` : ""}
     <h3>Write to ${esc(a.name)}</h3>
-    <textarea id="msg" placeholder="A message wakes the agent or interrupts its current work."></textarea>
+    <textarea id="msg" placeholder="${a.parent ? "A message wakes the agent or interrupts its current work." : "Tell the CEO your goal, or what to change. The CEO sets up roles and work."}"></textarea>
     <div class="row" style="margin-top:6px"><button class="primary" id="sendBtn">Send</button>
       ${a.state !== "left" ? `<button class="danger" id="stopBtn">Stop ${esc(a.name)} and everyone under it</button>` : ""}<span id="status"></span></div>
     <h3>Latest summary</h3><div class="card"><pre>${prose(a.summary || "—")}</pre></div>
@@ -207,7 +210,7 @@ async function renderAgent(id) {
       <div><h3>Mail</h3>${mailCards(d.mail)}</div>
       <div><h3>Workers</h3>${workerRows(a.id)}<h3>Secretary</h3><div class="card"><div class="head">interrupts now</div>you, ${esc(a.parent || "—")} (boss), alarms, watches${(a.secretary?.interrupt_from || []).map((x) => ", " + esc(x)).join("")}<div class="head" style="margin-top:8px">holds other messages while working for up to</div>${Math.round((a.secretary?.max_hold_secs || 300) / 60)} min<div class="head" style="margin-top:8px">instructions</div>${a.secretary?.instructions ? prose(a.secretary.instructions) : "None: the secretary uses its judgement."}${(a.secretary_log || []).length ? `<div class="head" style="margin-top:8px">recent decisions</div>` + a.secretary_log.slice(0, 12).map((x) => `<div class="row"><b>${esc(x.verdict)}</b><span>· ${esc(x.from)}: ${esc(x.subject)}</span><span class="muted">· ${esc(x.why)} (${esc(x.by)})</span></div>`).join("") : ""}</div><h3>Alarms and watches</h3>${alarms || `<div class="row">None.</div>`}<h3>Notes (newest first)</h3>${notes}</div>
     </div>
-    <h3>Instructions</h3><div class="card"><pre>${prose(a.instructions)}</pre></div>
+    ${a.employee ? "" : `<h3>Job</h3><div class="card"><pre>${prose(a.instructions)}</pre></div>`}
     <div class="row">desk ${esc(a.desk)}</div>`;
   keepDraft(document.getElementById("msg"), "msg:" + id);
   for (const n of document.querySelectorAll("#detail .node.worker")) n.onclick = () => { view = { kind: "agent", id: n.dataset.id }; render(); };

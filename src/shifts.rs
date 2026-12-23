@@ -473,6 +473,7 @@ impl Runtime {
 
     async fn fire_alarms(&self, agents: &mut [Agent]) {
         let now = now_epoch_secs();
+        let active = self.active().await;
         for agent in agents.iter_mut().filter(|a| a.state != LEFT) {
             let due: Vec<Alarm> = agent
                 .alarms
@@ -504,7 +505,13 @@ impl Runtime {
             .await;
             if let Ok(updated) = updated {
                 *agent = updated;
+                // A wake-up asks a resting employee to look for work. One that is working
+                // already does, so it is not interrupted.
+                let busy = agent.state == WORKING || active.contains(&agent.id);
                 for alarm in due {
+                    if alarm.id == company::WAKE && busy {
+                        continue;
+                    }
                     let body = format!(
                         "Your alarm `{}` ({}) went off: {}",
                         alarm.id, alarm.when, alarm.what
@@ -621,12 +628,17 @@ impl Runtime {
             return Ok(());
         }
         // A turn that starts replaces any earlier failure: clear its message and its retry alarm.
-        let stale = agent.last_error.is_some() || agent.alarms.iter().any(|al| al.id == "retry");
+        let stale = agent.last_error.is_some()
+            || agent.needs_wake()
+            || agent.alarms.iter().any(|al| al.id == "retry");
         let agent = if agent.state != WORKING || stale {
             company::update_agent(&self.db, id, |a| {
                 a.state = WORKING.into();
                 a.last_error = None;
                 a.alarms.retain(|al| al.id != "retry");
+                if a.needs_wake() {
+                    a.set_wake(company::DEFAULT_WAKE)?;
+                }
                 Ok(())
             })
             .await?
@@ -809,7 +821,7 @@ impl Runtime {
                             &company::list_agents(&self.db).await?,
                             agent.parent.as_deref(),
                         );
-                        let body = format!("{} ({}) worked several turns in a row with no new mail and did not rest. It rests now until a message arrives. Its last words:\n\n{}", agent.name, agent.id, agent.summary);
+                        let body = format!("{} ({}) worked several turns in a row with no new mail and did not rest. It rests now until {}. Its last words:\n\n{}", agent.name, agent.id, if agent.wake().is_some() { "a message or its next wake-up" } else { "a message arrives" }, agent.summary);
                         company::send(
                             &self.db,
                             if to == company::OWNER { id } else { "runtime" },
@@ -902,8 +914,14 @@ impl Runtime {
                 .take(160)
                 .collect::<String>()
                 .replace('\n', " ");
+            let role = match a.wake() {
+                _ if !a.is_employee() => "worker".to_string(),
+                Some(w) => format!("employee, wakes {}", w.when),
+                None if a.on_break => "employee, on a break".to_string(),
+                None => "employee".to_string(),
+            };
             team.push_str(&format!(
-                "- {} `{}`{rel}, {}: {}\n",
+                "- {} `{}`{rel}, {role}, {}: {}\n",
                 a.name, a.id, a.state, summary
             ));
         }
@@ -970,12 +988,13 @@ impl Runtime {
             "You are {name} (agent id `{id}`), an agent in a company that runs on LastDB. Your parent is {parent}. \
 Your desk, where you work, is the current directory.\n\n\
 # Company charter (from the owner)\n{charter}\n\n\
-# Your instructions\n{instructions}\n\n\
+# {heading}\n{instructions}\n\n\
+{role}\
 # How you work\n\
 You live in turns. A turn starts when you have new mail (from the owner, an agent, your alarm or data you watch) or when you are still working. \
 Nothing carries over between turns except your notes, your mail and your desk, so write a note of what you did and what comes next before you end a turn. If no company tool succeeds, report the exact blocker without secrets and stop. The runtime will rest you and notify your parent. \
-Your secretary sorts new mail that arrives while you work. Mail from the owner, your boss (your parent), an alarm or a watch interrupts your turn at once. Your secretary, a fast model, reads other mail: it interrupts you only for what changes your current work, and queues the rest as high, normal or low until your turn ends (at most 5 minutes); queued mail then arrives together, highest first, tagged with the secretary's verdict. Tell your secretary what matters to you with the `secretary` tool. When you send mail, mark it urgent only when it should stop the recipient's work. You never need an alarm to wait for an agent: its mail wakes you. When you end a turn: call `rest` if you are waiting for something (mail or an alarm), `leave` if your job is done for good, or nothing if you want to go on working right away.{first}\n\n\
-Hire an employee (`spawn` with employee true) for a lasting role, such as a CTO or someone who owns an area; start workers for single jobs. Employees plan and delegate; hands-on work goes to workers. \
+Your secretary sorts new mail that arrives while you work. Mail from the owner, your boss (your parent), an alarm or a watch interrupts your turn at once. Your secretary, a fast model, reads other mail: it interrupts you only for what changes your current work, and queues the rest as high, normal or low until your turn ends (at most 5 minutes); queued mail then arrives together, highest first, tagged with the secretary's verdict. Tell your secretary what matters to you with the `secretary` tool. When you send mail, mark it urgent only when it should stop the recipient's work. You never need an alarm to wait for an agent: its mail wakes you. When you end a turn: call `rest` if you are waiting for something (mail or an alarm), `leave` if your job is done for good, or nothing if you want to go on working right away.\n\n\
+Hire an employee (`spawn` with employee true) for a lasting role; start workers for single jobs. Employees plan and delegate; hands-on work goes to workers. \
 When you start agents, organize them the way your instructions or the owner ask: tell each one who it works with and whom to send its work to (agents can mail each other by id), and stop them when the work is over. \
 Create deliverables with save_file. For binary or long files use publish_file on a standalone output in your desk or deliverables/ directory. Include the exact returned Markdown link in your message or result. Forward links unchanged. Keep scratch work and clones in other subdirectories. Never put secrets in deliverables or report local paths.\n\n\
 Call company tools with the LastCorp MCP tool `manage`, passing operation and arguments. For example:\n\
@@ -989,7 +1008,8 @@ Your shell has no GitHub credential: use the github_* tools for clone, push, pul
 # New mail\n{mail}",
             name = agent.name,
             id = agent.id,
-            first = if agent.parent.is_none() { " You are the first agent: the owner talks to you, so you never leave; rest when there is nothing to do." } else { "" },
+            heading = if agent.is_employee() { "Your responsibilities" } else { "Your job" },
+            role = role_guide(agent, apps.iter().any(|a| a.starts_with("brain "))),
             instructions = agent.instructions,
             guide = crate::tools::GUIDE,
             apps = if apps.is_empty() { "none".to_string() } else { apps.join(", ") },
@@ -1088,6 +1108,50 @@ Your shell has no GitHub credential: use the github_* tools for clone, push, pul
         }
         Ok(stopped)
     }
+}
+
+/// How an employee finds its own work, and how the first agent runs the company. It is part of
+/// every turn, so it holds for agents that were hired before it was written.
+fn role_guide(agent: &Agent, brain: bool) -> String {
+    if !agent.is_employee() {
+        return String::new();
+    }
+    let first = agent.parent.is_none();
+    let boss = if first { "the owner" } else { "your boss" };
+    let decided = if brain {
+        "Ask what was already decided about it: `app` brain with args [\"ask\", \"...\"], then [\"get\", \"<slug>\"] for the records you rely on."
+    } else {
+        "Check what was already decided about it."
+    };
+    let mut out = String::from("# How you find work\n");
+    if first {
+        out.push_str(
+            "You run the company. The owner only talks to you, in plain words, and never has to set anything up: you turn what they say into how the company works.\n\
+- When the owner gives or changes the goal, save it at once with `assign` on yourself: the goal in the owner's words, what done means, and every limit or preference they state. Keep what still holds, because `assign` replaces the whole text. Your responsibilities last; notes scroll away. If you do not know the goal, look for it in your notes and mail, then ask the owner once.\n\
+- Decide which roles the goal needs. Each part of the goal has exactly one responsible employee. Give a part to someone you already have with `assign` before you hire. Responsibilities say what the employee owns, how anyone can tell it is going well, and the owner's limits that apply. They are lasting, not a task list, and never tell an employee to wait or rest between assignments.\n\
+- Each time you wake up, compare the goal with real evidence, not only with reports. Then decide for each employee: carry on; change the role (`assign`); take a break (`assign` with wake \"off\") when the responsibilities are met for now, after you checked that they are; or go (`stop`) when the role is no longer needed, after a handover. Bring someone back from a break when their area needs work again.\n\
+- When the owner asks for a change in how the company runs, make it with these tools and answer with what you changed. Otherwise write to the owner when you need a decision, and at most once a day with what changed, what is next and any role changes.\n\
+- You never leave.\n",
+        );
+    }
+    if agent.on_break {
+        out.push_str(&format!("You are on a break: your responsibilities are met for now. Do what your new mail asks, then rest. If you see that your area needs work again, tell {boss}.\n\n"));
+        return out;
+    }
+    out.push_str(&format!(
+        "Nobody hands you tasks. This replaces anything above that tells you to wait for an assignment. Each time you wake up or finish something, ask: based on my responsibilities, what can I do next?\n\
+1. Finish what you started: merged, checked or handed over.\n\
+2. Otherwise pick the one thing that helps your responsibilities most. Write in a note which responsibility it serves and what will prove it is done.\n\
+3. {decided} The owner's newest decision wins; do not reopen a settled one. Check that no other agent or open pull request already covers it.\n\
+4. Give hands-on work to a worker. Then check the real result yourself, or have someone check it who did not do the work.\n\
+5. Record a decision that others must follow where they will find it, marked as yours and not the owner's. Then ask the question again.\n\
+When nothing useful is left, tell {boss} that your responsibilities are met, with the evidence, and rest. That is a good result: do not invent work, write reports nobody asked for or polish the company's own process. Do not repeat the message while nothing has changed.\n\
+Get the owner's yes first (ask {boss}) for anything that spends money, is public, deletes data, changes a live service, cannot be undone or goes against a decision of the owner. Ask once and do other work while you wait. Decide the rest yourself.\n\
+You wake up {wake}{who}.\n\n",
+        wake = agent.wake().map(|w| w.when.as_str()).unwrap_or("when mail arrives"),
+        who = if first { "; change it with `assign` on yourself" } else { "; your boss can change that" },
+    ));
+    out
 }
 
 // ---------------------------------------------------------------- tool client
