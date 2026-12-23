@@ -4,7 +4,7 @@
 //! |---|---|
 //! | LastDB is not installed | Wait for the Install button, then run the installer that LastDB publishes. |
 //! | LastDB is installed and stopped, or the app's listing is not installed | `lastdb setup --app`. |
-//! | Ready | Start `lastcorp serve` through the launcher and show its page. |
+//! | Ready | Start `lastcorp serve` through the launcher and show its page. When LastCorp already runs, show that one. |
 
 use std::fs::{self, File};
 use std::net::TcpListener;
@@ -25,6 +25,9 @@ use crate::status::{State, Status};
 const AUTORUN_ENV: &str = "LASTCORP_DESKTOP_AUTORUN";
 const NOTICES_MARKER: &str = "notices-pending";
 const SERVE_WAIT: Duration = Duration::from_secs(120);
+/// LastCorp runs one server for a company and refuses a second one with this line. It is
+/// printed by `serve` in `src/main.rs` of this repository.
+const ALREADY_RUNS: &str = "lastcorp serve already runs as PID ";
 
 #[derive(Default)]
 pub struct Shared {
@@ -222,6 +225,34 @@ fn log_tail(path: &Path) -> String {
     lines[lines.len().saturating_sub(8)..].join("\n")
 }
 
+/// The address of a LastCorp server that was running before this window asked for one.
+///
+/// `log` holds what our own `serve` printed. When it is LastCorp's refusal, the line names the
+/// process that serves. The local port that process listens on, and that answers, is the page.
+fn running_server(log: &Path) -> Option<(u16, String)> {
+    let text = fs::read_to_string(log).ok()?;
+    let pid: u32 = text
+        .lines()
+        .find_map(|line| line.split_once(ALREADY_RUNS))?
+        .1
+        .trim()
+        .parse()
+        .ok()?;
+    let out = Command::new("/usr/sbin/lsof")
+        .args(["-nP", "-a", "-p", &pid.to_string()])
+        .args(["-iTCP", "-sTCP:LISTEN", "-Fn"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| line.strip_prefix("n127.0.0.1:"))
+        .filter_map(|port| port.parse::<u16>().ok())
+        .map(|port| (port, format!("http://127.0.0.1:{port}/")))
+        .find(|(_, url)| answers(url))
+}
+
 fn start_company(app: &AppHandle, cli: &Path) -> Result<(), String> {
     enter(app, State::Starting, "Starting LastCorp");
     stop_company(app);
@@ -275,6 +306,20 @@ fn start_company(app: &AppHandle, cli: &Path) -> Result<(), String> {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .company = None;
+            if let Some((running_port, running_url)) = running_server(&log_path) {
+                // The owner already runs LastCorp. Show that page. This window started nothing,
+                // so quitting stops nothing.
+                update(app, |s| {
+                    s.state = State::Ready;
+                    s.message = "LastCorp was already running".to_owned();
+                    s.error = None;
+                    s.url = Some(running_url.clone());
+                    s.port = Some(running_port);
+                    s.attached = true;
+                    s.steps.push("company_already_running".to_owned());
+                });
+                return Ok(());
+            }
             return Err(format!(
                 "LastCorp stopped while starting ({exit}).\n{}",
                 log_tail(&log_path)
@@ -298,6 +343,7 @@ fn start_company(app: &AppHandle, cli: &Path) -> Result<(), String> {
         s.error = None;
         s.url = Some(url.clone());
         s.port = Some(port);
+        s.attached = false;
         s.steps.push("company_serving".to_owned());
     });
     Ok(())
