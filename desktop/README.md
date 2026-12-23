@@ -60,10 +60,12 @@ that `lastdb status --json` reports a running database, that `lastdb app status 
 the listing installed, that the page answers, and that `lastdb ops --json` has a caller row for
 `lastcorp`.
 
-A pull request gets an ad-hoc signature. A push or a manual run uses the `desktop-release`
-environment: with `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`,
-`APPLE_TEAM_ID`, `APPLE_ID` and `APPLE_PASSWORD` there, the bundle is Developer ID signed and
-notarized. Without them the job says so in its summary and signs ad hoc.
+The build gives the bundle an ad-hoc signature. When the run can read `APPLE_CERTIFICATE`,
+`APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`, `APPLE_TEAM_ID`, `APPLE_ID` and
+`APPLE_PASSWORD`, `scripts/desktop-sign.sh` signs it with the Developer ID and the hardened
+runtime from a temporary keychain, notarizes it, staples the ticket and asks Gatekeeper. A run
+that cannot read them, such as a pull request from a fork, says so in its summary and keeps the
+ad-hoc signature.
 
 ## Two environment variables, for the proof
 

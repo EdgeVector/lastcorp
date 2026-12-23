@@ -4,11 +4,11 @@
 # desktop-first-run  a runner with no LastDB starts the built app; the app installs LastDB and
 #                    LastCorp and shows the page; the job checks the result from outside
 #
-# Signing: a pull request has no signing credentials and gets an ad-hoc signature. A push or a
-# manual run uses the `desktop-release` environment. When that environment holds the six Apple
-# values the bundle is Developer ID signed and notarized; when it does not, the job says so in
-# its summary and signs ad hoc. The registry app (the root package) is not built or published
-# here.
+# Signing: the build gives the bundle an ad-hoc signature. When the run can read the six Apple
+# values, a separate step signs the bundle with the Developer ID and the hardened runtime,
+# notarizes it and staples the ticket (scripts/desktop-sign.sh). A run that cannot read them,
+# such as a pull request from a fork, says so in its summary and keeps the ad-hoc signature.
+# The registry app (the root package) is not built or published here.
 name: desktop
 
 on:
@@ -17,12 +17,14 @@ on:
     paths:
       - 'desktop/**'
       - 'scripts/desktop-first-run-proof.sh'
+      - 'scripts/desktop-sign.sh'
       - '.github/workflows/desktop.yml'
   push:
     branches: [main]
     paths:
       - 'desktop/**'
       - 'scripts/desktop-first-run-proof.sh'
+      - 'scripts/desktop-sign.sh'
       - '.github/workflows/desktop.yml'
   workflow_dispatch:
 
@@ -37,8 +39,7 @@ jobs:
   build:
     name: desktop-build
     runs-on: macos-15
-    timeout-minutes: 25
-    environment: ${{ github.event_name != 'pull_request' && 'desktop-release' || '' }}
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -61,6 +62,7 @@ jobs:
           cargo clippy --locked -- -D warnings
           node --check ../ui/app.js
           bash -n ../../scripts/desktop-first-run-proof.sh
+          bash -n ../../scripts/desktop-sign.sh
       - name: Find the signing credentials
         id: signing
         env:
@@ -78,20 +80,17 @@ jobs:
           done
           if [ -z "$missing" ]; then
             echo "mode=developer-id" >> "$GITHUB_OUTPUT"
-            echo "Signing: Developer ID, notarized." >> "$GITHUB_STEP_SUMMARY"
           else
             echo "mode=ad-hoc" >> "$GITHUB_OUTPUT"
-            echo "Signing: ad hoc. Developer ID signing and notarization were skipped because these values are not available to this run:$missing." >> "$GITHUB_STEP_SUMMARY"
+            echo "Signing: ad hoc. Developer ID signing and notarization were skipped because this run cannot read:$missing." >> "$GITHUB_STEP_SUMMARY"
           fi
-      - name: Build the bundle with an ad-hoc signature
-        if: ${{ steps.signing.outputs.mode == 'ad-hoc' }}
+      - name: Build the bundle
         working-directory: desktop/src-tauri
         env:
           APPLE_SIGNING_IDENTITY: '-'
         run: npx --yes @tauri-apps/cli@2.13.1 build --bundles app
-      - name: Build the bundle, sign it with the Developer ID and notarize it
+      - name: Sign with the Developer ID, notarize and staple
         if: ${{ steps.signing.outputs.mode == 'developer-id' }}
-        working-directory: desktop/src-tauri
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
@@ -99,12 +98,7 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-        run: |
-          set -euo pipefail
-          npx --yes @tauri-apps/cli@2.13.1 build --bundles app
-          app=target/release/bundle/macos/LastCorp.app
-          xcrun stapler validate "$app"
-          spctl --assess --type execute --verbose=2 "$app"
+        run: bash scripts/desktop-sign.sh desktop/src-tauri/target/release/bundle/macos/LastCorp.app
       - name: Package the bundle
         working-directory: desktop/src-tauri
         run: |
@@ -117,7 +111,7 @@ jobs:
           {
             echo
             echo '```'
-            codesign -dv "$app" 2>&1 | grep -E '^(Identifier|Signature|TeamIdentifier|Authority)' || true
+            codesign -dv "$app" 2>&1 | grep -E '^(Identifier|Signature|CodeDirectory)' || true
             cat "$RUNNER_TEMP/desktop/SHA256SUMS"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"

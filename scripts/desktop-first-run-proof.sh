@@ -58,7 +58,15 @@ echo "== unpack the built app =="
 ditto -x -k "$zip" "$out/app"
 app="$out/app/LastCorp.app"
 codesign --verify --deep --strict "$app" || fail "the app's code signature does not verify"
-signing="$(codesign -dv "$app" 2>&1 | sed -n 's/^Signature=//p; s/^TeamIdentifier=/team /p' | paste -sd' ' -)"
+if codesign -dv "$app" 2>&1 | grep -q '^Signature=adhoc'; then
+  signing="ad hoc"
+else
+  # A Developer ID bundle must pass Gatekeeper on this second machine, from its stapled ticket.
+  xcrun stapler validate "$app" || fail "the bundle carries no valid notarization ticket"
+  gatekeeper="$(spctl -a -vv "$app" 2>&1)" || fail "Gatekeeper does not accept the bundle: $gatekeeper"
+  echo "$gatekeeper" | grep -q 'source=Notarized Developer ID' || fail "Gatekeeper does not report a notarized Developer ID bundle"
+  signing="Developer ID, hardened runtime, notarized and stapled; Gatekeeper accepts it"
+fi
 
 echo "== start it as a double-click does =="
 started="$(date +%s)"
