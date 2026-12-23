@@ -18,6 +18,7 @@ pub const GUIDE: &str = "\
 - publish_file {path} : save an existing binary or text output (up to 32 MiB) from your desk or its deliverables/ folder in LastDB. Use the returned link, never a local path.
 - read_file {id} : read a saved text file back (up to 128 KiB). id is the file's id or its /files/ link. Use it to check a deliverable instead of trusting a report.
 - send {to, subject?, body, priority?} : mail to an agent id, \"parent\" or \"owner\". priority is urgent, normal (default) or low: a hint to the recipient's secretary, which decides whether the mail interrupts. Mail always wakes a resting recipient.
+- ask_owner {question, needs, recommendation, meanwhile, search, lookup?, checked?} : the only way to ask the owner something. needs is why only the owner can decide: spend, public, commitment, irreversible, against_decision or goal. meanwhile is what goes on without the answer. search lists 2 to 4 short phrases for the subject. The first call sends nothing: it looks in Brain and the company's repositories and returns what it found. If that does not settle it, repeat the call with lookup and checked.\n\
 - mail {limit?} : your latest mail, read and unread.
 - note {text} : write a note for your future turns. notes {limit?} : read them.
 - alarm {when, what} : wake yourself later. when: \"in 10m\", \"every 1h\", \"9am\", \"every day 9am\" or an RFC 3339 time.
@@ -36,6 +37,7 @@ pub const GUIDE: &str = "\
 - github_pr {repo, number} : state, mergeability, required checks, reviews, comments.
 - github_merge {repo, number, method?} : merge when GitHub says mergeable and required checks are green; a branch behind its base is updated instead.
 - github_comment {repo, number, body} : comment on a pull request or issue.
+- github_search {text} : find files in all of the company's repositories that mention these words, to see what is already built or documented.\n\
 - github_read {path} : one GitHub API read, for example repos/owner/name/issues?state=open.
 ";
 
@@ -315,6 +317,13 @@ pub async fn handle(
                     "Write a note instead of mail to yourself",
                 ));
             }
+            if to == company::OWNER && args["needs_answer"] != json!(false) {
+                return Err(error(
+                    400,
+                    "owner_question",
+                    "Mail to the owner says whether it needs an answer. A report or a reply: add \"needs_answer\": false. A question, a decision or an approval: use ask_owner, which first looks for the answer.",
+                ));
+            }
             let body = text(args, "body", 60_000)?;
             let body = crate::files::report(db, me, &desk, &body, None).await?;
             let subject =
@@ -330,6 +339,7 @@ pub async fn handle(
             rt.nudge(Some(&to));
             Ok(json!({"sent": id, "to": to}))
         }
+        "ask_owner" => crate::ask::ask_owner(rt, me, &desk, args).await,
         "mail" => {
             let mail = company::recent_mail(db, me, limit(args, 20, 100)).await?;
             rt.saw(me, &mail).await;
@@ -577,6 +587,7 @@ pub async fn handle(
         "github_merge" => crate::github::merge(args).await,
         "github_comment" => crate::github::comment(args).await,
         "github_read" => crate::github::read(args).await,
+        "github_search" => crate::github::search(args).await,
         _ => Err(error(
             404,
             "unknown_tool",

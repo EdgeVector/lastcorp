@@ -123,3 +123,7 @@ The owner comes first. An agent with new mail from the owner starts its turn eve
 ## 0.11.2
 
 Every agent, workers included, checks Brain before it asks the owner, and saves the owner's answer there. This is part of each turn's instructions, so it also holds for agents that already exist. The `app` tool's description names its `stdin` argument. Schemas, keys, access grants, dependencies and stored records are unchanged.
+
+## 0.11.3
+
+Agents decide what they can and no longer wait for the owner. `ask_owner` is a new tool and the only way for an agent to ask the owner something: LastCorp first searches Brain and the company's GitHub repositories itself, and sends the question only when the agent repeats it with what it read. `send` to the owner now needs `needs_answer: false`, which marks a report or a reply. `github_search` is a new tool that searches the organization named in `LASTCORP_GITHUB_ORG`. The instructions in each turn say that what is built or documented is decided, that an open question stops only the act it is about, and that nobody takes a break because of one; they also hold for agents that already exist. Schemas, keys, access grants, dependencies and stored records are unchanged.
