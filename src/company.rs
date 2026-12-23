@@ -607,7 +607,8 @@ pub async fn recent_mail(
         .collect())
 }
 
-/// Unread messages of an inbox, oldest first (at most `limit`, from the newest 200).
+/// Unread messages of an inbox, oldest first (at most `limit`, from the newest 200). The
+/// owner's messages are always among them, however many others wait.
 pub async fn unread_mail(
     db: &LastDbClient,
     inbox: &str,
@@ -619,7 +620,12 @@ pub async fn unread_mail(
         .filter(|m| m.unread)
         .collect();
     unread.reverse();
-    unread.truncate(limit);
+    if unread.len() > limit {
+        // Both sorts are stable, so each part stays oldest first.
+        unread.sort_by_key(|m| m.from != OWNER);
+        unread.truncate(limit);
+        unread.sort_by(|a, b| a.sent_at.cmp(&b.sent_at));
+    }
     Ok(unread)
 }
 
