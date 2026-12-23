@@ -1,4 +1,4 @@
-use super::{contents, error, metadata, LastDbClient, Result, COMPANY, DOC};
+use super::{load, metadata, LastDbClient, Result, COMPANY, DOC};
 use crate::web::fail;
 use axum::extract::{Path, State};
 use axum::http::{header, HeaderValue};
@@ -76,17 +76,7 @@ fn media_type(name: &str) -> &'static str {
 }
 
 async fn response(db: &LastDbClient, id: &str, download: bool) -> Result<Response> {
-    let missing = || error(404, "file_missing", "File not found in this database");
-    if id.len() != 64 || !id.bytes().all(|c| c.is_ascii_hexdigit()) {
-        return Err(missing());
-    }
-    let slug = format!("file/{id}");
-    let row = db
-        .read_one(DOC, COMPANY, Some(&slug))
-        .await?
-        .ok_or_else(missing)?;
-    let doc = metadata(&row)?;
-    let data = contents(db, &doc).await?;
+    let (doc, data) = load(db, id).await?;
     let media = media_type(&doc.name);
     let mode = if download || media == "application/octet-stream" {
         "attachment"

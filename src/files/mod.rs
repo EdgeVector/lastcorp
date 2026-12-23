@@ -181,6 +181,21 @@ async fn contents(db: &LastDbClient, doc: &Document) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// One file by its ID, checked against its digest.
+pub async fn load(db: &LastDbClient, id: &str) -> Result<(Document, Vec<u8>)> {
+    let missing = || error(404, "file_missing", "File not found in this database");
+    if id.len() != 64 || !id.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return Err(missing());
+    }
+    let row = db
+        .read_one(DOC, COMPANY, Some(&format!("file/{id}")))
+        .await?
+        .ok_or_else(missing)?;
+    let doc = metadata(&row)?;
+    let bytes = contents(db, &doc).await?;
+    Ok((doc, bytes))
+}
+
 pub async fn save(db: &LastDbClient, agent: &str, name: &str, bytes: &[u8]) -> Result<Document> {
     if !valid_name(name) {
         return Err(error(

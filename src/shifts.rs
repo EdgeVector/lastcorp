@@ -484,6 +484,9 @@ impl Runtime {
             if due.is_empty() {
                 continue;
             }
+            // A wake-up asks a resting employee to look for work. It never interrupts a running
+            // turn; it waits a few minutes, so a daily one is not lost for a day.
+            let busy = agent.state == WORKING || active.contains(&agent.id);
             let ids: HashSet<String> = due.iter().map(|a| a.id.clone()).collect();
             let updated = company::update_agent(&self.db, &agent.id, |a| {
                 a.alarms.retain_mut(|alarm| {
@@ -491,6 +494,14 @@ impl Runtime {
                         return true;
                     }
                     match alarm.every_secs {
+                        Some(every) if alarm.id == company::WAKE => {
+                            // From its own words, so a postponed wake-up keeps its time of day.
+                            alarm.next_at = match company::parse_when(&alarm.when) {
+                                Ok((next, _)) if !busy => next,
+                                _ => now + every.min(300),
+                            };
+                            true
+                        }
                         Some(every) => {
                             while alarm.next_at <= now {
                                 alarm.next_at += every;
@@ -505,9 +516,6 @@ impl Runtime {
             .await;
             if let Ok(updated) = updated {
                 *agent = updated;
-                // A wake-up asks a resting employee to look for work. One that is working
-                // already does, so it is not interrupted.
-                let busy = agent.state == WORKING || active.contains(&agent.id);
                 for alarm in due {
                     if alarm.id == company::WAKE && busy {
                         continue;

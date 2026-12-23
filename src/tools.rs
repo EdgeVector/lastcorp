@@ -16,6 +16,7 @@ pub const GUIDE: &str = "\
 - assign {id, responsibilities?, wake?} : change an employee under you. responsibilities replaces the whole text and is mailed to it. wake is how often it wakes up by itself (\"every 2h\", \"every day 9am\"), or \"off\" to give it a break: it then works only when mail arrives. New responsibilities or a new wake end a break. The first agent also assigns its own.
 - save_file {name, text} : create a text deliverable directly in LastDB. Return the resulting link verbatim in mail, notes or reports.
 - publish_file {path} : save an existing binary or text output (up to 32 MiB) from your desk or its deliverables/ folder in LastDB. Use the returned link, never a local path.
+- read_file {id} : read a saved text file back (up to 128 KiB). id is the file's id or its /files/ link. Use it to check a deliverable instead of trusting a report.
 - send {to, subject?, body, priority?} : mail to an agent id, \"parent\" or \"owner\". priority is urgent, normal (default) or low: a hint to the recipient's secretary, which decides whether the mail interrupts. Mail always wakes a resting recipient.
 - mail {limit?} : your latest mail, read and unread.
 - note {text} : write a note for your future turns. notes {limit?} : read them.
@@ -258,6 +259,25 @@ pub async fn handle(
                 crate::files::publish(db, me, &desk, &path).await?
             };
             Ok(json!({"id":doc.id(), "link":doc.link(), "file":doc}))
+        }
+        "read_file" => {
+            let raw = text(args, "id", 1000)?;
+            let id = raw.rsplit('/').next().unwrap_or("").trim_end_matches(')');
+            let (doc, bytes) = crate::files::load(db, id).await?;
+            let content = String::from_utf8(bytes)
+                .ok()
+                .filter(|t| t.len() <= 128 * 1024)
+                .ok_or_else(|| {
+                    error(
+                        415,
+                        "file_not_text",
+                        format!(
+                            "{} exists and is intact ({} bytes), but it is not text of at most 128 KiB",
+                            doc.name, doc.size
+                        ),
+                    )
+                })?;
+            Ok(json!({"file": doc, "text": content}))
         }
         "send" => {
             let to = text(args, "to", 64)?;
