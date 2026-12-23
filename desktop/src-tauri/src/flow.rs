@@ -18,6 +18,7 @@ use tauri::{AppHandle, Emitter, Manager, State as Managed};
 
 use crate::installer;
 use crate::lastdb::{self, Probe, APP_COMMAND, APP_ID};
+use crate::native::Native;
 use crate::status::{State, Status};
 
 /// Set to `1` to press Install and Continue without a person. The same functions run as for
@@ -200,6 +201,37 @@ pub fn acknowledge_notices(app: AppHandle) {
 #[tauri::command]
 pub fn retry(app: AppHandle) {
     in_background(&app, |app| run(&app, false));
+}
+
+/// The page's address while the window shows it, and whether another process serves it.
+pub fn page(app: &AppHandle) -> Option<(String, bool)> {
+    let shared = app.state::<Shared>();
+    let inner = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+    let status = &inner.status;
+    if status.state != State::Ready {
+        return None;
+    }
+    status.url.clone().map(|url| (url, status.attached))
+}
+
+/// True when no server that this app started is running.
+pub fn company_stopped(app: &AppHandle) -> bool {
+    let shared = app.state::<Shared>();
+    let mut inner = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+    match inner.company.as_mut() {
+        Some(child) => !matches!(child.try_wait(), Ok(None)),
+        None => true,
+    }
+}
+
+/// The server that this app started has stopped. Leave the ready state, so that the setup page
+/// does not send the window back to an address that no longer answers.
+pub fn stopped(app: &AppHandle) {
+    enter(app, State::Starting, "LastCorp stopped. Starting it again");
+}
+
+pub fn set_native(app: &AppHandle, native: Native) {
+    update(app, |s| s.native = native);
 }
 
 fn free_port() -> Result<u16, String> {

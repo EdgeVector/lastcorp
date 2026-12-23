@@ -121,8 +121,44 @@ grep -qi "lastcorp" "$out/page.html" || fail "the page on $url is not the LastCo
 jq -e '.calls | any(.caller == "lastcorp")' "$out/ops.json" >/dev/null || fail "lastdb ops has no caller row for lastcorp"
 calls="$(jq -r '[.calls[] | select(.caller == "lastcorp") | .count] | add' "$out/ops.json")"
 
-sleep 3
+echo "== around the page: the menu bar item and the Dock badge =="
+# Wait until the app reports a value of .native that satisfies the jq filter.
+wait_native() {
+  local file="$1" filter="$2" what="$3"
+  for _ in $(seq 1 45); do
+    jq -e ".native | $filter" "$file" >/dev/null 2>&1 && return 0
+    sleep 2
+  done
+  fail "$what: $(jq -c '{state, url, native}' "$file" 2>/dev/null)"
+}
+# The Dock badge as the system holds it, or nothing when the icon has no badge.
+dock_badge() {
+  lsappinfo info -only StatusLabel -app com.edgevector.lastcorp.desktop 2>/dev/null |
+    sed -n 's/.*"label"="\([^"]*\)".*/\1/p'
+}
+wait_native "$status" '.connected == true' "the app did not read the company from its page"
+jq -e '.native | (.working | tostring) as $working | .menu_bar != "--" and (.menu_bar | startswith($working))' "$status" >/dev/null ||
+  fail "the menu bar text does not show the working count: $(jq -c '.native' "$status")"
+[ "$(dock_badge)" = "$(jq -r '.native.dock_badge' "$status")" ] ||
+  fail "the Dock badge is '$(dock_badge)' but the app reports '$(jq -r '.native.dock_badge' "$status")'"
+around="menu bar text \"$(jq -r '.native.menu_bar' "$status")\" for $(jq -r '.native.employees' "$status") employees, $(jq -r '.native.unread' "$status") unread; the Dock badge matches"
 screencapture -x "$out/window.png" 2>/dev/null || true
+
+echo "== the server that the app started stops: the app starts it again =="
+reloads="$(jq -r '.native.reloads' "$status")"
+pkill -f "lastcorp serve --port $(jq -r '.port' "$status")" || fail "found no lastcorp serve process of the app to stop"
+for _ in $(seq 1 90); do
+  jq -e --arg old "$url" '.state == "ready" and .url != $old and ([.steps[] | select(. == "company_serving")] | length) == 2' \
+    "$status" >/dev/null 2>&1 && break
+  jq -e '.state == "failed"' "$status" >/dev/null 2>&1 && fail "after its server stopped the app reported: $(jq -r '.error // "no detail"' "$status")"
+  sleep 2
+done
+jq -e --arg old "$url" '.state == "ready" and .url != $old' "$status" >/dev/null ||
+  fail "the app did not start LastCorp again after its server stopped: $(jq -c '{state, url, steps, native}' "$status")"
+url="$(jq -r '.url' "$status")"
+curl -fsS -m 20 "$url" -o /dev/null || fail "the restarted LastCorp page does not answer on $url"
+wait_native "$status" ".connected == true and .reloads > $reloads" "the app did not report the restart"
+restart="the app started it again and showed the new page"
 
 echo "== quit the app; its server stops, LastDB stays =="
 quit="quit not shown"
@@ -163,6 +199,19 @@ for _ in $(seq 1 90); do
 done
 jq -e '.state == "ready" and .attached == true and .url == "http://127.0.0.1:3111/"' "$status2" >/dev/null ||
   fail "the app did not show the LastCorp that was already running: $(jq -c '{state, url, attached, error}' "$status2" 2>/dev/null)"
+
+echo "== that server restarts: the app waits, then loads the page again =="
+wait_native "$status2" '.connected == true' "the app did not read the company from the running server"
+kill "$owner_pid" 2>/dev/null || true
+pkill -f 'lastcorp serve --port 3111' 2>/dev/null || true
+wait_native "$status2" '.connected == false and .menu_bar == "--"' "the app did not notice that the server stopped"
+pgrep -f 'lastcorp serve' >/dev/null && fail "the app started a server while the owner's server was down"
+"$cli" app run lastcorp lastcorp serve --port 3111 > "$out/owner-serve-2.log" 2>&1 &
+owner_pid=$!
+wait_native "$status2" '.connected == true and .reloads == 1' "the app did not load the page again after the server came back"
+jq -e '.attached == true and .url == "http://127.0.0.1:3111/"' "$status2" >/dev/null || fail "the app left the owner's server"
+reconnect="the app started nothing while it was down, and loaded the page again when it answered"
+
 if osascript -e 'tell application id "com.edgevector.lastcorp.desktop" to quit' >/dev/null 2>&1; then
   sleep 5
 else
@@ -189,8 +238,12 @@ collect
   echo "| \`lastdb app status lastcorp\` | installed: $listing |"
   echo "| LastCorp page | answers on a local port |"
   echo "| \`lastdb ops --json\` | caller \`lastcorp\`, $calls requests |"
+  echo "| Around the page | $around |"
+  echo "| The app's server stopped | $restart |"
   echo "| Quit | $quit; LastDB still running |"
   echo "| LastCorp already running | $attach |"
+  echo "| That server restarted | $reconnect |"
+  echo "| Notification for new mail | not exercised: a new company has no mail to the owner |"
   echo "| Time from launch to the page | ${took}s |"
 } >> "$summary"
 echo "passed in ${took}s"
