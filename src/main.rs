@@ -19,6 +19,7 @@ mod time_util;
 mod tool_mcp;
 mod tools;
 mod web;
+mod work;
 
 use lastdb::{LastDbClient, LastDbError};
 use serde_json::{json, Value};
