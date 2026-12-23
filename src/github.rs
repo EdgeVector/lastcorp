@@ -722,7 +722,7 @@ pub async fn search_code(words: &str) -> Result<Vec<Value>, LastDbError> {
         return Err(error(
             409,
             "github_org",
-            "LASTCORP_GITHUB_ORG does not name the company's GitHub organization",
+            "This company has no GitHub organization set (LASTCORP_GITHUB_ORG), so there is no code to search. That blocks nothing: go on without it",
         ));
     }
     // Words only: a qualifier such as `org:` in the text could leave the company.

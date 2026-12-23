@@ -165,6 +165,9 @@ pub struct Agent {
     /// The boss gave this employee a break: it has no wake-up and works only on mail.
     #[serde(default)]
     pub on_break: bool,
+    /// The newest Brain record the first agent was told about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brain_seen: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -395,6 +398,7 @@ pub fn new_agent(
         secretary: Secretary::default(),
         employee: parent.is_none(),
         on_break: false,
+        brain_seen: None,
         created_at: now.clone(),
         updated_at: now,
     }

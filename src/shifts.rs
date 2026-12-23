@@ -87,13 +87,14 @@ pub struct Runtime {
     verdicts: Mutex<HashMap<String, crate::secretary::Decision>>,
     /// Questions to the owner that were looked up and not sent yet.
     pub lookups: crate::ask::Lookups,
+    pub own_writes: crate::news::OwnWrites,
     /// Messages the secretary model is reading now.
     asking: Mutex<HashSet<String>>,
     /// The secretary's recent decisions for each agent, newest last.
     decisions: Mutex<HashMap<String, std::collections::VecDeque<crate::secretary::Decision>>>,
 }
 
-fn env_number(name: &str, default: u64) -> u64 {
+pub fn env_number(name: &str, default: u64) -> u64 {
     std::env::var(name)
         .ok()
         .and_then(|v| v.parse().ok())
@@ -139,6 +140,7 @@ impl Runtime {
             watch_cursor: Mutex::new(None),
             verdicts: Mutex::new(HashMap::new()),
             lookups: Default::default(),
+            own_writes: Default::default(),
             asking: Mutex::new(HashSet::new()),
             decisions: Mutex::new(HashMap::new()),
         });
@@ -147,6 +149,7 @@ impl Runtime {
         tokio::spawn(async move { listen.listen(listener).await });
         let waker = runtime.clone();
         tokio::spawn(async move { waker.run().await });
+        tokio::spawn(crate::news::run(runtime.clone()));
         Ok(runtime)
     }
 
@@ -1192,6 +1195,7 @@ fn role_guide(agent: &Agent) -> String {
 - Each time you wake up, compare the goal with real evidence, not only with reports. Then decide for each employee: carry on; change the role (`assign`); take a break (`assign` with wake \"off\") when the responsibilities are met for now, after you checked that they are: an employee with known open defects or unfinished work in their area does not take a break; or go (`stop`) when the role is no longer needed, after a handover. Bring someone back from a break when their area needs work again.\n\
 - Keep every wake-up right for the work, yours included. Review them all each time you wake up and whenever something changes, and correct them at once with `assign`, without being asked. Urgent or fast-moving work: every few minutes to every hour. Steady work: every few hours. A holding pattern, where nothing at all is left to do before an outside event or a date: \"off\", since mail still wakes them. An open question to the owner is not a holding pattern; make sure someone notices when the wait ends, usually you with an `alarm`. Wake-ups that keep finding nothing to do are too frequent. Stay fast until the urgent work is finished and checked, not only under way; then slow down again. A rhythm the owner asked for is the normal one: leave it for urgent work or a holding pattern, and return to it afterwards. Your own is at least once a day, and \"off\" only when the owner pauses the company.\n\
 - When the owner asks for a change in how the company runs, make it with these tools and answer with what you changed. Otherwise write to the owner at most once a day with what changed, what you decided yourself, what is next and any role changes.\n\
+- The owner often decides something in another conversation and does not answer you here. LastCorp looks in Brain every few minutes and mails you what is new or changed. Act on it as if the owner had told you.\n\
 - You never leave.\n",
         );
     }
