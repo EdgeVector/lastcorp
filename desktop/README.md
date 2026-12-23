@@ -20,6 +20,22 @@ After an install that the app started, it shows three notices once, before the p
 recovery phrase exists and how to see it (`lastdb identity recovery-phrase`; the app never reads
 it), anonymous usage counts are on by default, and LastDB keeps running as a background service.
 
+## Around the page
+
+The page in the window is the same page a browser shows. The app adds four things around it
+(`src-tauri/src/native.rs`). One loop reads `/api/company` from the page's server every five
+seconds, and all four follow from that answer.
+
+| Piece | What it shows |
+|---|---|
+| Menu bar item | The number of employees in a turn, and `· N new` when the owner has unread mail. Its menu has the same two facts in words, **Open LastCorp**, and **Quit LastCorp**. The inbox line opens the page's inbox. `--` means the server does not answer. |
+| Dock badge | The owner's unread mail count. No badge when there is none. |
+| Notification | One when the unread count goes up while the app runs: the sender and subject for one new message, the count for more. Mail that was already unread when the app started sends none. |
+| Reload | When the server stops answering for ten seconds and answers again, the window loads the page again. If the app started the server and it has stopped, the app starts it again, once; if that fails the window shows the error and **Try again**. A server the app did not start is never started by the app. |
+
+Closing the window quits the app, as before. The menu bar item, the badge and notifications
+exist only while the app runs.
+
 ## How LastDB gets installed
 
 The app holds no download or verification code. It runs the installer that LastDB publishes

@@ -1,0 +1,269 @@
+//! The native pieces around the page: a menu bar item, the Dock badge, a notification for new
+//! mail, and a reload when the server comes back.
+//!
+//! One loop reads `/api/company`, the same address the page reads, and no more often than the
+//! page does. Everything here follows from that one answer.
+
+use std::time::Duration;
+
+use serde::Serialize;
+use serde_json::Value;
+use tauri::image::Image;
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::TrayIconBuilder;
+use tauri::{AppHandle, Manager, Url, Wry};
+use tauri_plugin_notification::NotificationExt;
+
+use crate::flow;
+
+const TRAY_ID: &str = "status";
+const WINDOW: &str = "main";
+const POLL: Duration = Duration::from_secs(5);
+/// Reads that fail in a row before the menu says that LastCorp does not answer.
+const MISSES: u32 = 2;
+/// The page's inbox button, in `src/ui.html` of this repository.
+const OPEN_INBOX: &str = "document.getElementById('inboxBtn')?.click()";
+
+/// What the native pieces show. It is part of the status file, so a machine can read it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Native {
+    /// The page answered the last read.
+    pub connected: bool,
+    /// Agents that have not left the company.
+    pub employees: usize,
+    /// Agents in a turn now.
+    pub working: usize,
+    /// Unread mail to the owner.
+    pub unread: usize,
+    /// The text beside the menu bar icon.
+    pub menu_bar: String,
+    /// The Dock badge. Empty means no badge.
+    pub dock_badge: String,
+    /// Notifications sent for new mail.
+    pub notifications: u32,
+    /// Times the window loaded the page again after the server came back.
+    pub reloads: u32,
+}
+
+/// The two menu lines that change.
+struct Lines {
+    working: MenuItem<Wry>,
+    inbox: MenuItem<Wry>,
+}
+
+/// The setup page that ships inside the app. The window goes back to it when the server that
+/// this app started has stopped.
+struct Home(Url);
+
+/// Build the menu bar item and start the loop. Call it once, from the app's setup.
+pub fn begin(app: &AppHandle) -> tauri::Result<()> {
+    let working = MenuItem::with_id(app, "working", "Looking for LastCorp", false, None::<&str>)?;
+    let inbox = MenuItem::with_id(app, "inbox", "Inbox", true, None::<&str>)?;
+    let open = MenuItem::with_id(app, "open", "Open LastCorp", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "Quit LastCorp", true, None::<&str>)?;
+    let rule = PredefinedMenuItem::separator(app)?;
+    let menu = Menu::with_items(app, &[&working, &inbox, &rule, &open, &quit])?;
+    TrayIconBuilder::with_id(TRAY_ID)
+        .icon_templated(Image::from_bytes(include_bytes!("../icons/tray.png"))?)
+        .tooltip("LastCorp")
+        .menu(&menu)
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "open" => show_window(app, false),
+            "inbox" => show_window(app, true),
+            // The same exit as Quit in the app menu, so a server this app started is stopped.
+            "quit" => app.exit(0),
+            _ => {}
+        })
+        .build(app)?;
+    app.manage(Lines { working, inbox });
+    if let Some(home) = app.get_webview_window(WINDOW).and_then(|w| w.url().ok()) {
+        app.manage(Home(home));
+    }
+    let app = app.clone();
+    std::thread::spawn(move || watch(&app));
+    Ok(())
+}
+
+fn show_window(app: &AppHandle, inbox: bool) {
+    let Some(window) = app.get_webview_window(WINDOW) else {
+        return;
+    };
+    let _ = window.unminimize();
+    let _ = window.show();
+    let _ = window.set_focus();
+    if inbox {
+        let _ = window.eval(OPEN_INBOX);
+    }
+}
+
+fn get(url: &str) -> Option<Value> {
+    let body = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(3))
+        .build()
+        .get(url)
+        .call()
+        .ok()?
+        .into_string()
+        .ok()?;
+    serde_json::from_str(&body).ok()
+}
+
+/// Employees, employees in a turn, and the owner's unread mail.
+fn counts(page: &str) -> Option<(usize, usize, usize)> {
+    let company = get(&format!("{page}api/company"))?;
+    let agents = company.get("agents")?.as_array()?;
+    let employees = agents.iter().filter(|a| a["state"] != "left").count();
+    let working = agents.iter().filter(|a| a["in_turn"] == true).count();
+    let unread = company.get("owner_unread")?.as_u64()? as usize;
+    Some((employees, working, unread))
+}
+
+/// The sender and subject of the newest unread mail to the owner.
+fn newest_unread(page: &str) -> Option<(String, String)> {
+    let mail = get(&format!("{page}api/owner/mail"))?;
+    let newest = mail
+        .get("mail")?
+        .as_array()?
+        .iter()
+        .find(|m| m["unread"] == true)?;
+    Some((
+        newest.get("from")?.as_str()?.to_owned(),
+        newest.get("subject")?.as_str()?.to_owned(),
+    ))
+}
+
+fn notify(app: &AppHandle, page: &str, new: usize) -> bool {
+    let (title, body) = match newest_unread(page) {
+        Some((from, subject)) if new == 1 => (format!("Mail from {from}"), subject),
+        _ => (
+            "LastCorp".to_owned(),
+            format!("{new} new messages in your inbox"),
+        ),
+    };
+    app.notification()
+        .builder()
+        .title(title)
+        .body(body)
+        .show()
+        .is_ok()
+}
+
+fn menu_bar(native: &Native) -> String {
+    match (native.connected, native.unread) {
+        (false, _) => "--".to_owned(),
+        (true, 0) => native.working.to_string(),
+        (true, unread) => format!("{} · {unread} new", native.working),
+    }
+}
+
+fn working_line(native: &Native) -> String {
+    match (native.connected, native.working) {
+        (false, _) => "LastCorp is not answering".to_owned(),
+        (true, 0) => format!("No one is working ({} employees)", native.employees),
+        (true, working) => format!("{working} of {} employees working", native.employees),
+    }
+}
+
+fn inbox_line(native: &Native) -> String {
+    match native.unread {
+        0 => "Inbox".to_owned(),
+        unread => format!("Inbox ({unread} unread)"),
+    }
+}
+
+/// Put `native` in the menu bar, on the Dock icon and in the status file.
+fn show(app: &AppHandle, native: &Native) {
+    if let Some(tray) = app.tray_by_id(TRAY_ID) {
+        let _ = tray.set_title(Some(&native.menu_bar));
+    }
+    if let Some(lines) = app.try_state::<Lines>() {
+        let _ = lines.working.set_text(working_line(native));
+        let _ = lines.inbox.set_text(inbox_line(native));
+    }
+    if let Some(window) = app.get_webview_window(WINDOW) {
+        let badge = (native.unread > 0).then_some(native.unread as i64);
+        let _ = window.set_badge_count(badge);
+    }
+    flow::set_native(app, native.clone());
+}
+
+/// The server answers again. Load its page again, so the window shows the server that runs now.
+fn reload(app: &AppHandle, page: &str) -> bool {
+    let (Some(window), Ok(url)) = (app.get_webview_window(WINDOW), Url::parse(page)) else {
+        return false;
+    };
+    window.navigate(url).is_ok()
+}
+
+/// The server that this app started has stopped. Show the setup page and start it again, once.
+/// A server that this app did not start is never started here: its owner restarts it, and the
+/// loop loads the page again when it answers.
+fn start_again(app: &AppHandle) -> bool {
+    let (Some(window), Some(home)) = (app.get_webview_window(WINDOW), app.try_state::<Home>())
+    else {
+        return false;
+    };
+    flow::stopped(app);
+    if window.navigate(home.0.clone()).is_err() {
+        return false;
+    }
+    flow::retry(app.clone());
+    true
+}
+
+fn watch(app: &AppHandle) {
+    let mut native = Native::default();
+    let mut shown: Option<Native> = None;
+    let mut misses = 0u32;
+    // The server went away and its owner restarts it. Load the page again when it answers.
+    let mut reload_on_return = false;
+    // The unread count at the last read. A notification needs an earlier count to compare with.
+    let mut unread_before: Option<usize> = None;
+    loop {
+        std::thread::sleep(POLL);
+        let Some((page, attached)) = flow::page(app) else {
+            continue;
+        };
+        match counts(&page) {
+            Some((employees, working, unread)) => {
+                if reload_on_return && attached && reload(app, &page) {
+                    native.reloads += 1;
+                }
+                reload_on_return = false;
+                misses = 0;
+                native.connected = true;
+                native.employees = employees;
+                native.working = working;
+                native.unread = unread;
+                if let Some(before) = unread_before {
+                    if unread > before && notify(app, &page, unread - before) {
+                        native.notifications += 1;
+                    }
+                }
+                unread_before = Some(unread);
+            }
+            None => {
+                misses += 1;
+                if misses < MISSES {
+                    continue;
+                }
+                native.connected = false;
+                native.working = 0;
+                if attached {
+                    reload_on_return = true;
+                } else if flow::company_stopped(app) && start_again(app) {
+                    native.reloads += 1;
+                }
+            }
+        }
+        native.menu_bar = menu_bar(&native);
+        native.dock_badge = match native.unread {
+            0 => String::new(),
+            unread => unread.to_string(),
+        };
+        if shown.as_ref() != Some(&native) {
+            show(app, &native);
+            shown = Some(native.clone());
+        }
+    }
+}
