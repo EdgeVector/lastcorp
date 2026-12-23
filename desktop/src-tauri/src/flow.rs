@@ -1,0 +1,327 @@
+//! First run, as one loop: look at the Mac, take the one step its state needs, look again.
+//!
+//! | State of the Mac | Step |
+//! |---|---|
+//! | LastDB is not installed | Wait for the Install button, then download, verify and set up LastDB. |
+//! | LastDB is installed and stopped, or the app's listing is not installed | `lastdb setup --app`. |
+//! | Ready | Start `lastcorp serve` through the launcher and show its page. |
+
+use std::fs::{self, File};
+use std::net::TcpListener;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use tauri::{AppHandle, Emitter, Manager, State as Managed};
+
+use crate::lastdb::{self, Probe, APP_COMMAND, APP_ID};
+use crate::release;
+use crate::status::{State, Status};
+
+/// Set to `1` to press Install and Continue without a person. The same functions run as for
+/// the buttons. It exists so that a machine can prove the first run.
+const AUTORUN_ENV: &str = "LASTCORP_DESKTOP_AUTORUN";
+const NOTICES_MARKER: &str = "notices-pending";
+const SERVE_WAIT: Duration = Duration::from_secs(120);
+
+#[derive(Default)]
+pub struct Shared {
+    inner: Mutex<Inner>,
+}
+
+#[derive(Default)]
+struct Inner {
+    status: Status,
+    busy: bool,
+    company: Option<Child>,
+}
+
+fn autorun() -> bool {
+    std::env::var_os(AUTORUN_ENV).is_some_and(|v| v == "1")
+}
+
+fn update(app: &AppHandle, change: impl FnOnce(&mut Status)) {
+    let shared = app.state::<Shared>();
+    let snapshot = {
+        let mut inner = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        change(&mut inner.status);
+        inner.status.clone()
+    };
+    snapshot.write_file();
+    let _ = app.emit("status", snapshot);
+}
+
+fn enter(app: &AppHandle, state: State, message: &str) {
+    update(app, |s| {
+        s.state = state;
+        s.message = message.to_owned();
+        s.error = None;
+    });
+}
+
+fn step_done(app: &AppHandle, step: &str) {
+    update(app, |s| s.steps.push(step.to_owned()));
+}
+
+fn current(app: &AppHandle) -> State {
+    let shared = app.state::<Shared>();
+    let inner = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+    inner.status.state
+}
+
+fn marker(app: &AppHandle) -> Result<PathBuf, String> {
+    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    Ok(dir.join(NOTICES_MARKER))
+}
+
+fn install_lastdb_now(app: &AppHandle) -> Result<(), String> {
+    enter(app, State::Installing, "Installing LastDB");
+    let work = app.path().app_cache_dir().map_err(|e| e.to_string())?;
+    let unpacked =
+        release::fetch_verified(&work, &|message| enter(app, State::Installing, message))?;
+    step_done(app, "lastdb_downloaded_and_verified");
+    enter(app, State::Installing, "Starting LastDB");
+    // Setup copies the two programs into the LastDB home, links the command and starts the
+    // login service. From here on LastDB updates itself.
+    lastdb::setup(&unpacked.cli(), false)?;
+    fs::write(marker(app)?, b"1\n").map_err(|e| e.to_string())?;
+    update(app, |s| {
+        s.lastdb_version = Some(unpacked.version.clone());
+        s.lastdb_installed_by_app = true;
+        s.steps.push("lastdb_set_up".to_owned());
+    });
+    let _ = fs::remove_dir_all(&unpacked.dir);
+    Ok(())
+}
+
+fn drive(app: &AppHandle, mut may_install: bool) -> Result<(), String> {
+    for _ in 0..4 {
+        enter(app, State::Checking, "Looking for LastDB");
+        match lastdb::probe() {
+            Probe::NotInstalled if may_install => {
+                install_lastdb_now(app)?;
+                may_install = false;
+            }
+            Probe::NotInstalled => {
+                enter(app, State::NeedsLastdb, "LastDB is not installed");
+                return Ok(());
+            }
+            Probe::NeedsSetup(cli) => {
+                enter(app, State::SettingUp, "Setting up LastCorp in LastDB");
+                lastdb::setup(&cli, true)?;
+                step_done(app, "app_set_up");
+            }
+            Probe::Ready(cli) => {
+                if marker(app)?.exists() {
+                    enter(app, State::Notices, "LastDB is installed");
+                    return Ok(());
+                }
+                return start_company(app, &cli);
+            }
+        }
+    }
+    Err("LastDB did not become ready after setup".into())
+}
+
+/// One pass of the loop. Only one runs at a time.
+fn run(app: &AppHandle, may_install: bool) {
+    let shared = app.state::<Shared>();
+    {
+        let mut inner = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.busy {
+            return;
+        }
+        inner.busy = true;
+    }
+    let outcome = drive(app, may_install);
+    shared.inner.lock().unwrap_or_else(|e| e.into_inner()).busy = false;
+    if let Err(message) = outcome {
+        update(app, |s| {
+            s.state = State::Failed;
+            s.error = Some(message);
+        });
+        return;
+    }
+    if autorun() {
+        match current(app) {
+            State::NeedsLastdb => press_install(app),
+            State::Notices => press_continue(app),
+            _ => {}
+        }
+    }
+}
+
+fn in_background(app: &AppHandle, work: impl FnOnce(AppHandle) + Send + 'static) {
+    let app = app.clone();
+    std::thread::spawn(move || work(app));
+}
+
+/// What the Install button does.
+fn press_install(app: &AppHandle) {
+    in_background(app, |app| run(&app, true));
+}
+
+/// What the Continue button under the notices does.
+fn press_continue(app: &AppHandle) {
+    in_background(app, |app| {
+        if let Ok(path) = marker(&app) {
+            let _ = fs::remove_file(path);
+        }
+        step_done(&app, "notices_acknowledged");
+        run(&app, false);
+    });
+}
+
+pub fn begin(app: AppHandle) {
+    in_background(&app, |app| run(&app, false));
+}
+
+#[tauri::command]
+pub fn get_status(shared: Managed<'_, Shared>) -> Status {
+    shared
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .status
+        .clone()
+}
+
+#[tauri::command]
+pub fn install_lastdb(app: AppHandle) {
+    press_install(&app);
+}
+
+#[tauri::command]
+pub fn acknowledge_notices(app: AppHandle) {
+    press_continue(&app);
+}
+
+#[tauri::command]
+pub fn retry(app: AppHandle) {
+    in_background(&app, |app| run(&app, false));
+}
+
+fn free_port() -> Result<u16, String> {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(|e| format!("no free port: {e}"))?;
+    listener
+        .local_addr()
+        .map(|a| a.port())
+        .map_err(|e| e.to_string())
+}
+
+fn answers(url: &str) -> bool {
+    ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .get(url)
+        .call()
+        .is_ok()
+}
+
+fn log_tail(path: &Path) -> String {
+    let text = fs::read_to_string(path).unwrap_or_default();
+    let lines: Vec<&str> = text.lines().collect();
+    lines[lines.len().saturating_sub(8)..].join("\n")
+}
+
+fn start_company(app: &AppHandle, cli: &Path) -> Result<(), String> {
+    enter(app, State::Starting, "Starting LastCorp");
+    stop_company(app);
+    let port = free_port()?;
+    let url = format!("http://127.0.0.1:{port}/");
+    let log_dir = app.path().app_log_dir().map_err(|e| e.to_string())?;
+    fs::create_dir_all(&log_dir)
+        .map_err(|e| format!("cannot create {}: {e}", log_dir.display()))?;
+    let log_path = log_dir.join("company.log");
+    let log =
+        File::create(&log_path).map_err(|e| format!("cannot write {}: {e}", log_path.display()))?;
+    let log_err = log.try_clone().map_err(|e| e.to_string())?;
+
+    // The LastDB launcher starts the installed app command with its own socket and limits.
+    // The child gets its own process group so that quitting stops the launcher and the server.
+    let mut child = lastdb::command(cli)
+        .args([
+            "app",
+            "run",
+            APP_ID,
+            APP_COMMAND,
+            "serve",
+            "--port",
+            &port.to_string(),
+        ])
+        .stdout(Stdio::from(log))
+        .stderr(Stdio::from(log_err))
+        .process_group(0)
+        .spawn()
+        .map_err(|e| format!("could not start LastCorp: {e}"))?;
+
+    let started = Instant::now();
+    loop {
+        if let Some(exit) = child.try_wait().map_err(|e| e.to_string())? {
+            return Err(format!(
+                "LastCorp stopped while starting ({exit}).\n{}",
+                log_tail(&log_path)
+            ));
+        }
+        if answers(&url) {
+            break;
+        }
+        if started.elapsed() > SERVE_WAIT {
+            signal_group(&child, "-TERM");
+            let _ = child.wait();
+            return Err(format!(
+                "LastCorp did not answer on {url}.\n{}",
+                log_tail(&log_path)
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    app.state::<Shared>()
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .company = Some(child);
+    update(app, |s| {
+        s.state = State::Ready;
+        s.message = "LastCorp is running".to_owned();
+        s.error = None;
+        s.url = Some(url.clone());
+        s.port = Some(port);
+        s.steps.push("company_serving".to_owned());
+    });
+    Ok(())
+}
+
+fn signal_group(child: &Child, signal: &str) {
+    let group = format!("-{}", child.id());
+    let _ = Command::new("/bin/kill")
+        .args([signal, "--", &group])
+        .status();
+}
+
+/// Stop the server this window started. LastDB itself keeps running.
+pub fn stop_company(app: &AppHandle) {
+    let child = app
+        .state::<Shared>()
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .company
+        .take();
+    let Some(mut child) = child else {
+        return;
+    };
+    signal_group(&child, "-TERM");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    signal_group(&child, "-KILL");
+    let _ = child.wait();
+}

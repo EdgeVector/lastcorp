@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>LastCorp</title>
+  <link rel="stylesheet" href="app.css">
+</head>
+<body>
+  <main>
+    <h1>LastCorp</h1>
+
+    <section id="working" hidden>
+      <p id="working-message" class="lead"></p>
+      <p class="quiet">This can take a few minutes the first time.</p>
+    </section>
+
+    <section id="needs-lastdb" hidden>
+      <p class="lead">LastCorp keeps your data in LastDB on this Mac.</p>
+      <p>LastDB is not installed yet. Installing it downloads the current LastDB release, checks it against LastDB's signed release list, and starts it as a background service.</p>
+      <button id="install" type="button">Install LastDB</button>
+    </section>
+
+    <section id="notices" hidden>
+      <p class="lead">LastDB is installed. Three things to know.</p>
+      <ol>
+        <li><strong>Your recovery phrase.</strong> LastDB made an identity for you with a 24-word recovery phrase. The phrase is the only way to restore a LastDB Cloud backup on another Mac. To see it, open Terminal and run <code>lastdb identity recovery-phrase</code>, then keep it somewhere safe.</li>
+        <li><strong>Usage counts.</strong> LastDB sends anonymous usage counts by default. They hold no data, names or paths. To turn them off, run <code>lastdb telemetry usage off</code>.</li>
+        <li><strong>A background service.</strong> LastDB keeps running after you quit LastCorp and starts when you log in. Other LastDB apps use the same database. LastDB updates itself.</li>
+      </ol>
+      <button id="continue" type="button">Continue</button>
+    </section>
+
+    <section id="failed" hidden>
+      <p class="lead">Setup did not finish.</p>
+      <pre id="error"></pre>
+      <button id="retry" type="button">Try again</button>
+    </section>
+  </main>
+  <script src="app.js"></script>
+</body>
+</html>

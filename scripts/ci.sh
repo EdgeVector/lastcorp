@@ -12,6 +12,7 @@ bash -n scripts/registry-prepare.sh
 bash -n scripts/app-check.sh
 bash -n scripts/release-asset.sh
 bash -n scripts/run-manifest-steps.sh
+bash -n scripts/desktop-first-run-proof.sh
 
 echo "== ui js syntax =="
 python3 - <<'PY'
