@@ -242,7 +242,7 @@ fn start_company(app: &AppHandle, cli: &Path) -> Result<(), String> {
 
     // The LastDB launcher starts the installed app command with its own socket and limits.
     // The child gets its own process group so that quitting stops the launcher and the server.
-    let mut child = lastdb::command(cli)
+    let child = lastdb::command(cli)
         .args([
             "app",
             "run",
@@ -257,10 +257,29 @@ fn start_company(app: &AppHandle, cli: &Path) -> Result<(), String> {
         .process_group(0)
         .spawn()
         .map_err(|e| format!("could not start LastCorp: {e}"))?;
+    // Hand the child over before waiting for it, so that quitting during the wait stops it.
+    let shared = app.state::<Shared>();
+    shared
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .company = Some(child);
 
     let started = Instant::now();
     loop {
-        if let Some(exit) = child.try_wait().map_err(|e| e.to_string())? {
+        let exit = {
+            let mut inner = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+            match inner.company.as_mut() {
+                Some(child) => child.try_wait().map_err(|e| e.to_string())?,
+                None => return Err("LastCorp was stopped while starting".into()),
+            }
+        };
+        if let Some(exit) = exit {
+            shared
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .company = None;
             return Err(format!(
                 "LastCorp stopped while starting ({exit}).\n{}",
                 log_tail(&log_path)
@@ -270,8 +289,7 @@ fn start_company(app: &AppHandle, cli: &Path) -> Result<(), String> {
             break;
         }
         if started.elapsed() > SERVE_WAIT {
-            signal_group(&child, "-TERM");
-            let _ = child.wait();
+            stop_company(app);
             return Err(format!(
                 "LastCorp did not answer on {url}.\n{}",
                 log_tail(&log_path)
@@ -279,11 +297,6 @@ fn start_company(app: &AppHandle, cli: &Path) -> Result<(), String> {
         }
         std::thread::sleep(Duration::from_millis(500));
     }
-    app.state::<Shared>()
-        .inner
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .company = Some(child);
     update(app, |s| {
         s.state = State::Ready;
         s.message = "LastCorp is running".to_owned();
