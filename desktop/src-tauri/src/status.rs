@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use serde::Serialize;
 
 use crate::native::Native;
+use crate::update::Update;
 
 /// When set, every status change is also written to this file as JSON.
 pub const STATUS_FILE_ENV: &str = "LASTCORP_DESKTOP_STATUS_FILE";
@@ -42,6 +43,8 @@ pub struct Status {
     pub steps: Vec<String>,
     /// The menu bar item, the Dock badge and what else surrounds the page.
     pub native: Native,
+    /// Whether a newer build of this app is published, downloaded and ready.
+    pub update: Update,
 }
 
 impl Status {

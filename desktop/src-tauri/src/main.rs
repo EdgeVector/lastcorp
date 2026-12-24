@@ -4,7 +4,7 @@
 //! makes sure LastDB and that app are on the Mac, starts `lastcorp serve` through the LastDB
 //! launcher, and shows its page. Around the page it keeps a menu bar item, the Dock badge and a
 //! notification for new mail (`native.rs`). Closing the window leaves the app in the menu bar;
-//! Quit ends it.
+//! Quit ends it. The app replaces itself with a newer published build (`update.rs`).
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod flow;
@@ -12,6 +12,7 @@ mod installer;
 mod lastdb;
 mod native;
 mod status;
+mod update;
 
 use tauri::{Manager, RunEvent, WindowEvent};
 
@@ -35,12 +36,17 @@ fn main() {
         .setup(|app| {
             flow::begin(app.handle().clone());
             native::begin(app.handle())?;
+            update::begin(app.handle());
             Ok(())
         })
         .build(tauri::generate_context!())
         .expect("the LastCorp window could not start");
     app.run(|handle, event| match event {
-        RunEvent::Exit => flow::stop_company(handle),
+        RunEvent::Exit => {
+            flow::stop_company(handle);
+            // A newer build that is downloaded and checked takes this one's place now.
+            update::finish(handle);
+        }
         // A click on the Dock icon, or opening the app again, while the window is put away.
         #[cfg(target_os = "macos")]
         RunEvent::Reopen { .. } => native::show_window(handle, false),

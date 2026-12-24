@@ -14,7 +14,34 @@ the Developer ID and notarized by Apple, and so is the disk image.
 
 The address does not change. Every build of `main` that touches the app replaces the file
 after it has passed the first-run proof below. The same release also holds `LastCorp.app.zip`
-(the same bundle, for a program that installs it) and `SHA256SUMS`.
+(the same bundle, for a program that installs it), `SHA256SUMS` and `latest.json`, which names
+the build.
+
+## Updates
+
+The app keeps itself current. Fifteen seconds after it starts, and every six hours while it
+runs, it reads `latest.json` from the release (ten minutes after a check that could not finish). When that names a build with a higher number,
+the app downloads `LastCorp.app.zip` and checks it:
+
+| Check | Why |
+|---|---|
+| The archive has the checksum that `latest.json` names | The two files belong together. |
+| The bundle meets the running app's own signing requirement | Same Developer ID team, same app. |
+| Apple notarized it | Gatekeeper accepts it. |
+| Its build number is the one named, and higher than the running one | Never an older build. |
+
+A build that passes is ready. The menu bar item then offers **Restart to update**, and one
+notification says so. Nothing is replaced while the app runs. The new build takes the old
+one's place when the app quits, and **Restart to update** quits, swaps and starts the app
+again. A server that this app started stops with the app, as on every quit; a LastCorp that
+was already running is left alone. If the swap fails, the old build stays and the reason is in
+`~/Library/Logs/com.edgevector.lastcorp.desktop/update.log`.
+
+The build number is the time of the commit (`CFBundleVersion`), so a later commit of `main` is
+a higher build. A copy does not update itself when it is not signed with a Developer ID, when
+macOS runs it from a temporary place (a download that was never moved), or when its folder
+cannot be written; the status file says which. `lastcorp open` installs the app when it is
+missing and never replaces one; the app's own updater does that.
 
 ## First run
 
@@ -38,7 +65,7 @@ seconds, and all four follow from that answer.
 
 | Piece | What it shows |
 |---|---|
-| Menu bar item | The number of employees in a turn, and `· N new` when the owner has unread mail. Its menu has the same two facts in words, **Open LastCorp**, and **Quit LastCorp**. The inbox line opens the page's inbox. `--` means the server does not answer. |
+| Menu bar item | The number of employees in a turn, and `· N new` when the owner has unread mail. Its menu has the same two facts in words, **Open LastCorp**, a line about updates (see Updates above), and **Quit LastCorp**. The inbox line opens the page's inbox. `--` means the server does not answer. |
 | Dock badge | The owner's unread mail count. No badge when there is none. |
 | Notification | One when the unread count goes up while the app runs: the sender and subject for one new message, the count for more. Mail that was already unread when the app started sends none. |
 | Reload | When the server stops answering for ten seconds and answers again, the window loads the page again. If the app started the server and it has stopped, the app starts it again, once; if that fails the window shows the error and **Try again**. A server the app did not start is never started by the app. |
@@ -103,15 +130,24 @@ then builds the disk image from the stapled bundle (`scripts/desktop-dmg.sh`) an
 notarizes and staples the image too. A run that cannot read them, such as a pull request from a
 fork, says so in its summary, keeps the ad-hoc signature and publishes nothing.
 
+With the Developer ID the signing script also writes an older build: the same bundle with
+build number 1 and the same signature. It is never published. The first-run job serves the
+zip and its `latest.json` on a local address, starts the older build there twice, and checks
+that a quit installs the bundle under test and that **Restart to update** installs it and
+starts it.
+
 On `main`, after the first-run proof has passed, `desktop-publish` replaces the files of the
 release `desktop` (`scripts/desktop-release.sh`) and then downloads them from the public address
-with no token and compares them with what it uploaded.
+with no token and compares them with what it uploaded. `latest.json` goes last. A build that is
+older than the published one replaces nothing.
 
-## Two environment variables, for the proof
+## Three environment variables, for the proof
 
-- `LASTCORP_DESKTOP_AUTORUN=1` presses Install and Continue without a person. It calls the
-  same functions as the buttons.
+- `LASTCORP_DESKTOP_AUTORUN=1` presses Install, Continue and Restart to update without a
+  person. It calls the same functions as the buttons.
 - `LASTCORP_DESKTOP_STATUS_FILE=<path>` also writes every status change to that file as JSON.
+- `LASTCORP_DESKTOP_UPDATE_URL=<address>` reads `latest.json` and the archive from another
+  address. The checks on the download stay the same.
 
 ## Icon
 

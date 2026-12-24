@@ -1,10 +1,11 @@
 [package]
 autotests = false
 name = "lastcorp-desktop"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "LastCorp in a window: sets up LastDB on first run, then shows the owner's page"
 publish = false
+repository = "https://github.com/EdgeVector/lastcorp"
 
 # This crate builds on its own. The root package is the registry app.
 [workspace]

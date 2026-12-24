@@ -20,9 +20,10 @@ use crate::installer;
 use crate::lastdb::{self, Probe, APP_COMMAND, APP_ID};
 use crate::native::Native;
 use crate::status::{State, Status};
+use crate::update::Update;
 
-/// Set to `1` to press Install and Continue without a person. The same functions run as for
-/// the buttons. It exists so that a machine can prove the first run.
+/// Set to `1` to press Install, Continue and Restart to update without a person. The same
+/// functions run as for the buttons. It exists so that a machine can prove the first run.
 const AUTORUN_ENV: &str = "LASTCORP_DESKTOP_AUTORUN";
 const NOTICES_MARKER: &str = "notices-pending";
 const SERVE_WAIT: Duration = Duration::from_secs(120);
@@ -42,7 +43,7 @@ struct Inner {
     company: Option<Child>,
 }
 
-fn autorun() -> bool {
+pub fn autorun() -> bool {
     std::env::var_os(AUTORUN_ENV).is_some_and(|v| v == "1")
 }
 
@@ -232,6 +233,10 @@ pub fn stopped(app: &AppHandle) {
 
 pub fn set_native(app: &AppHandle, native: Native) {
     update(app, |s| s.native = native);
+}
+
+pub fn set_update(app: &AppHandle, state: Update) {
+    update(app, |s| s.update = state);
 }
 
 fn free_port() -> Result<u16, String> {

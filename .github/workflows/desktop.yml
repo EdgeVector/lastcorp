@@ -1,12 +1,16 @@
 # The desktop app (desktop/): build the Mac bundle, then prove its first run on a clean Mac.
 #
-# desktop-build      format and lint, build LastCorp.app, sign it, put it in a disk image,
-#                    upload both
+# desktop-build      format and lint, build LastCorp.app with a build number, sign it, put it
+#                    in a disk image, upload both with latest.json, which names the build
 # desktop-first-run  a runner with no LastDB copies the app out of the disk image and starts
 #                    it; the app installs LastDB and LastCorp and shows the page; the job
-#                    checks the result from outside
+#                    checks the result from outside; then an older build updates itself to
+#                    this one
 # desktop-publish    main only, Developer ID builds only: replace the files of the public
 #                    release `desktop` and fetch them back from the public address
+#
+# The build number is the time of the commit, so a later commit of main is a higher build.
+# The app updates itself to a published build with a higher number (desktop/src-tauri/src/update.rs).
 #
 # Signing: the build gives the bundle an ad-hoc signature. When the run can read the six Apple
 # values, a separate step signs the bundle with the Developer ID and the hardened runtime,
@@ -101,7 +105,14 @@ jobs:
         working-directory: desktop/src-tauri
         env:
           APPLE_SIGNING_IDENTITY: '-'
-        run: npx --yes @tauri-apps/cli@2.13.1 build --bundles app
+        run: |
+          set -euo pipefail
+          build="$(git show -s --format=%ct HEAD)"
+          npx --yes @tauri-apps/cli@2.13.1 build --bundles app \
+            --config "{\"bundle\":{\"macOS\":{\"bundleVersion\":\"$build\"}}}"
+          plist=target/release/bundle/macos/LastCorp.app/Contents/Info.plist
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$plist")" = "$build"
+          echo "Build number: $build" >> "$GITHUB_STEP_SUMMARY"
       - name: Sign with the Developer ID, notarize and staple
         if: ${{ steps.signing.outputs.mode == 'developer-id' }}
         env:
@@ -113,8 +124,11 @@ jobs:
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/desktop"
-          bash scripts/desktop-sign.sh desktop/src-tauri/target/release/bundle/macos/LastCorp.app "$RUNNER_TEMP/desktop/LastCorp.dmg"
+          mkdir -p "$RUNNER_TEMP/desktop" "$RUNNER_TEMP/desktop-previous"
+          # The third file is this bundle with build number 1 and the same Developer ID
+          # signature. The first-run job starts it to prove that an older build updates itself.
+          bash scripts/desktop-sign.sh desktop/src-tauri/target/release/bundle/macos/LastCorp.app \
+            "$RUNNER_TEMP/desktop/LastCorp.dmg" "$RUNNER_TEMP/desktop-previous/LastCorp-previous.app.zip"
       - name: Package the bundle
         working-directory: desktop/src-tauri
         run: |
@@ -127,6 +141,12 @@ jobs:
           [ -f "$RUNNER_TEMP/desktop/LastCorp.dmg" ] ||
             bash ../../scripts/desktop-dmg.sh "$app" "$RUNNER_TEMP/desktop/LastCorp.dmg"
           (cd "$RUNNER_TEMP/desktop" && shasum -a 256 LastCorp.dmg LastCorp.app.zip > SHA256SUMS && cat SHA256SUMS)
+          # What a running app reads to learn that a newer build is published.
+          jq -n --argjson build "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Contents/Info.plist")" \
+            --arg commit "$GITHUB_SHA" \
+            --arg sha256 "$(shasum -a 256 "$RUNNER_TEMP/desktop/LastCorp.app.zip" | cut -d' ' -f1)" \
+            '{build: $build, commit: $commit, archive: "LastCorp.app.zip", sha256: $sha256}' > "$RUNNER_TEMP/desktop/latest.json"
+          cat "$RUNNER_TEMP/desktop/latest.json"
           {
             echo
             echo '```'
@@ -140,6 +160,13 @@ jobs:
           path: ${{ runner.temp }}/desktop
           if-no-files-found: error
           retention-days: 14
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ steps.signing.outputs.mode == 'developer-id' }}
+        with:
+          name: lastcorp-desktop-previous-${{ github.sha }}
+          path: ${{ runner.temp }}/desktop-previous
+          if-no-files-found: error
+          retention-days: 3
 
   first-run:
     name: desktop-first-run
@@ -159,12 +186,19 @@ jobs:
         with:
           name: lastcorp-desktop-${{ github.sha }}
           path: ${{ runner.temp }}/desktop
-      - name: First run on a Mac with no LastDB
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ needs.build.outputs.signing == 'developer-id' }}
+        with:
+          name: lastcorp-desktop-previous-${{ github.sha }}
+          path: ${{ runner.temp }}/desktop-previous
+      - name: First run on a Mac with no LastDB, then an update
         run: |
           set -euo pipefail
           (cd "$RUNNER_TEMP/desktop" && shasum -a 256 -c SHA256SUMS)
-          # The disk image is what a person downloads. The zip must hold the same bundle.
-          bash scripts/desktop-first-run-proof.sh "$RUNNER_TEMP/desktop/LastCorp.dmg" "$RUNNER_TEMP/desktop-proof" "$RUNNER_TEMP/desktop/LastCorp.app.zip"
+          # The disk image is what a person downloads. The zip must hold the same bundle. An
+          # ad-hoc build has no older build to update from, and the proof says so.
+          bash scripts/desktop-first-run-proof.sh "$RUNNER_TEMP/desktop/LastCorp.dmg" "$RUNNER_TEMP/desktop-proof" \
+            "$RUNNER_TEMP/desktop/LastCorp.app.zip" "$RUNNER_TEMP/desktop-previous/LastCorp-previous.app.zip"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ always() }}
         with:
@@ -184,7 +218,7 @@ jobs:
     if: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && needs.build.outputs.signing == 'developer-id' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    # One writer at a time for the release's three files, whatever started the run. A push and
+    # One writer at a time for the release's files, whatever started the run. A push and
     # a manual run of main are in different workflow groups, so the job has its own.
     concurrency:
       group: desktop-publish

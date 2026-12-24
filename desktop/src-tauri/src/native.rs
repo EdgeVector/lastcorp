@@ -16,7 +16,7 @@ use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Manager, Url, Wry};
 use tauri_plugin_notification::NotificationExt;
 
-use crate::flow;
+use crate::{flow, update};
 
 const TRAY_ID: &str = "status";
 const WINDOW: &str = "main";
@@ -54,10 +54,11 @@ pub struct Native {
 #[derive(Default)]
 struct Closed(AtomicBool);
 
-/// The two menu lines that change.
+/// The menu lines that change.
 struct Lines {
     working: MenuItem<Wry>,
     inbox: MenuItem<Wry>,
+    update: MenuItem<Wry>,
 }
 
 /// The setup page that ships inside the app. The window goes back to it when the server that
@@ -69,9 +70,11 @@ pub fn begin(app: &AppHandle) -> tauri::Result<()> {
     let working = MenuItem::with_id(app, "working", "Looking for LastCorp", false, None::<&str>)?;
     let inbox = MenuItem::with_id(app, "inbox", "Inbox", true, None::<&str>)?;
     let open = MenuItem::with_id(app, "open", "Open LastCorp", true, None::<&str>)?;
+    // The updater sets this line. It can be chosen only while a newer build is ready.
+    let update = MenuItem::with_id(app, "update", "Checking for updates", false, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit LastCorp", true, None::<&str>)?;
     let rule = PredefinedMenuItem::separator(app)?;
-    let menu = Menu::with_items(app, &[&working, &inbox, &rule, &open, &quit])?;
+    let menu = Menu::with_items(app, &[&working, &inbox, &rule, &open, &update, &quit])?;
     TrayIconBuilder::with_id(TRAY_ID)
         .icon_templated(Image::from_bytes(include_bytes!("../icons/tray.png"))?)
         .tooltip("LastCorp")
@@ -79,12 +82,17 @@ pub fn begin(app: &AppHandle) -> tauri::Result<()> {
         .on_menu_event(|app, event| match event.id().as_ref() {
             "open" => show_window(app, false),
             "inbox" => show_window(app, true),
+            "update" => update::restart(app),
             // The same exit as Quit in the app menu, so a server this app started is stopped.
             "quit" => app.exit(0),
             _ => {}
         })
         .build(app)?;
-    app.manage(Lines { working, inbox });
+    app.manage(Lines {
+        working,
+        inbox,
+        update,
+    });
     app.manage(Closed::default());
     if let Some(home) = app.get_webview_window(WINDOW).and_then(|w| w.url().ok()) {
         app.manage(Home(home));
@@ -120,6 +128,14 @@ pub fn show_window(app: &AppHandle, inbox: bool) {
     }
     if inbox {
         let _ = window.eval(OPEN_INBOX);
+    }
+}
+
+/// The updater's menu line: its text, and whether the owner can choose it.
+pub fn set_update_line(app: &AppHandle, text: &str, enabled: bool) {
+    if let Some(lines) = app.try_state::<Lines>() {
+        let _ = lines.update.set_text(text);
+        let _ = lines.update.set_enabled(enabled);
     }
 }
 
