@@ -5,9 +5,13 @@
 #
 # Usage: desktop-sign.sh <LastCorp.app> [<LastCorp.dmg> [<LastCorp-previous.app.zip>]]
 #
-# With a third argument it also writes an older build for the update proof: the same bundle
-# with build number 1, signed with the same Developer ID and not notarized. It is never
-# published.
+# With a third argument it also writes two older builds for the update proof. Neither is
+# ever published.
+#   <LastCorp-previous.app.zip>  The same bundle with build number 1, signed with the same
+#                                Developer ID and not notarized. The proof starts it.
+#   LastCorp-middle.app.zip      Beside it: build number 2, signed, notarized and stapled, so
+#                                that the older build accepts it as an update. The proof
+#                                offers it first and the bundle under test after it.
 #
 # Needs APPLE_CERTIFICATE (base64 PKCS#12), APPLE_CERTIFICATE_PASSWORD, APPLE_SIGNING_IDENTITY,
 # APPLE_TEAM_ID, APPLE_ID and APPLE_PASSWORD in the environment. The identity lives in a
@@ -148,3 +152,19 @@ codesign --verify --deep --strict --verbose=2 "$older"
 codesign --display --verbose=4 "$older" 2>&1 | grep -qF "TeamIdentifier=$APPLE_TEAM_ID" ||
   { echo "the older build is not signed by the configured team" >&2; exit 1; }
 ditto -c -k --keepParent "$older" "$previous"
+
+echo "== a middle build for the update proof: build number 2, notarized =="
+middle="$work/middle/LastCorp.app"
+mkdir -p "$work/middle"
+ditto "$app" "$middle"
+/usr/libexec/PlistBuddy -c 'Set :CFBundleVersion 2' "$middle/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c 'Set :CFBundleShortVersionString 0.0.2' "$middle/Contents/Info.plist"
+rm -f "$middle/Contents/CodeResources"
+codesign --force --options runtime --timestamp --keychain "$keychain" --sign "$APPLE_SIGNING_IDENTITY" "$middle"
+codesign --verify --deep --strict --verbose=2 "$middle"
+ditto -c -k --keepParent "$middle" "$work/middle.zip"
+notarize "$work/middle.zip"
+xcrun stapler staple "$middle"
+spctl -a -vv "$middle" 2>&1 | grep -q 'source=Notarized Developer ID' ||
+  { echo "Gatekeeper does not report a notarized Developer ID middle build" >&2; exit 1; }
+ditto -c -k --keepParent "$middle" "$(dirname "$previous")/LastCorp-middle.app.zip"

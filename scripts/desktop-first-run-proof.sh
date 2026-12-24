@@ -7,7 +7,8 @@
 # A zip given as the third argument must hold the same bundle as the image.
 # A fourth argument is an older build with the same Developer ID signature. The proof then
 # publishes the zip and its latest.json on a local address and shows that the older build
-# updates itself to the bundle under test, once at quit and once with a restart, and that it
+# updates itself to the bundle under test, once at quit and once with a restart (in which a
+# middle build is downloaded first and the bundle under test is published after it), and that it
 # stays as it is with updates turned off and with that bundle skipped.
 #
 # It starts the built app the way a double-click does (LaunchServices, no terminal
@@ -392,10 +393,55 @@ if [ "$signing" != "ad hoc" ]; then
   sleep 3
   pgrep -x lastcorp-desktop >/dev/null && fail "the app started again after a plain quit"
 
-  echo "== Restart to update: the older build installs the newer one and starts it =="
+  echo "== Restart to update, with a newer build published after the download: one restart ends on the newest =="
+  # The address offers a middle build first (build 2) and the bundle under test from the
+  # second read on. The older build downloads the middle one. Restart to update reads the
+  # address once more, so it must install the bundle under test and never the middle build.
+  middle_zip="$(dirname "$previous_zip")/LastCorp-middle.app.zip"
+  [ -f "$middle_zip" ] || fail "the middle build for the update proof is missing"
+  steps="$out/feed-steps"
+  mkdir -p "$steps/unpacked"
+  cp "$feed/LastCorp.app.zip" "$feed/latest.json" "$middle_zip" "$steps/"
+  ditto -x -k "$middle_zip" "$steps/unpacked"
+  middle_hash="$(cdhash "$steps/unpacked/LastCorp.app")"
+  [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$steps/unpacked/LastCorp.app/Contents/Info.plist")" = "2" ] ||
+    fail "the middle build does not have build number 2"
+  rm -rf "$steps/unpacked"
+  [ "$middle_hash" != "$new_hash" ] || fail "the middle build is the bundle under test"
+  jq -n --arg sha256 "$(shasum -a 256 "$middle_zip" | cut -d' ' -f1)" \
+    '{build: 2, commit: "middle", archive: "LastCorp-middle.app.zip", sha256: $sha256}' > "$steps/latest-middle.json"
+  cat > "$out/feed-steps.py" <<'PY'
+import functools
+import http.server
+import sys
+
+first = True
+
+
+class Steps(http.server.SimpleHTTPRequestHandler):
+    def do_GET(self):
+        global first
+        if self.path == "/latest.json" and first:
+            first = False
+            self.path = "/latest-middle.json"
+        return super().do_GET()
+
+
+http.server.ThreadingHTTPServer(
+    ("127.0.0.1", 3198), functools.partial(Steps, directory=sys.argv[1])
+).serve_forever()
+PY
+  python3 "$out/feed-steps.py" "$steps" > "$out/feed-steps.log" 2>&1 &
+  steps_pid=$!
+  trap 'kill "$feed_pid" "$steps_pid" 2>/dev/null || true' EXIT
+  for _ in $(seq 1 20); do
+    # Any answer will do, and this read must not be the first read of latest.json.
+    curl -s -m 2 -o /dev/null http://127.0.0.1:3198/SHA256SUMS && break
+    sleep 0.5
+  done
   place_older
   status4="$out/status-restart.json"
-  open -n "$installed" --env LASTCORP_DESKTOP_AUTORUN=1 --env "LASTCORP_DESKTOP_STATUS_FILE=$status4" --env "LASTCORP_DESKTOP_UPDATE_URL=$updates"
+  open -n "$installed" --env LASTCORP_DESKTOP_AUTORUN=1 --env "LASTCORP_DESKTOP_STATUS_FILE=$status4" --env "LASTCORP_DESKTOP_UPDATE_URL=http://127.0.0.1:3198"
   older_pid=""
   for _ in $(seq 1 30); do
     older_pid="$(pgrep -x lastcorp-desktop | head -1 || true)"
@@ -404,19 +450,25 @@ if [ "$signing" != "ad hoc" ]; then
   done
   [ -n "$older_pid" ] || fail "the older build did not start"
   restarted=""
-  for _ in $(seq 1 120); do
+  for _ in $(seq 1 240); do
+    now_hash="$(cdhash "$installed" 2>/dev/null || true)"
+    [ "$now_hash" != "$middle_hash" ] || fail "Restart to update installed the middle build, and a newer one was published"
     now_pid="$(pgrep -x lastcorp-desktop | head -1 || true)"
-    if [ -n "$now_pid" ] && [ "$now_pid" != "$older_pid" ] && [ "$(cdhash "$installed")" = "$new_hash" ]; then
+    if [ -n "$now_pid" ] && [ "$now_pid" != "$older_pid" ] && [ "$now_hash" = "$new_hash" ]; then
       restarted="$now_pid"
       break
     fi
-    sleep 1
+    sleep 0.5
   done
   [ -n "$restarted" ] || fail "the older build did not restart as the newer one: $(jq -c '.update' "$status4" 2>/dev/null) $(cat "$HOME/Library/Logs/com.edgevector.lastcorp.desktop/update.log" 2>/dev/null)"
   # The status file holds the older build's last report, or already the first report of the
   # newer build: the app that starts again gets the same environment.
   jq -e --argjson build "$new_build" '(.update.build == 1 and .update.state == "ready" and .update.ready_build == $build) or .update.build == $build' "$status4" >/dev/null ||
     fail "the restart did not come from a ready update: $(jq -c '.update' "$status4")"
+  # The older build downloaded both builds, and read the address twice before it quit.
+  grep -q 'GET /LastCorp-middle.app.zip' "$out/feed-steps.log" || fail "the older build did not download the middle build first"
+  grep -q 'GET /LastCorp.app.zip' "$out/feed-steps.log" || fail "the older build did not download the newest build"
+  [ "$(grep -c 'GET /latest.json' "$out/feed-steps.log")" -ge 2 ] || fail "Restart to update did not read latest.json once more"
   running_from="$(ps -o comm= -p "$restarted" || true)"
   case "$running_from" in
     */installed/LastCorp.app/Contents/MacOS/*) ;;
@@ -429,7 +481,8 @@ if [ "$signing" != "ad hoc" ]; then
     pgrep -x lastcorp-desktop >/dev/null || break
     sleep 1
   done
-  updated="build 1 downloaded and checked build $new_build and reports its notes (version $new_version); a quit installed it; Restart to update installed it and started it"
+  kill "$steps_pid" 2>/dev/null || true
+  updated="build 1 downloaded and checked build $new_build and reports its notes (version $new_version); a quit installed it; with build 2 downloaded and build $new_build published after it, Restart to update installed build $new_build in one restart and started it"
 
   # The owner's two choices are a file in the app's settings folder. The menu lines write it.
   settings="$HOME/Library/Application Support/com.edgevector.lastcorp.desktop/update.json"

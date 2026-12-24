@@ -5,6 +5,11 @@ an update that is ready, else the notes of the version that runs. Write for the 
 company, one line for each thing they can see. The top section is the version in
 `src-tauri/tauri.conf.json`; the desktop workflow checks that.
 
+## 0.3.1
+
+- Restart to update looks for a newer build first, so one restart always ends on the newest LastCorp.
+- LastCorp looks for updates every hour.
+
 ## 0.3.0
 
 - What's new, in the menu bar item, shows these notes. When an update is ready, it shows what the update brings.

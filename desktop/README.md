@@ -19,7 +19,7 @@ the build.
 
 ## Updates
 
-The app keeps itself current. Fifteen seconds after it starts, and every six hours while it
+The app keeps itself current. Fifteen seconds after it starts, and every hour while it
 runs, it reads `latest.json` from the release (ten minutes after a check that could not finish). When that names a build with a higher number,
 the app downloads `LastCorp.app.zip` and checks it:
 
@@ -33,7 +33,10 @@ the app downloads `LastCorp.app.zip` and checks it:
 A build that passes is ready. The menu bar item then offers **Restart to update**, and one
 notification says so. Nothing is replaced while the app runs. The new build takes the old
 one's place when the app quits, and **Restart to update** quits, swaps and starts the app
-again. A server that this app started stops with the app, as on every quit; a LastCorp that
+again. That command reads `latest.json` once more before it quits, with a short timeout: a
+build that was published after the download is fetched and installed in its place, so one
+restart ends on the newest build. A plain quit never waits for the network; it installs what
+is ready, and the next start fetches anything newer. A server that this app started stops with the app, as on every quit; a LastCorp that
 was already running is left alone. If the swap fails, the old build stays and the reason is in
 `~/Library/Logs/com.edgevector.lastcorp.desktop/update.log`.
 
@@ -145,10 +148,14 @@ notarizes and staples the image too. A run that cannot read them, such as a pull
 fork, says so in its summary, keeps the ad-hoc signature and publishes nothing.
 
 With the Developer ID the signing script also writes an older build: the same bundle with
-build number 1, version 0.0.1 and the same signature. It is never published. The first-run
+build number 1, version 0.0.1 and the same signature. It is never published and not notarized. The first-run
 job serves the zip and its `latest.json` on a local address, starts the older build there, and
-checks that it reports the notes of the bundle under test, that a quit installs that bundle
-and that **Restart to update** installs it and starts it. It then starts the older build with
+checks that it reports the notes of the bundle under test and that a quit installs that
+bundle. For **Restart to update** the signing script writes a second older build (build
+number 2, notarized, never published). The proof's address offers that middle build first and
+the bundle under test from the second read on: the older build downloads the middle one, and
+the restart must install the bundle under test without the middle build ever being
+installed. It then starts the older build with
 updates turned off, and with the bundle under test skipped, and checks that it stays the
 older build both times and reads nothing in the first case. The choices are written to
 `update.json` for that; the proof does not click the menu.
