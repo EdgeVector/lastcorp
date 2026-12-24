@@ -93,7 +93,7 @@ async fn company_view(State(rt): App) -> Response {
         let held = rt.held().await;
         let waiting = rt.waiting().await;
         let failures = rt.failures().await;
-        let owner_unread = company::unread_mail(&rt.db, OWNER, 200).await?.len();
+        let owner_unread = company::unread_mail(&rt.db, OWNER, usize::MAX).await?.len();
         let readiness = rt.router.operational_readiness().await.ok();
         let list: Vec<Value> = agents
             .iter()
@@ -256,8 +256,11 @@ async fn owner_read_one(
 
 async fn owner_read(State(rt): App) -> Response {
     let result = async {
-        let unread = company::unread_mail(&rt.db, OWNER, 200).await?;
-        company::mark_read(&rt.db, &unread).await?;
+        let unread = company::unread_mail(&rt.db, OWNER, usize::MAX).await?;
+        // One write list holds a bounded number of writes.
+        for batch in unread.chunks(500) {
+            company::mark_read(&rt.db, batch).await?;
+        }
         Ok::<_, LastDbError>(json!({"read": unread.len()}))
     }
     .await;

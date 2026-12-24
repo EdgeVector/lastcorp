@@ -611,18 +611,34 @@ pub async fn recent_mail(
         .collect())
 }
 
-/// Unread messages of an inbox, oldest first (at most `limit`, from the newest 200). The
-/// owner's messages are always among them, however many others wait.
+/// Unread messages of an inbox, oldest first, at most `limit`. The inbox is read newest first,
+/// a page at a time, until a page with nothing unread: read mail is reached. The owner's
+/// messages are always among those returned, however many others wait.
 pub async fn unread_mail(
     db: &LastDbClient,
     inbox: &str,
     limit: usize,
 ) -> Result<Vec<Mail>, LastDbError> {
-    let mut unread: Vec<Mail> = recent_mail(db, inbox, 200)
-        .await?
-        .into_iter()
-        .filter(|m| m.unread)
-        .collect();
+    let mut unread = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let page = db
+            .read_range_page(
+                SCHEMA_COMM_MESSAGE,
+                inbox,
+                None,
+                None,
+                cursor.as_deref(),
+                200,
+            )
+            .await?;
+        let before = unread.len();
+        unread.extend(page.records.into_iter().map(mail_from).filter(|m| m.unread));
+        match page.next_cursor {
+            Some(next) if unread.len() > before => cursor = Some(next),
+            _ => break,
+        }
+    }
     unread.reverse();
     if unread.len() > limit {
         // Both sorts are stable, so each part stays oldest first.
