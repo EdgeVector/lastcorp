@@ -106,17 +106,29 @@ if [ "$(uname -s)" = "Darwin" ]; then
     pkill -f 'lastdb setup --app lastcorp' 2>/dev/null || true
   }
   trap 'stop_mac_app; rm -rf "$mac_app"' EXIT
-  # Record that this is the sandbox of an installed command: it refuses a write to ~/.local/bin.
-  if [ "${LASTDB_IN_APP_SANDBOX:-}" = "1" ] && ! touch "$HOME/.local/bin/.lastcorp-open-probe" 2>/dev/null; then
-    sandbox="inside the app sandbox"
-  else
-    rm -f "$HOME/.local/bin/.lastcorp-open-probe"
-    sandbox="NOT inside the app sandbox"
+  # An installed command starts through the LastDB launcher, inside its sandbox. This gate does
+  # not start through the launcher, so `open` runs here under a stand-in with the launcher's
+  # rules that this command can meet: no launchd jobs, no writes to command folders, settings
+  # or login items, no reads of the keychains. The installed command is the real proof.
+  open_cmd=("$bin")
+  sandbox="inside the app sandbox"
+  if [ "${LASTDB_IN_APP_SANDBOX:-}" != "1" ]; then
+    profile='(version 1)(allow default)(deny job-creation)'
+    for rel in .local/bin .bun/bin .cargo/bin Library/LaunchAgents "Library/Application Support" Library/Preferences; do
+      profile="$profile(deny file-write* (subpath \"$HOME/$rel\"))"
+    done
+    profile="$profile(deny file-read* (subpath \"$HOME/Library/Keychains\"))"
+    mkdir -p "$HOME/.local/bin"
+    if /usr/bin/sandbox-exec -p "$profile" /usr/bin/touch "$HOME/.local/bin/.lastcorp-open-probe" 2>/dev/null; then
+      echo "the stand-in sandbox is not in force" >&2
+      exit 1
+    fi
+    open_cmd=(/usr/bin/sandbox-exec -p "$profile" "$bin")
+    sandbox="under a stand-in for the app sandbox"
   fi
-  echo "$sandbox" >"$evidence/open-sandbox.stdout"
   capture open-help "$bin" open --help
   grep -q '^usage: lastcorp open' "$evidence/open-help.stdout"
-  capture open-first "$bin" open
+  capture open-first "${open_cmd[@]}" open
   grep -qx "Installed and opened $mac_app" "$evidence/open-first.stdout"
   started=""
   for _ in $(seq 1 100); do
@@ -134,7 +146,7 @@ if [ "$(uname -s)" = "Darwin" ]; then
   grep -q 'source=Notarized Developer ID' "$evidence/open-gatekeeper.stdout"
   # The second time the app is there: no download, the same bundle is opened.
   identity_before="$(codesign -dvvv "$mac_app" 2>&1 | sed -n 's/^CDHash=//p')"
-  capture open-second "$bin" open
+  capture open-second "${open_cmd[@]}" open
   grep -qx "Opened $mac_app" "$evidence/open-second.stdout"
   started=""
   for _ in $(seq 1 100); do
