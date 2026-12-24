@@ -15,7 +15,7 @@ use std::sync::Arc;
 const UI: &str = include_str!("ui.html");
 
 /// Messages between the owner and an agent that its page shows.
-const TALK: usize = 30;
+const TALK: usize = 60;
 
 type App = State<Arc<Runtime>>;
 
@@ -106,7 +106,7 @@ async fn agent_view(State(rt): App, Path(id): Path<String>) -> Response {
         v["waiting"] = json!(rt.waiting().await.contains(&id));
         v["held"] = json!(rt.held().await.get(&id).copied().unwrap_or(0));
         v["secretary_log"] = json!(rt.decisions(&id).await);
-        Ok::<_, LastDbError>(json!({"agent": v, "notes": notes, "mail": mail, "talk": talk}))
+        Ok::<_, LastDbError>(json!({"agent": v, "notes": notes, "mail": mail, "talk": talk.iter().map(with_range).collect::<Vec<_>>()}))
     }
     .await;
     result.map(ok).unwrap_or_else(fail)
@@ -184,17 +184,18 @@ struct OwnerMail<'a> {
     range: &'a str,
 }
 
+fn with_range(mail: &company::Mail) -> OwnerMail<'_> {
+    OwnerMail {
+        mail,
+        range: &mail.range,
+    }
+}
+
 async fn owner_mail(State(rt): App, Query(q): Query<Limit>) -> Response {
     company::recent_mail(&rt.db, OWNER, q.limit.unwrap_or(50).clamp(1, 200))
         .await
         .map(|mail| {
-            let messages: Vec<_> = mail
-                .iter()
-                .map(|m| OwnerMail {
-                    mail: m,
-                    range: &m.range,
-                })
-                .collect();
+            let messages: Vec<_> = mail.iter().map(with_range).collect();
             ok(json!({"mail": messages}))
         })
         .unwrap_or_else(fail)

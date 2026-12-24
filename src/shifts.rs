@@ -794,7 +794,7 @@ impl Runtime {
             turn.seen.clear();
             turn.batch = unread.iter().map(|m| m.id.clone()).collect();
             turn.for_owner = unread.iter().any(|m| m.from == company::OWNER);
-            self.live.start(id, turn.batch.clone());
+            self.live.start(id, turn.batch.len());
         }
         let report: crate::live::Report = {
             let (live, id) = (self.live.clone(), id.to_string());
