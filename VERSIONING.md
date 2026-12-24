@@ -149,3 +149,7 @@ Two faults that stopped a company without a sign are fixed. Receipts of model ru
 ## 0.12.3
 
 The page of an agent is only the conversation with it. Between the messages it shows how long the agent worked, with the steps on a click, and at the end what it does right now. Responsibilities and the button that stops the agent are behind **…**; run counts, mail, notes and alarms are no longer on the page. The list on the left shows names only. Messages you see in the conversation count as read. `GET /api/agents/{id}/live` now returns the last 30 turns in `turns` instead of one turn; they are kept in memory only, so they start empty after a restart. The messages in `talk` carry their `range`. Schemas, keys, access grants, dependencies and stored records are unchanged.
+
+## 0.12.4
+
+`lastcorp open` shows the Mac app. When the app is not on the Mac, the command downloads the published bundle from this repository's `desktop` release, checks its checksum, that its signature is this publisher's Developer ID and that Apple notarized it, puts it in `~/Applications` and opens it. An app that is already there is opened and never replaced; something else with its name is refused. On a machine or in a session with no Mac desktop the command prints how to reach the page instead. It needs no database. Schemas, keys, access, stored data and dependencies are unchanged.

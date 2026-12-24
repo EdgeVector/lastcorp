@@ -90,4 +90,67 @@ capture agents-final "$bin" agents
 kill "$serve_pid"
 wait "$serve_pid" 2>/dev/null || true
 trap - EXIT
+
+# `lastcorp open` on a Mac that does not have the Mac app. It runs inside the app sandbox, as
+# every installed command does: it downloads the published bundle, checks it, puts it in
+# ~/Applications and asks the system to open it.
+if [ "$(uname -s)" = "Darwin" ]; then
+  mac_app="$HOME/Applications/LastCorp.app"
+  if [ -e "$mac_app" ] || [ -e /Applications/LastCorp.app ]; then
+    echo "this runner already has LastCorp.app" >&2
+    exit 1
+  fi
+  stop_mac_app() {
+    # This runner is not a person's Mac. Stop the app before it sets up a database of its own.
+    pkill -x lastcorp-desktop 2>/dev/null || true
+    pkill -f 'lastdb setup --app lastcorp' 2>/dev/null || true
+  }
+  trap 'stop_mac_app; rm -rf "$mac_app"' EXIT
+  # Record that this is the sandbox of an installed command: it refuses a write to ~/.local/bin.
+  if [ "${LASTDB_IN_APP_SANDBOX:-}" = "1" ] && ! touch "$HOME/.local/bin/.lastcorp-open-probe" 2>/dev/null; then
+    sandbox="inside the app sandbox"
+  else
+    rm -f "$HOME/.local/bin/.lastcorp-open-probe"
+    sandbox="NOT inside the app sandbox"
+  fi
+  echo "$sandbox" >"$evidence/open-sandbox.stdout"
+  capture open-help "$bin" open --help
+  grep -q '^usage: lastcorp open' "$evidence/open-help.stdout"
+  capture open-first "$bin" open
+  grep -qx "Installed and opened $mac_app" "$evidence/open-first.stdout"
+  started=""
+  for _ in $(seq 1 100); do
+    if pgrep -x lastcorp-desktop >/dev/null; then
+      started=yes
+      break
+    fi
+    sleep 0.2
+  done
+  stop_mac_app
+  test -n "$started"
+  codesign --verify --deep --strict "$mac_app"
+  xcrun stapler validate "$mac_app" >"$evidence/open-stapler.stdout" 2>&1
+  spctl -a -vv "$mac_app" >"$evidence/open-gatekeeper.stdout" 2>&1
+  grep -q 'source=Notarized Developer ID' "$evidence/open-gatekeeper.stdout"
+  # The second time the app is there: no download, the same bundle is opened.
+  identity_before="$(codesign -dvvv "$mac_app" 2>&1 | sed -n 's/^CDHash=//p')"
+  capture open-second "$bin" open
+  grep -qx "Opened $mac_app" "$evidence/open-second.stdout"
+  started=""
+  for _ in $(seq 1 100); do
+    if pgrep -x lastcorp-desktop >/dev/null; then
+      started=yes
+      break
+    fi
+    sleep 0.2
+  done
+  stop_mac_app
+  test -n "$started"
+  test "$(codesign -dvvv "$mac_app" 2>&1 | sed -n 's/^CDHash=//p')" = "$identity_before"
+  sleep 1
+  stop_mac_app
+  rm -rf "$mac_app"
+  trap - EXIT
+  echo "Verified lastcorp open ($sandbox): fetched, checked, placed and opened the Mac app; a second call opened the same bundle."
+fi
 echo "app check PASSED"
