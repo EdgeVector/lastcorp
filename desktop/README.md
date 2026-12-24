@@ -33,8 +33,11 @@ seconds, and all four follow from that answer.
 | Notification | One when the unread count goes up while the app runs: the sender and subject for one new message, the count for more. Mail that was already unread when the app started sends none. |
 | Reload | When the server stops answering for ten seconds and answers again, the window loads the page again. If the app started the server and it has stopped, the app starts it again, once; if that fails the window shows the error and **Try again**. A server the app did not start is never started by the app. |
 
-Closing the window quits the app, as before. The menu bar item, the badge and notifications
-exist only while the app runs.
+Closing the window does not quit the app. The window is put away, and the menu bar item, the
+badge, notifications and a server that the app started all keep running. **Open LastCorp** in the
+menu, the inbox line, a click on the Dock icon, or opening the app again brings the window back.
+**Quit LastCorp** (in the menu bar item or the app menu, or Command-Q) ends the app, and stops
+the server if the app started it.
 
 ## How LastDB gets installed
 
