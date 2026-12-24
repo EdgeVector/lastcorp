@@ -31,6 +31,8 @@ mod native_app_host;
 const WIRE_LIMIT: usize = 12 * 1024 * 1024;
 const LABEL: &str = "com.lastdb.lastcorp.provider-host";
 const MAX_COORDINATORS: usize = 256;
+/// The kind of a frame that carries one step of a turn that is still running.
+const PROGRESS: &str = "progress";
 static PRIVATE_APP_DATA: OnceLock<PathBuf> = OnceLock::new();
 static PROCESS_IDENTITY: OnceLock<ProcessIdentity> = OnceLock::new();
 static OUTCOME_BARRIER: Mutex<()> = Mutex::new(());
@@ -1076,6 +1078,7 @@ pub async fn invoke(
     extra_env: &[(String, String)],
     mut cancel: watch::Receiver<bool>,
     timeout_ms: u64,
+    report: Option<crate::live::Report>,
 ) -> Result<OperationalReply, OperationalFailure> {
     if *cancel.borrow() {
         return Ok(OperationalReply::Cancelled);
@@ -1165,7 +1168,18 @@ pub async fn invoke(
         return recover_reply_loss(&run, &scope, &coordinator).await;
     }
     let (mut input, mut output) = stream.into_split();
-    let receive = async { read_frame::<Reply>(&mut input).await };
+    // Steps of the running turn come first, each in its own frame; the last frame is the reply.
+    let receive = async {
+        loop {
+            let frame = read_frame::<Reply>(&mut input).await?;
+            if frame.kind != PROGRESS {
+                return Ok::<Reply, String>(frame);
+            }
+            if let (Some(report), Ok(step)) = (&report, serde_json::from_str(&frame.text)) {
+                report(step);
+            }
+        }
+    };
     tokio::pin!(receive);
     let deadline = tokio::time::sleep(Duration::from_millis(timeout_ms.saturating_add(15_000)));
     tokio::pin!(deadline);
@@ -1647,6 +1661,7 @@ async fn connection(
     };
     let (cancel, receiver) = watch::channel(false);
     let (mut input, mut output) = stream.into_split();
+    let (steps, mut reported) = tokio::sync::mpsc::channel(64);
     let result = {
         let dispatch = crate::router::invoke_local_operational_codex(
             request.execution_role,
@@ -1657,13 +1672,29 @@ async fn connection(
             receiver,
             request.timeout_ms,
             &mut outcome,
+            steps,
         );
         tokio::pin!(dispatch);
         let mut control = [0u8; 1];
-        tokio::select! {
-            result = &mut dispatch => result,
-            _ = input.read(&mut control) => { let _ = cancel.send(true); dispatch.await },
-            _ = shutdown.changed() => { let _ = cancel.send(true); dispatch.await },
+        loop {
+            tokio::select! {
+                result = &mut dispatch => break result,
+                _ = input.read(&mut control) => { let _ = cancel.send(true); break dispatch.await },
+                _ = shutdown.changed() => { let _ = cancel.send(true); break dispatch.await },
+                Some(step) = reported.recv() => {
+                    let Ok(text) = serde_json::to_string(&step) else { continue };
+                    let frame = reply(PROGRESS, "", text);
+                    // A reader that is gone or stuck must not hold the turn: it loses the reply
+                    // too, and recovers the outcome from the receipt.
+                    if !matches!(
+                        tokio::time::timeout(Duration::from_secs(5), write_frame(&mut output, &frame)).await,
+                        Ok(Ok(()))
+                    ) {
+                        let _ = cancel.send(true);
+                        break dispatch.await;
+                    }
+                },
+            }
         }
     };
     let mut response = encode(result);

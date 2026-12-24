@@ -14,7 +14,7 @@ use crate::lastdb::{LastDbClient, LastDbError};
 use crate::router::AgentRouter as Router;
 use crate::schemas::{SCHEMA_AGENT_DOC, SCHEMA_COMM_MESSAGE};
 use crate::time_util::{now_epoch_secs, parse_rfc3339_secs};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -66,6 +66,19 @@ struct ToolRequest {
     arguments: Value,
 }
 
+/// Turns of one agent that could not run, one after the other.
+#[derive(Clone, Serialize)]
+pub struct Failure {
+    pub times: u32,
+    pub since: u64,
+    pub at: u64,
+    pub retry_at: u64,
+    pub why: String,
+}
+
+/// Failures in a row before the owner hears about it.
+const TELL_OWNER_AFTER: u32 = 3;
+
 pub struct Runtime {
     pub db: LastDbClient,
     pub router: Arc<Router>,
@@ -95,6 +108,12 @@ pub struct Runtime {
     owes_owner: Mutex<HashSet<String>>,
     /// Messages the secretary model is reading now.
     asking: Mutex<HashSet<String>>,
+    /// What each agent does right now, for the owner's page.
+    pub live: Arc<crate::live::Live>,
+    /// Agents whose last turn could not run.
+    failures: Mutex<HashMap<String, Failure>>,
+    /// The owner was told about the failures that go on now.
+    told_failure: std::sync::atomic::AtomicBool,
     /// The secretary's recent decisions for each agent, newest last.
     decisions: Mutex<HashMap<String, std::collections::VecDeque<crate::secretary::Decision>>>,
 }
@@ -151,6 +170,9 @@ impl Runtime {
             owes_owner: Default::default(),
             asking: Mutex::new(HashSet::new()),
             decisions: Mutex::new(HashMap::new()),
+            live: Default::default(),
+            failures: Default::default(),
+            told_failure: Default::default(),
         });
         company::ensure_ceo(&runtime.db).await?;
         let listen = runtime.clone();
@@ -273,6 +295,7 @@ impl Runtime {
                 rx,
                 120_000,
                 "fast",
+                None,
             )
             .await;
         let ms = started.elapsed().as_millis();
@@ -460,6 +483,18 @@ impl Runtime {
                     let unread = company::unread_mail(&self.db, &agent.id, 50)
                         .await
                         .unwrap_or_default();
+                    // After a turn that could not run, only its retry or a newer message from the
+                    // owner starts the next one. Unread mail alone would start it at once, forever.
+                    let failed = self.failures.lock().await.get(&agent.id).cloned();
+                    if failed.is_some_and(|f| {
+                        now_epoch_secs() < f.retry_at
+                            && !unread.iter().any(|m| {
+                                m.from == company::OWNER
+                                    && parse_rfc3339_secs(&m.sent_at).unwrap_or(0) > f.at
+                            })
+                    }) {
+                        continue;
+                    }
                     match unread.last() {
                         None => false,
                         // Agent mail lets a burst settle first, so it lands in one turn.
@@ -578,6 +613,16 @@ impl Runtime {
                     if alarm.id == company::WAKE && busy {
                         continue;
                     }
+                    // The mail that waits starts the agent again. One more message for every
+                    // attempt would bury it.
+                    if alarm.id == "retry"
+                        && !company::unread_mail(&self.db, &agent.id, 1)
+                            .await
+                            .unwrap_or_default()
+                            .is_empty()
+                    {
+                        continue;
+                    }
                     let body = format!(
                         "Your alarm `{}` ({}) went off: {}",
                         alarm.id, alarm.when, alarm.what
@@ -669,6 +714,7 @@ impl Runtime {
     async fn turn(self: Arc<Self>, id: String, _permit: tokio::sync::OwnedSemaphorePermit) {
         let result = self.clone().turn_inner(&id).await;
         let ended = self.end_turn(&id).await;
+        self.live.end(&id);
         if let Err(e) = result {
             eprintln!("lastcorp: turn for {id}: {}: {}", e.code, e.message);
             let _ = company::update_agent(&self.db, &id, |a| {
@@ -736,7 +782,12 @@ impl Runtime {
             turn.seen.clear();
             turn.batch = unread.iter().map(|m| m.id.clone()).collect();
             turn.for_owner = unread.iter().any(|m| m.from == company::OWNER);
+            self.live.start(id, turn.batch.clone());
         }
+        let report: crate::live::Report = {
+            let (live, id) = (self.live.clone(), id.to_string());
+            Arc::new(move |step| live.step(&id, step))
+        };
         let prompt = self.prompt(&agent, &unread).await;
         std::fs::create_dir_all(&agent.desk).map_err(|e| error(500, "desk", e.to_string()))?;
         let desk = PathBuf::from(&agent.desk)
@@ -769,6 +820,7 @@ impl Runtime {
                 rx,
                 timeout_ms,
                 "normal",
+                Some(report),
             )
             .await;
         let secs = started.elapsed().as_secs();
@@ -782,6 +834,11 @@ impl Runtime {
                 })
                 .unwrap_or_default()
         };
+        if result.is_ok() {
+            self.failures.lock().await.remove(id);
+            self.told_failure
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+        }
         match result {
             Ok(reply) if reply.outcome == "cancelled" => {
                 if stopped {
@@ -928,7 +985,9 @@ impl Runtime {
             }
             Err(e) => {
                 let note = format!("{}: {}", e.code, e.message);
-                self.rest_until(id, now_epoch_secs() + 120, &note).await
+                let times = self.failures.lock().await.get(id).map_or(0, |f| f.times);
+                let wait = (120 * (u64::from(times) + 1)).min(600);
+                self.rest_until(id, now_epoch_secs() + wait, &note).await
             }
         }
     }
@@ -951,7 +1010,41 @@ impl Runtime {
             Ok(())
         })
         .await?;
+        let now = now_epoch_secs();
+        let times = {
+            let mut failures = self.failures.lock().await;
+            let f = failures.entry(id.to_string()).or_insert(Failure {
+                times: 0,
+                since: now,
+                at: now,
+                retry_at: at,
+                why: String::new(),
+            });
+            (f.times, f.at, f.retry_at) = (f.times + 1, now, at);
+            f.why = why.clone();
+            f.times
+        };
+        if times >= TELL_OWNER_AFTER
+            && !self
+                .told_failure
+                .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            company::send(
+                &self.db,
+                id,
+                company::OWNER,
+                "notice",
+                "The company cannot work right now",
+                &format!("I tried to start work {times} times in a row and could not. Messages wait until this is over; I keep trying.\n\nReason: {why}"),
+            )
+            .await?;
+        }
         Ok(())
+    }
+
+    /// Every agent whose last turn could not run.
+    pub async fn failures(&self) -> HashMap<String, Failure> {
+        self.failures.lock().await.clone()
     }
 
     /// An agent may give its answer to the owner only as the last words of its turn. When it
@@ -1217,7 +1310,8 @@ The owner built this company so that they do not have to answer its questions. L
 2. What nobody settled is yours to decide: take the sensible choice, record it as yours, tell your boss and go on. Terms, numbers, dates and wording in a plan or draft are such choices; they can still change before anything goes out.\n\
 3. Only the act itself needs the owner's yes: when something spends money, is public, commits the company, cannot be undone, deletes data, changes a live service, goes against the owner's decision or changes the goal. Prepare everything up to that point, then use `ask_owner`: one question in plain words. An agent under someone brings it to its boss, with what it read.\n\
 4. An open question stops only that one act. Everyone goes on with the rest of their work; nobody rests or takes a break because the owner has not answered. Never ask the same thing twice.\n\
-5. Whoever gets an answer from the owner saves it in Brain at once: `app` brain [\"put\", \"decision-<date>-<topic>\", \"--type\", \"decision\"] with stdin \"# <title>\\n\\n<the owner's words, and what they settle>\", or [\"append\", \"<slug>\", \"--type\", \"<its type>\"] when a record on it exists.\n\n\
+5. The owner does not know the inner words of the work. Write to them as you would to a friend outside the company: what happened, what it means for them, what comes next, in a few short sentences. Leave out check names, record ids, commit hashes, file names, versions and role codes unless they ask; a link is enough. The same holds for what you say while you work: the owner can watch it live, so before each part of your work say in one short plain sentence what you are doing and why.\n\
+6. Whoever gets an answer from the owner saves it in Brain at once: `app` brain [\"put\", \"decision-<date>-<topic>\", \"--type\", \"decision\"] with stdin \"# <title>\\n\\n<the owner's words, and what they settle>\", or [\"append\", \"<slug>\", \"--type\", \"<its type>\"] when a record on it exists.\n\n\
 # Share the repositories\n\
 The owner and their other agents change the same repositories. Before you change files, or give someone a change to make, call `work` with the repository and the files. If someone is in the way, leave those files alone and take another piece; never push to a branch that is not yours. If nobody is, the piece is free: claim the files with `claim`, start, and use `release` at the end. A claim covers everyone under the agent that made it. So a boss who hands out a change claims it first, and the worker calls `claim` and starts: do not hand claims over, wait for one or check them for each other. Nobody has to confirm that, and not knowing who else works on something is never a reason to hold work back: `work` shows it. A part it could not read is not a stop either; it says what to do. A claim does not replace the owner's yes where that is needed.\n\n";
 

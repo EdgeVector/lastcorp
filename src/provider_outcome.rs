@@ -11,6 +11,12 @@ use std::path::{Path, PathBuf};
 
 const MAX_RECORDS: usize = 1024;
 const MAX_ACTIVE: usize = 256;
+/// When this many runs are known, the oldest finished ones are retired down to `KEEP_RECORDS`.
+/// Without it every company stops for good at `MAX_RECORDS` runs.
+const RETIRE_AT: usize = 512;
+const KEEP_RECORDS: usize = 256;
+/// A receipt answers for a reply that got lost, which is asked for within seconds of the run.
+const RETIRE_AFTER_SECS: u64 = 3600;
 const MAX_INDEX_BYTES: usize = 128 * 1024;
 const MAX_RECEIPT_BYTES: usize = 8192;
 
@@ -275,6 +281,33 @@ fn valid_receipt(value: &Value, run: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Takes the oldest finished runs out of the index and returns them. An unfinished, unreadable or
+/// recent receipt always stays: it still says something nobody else knows.
+fn retire(directory: &Path, known: &mut Vec<String>, active: &[String]) -> Vec<String> {
+    if known.len() < RETIRE_AT {
+        return Vec::new();
+    }
+    let before = crate::time_util::now_epoch_secs().saturating_sub(RETIRE_AFTER_SECS);
+    let mut excess = known.len() - KEEP_RECORDS;
+    let mut retired = Vec::new();
+    known.retain(|id| {
+        let done = excess > 0
+            && !active.contains(id)
+            && matches!(load(&receipt_path(directory, id), MAX_RECEIPT_BYTES),
+                Ok(Some(ref value)) if valid_receipt(value, id).is_ok()
+                    && value["finished"] == true
+                    && value["updated_at"].as_str()
+                        .and_then(crate::time_util::parse_rfc3339_secs)
+                        .is_some_and(|at| at < before));
+        if done {
+            excess -= 1;
+            retired.push(id.clone());
+        }
+        !done
+    });
+    retired
+}
+
 /// Owns admission through the terminal receipt. Dropping the handle does not
 /// manufacture cleanup: its indexed incomplete record survives the process.
 pub struct ProviderOutcome {
@@ -325,6 +358,7 @@ impl ProviderOutcome {
             !matches!(load(&receipt_path(&directory, id), MAX_RECEIPT_BYTES),
             Ok(Some(ref value)) if valid_receipt(value, id).is_ok() && value["finished"] == true)
         });
+        let retired = retire(&directory, &mut known, &active);
         if known.len() >= MAX_RECORDS || active.len() >= MAX_ACTIVE {
             return Err("Provider outcome capacity requires explicit owner maintenance; receipts were retained".into());
         }
@@ -335,6 +369,12 @@ impl ProviderOutcome {
         // Index first: a crash before creating the point receipt leaves a known
         // missing record, which blocks healthy rollover instead of losing it.
         save(&directory.join("index.json"), &membership, MAX_INDEX_BYTES)?;
+        // The index no longer names the retired runs, so a crash here only leaves unused files.
+        for id in &retired {
+            let receipt = receipt_path(&directory, id);
+            let _ = std::fs::remove_file(receipt.with_extension("lock"));
+            let _ = std::fs::remove_file(receipt);
+        }
         // Create per-run lock files only after their durable indexed slot, so
         // repeated rejected admissions cannot grow unindexed state files.
         let lock = Lock::acquire(&path.with_extension("lock"))?;

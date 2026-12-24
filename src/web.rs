@@ -14,6 +14,9 @@ use std::sync::Arc;
 
 const UI: &str = include_str!("ui.html");
 
+/// Messages between the owner and an agent that its page shows.
+const TALK: usize = 30;
+
 type App = State<Arc<Runtime>>;
 
 pub fn build_router(rt: Arc<Runtime>) -> Router {
@@ -21,6 +24,7 @@ pub fn build_router(rt: Arc<Runtime>) -> Router {
         .route("/", get(|| async { Html(UI) }))
         .route("/api/company", get(company_view))
         .route("/api/agents/{id}", get(agent_view))
+        .route("/api/agents/{id}/live", get(live_view))
         .route("/api/agents/{id}/send", post(send))
         .route("/api/agents/{id}/stop", post(stop))
         .route("/api/owner/mail", get(owner_mail))
@@ -51,6 +55,7 @@ async fn company_view(State(rt): App) -> Response {
         let active = rt.active().await;
         let held = rt.held().await;
         let waiting = rt.waiting().await;
+        let failures = rt.failures().await;
         let owner_unread = company::unread_mail(&rt.db, OWNER, 200).await?.len();
         let readiness = rt.router.operational_readiness().await.ok();
         let list: Vec<Value> = agents
@@ -60,6 +65,8 @@ async fn company_view(State(rt): App) -> Response {
                 v["in_turn"] = json!(active.contains(&a.id));
                 v["waiting"] = json!(waiting.contains(&a.id));
                 v["held"] = json!(held.get(&a.id).copied().unwrap_or(0));
+                v["doing"] = json!(rt.live.headline(&a.id));
+                v["failure"] = json!(failures.get(&a.id));
                 v
             })
             .collect();
@@ -76,16 +83,43 @@ async fn agent_view(State(rt): App, Path(id): Path<String>) -> Response {
             .await?
             .ok_or_else(|| company::error(404, "agent_not_found", format!("No agent {id}")))?;
         let notes = company::recent_notes(&rt.db, &id, 50).await?;
-        let mail = company::recent_mail(&rt.db, &id, 50).await?;
+        let mut mail = company::recent_mail(&rt.db, &id, 200).await?;
+        // What the owner and this agent wrote to each other, oldest first.
+        let mut talk: Vec<company::Mail> = mail
+            .iter()
+            .filter(|m| m.from == OWNER)
+            .take(TALK)
+            .cloned()
+            .collect();
+        talk.extend(
+            company::recent_mail(&rt.db, OWNER, 200)
+                .await?
+                .into_iter()
+                .filter(|m| m.from == id)
+                .take(TALK),
+        );
+        talk.sort_by(|a, b| a.sent_at.cmp(&b.sent_at));
+        let talk = talk.split_off(talk.len().saturating_sub(TALK));
+        mail.truncate(50);
         let mut v = agent.view();
         v["in_turn"] = json!(rt.active().await.contains(&id));
         v["waiting"] = json!(rt.waiting().await.contains(&id));
         v["held"] = json!(rt.held().await.get(&id).copied().unwrap_or(0));
         v["secretary_log"] = json!(rt.decisions(&id).await);
-        Ok::<_, LastDbError>(json!({"agent": v, "notes": notes, "mail": mail}))
+        Ok::<_, LastDbError>(json!({"agent": v, "notes": notes, "mail": mail, "talk": talk}))
     }
     .await;
     result.map(ok).unwrap_or_else(fail)
+}
+
+/// What an agent does right now. The page asks every second, so this reads memory only.
+async fn live_view(State(rt): App, Path(id): Path<String>) -> Response {
+    let mut v = rt.live.view(&id);
+    v["now"] = json!(crate::time_util::now_epoch_secs());
+    v["in_turn"] = json!(rt.active().await.contains(&id));
+    v["waiting"] = json!(rt.waiting().await.contains(&id));
+    v["failure"] = json!(rt.failures().await.get(&id));
+    ok(v)
 }
 
 #[derive(Deserialize)]

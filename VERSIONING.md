@@ -139,3 +139,9 @@ Agents see who else works on a repository. `work`, `claim` and `release` are new
 ## 0.12.1
 
 A claim covers everyone under the agent that made it. When a worker calls `claim` for a change that someone above it already claimed, LastCorp renews that claim, adds missing paths and lets the worker start. `work` marks such a claim with `covers_you` and does not count it as in the way. Schemas, keys, access grants, dependencies and stored records are unchanged.
+
+## 0.12.2
+
+The page of an agent shows what it does right now, step by step, and below that the conversation with it; a message interrupts its work, and the page says whether the agent is on it. Responsibilities, mail, notes and the rest are folded away. The list on the left shows running workers under their employee. `GET /api/agents/{id}/live` is new; `/api/company` and `/api/agents/{id}` gained the fields `doing`, `failure` and `talk`.
+
+Two faults that stopped a company without a sign are fixed. Receipts of model runs were kept without end and new runs were refused for good at 1024 of them; the oldest finished receipts are now retired. A turn that could not start was started again at once, which showed as "working"; it now waits, the page says why, and the owner gets one message after three failures in a row. Schemas, keys, access grants, dependencies and stored records are unchanged.
