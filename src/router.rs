@@ -881,6 +881,7 @@ impl AgentRouter {
         cancel: tokio::sync::watch::Receiver<bool>,
         timeout_ms: u64,
         tier: &str,
+        report: Option<crate::live::Report>,
     ) -> Result<RouteResult, LastDbError> {
         let (provider, readiness) =
             self.operational_provider_admission()
@@ -914,6 +915,7 @@ impl AgentRouter {
             extra_env,
             cancel,
             timeout_ms,
+            report,
         )
         .await;
         let elapsed_ms = started.elapsed().as_millis() as u64;
@@ -1553,6 +1555,51 @@ fn redact_operational_credentials(reply: &str, extra_env: &[(String, String)]) -
     clean
 }
 
+/// Reads the event stream to its end: passes each step on without waiting for a slow reader, and
+/// returns what the provider said about its own failure. Command output is never kept.
+async fn read_events(
+    stdout: tokio::process::ChildStdout,
+    steps: tokio::sync::mpsc::Sender<crate::live::Step>,
+    extra_env: Vec<(String, String)>,
+) -> String {
+    const LINE: usize = 4 * 1024 * 1024;
+    let mut stdout = stdout;
+    let (mut line, mut buf, mut failure) = (Vec::new(), vec![0u8; 64 * 1024], String::new());
+    let mut too_long = false;
+    while let Ok(n) = stdout.read(&mut buf).await {
+        if n == 0 {
+            break;
+        }
+        for part in buf[..n].split_inclusive(|b| *b == b'\n') {
+            if line.len() + part.len() > LINE {
+                too_long = true;
+                line.clear();
+            }
+            if !too_long {
+                line.extend_from_slice(part);
+            }
+            if !part.ends_with(b"\n") {
+                continue;
+            }
+            let event = serde_json::from_slice::<Value>(&line);
+            line.clear();
+            if std::mem::take(&mut too_long) {
+                continue;
+            }
+            let Ok(event) = event else { continue };
+            if let Some(said) = crate::live::failure(&event) {
+                failure.extend(said.chars().take(2000));
+                failure.push('\n');
+            }
+            if let Some(mut step) = crate::live::from_event(&event) {
+                step.text = redact_operational_credentials(&step.text, &extra_env);
+                let _ = steps.try_send(step);
+            }
+        }
+    }
+    failure
+}
+
 fn disable_codex_connected_authority(command: &mut Command) {
     // Hosted app/plugin tools are separate from shell sandbox/network grants.
     // Disable their feature gates explicitly; ignoring user config and clearing
@@ -1570,6 +1617,7 @@ async fn invoke_operational_codex(
     extra_env: &[(String, String)],
     cancel: tokio::sync::watch::Receiver<bool>,
     timeout_ms: u64,
+    report: Option<crate::live::Report>,
 ) -> Result<OperationalReply, OperationalFailure> {
     crate::provider_host::invoke(
         execution_role,
@@ -1579,6 +1627,7 @@ async fn invoke_operational_codex(
         extra_env,
         cancel,
         timeout_ms,
+        report,
     )
     .await
 }
@@ -1592,6 +1641,7 @@ pub(crate) async fn invoke_local_operational_codex(
     cancel: tokio::sync::watch::Receiver<bool>,
     timeout_ms: u64,
     outcome: &mut crate::provider_outcome::ProviderOutcome,
+    steps: tokio::sync::mpsc::Sender<crate::live::Step>,
 ) -> Result<OperationalReply, OperationalFailure> {
     let result = invoke_tracked_operational_codex(
         execution_role,
@@ -1602,6 +1652,7 @@ pub(crate) async fn invoke_local_operational_codex(
         cancel,
         timeout_ms,
         outcome,
+        steps,
     )
     .await;
     if !outcome.has_spawned()
@@ -1632,6 +1683,7 @@ async fn invoke_tracked_operational_codex(
     mut cancel: tokio::sync::watch::Receiver<bool>,
     timeout_ms: u64,
     outcome: &mut crate::provider_outcome::ProviderOutcome,
+    steps: tokio::sync::mpsc::Sender<crate::live::Step>,
 ) -> Result<OperationalReply, OperationalFailure> {
     if *cancel.borrow() {
         return Ok(OperationalReply::Cancelled);
@@ -1659,7 +1711,7 @@ async fn invoke_tracked_operational_codex(
         .current_dir(cwd)
         .env("PATH", standard_path_env())
         .stdin(Stdio::piped())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     // OpenAI authorization remains in the native Codex process. Its tools get
@@ -1700,6 +1752,8 @@ async fn invoke_tracked_operational_codex(
     // each command, and an operation outside it cannot request escalation.
     cmd.args([
         "exec",
+        // One event per line on stdout: what the agent does while it works.
+        "--json",
         "-c",
         r#"approval_policy="never""#,
         "--ephemeral",
@@ -1920,6 +1974,10 @@ async fn invoke_tracked_operational_codex(
         }
         captured
     });
+    let events = child
+        .stdout
+        .take()
+        .map(|stdout| tokio::spawn(read_events(stdout, steps, extra_env.to_vec())));
     enum Wait {
         Exited(std::io::Result<std::process::ExitStatus>),
         Cancelled,
@@ -1944,6 +2002,16 @@ async fn invoke_tracked_operational_codex(
             reader.abort();
             Vec::new()
         }
+    };
+    let failure = match events {
+        Some(mut events) => match tokio::time::timeout(Duration::from_secs(1), &mut events).await {
+            Ok(Ok(failure)) => failure,
+            _ => {
+                events.abort();
+                String::new()
+            }
+        },
+        None => String::new(),
     };
     stop?;
     cleanup_receipt.map_err(|_| {
@@ -1971,7 +2039,10 @@ async fn invoke_tracked_operational_codex(
     if !status.success() {
         // Classify provider health without storing an arbitrary shell transcript.
         return Err(OperationalFailure::Provider(
-            match classify_cli_failure(&String::from_utf8_lossy(&stderr), false) {
+            match classify_cli_failure(
+                &format!("{failure}\n{}", String::from_utf8_lossy(&stderr)),
+                false,
+            ) {
                 Some(CallFailureKind::Exhausted(_)) => {
                     CallFailureKind::Exhausted("Operational Codex reports exhausted usage".into())
                 }

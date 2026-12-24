@@ -64,6 +64,30 @@
   textarea:focus, input:focus { outline:2px solid var(--teal); outline-offset:1px; }
   textarea { min-height:96px; }
   .err { color:#b0168f; }
+  .muted { color:var(--muted); }
+  .pulse { animation:pulse 1.6s ease-in-out infinite; }
+  @keyframes pulse { 50% { box-shadow:0 0 0 7px #28dfc518; } }
+  @media (prefers-reduced-motion: reduce) { .pulse { animation:none; } }
+  #now .doing { font-size:19px; line-height:1.4; margin:10px 0 14px; white-space:pre-wrap; overflow-wrap:anywhere; }
+  #now .head { font:11px/1.5 monospace; color:var(--muted); }
+  #steps { list-style:none; margin:6px 0 0; padding:0; max-height:190px; overflow:auto; font-size:14px; }
+  #steps li { padding:3px 0; overflow-wrap:anywhere; display:grid; grid-template-columns:72px 1fr auto; gap:8px; align-items:baseline; }
+  #steps li code { justify-self:start; max-width:100%; max-height:3em; overflow:hidden; }
+  #steps li.says { font-weight:600; }
+  #steps .at { color:var(--muted); font:11px monospace; }
+  #talk { max-height:340px; overflow:auto; margin-bottom:10px; display:flex; flex-direction:column; gap:8px; }
+  .say { max-width:80%; align-self:flex-start; background:var(--card); border:1px solid var(--line); border-radius:14px; padding:9px 13px; }
+  .say.mine { align-self:flex-end; background:var(--ink); color:var(--paper); }
+  .say b { display:block; }
+  .say.mine code { background:#354335; }
+  .say .body { display:block; white-space:pre-wrap; overflow-wrap:anywhere; }
+  .say .head { display:block; font:11px/1.5 monospace; opacity:.7; margin-top:4px; }
+  details { border-top:1px solid var(--line); }
+  details summary { cursor:pointer; padding:10px 0; font-weight:600; }
+  #trouble { margin:0; padding:10px 24px; background:var(--pink); color:var(--ink); font-weight:600; }
+  .node .doing { flex-basis:100%; padding-left:18px; font-size:12px; color:var(--muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .node.sel .doing { color:#c9cdc6; }
+  .node.under { margin-left:18px; }
   .cols { display:grid; grid-template-columns:1fr 1fr; gap:28px; }
   @media (max-width: 900px) { header { flex-wrap:wrap; gap:8px; padding:10px; } header .meta { order:3; flex-basis:100%; } nav a, nav button { padding:5px 10px; } main { grid-template-columns:1fr; } #tree { border-right:0; border-bottom:1px solid var(--line); } .cols { grid-template-columns:1fr; } #detail { padding:20px; } }
 </style>
@@ -78,6 +102,7 @@
     <button id="charterBtn">Charter</button>
   </nav>
 </header>
+<p id="trouble" role="alert" hidden></p>
 <main>
   <div id="tree"></div>
   <div id="detail"></div>
@@ -119,12 +144,14 @@ async function api(path, body) {
   return data;
 }
 function statusLabel(a) {
+  if (a.failure) return "Cannot work";
   if (a.in_turn) return "Working";
   if (a.waiting) return "Waiting for a free slot";
   if (a.on_break && a.state === "resting") return "On a break";
   return ({ working:"Ready", resting:"Resting", left:"Finished" })[a.state] || a.state;
 }
 function dotClass(a) {
+  if (a.failure) return "";
   if (a.in_turn) return "turn";
   return a.state;
 }
@@ -156,7 +183,10 @@ function renderTree() {
         const busy = workersOf(a.id).filter((w) => w.state !== "left").length;
         const state = statusLabel(a) + (a.held ? ` · ${a.held} held` : "") + (busy ? ` · ${busy} worker${busy > 1 ? "s" : ""}` : "");
         const boss = a.parent ? `<span class="boss">reports to ${esc(names[a.parent] || a.parent)}</span>` : "";
-        return `<div class="node${sel}" data-id="${esc(a.id)}"><span class="dot ${dotClass(a)}"></span><span class="name">${esc(a.name)}</span><span class="state">${esc(state)}</span>${boss}</div>`;
+        const doing = (x) => x.in_turn && !x.failure && x.doing ? `<span class="doing">${esc(x.doing)}</span>` : "";
+        const under = workersOf(a.id).filter((w) => w.state !== "left").map((w) =>
+          `<div class="node under${view.kind === "agent" && view.id === w.id ? " sel" : ""}" data-id="${esc(w.id)}"><span class="dot ${dotClass(w)}"></span><span class="name">${esc(w.name)}</span><span class="state">${esc(statusLabel(w))}</span>${doing(w)}</div>`).join("");
+        return `<div class="node${sel}" data-id="${esc(a.id)}"><span class="dot ${dotClass(a)}"></span><span class="name">${esc(a.name)}</span><span class="state">${esc(state)}</span>${boss}${doing(a)}</div>${under}`;
       }).join("");
   }
   const left = company.agents.filter((a) => a.employee && a.state === "left").length;
@@ -187,46 +217,151 @@ function workerRows(id) {
   const row = (w) => `<div class="node worker" data-id="${esc(w.id)}"><span class="dot ${dotClass(w)}"></span><span class="name">${esc(w.name)}</span><span class="state">${esc(statusLabel(w))}</span></div>`;
   return (now.map(row).join("") || `<div class="row">None working now.</div>`) + (done ? `<div class="row muted">${done} finished</div>` : "");
 }
+// How long ago, or how long, in words.
+function span(secs) {
+  secs = Math.max(0, Math.round(secs));
+  if (secs < 60) return `${secs} s`;
+  if (secs < 3600) return `${Math.floor(secs / 60)} min`;
+  if (secs < 86400) return `${Math.floor(secs / 3600)} h ${Math.floor((secs % 3600) / 60)} min`;
+  return `${Math.floor(secs / 86400)} d`;
+}
+const clock = (secs) => new Date(secs * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+const when = (iso) => { const d = new Date(iso); return isNaN(d) ? "" : (d.toDateString() === new Date().toDateString() ? "" : d.toLocaleDateString([], { month: "short", day: "numeric" }) + " ") + d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }); };
+
+// The page of one agent: `page.d` is its record (every 3 s), `page.live` what it does now (every second).
+let page = { id: null };
+function failureText(f, now) {
+  return `<p class="err"><b>It cannot work right now.</b> It tried ${f.times} time${f.times > 1 ? "s" : ""} since ${clock(f.since)} and tries again ${f.retry_at > now ? "in " + span(f.retry_at - now) : "now"}. Your messages wait until then.</p><div class="row">Reason: ${esc(f.why)}</div>`;
+}
+function setHtml(el, html) {
+  if (!el || el.dataset.html === html) return false;
+  el.innerHTML = el.dataset.html = html;
+  return true;
+}
+function renderNow() {
+  const l = page.live, a = page.d?.agent;
+  if (!l || !a) return;
+  const steps = l.steps || [];
+  const wake = (a.alarms || []).find((x) => x.id === "wake");
+  let head, line = "";
+  if (l.failure) head = failureText(l.failure, l.now);
+  else if (l.in_turn) {
+    const said = steps.findLast((s) => s.kind === "says") || steps.at(-1);
+    head = `<div class="row"><span class="dot turn pulse"></span><span>working for ${span(l.now - (l.started || l.now))}</span></div>`;
+    line = said ? said.text : "Starting";
+  } else if (l.waiting) head = `<div class="row"><span class="dot"></span>Waiting: the other agents use all places. It starts as soon as one is free.</div>`;
+  else if (a.state === "left") head = `<div class="row"><span class="dot left"></span>Finished its job.</div>`;
+  else {
+    head = `<div class="row"><span class="dot"></span>${a.on_break ? "On a break. A message starts it again." : `Resting. A message starts it at once${wake ? `; otherwise it wakes up ${esc(wake.when)}` : ""}.`}</div>`;
+  }
+  const list = steps.filter((s) => s.text !== line).slice(-14).map((s) =>
+    `<li class="${esc(s.kind)} ${esc(s.state)}"><span class="at">${esc(clock(s.at))}</span>${s.kind === "runs" ? `<code>${esc(s.text)}</code>` : `<span>${esc(s.text)}</span>`}${s.state === "running" ? ' <span class="muted">…</span>' : s.state === "failed" ? ' <span class="muted">did not work</span>' : ""}</li>`).join("");
+  const label = l.in_turn ? "Steps so far" : l.ended ? `What it did last, until ${clock(l.ended)}` : "";
+  const box = document.getElementById("steps");
+  const atEnd = !box || box.scrollTop + box.clientHeight > box.scrollHeight - 30;
+  const top = box?.scrollTop;
+  setHtml(document.getElementById("now"), head + (line ? `<p class="doing">${esc(line)}</p>` : "") + (list ? `<div class="head">${esc(label)}</div><ol id="steps">${list}</ol>` : ""));
+  const after = document.getElementById("steps");
+  if (after) after.scrollTop = atEnd ? after.scrollHeight : top;
+}
+function renderTalk() {
+  const d = page.d, l = page.live || {};
+  if (!d) return;
+  const reading = new Set(l.reading || []);
+  const status = (m) => {
+    if (m.from !== "owner") return "";
+    if (!m.unread) return "read";
+    if (l.failure) return "not read yet: it cannot work right now";
+    if (l.in_turn && reading.has(m.id)) return "it is working on this now";
+    if (l.waiting) return "waiting for a free place";
+    return "delivered";
+  };
+  const html = (d.talk || []).map((m) => {
+    const mine = m.from === "owner";
+    // The first words are the subject when the owner writes here: do not show them twice.
+    const subject = m.subject && !m.body.startsWith(m.subject) ? `<b>${esc(m.subject)}</b>` : "";
+    const s = status(m);
+    return `<div class="say${mine ? " mine" : ""}">${subject}<span class="body">${prose(m.body)}</span><span class="head">${esc(when(m.sent_at))}${s ? " · " + esc(s) : ""}</span></div>`;
+  }).join("") || `<div class="row">Nothing yet.</div>`;
+  const box = document.getElementById("talk");
+  if (setHtml(box, html)) box.scrollTop = box.scrollHeight;
+}
+async function pollLive() {
+  if (view.kind !== "agent" || document.hidden) return;
+  const id = view.id;
+  try {
+    const live = await api(`/api/agents/${encodeURIComponent(id)}/live`);
+    if (view.kind !== "agent" || view.id !== id || page.id !== id) return;
+    page.live = live;
+    renderNow();
+    renderTalk();
+  } catch (e) { /* the 3-second refresh shows a lost connection */ }
+}
+const openParts = new Set();
+function part(key, title, html) {
+  return `<details data-key="${key}"${openParts.has(key) ? " open" : ""}><summary>${title}</summary>${html}</details>`;
+}
 async function renderAgent(id) {
-  const d = await api(`/api/agents/${encodeURIComponent(id)}`);
+  const [d, live] = await Promise.all([api(`/api/agents/${encodeURIComponent(id)}`), api(`/api/agents/${encodeURIComponent(id)}/live`)]);
   if (view.kind !== "agent" || view.id !== id) return;
+  const detail = document.getElementById("detail");
+  if (page.id !== id || !document.getElementById("now")) {
+    detail.innerHTML = `<div id="who"></div><h3>Right now</h3><div class="card" id="now"></div>
+      <h3 id="talkTitle"></h3><div id="talk"></div>
+      <textarea id="msg"></textarea>
+      <div class="row" style="margin-top:6px"><button class="primary" id="sendBtn">Send</button><button class="danger" id="stopBtn"></button><span id="status" role="status"></span></div>
+      <div id="workers"></div><div id="more"></div>`;
+    keepDraft(document.getElementById("msg"), "msg:" + id);
+    const send = async () => {
+      const box = document.getElementById("msg"), status = document.getElementById("status");
+      const body = box.value.trim();
+      if (!body) return;
+      status.textContent = "";
+      try { await api(`/api/agents/${encodeURIComponent(id)}/send`, { body }); delete drafts["msg:" + id]; box.value = ""; await refresh(); }
+      catch (e) { status.textContent = "Not sent: " + e.message; }
+    };
+    document.getElementById("sendBtn").onclick = send;
+    document.getElementById("msg").onkeydown = (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); } };
+    document.getElementById("stopBtn").onclick = async () => {
+      if (!confirm(`Stop ${page.d.agent.name} and every agent under it?`)) return;
+      await api(`/api/agents/${encodeURIComponent(id)}/stop`, {});
+      refresh();
+    };
+  }
+  page = { id, d, live };
   const a = d.agent;
   const wake = (a.alarms || []).find((x) => x.id === "wake");
+  const boss = a.parent ? ((company.agents.find((x) => x.id === a.parent) || {}).name || a.parent) : "you";
+  setHtml(document.getElementById("who"), `<h2>${esc(a.name)}</h2><div class="row"><span>${a.employee ? "employee" : "worker"}</span><span>· reports to ${esc(boss)}</span>${a.held ? `<span>· ${a.held} other message${a.held > 1 ? "s" : ""} waiting for the end of this work</span>` : ""}</div>
+    ${a.last_error && !live.failure ? `<p class="err">${esc(a.last_error)}</p>` : ""}${a.result ? `<div class="card"><div class="head">result</div><pre>${prose(a.result)}</pre></div>` : ""}`);
+  setHtml(document.getElementById("talkTitle"), `Talk to ${esc(a.name)}`);
+  document.getElementById("msg").placeholder = a.in_turn ? "Your message interrupts what it does now. Enter sends, Shift+Enter starts a new line." : "Your message starts it at once. Enter sends, Shift+Enter starts a new line.";
+  const stop = document.getElementById("stopBtn");
+  stop.hidden = a.state === "left";
+  stop.textContent = `Stop ${a.name} and everyone under it`;
+  if (setHtml(document.getElementById("workers"), workersOf(a.id).length ? `<h3>Workers</h3>${workerRows(a.id)}` : "")) {
+    for (const n of document.querySelectorAll("#workers .node.worker")) n.onclick = () => { view = { kind: "agent", id: n.dataset.id }; render(); };
+  }
   const alarms = (a.alarms || []).map((x) => `<div class="card"><div class="head">alarm ${esc(x.id)} · ${esc(x.when)}</div>${esc(x.what)}</div>`).join("") +
     (a.watches || []).map((x) => `<div class="card"><div class="head">watch ${esc(x.id)} · ${esc(x.schema)}${x.hash ? " / " + esc(x.hash) : ""}</div>${esc(x.what)}</div>`).join("");
   const notes = d.notes.slice().reverse().map((n) => `<div class="card"><div class="head">${esc(n.at)}</div><pre>${prose(n.text)}</pre></div>`).join("") || `<div class="row">No notes yet.</div>`;
-  document.getElementById("detail").innerHTML = `
-    <h2>${esc(a.name)}</h2>
-    <div class="row"><span>${esc(a.id)}</span><span>· ${esc(statusLabel(a))}</span>${a.held ? `<span>· ${a.held} messages waiting</span>` : ""}<span>· ${a.employee ? "employee" : "worker"}</span><span>· reports to ${esc(a.parent ? ((company.agents.find((x) => x.id === a.parent) || {}).name || a.parent) : "you")}</span>
-      <span>· ${a.usage.turns} runs, ${a.usage.interrupts} interruptions</span></div>
-    ${a.last_error ? `<p class="err">${esc(a.last_error)}</p>` : ""}
-    ${a.result ? `<div class="card"><div class="head">result</div><pre>${prose(a.result)}</pre></div>` : ""}
-    ${a.employee ? `<h3>Responsibilities</h3><div class="card"><div class="head">${wake ? `wakes up ${esc(wake.when)}` : a.on_break ? "on a break: works only when mail arrives" : "no wake-up yet"}</div><pre>${prose(a.instructions)}</pre></div>` : ""}
-    <h3>Write to ${esc(a.name)}</h3>
-    <textarea id="msg" placeholder="${a.parent ? "A message wakes the agent or interrupts its current work." : "Tell the CEO your goal, or what to change. The CEO sets up roles and work."}"></textarea>
-    <div class="row" style="margin-top:6px"><button class="primary" id="sendBtn">Send</button>
-      ${a.state !== "left" ? `<button class="danger" id="stopBtn">Stop ${esc(a.name)} and everyone under it</button>` : ""}<span id="status"></span></div>
-    <h3>Latest summary</h3><div class="card"><pre>${prose(a.summary || "—")}</pre></div>
-    <div class="cols">
-      <div><h3>Mail</h3>${mailCards(d.mail)}</div>
-      <div><h3>Workers</h3>${workerRows(a.id)}<h3>Secretary</h3><div class="card"><div class="head">interrupts now</div>you, ${esc(a.parent || "—")} (boss), alarms, watches${(a.secretary?.interrupt_from || []).map((x) => ", " + esc(x)).join("")}<div class="head" style="margin-top:8px">holds other messages while working for up to</div>${Math.round((a.secretary?.max_hold_secs || 300) / 60)} min<div class="head" style="margin-top:8px">instructions</div>${a.secretary?.instructions ? prose(a.secretary.instructions) : "None: the secretary uses its judgement."}${(a.secretary_log || []).length ? `<div class="head" style="margin-top:8px">recent decisions</div>` + a.secretary_log.slice(0, 12).map((x) => `<div class="row"><b>${esc(x.verdict)}</b><span>· ${esc(x.from)}: ${esc(x.subject)}</span><span class="muted">· ${esc(x.why)} (${esc(x.by)})</span></div>`).join("") : ""}</div><h3>Alarms and watches</h3>${alarms || `<div class="row">None.</div>`}<h3>Notes (newest first)</h3>${notes}</div>
-    </div>
-    ${a.employee ? "" : `<h3>Job</h3><div class="card"><pre>${prose(a.instructions)}</pre></div>`}
-    <div class="row">desk ${esc(a.desk)}</div>`;
-  keepDraft(document.getElementById("msg"), "msg:" + id);
-  for (const n of document.querySelectorAll("#detail .node.worker")) n.onclick = () => { view = { kind: "agent", id: n.dataset.id }; render(); };
-  document.getElementById("sendBtn").onclick = async () => {
-    const body = document.getElementById("msg").value.trim();
-    if (!body) return;
-    try { await api(`/api/agents/${encodeURIComponent(id)}/send`, { body }); delete drafts["msg:" + id]; document.getElementById("msg").value = ""; refresh(); }
-    catch (e) { document.getElementById("status").textContent = e.message; }
-  };
-  const stop = document.getElementById("stopBtn");
-  if (stop) stop.onclick = async () => {
-    if (!confirm(`Stop ${a.name} and every agent under it?`)) return;
-    await api(`/api/agents/${encodeURIComponent(id)}/stop`, {});
-    refresh();
-  };
+  const secretary = `<div class="card"><div class="head">interrupts now</div>you, ${esc(a.parent || "—")} (boss), alarms, watches${(a.secretary?.interrupt_from || []).map((x) => ", " + esc(x)).join("")}<div class="head" style="margin-top:8px">holds other messages while working for up to</div>${Math.round((a.secretary?.max_hold_secs || 300) / 60)} min<div class="head" style="margin-top:8px">instructions</div>${a.secretary?.instructions ? prose(a.secretary.instructions) : "None: the secretary uses its judgement."}${(a.secretary_log || []).length ? `<div class="head" style="margin-top:8px">recent decisions</div>` + a.secretary_log.slice(0, 12).map((x) => `<div class="row"><b>${esc(x.verdict)}</b><span>· ${esc(x.from)}: ${esc(x.subject)}</span><span class="muted">· ${esc(x.why)} (${esc(x.by)})</span></div>`).join("") : ""}</div>`;
+  const more = document.getElementById("more");
+  if (setHtml(more, `<h3>More</h3>` +
+    part("job", a.employee ? "Responsibilities" : "Job", `<div class="card">${a.employee ? `<div class="head">${wake ? `wakes up ${esc(wake.when)}` : a.on_break ? "on a break: works only when mail arrives" : "no wake-up yet"}</div>` : ""}<pre>${prose(a.instructions)}</pre></div>`) +
+    part("summary", "Latest summary", `<div class="card"><pre>${prose(a.summary || "—")}</pre></div>`) +
+    part("mail", "All its mail", mailCards(d.mail)) +
+    part("notes", "Its notes", notes) +
+    part("alarms", "Alarms and watches", alarms || `<div class="row">None.</div>`) +
+    part("secretary", "Secretary", secretary) +
+    part("about", "Details", `<div class="row"><span>${esc(a.id)}</span><span>· ${a.usage.turns} runs, ${a.usage.interrupts} interruptions</span><span>· desk ${esc(a.desk)}</span></div>`))) {
+    for (const el of more.querySelectorAll("details")) {
+      el.open = openParts.has(el.dataset.key);
+      el.ontoggle = () => { if (el.open) openParts.add(el.dataset.key); else openParts.delete(el.dataset.key); };
+    }
+  }
+  renderNow();
+  renderTalk();
 }
 // Older runtime notices identified the affected agent only in their text.
 function replyRecipient(m) {
@@ -394,7 +529,11 @@ async function refresh() {
     lastRefresh = request;
     company = data;
     const working = company.agents.filter((a) => a.state !== "left");
-    const inTurn = company.agents.filter((a) => a.in_turn).length;
+    const inTurn = company.agents.filter((a) => a.in_turn && !a.failure).length;
+    const failing = company.agents.filter((a) => a.failure && a.failure.times > 1);
+    const trouble = document.getElementById("trouble");
+    trouble.hidden = !failing.length;
+    trouble.textContent = failing.length ? `${failing.length === 1 ? failing[0].name : failing.length + " agents"} cannot work right now, since ${clock(Math.min(...failing.map((a) => a.failure.since)))}. Messages wait until this is over.` : "";
     const p = company.provider ? (company.provider.status || "unknown") : "unknown";
     document.getElementById("meta").textContent = `${working.length} ${working.length === 1 ? "agent" : "agents"} · ${inTurn} working · provider ${p}`;
     document.getElementById("inboxBtn").textContent = company.owner_unread ? `Inbox (${company.owner_unread})` : "Inbox";
@@ -404,12 +543,14 @@ async function refresh() {
   }
   const typing = document.activeElement && ["TEXTAREA", "INPUT"].includes(document.activeElement.tagName);
   // The charter view has nothing live in it: leave it alone while it is open.
-  if (!typing && view.kind !== "charter") await render(); else renderTree();
+  // An agent's page keeps its text box, so it stays live while the owner types.
+  if (view.kind === "agent" || (!typing && view.kind !== "charter")) await render(); else renderTree();
 }
 document.getElementById("inboxBtn").onclick = () => { view = { kind: "inbox" }; render(); };
 document.getElementById("charterBtn").onclick = () => { view = { kind: "charter" }; render(); };
 refresh();
 setInterval(refresh, 3000);
+setInterval(pollLive, 1000);
 </script>
 </body>
 </html>
