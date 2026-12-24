@@ -14,6 +14,13 @@ lastcorp provider-host install   # the native helper that runs model turns, outs
 lastcorp serve --port 3000       # the company and the owner's page on http://127.0.0.1:3000
 ```
 
+On a Mac, `lastcorp open` shows the same page in the LastCorp app, with a menu bar item, a Dock
+badge and notifications for new mail. The first time, it downloads the app, checks that it is
+signed by this publisher and notarized by Apple, and puts it in `~/Applications`. Without
+LastDB, start from the app instead:
+[LastCorp.dmg](https://github.com/EdgeVector/lastcorp/releases/download/desktop/LastCorp.dmg)
+sets up LastDB and LastCorp on its first run ([desktop/](desktop/README.md)).
+
 ## Talk to the company
 
 ```bash

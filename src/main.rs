@@ -8,6 +8,7 @@ mod github;
 mod lastdb;
 mod live;
 mod news;
+mod open;
 mod process_identity;
 mod provider_host;
 mod provider_outcome;
@@ -31,6 +32,7 @@ use std::sync::Arc;
 const HELP: &str = "lastcorp: a company of agents on LastDB.
 
   lastcorp serve [--port 3000]       run the company and the owner's page
+  lastcorp open                      show the Mac app (the first time, fetch it)
   lastcorp files [--port 3001]       view this database's files without running agents
   lastcorp publish-file <name>       save a deliverable from standard input
   lastcorp agents                    everyone in the company
@@ -74,6 +76,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         "schemas" => {
             println!("{}", serde_json::to_string_pretty(&schemas::all())?);
+            return Ok(());
+        }
+        // The Mac app is a window around the owner's page. Showing it needs no database.
+        "open" => {
+            println!("{}", open::command(&args[1..])?);
             return Ok(());
         }
         // The provider host has no database access. It starts outside the app's sandbox so it

@@ -1,9 +1,10 @@
 [package]
 autotests = false
 name = "lastcorp"
-version = "0.12.3"
+version = "0.12.4"
 edition = "2021"
 description = "Agent-first autonomous software company over LastDB"
+repository = "https://github.com/EdgeVector/lastcorp"
 publish = false
 
 [[bin]]
