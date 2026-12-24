@@ -3,7 +3,9 @@
 //! Every build of main is published at one address, with a small file that names the build
 //! (`latest.json`). This module reads that file, and when it names a newer build it downloads
 //! the bundle, checks it and keeps it ready. The ready build replaces this one when the app
-//! quits, or at once when the owner picks **Restart to update** in the menu bar.
+//! quits, or at once when the owner picks **Restart to update** in the menu bar. That command
+//! reads `latest.json` once more first, so one restart ends on the newest build even when a
+//! newer one was published after the download. A plain quit never waits for the network.
 //!
 //! What makes a download acceptable is the signature, not the address it came from:
 //!
@@ -53,7 +55,7 @@ const RELEASE: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/releases/download/
 const URL_ENV: &str = "LASTCORP_DESKTOP_UPDATE_URL";
 const INDEX: &str = "latest.json";
 const FIRST_CHECK: Duration = Duration::from_secs(15);
-const CHECK_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
+const CHECK_EVERY: Duration = Duration::from_secs(60 * 60);
 /// After a check that did not finish: no network yet, or the published files were being
 /// replaced at that moment.
 const RETRY_AFTER: Duration = Duration::from_secs(10 * 60);
@@ -165,6 +167,9 @@ struct Staged {
     plan: Mutex<Option<Plan>>,
     /// The owner asked for the new build now: start the app again after the swap.
     restart: AtomicBool,
+    /// **Restart to update** was chosen. The updater looks for a newer build once more and
+    /// then quits.
+    wanted: AtomicBool,
     settings: Mutex<Settings>,
     notes: Mutex<Option<Notes>>,
     /// Ends the updater's wait, so a choice in the menu takes effect at once.
@@ -353,11 +358,13 @@ fn source() -> (String, bool) {
     }
 }
 
-fn reader(url: &str, chosen: bool) -> Result<Box<dyn Read + Send + Sync>, String> {
+/// Read an address. `quick` is for the read that the owner waits for.
+fn reader(url: &str, chosen: bool, quick: bool) -> Result<Box<dyn Read + Send + Sync>, String> {
+    let (connect, read) = if quick { (4, 8) } else { (20, 60) };
     let reply = ureq::AgentBuilder::new()
         .https_only(!chosen)
-        .timeout_connect(Duration::from_secs(20))
-        .timeout_read(Duration::from_secs(60))
+        .timeout_connect(Duration::from_secs(connect))
+        .timeout_read(Duration::from_secs(read))
         .build()
         .get(url)
         .call()
@@ -401,10 +408,17 @@ fn downloads(app: &AppHandle) -> Result<PathBuf, String> {
 }
 
 /// Look for a build newer than `known`. Download and check it, unless the owner skipped it.
-fn check(app: &AppHandle, own: &Own, known: u64, skipped: Option<u64>) -> Result<Found, String> {
+/// `quick` gives up soon on an address that does not answer.
+fn check(
+    app: &AppHandle,
+    own: &Own,
+    known: u64,
+    skipped: Option<u64>,
+    quick: bool,
+) -> Result<Found, String> {
     let (base, chosen) = source();
     let mut index = String::new();
-    reader(&format!("{base}/{INDEX}"), chosen)?
+    reader(&format!("{base}/{INDEX}"), chosen, quick)?
         .take(MAX_INDEX_BYTES)
         .read_to_string(&mut index)
         .map_err(|e| format!("could not read {INDEX}: {e}"))?;
@@ -458,7 +472,7 @@ fn fetch(
     let file = folder.join(archive);
     let mut out = File::create(&file).map_err(|e| format!("cannot write the download: {e}"))?;
     let copied = std::io::copy(
-        &mut reader(&format!("{base}/{archive}"), chosen)?.take(MAX_ARCHIVE_BYTES + 1),
+        &mut reader(&format!("{base}/{archive}"), chosen, false)?.take(MAX_ARCHIVE_BYTES + 1),
         &mut out,
     )
     .map_err(|e| format!("the download stopped: {e}"))?;
@@ -510,8 +524,9 @@ fn fetch(
     Ok(fresh)
 }
 
-/// Put `update` in the menu bar item and in the status file.
-fn show(app: &AppHandle, update: &Update) {
+/// Put `update` in the menu bar item and in the status file. `looking` is the moment between
+/// **Restart to update** and the quit.
+fn show(app: &AppHandle, update: &Update, looking: bool) {
     let has_notes = app
         .try_state::<Staged>()
         .is_some_and(|staged| locked(&staged.notes).is_some());
@@ -521,6 +536,7 @@ fn show(app: &AppHandle, update: &Update) {
         app,
         &native::UpdateMenu {
             line: match update.state {
+                _ if looking => "Looking for a newer build",
                 State::Starting => "Checking for updates",
                 State::Off if update.build.is_none() => "Updates are off for this copy",
                 State::Off => "Updates are turned off",
@@ -529,7 +545,7 @@ fn show(app: &AppHandle, update: &Update) {
                 State::Ready => "Restart to update",
                 State::Failed => "Could not check for updates",
             },
-            can_restart: ready,
+            can_restart: ready && !looking,
             notes: if ready {
                 "What's new in the update"
             } else {
@@ -541,7 +557,7 @@ fn show(app: &AppHandle, update: &Update) {
             } else {
                 "Skip this update"
             },
-            can_skip: ready || skipped,
+            can_skip: (ready || skipped) && !looking,
             automatic: update.automatic,
             // A copy that cannot update itself has nothing to turn off.
             can_choose: update.build.is_some(),
@@ -582,13 +598,13 @@ fn watch(app: &AppHandle, wake: &Receiver<()>) {
         Err(why) => {
             update.state = State::Off;
             update.message = why;
-            show(app, &update);
+            show(app, &update, false);
             return;
         }
     };
     update.build = Some(own.build);
     update.version = Some(own.version.clone());
-    show(app, &update);
+    show(app, &update, false);
     // Downloads of an earlier run that was not installed.
     if let Ok(folder) = downloads(app) {
         let _ = fs::remove_dir_all(folder);
@@ -613,20 +629,28 @@ fn watch(app: &AppHandle, wake: &Receiver<()>) {
         update.automatic = chosen.automatic;
         update.skipped_build = chosen.skipped;
         if !chosen.automatic {
+            staged.wanted.store(false, Ordering::Relaxed);
             forget(&mut update);
             update.state = State::Off;
             update.message =
                 "Updates are turned off. Update automatically in the menu bar turns them on".into();
-            show(app, &update);
+            show(app, &update, false);
             continue;
         }
         if update.ready_build.is_some() && update.ready_build == chosen.skipped {
             forget(&mut update);
         }
+        // The owner chose Restart to update. The build that is ready was the newest when it
+        // was downloaded. Look once more, so that one restart ends on the newest build.
+        let leaving = staged.wanted.swap(false, Ordering::Relaxed) && update.ready_build.is_some();
+        if leaving {
+            show(app, &update, true);
+        }
         update.checks += 1;
         let known = update.ready_build.unwrap_or(own.build);
-        match check(app, &own, known, chosen.skipped) {
+        match check(app, &own, known, chosen.skipped, leaving) {
             Ok(Found::Build(plan)) => {
+                let first = update.state != State::Ready;
                 let text = news(&plan.fresh, &plan.version, &own.version);
                 update.state = State::Ready;
                 update.ready_build = Some(plan.build);
@@ -642,17 +666,19 @@ fn watch(app: &AppHandle, wake: &Receiver<()>) {
                 if let Some(earlier) = earlier {
                     let _ = fs::remove_dir_all(&earlier.folder);
                 }
-                show(app, &update);
                 if flow::autorun() {
-                    restart(app);
-                    return;
+                    // What the click on Restart to update does.
+                    staged.wanted.store(true, Ordering::Relaxed);
+                    wait = Duration::ZERO;
+                } else if first && !leaving {
+                    // One notification for an update, also when a newer build takes its place.
+                    let _ = app
+                        .notification()
+                        .builder()
+                        .title("A LastCorp update is ready")
+                        .body("It installs when you quit LastCorp. To use it now, choose Restart to update in the menu bar.")
+                        .show();
                 }
-                let _ = app
-                    .notification()
-                    .builder()
-                    .title("A LastCorp update is ready")
-                    .body("It installs when you quit LastCorp. To use it now, choose Restart to update in the menu bar.")
-                    .show();
             }
             // A build that is ready stays ready, whatever a later check finds.
             Ok(_) if update.state == State::Ready => {}
@@ -673,7 +699,13 @@ fn watch(app: &AppHandle, wake: &Receiver<()>) {
                 }
             }
         }
-        show(app, &update);
+        show(app, &update, leaving);
+        if leaving {
+            // With the newest build when the read found one, else with the one that was ready.
+            staged.restart.store(true, Ordering::Relaxed);
+            app.exit(0);
+            return;
+        }
     }
 }
 
@@ -683,6 +715,7 @@ pub fn begin(app: &AppHandle) {
     app.manage(Staged {
         plan: Mutex::new(None),
         restart: AtomicBool::new(false),
+        wanted: AtomicBool::new(false),
         settings: Mutex::new(saved_settings(app)),
         notes: Mutex::new(None),
         wake: Mutex::new(wake),
@@ -732,12 +765,13 @@ pub fn toggle_automatic(app: &AppHandle) {
     }
 }
 
-/// **Restart to update**: quit, install the ready build and start it.
+/// **Restart to update**: look for a newer build once more, then quit, install the newest
+/// build that is ready and start it. The updater does the three steps (`watch`).
 pub fn restart(app: &AppHandle) {
     if let Some(staged) = app.try_state::<Staged>() {
-        staged.restart.store(true, Ordering::Relaxed);
+        staged.wanted.store(true, Ordering::Relaxed);
+        let _ = locked(&staged.wake).send(());
     }
-    app.exit(0);
 }
 
 /// Put the checked bundle where the running one is. The old bundle is moved away first and
