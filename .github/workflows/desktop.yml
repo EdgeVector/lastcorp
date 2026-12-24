@@ -184,6 +184,11 @@ jobs:
     if: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && needs.build.outputs.signing == 'developer-id' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    # One writer at a time for the release's three files, whatever started the run. A push and
+    # a manual run of main are in different workflow groups, so the job has its own.
+    concurrency:
+      group: desktop-publish
+      cancel-in-progress: false
     permissions:
       contents: write
     steps:
