@@ -275,13 +275,15 @@ async fn serve(db: LastDbClient, args: &[String]) -> Result<(), Box<dyn std::err
             std::process::exit(1);
         }
     };
+    // With `--port 0` the system picks the port.
+    let port = listener.local_addr()?.port();
     let _ = std::fs::write(&pid_file, format!("{}\n", std::process::id()));
     let router = Arc::new(router::AgentRouter::new(db.clone()));
     router.bootstrap().await?;
     let runtime = shifts::Runtime::start(db.clone(), router).await?;
     spawn_rollover_watchdog(db.socket_path(), pid_file);
-    println!("LastCorp is live at http://{addr}");
-    axum::serve(listener, web::build_router(runtime)).await?;
+    println!("LastCorp is live at http://127.0.0.1:{port}");
+    axum::serve(listener, web::build_router(runtime, port)).await?;
     Ok(())
 }
 
