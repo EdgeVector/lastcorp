@@ -404,7 +404,10 @@ if [ "$signing" != "ad hoc" ]; then
     sleep 1
   done
   [ -n "$restarted" ] || fail "the older build did not restart as the newer one: $(jq -c '.update' "$status4" 2>/dev/null) $(cat "$HOME/Library/Logs/com.edgevector.lastcorp.desktop/update.log" 2>/dev/null)"
-  jq -e '.update.state == "ready"' "$status4" >/dev/null || fail "the older build restarted without a ready update: $(jq -c '.update' "$status4")"
+  # The status file holds the older build's last report, or already the first report of the
+  # newer build: the app that starts again gets the same environment.
+  jq -e --argjson build "$new_build" '(.update.build == 1 and .update.state == "ready" and .update.ready_build == $build) or .update.build == $build' "$status4" >/dev/null ||
+    fail "the restart did not come from a ready update: $(jq -c '.update' "$status4")"
   running_from="$(ps -o comm= -p "$restarted" || true)"
   case "$running_from" in
     */installed/LastCorp.app/Contents/MacOS/*) ;;
