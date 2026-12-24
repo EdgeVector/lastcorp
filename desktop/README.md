@@ -149,6 +149,9 @@ older than the published one replaces nothing.
 - `LASTCORP_DESKTOP_UPDATE_URL=<address>` reads `latest.json` and the archive from another
   address. The checks on the download stay the same.
 
+The app that **Restart to update** starts keeps the environment of the app it replaces, so a
+status file set for the old build goes on with the reports of the new one.
+
 ## Icon
 
 Nine seats. The dark seats are an L, and with the two teal seats they are a C. The sources are
