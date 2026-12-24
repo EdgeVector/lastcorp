@@ -228,7 +228,9 @@ fn install_from(stage: &Path) -> Result<PathBuf, String> {
     let folder = user_applications();
     std::fs::create_dir_all(&folder)
         .map_err(|e| format!("cannot create {}: {e}", folder.display()))?;
-    let partial = folder.join(".LastCorp.app.partial");
+    // One partial folder for each run of the command. Two runs at once never write to the same
+    // one, and the rename puts a whole bundle in place or nothing.
+    let partial = folder.join(format!(".LastCorp.app.partial-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&partial);
     // ditto keeps the signature and the stapled notarization ticket.
     let copied = run(
@@ -242,6 +244,10 @@ fn install_from(stage: &Path) -> Result<PathBuf, String> {
     });
     if let Err(why) = placed {
         let _ = std::fs::remove_dir_all(&partial);
+        // Another run of the command placed the app first. Its bundle is whole; use it.
+        if app.exists() && signed_by_publisher(&app).is_ok() {
+            return Ok(app);
+        }
         return Err(why);
     }
     eprintln!("Put LastCorp in {}", folder.display());

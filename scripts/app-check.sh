@@ -106,6 +106,14 @@ if [ "$(uname -s)" = "Darwin" ]; then
     pkill -f 'lastdb setup --app lastcorp' 2>/dev/null || true
   }
   trap 'stop_mac_app; rm -rf "$mac_app"' EXIT
+  # Record that this is the sandbox of an installed command: it refuses a write to ~/.local/bin.
+  if [ "${LASTDB_IN_APP_SANDBOX:-}" = "1" ] && ! touch "$HOME/.local/bin/.lastcorp-open-probe" 2>/dev/null; then
+    sandbox="inside the app sandbox"
+  else
+    rm -f "$HOME/.local/bin/.lastcorp-open-probe"
+    sandbox="NOT inside the app sandbox"
+  fi
+  echo "$sandbox" >"$evidence/open-sandbox.stdout"
   capture open-help "$bin" open --help
   grep -q '^usage: lastcorp open' "$evidence/open-help.stdout"
   capture open-first "$bin" open
@@ -143,6 +151,6 @@ if [ "$(uname -s)" = "Darwin" ]; then
   stop_mac_app
   rm -rf "$mac_app"
   trap - EXIT
-  echo "Verified lastcorp open: fetched, checked, placed and opened the Mac app; a second call opened the same bundle."
+  echo "Verified lastcorp open ($sandbox): fetched, checked, placed and opened the Mac app; a second call opened the same bundle."
 fi
 echo "app check PASSED"
