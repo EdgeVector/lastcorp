@@ -98,6 +98,8 @@ pub struct Runtime {
     /// Agents that would start a turn now but found every slot taken.
     waiting: Mutex<HashSet<String>>,
     own_cursor: Mutex<Option<u64>>,
+    /// The agents as the last tick listed them. Read again after an agent record changed.
+    roster: Mutex<Option<Vec<Agent>>>,
     watch_cursor: Mutex<Option<u64>>,
     /// The secretary's verdict on each unread message it has sorted, by message id.
     verdicts: Mutex<HashMap<String, crate::secretary::Decision>>,
@@ -164,6 +166,7 @@ impl Runtime {
             owner_slot: Arc::new(Semaphore::new(1)),
             waiting: Mutex::new(HashSet::new()),
             own_cursor: Mutex::new(None),
+            roster: Mutex::new(None),
             watch_cursor: Mutex::new(None),
             verdicts: Mutex::new(HashMap::new()),
             lookups: Default::default(),
@@ -356,8 +359,9 @@ impl Runtime {
         }
     }
 
-    /// Inboxes and agents written since the last tick, from the change list of our own schemas.
-    async fn read_own_changes(&self) {
+    /// Mark the inboxes written since the last tick, from the change list of our own schemas.
+    /// True when an agent record may have been written.
+    async fn read_own_changes(&self) -> bool {
         let schemas = [SCHEMA_COMM_MESSAGE, SCHEMA_AGENT_DOC];
         let mut cursor = self.own_cursor.lock().await;
         let after = cursor.unwrap_or(0);
@@ -365,29 +369,43 @@ impl Runtime {
             Ok(reply) => reply,
             Err(_) => {
                 *self.all_dirty.lock().await = true;
-                return;
+                return true;
             }
         };
         if cursor.is_none() || reply.gap {
             *self.all_dirty.lock().await = true;
             *cursor = Some(reply.head);
-            return;
+            return true;
         }
+        let mut agents_changed = false;
         let mut dirty = self.dirty.lock().await;
         for change in &reply.changes {
             if change.schema == SCHEMA_COMM_MESSAGE {
                 if let Some(hash) = &change.key.hash {
                     dirty.insert(hash.clone());
                 }
+            } else if change.schema == SCHEMA_AGENT_DOC {
+                // Notes, files and the charter live in the same schema and are not agents.
+                agents_changed |= company::may_be_agent_key(
+                    change.key.hash.as_deref(),
+                    change.key.range.as_deref(),
+                );
             }
         }
         *cursor = Some(reply.through);
+        agents_changed
     }
 
     async fn tick(self: &Arc<Self>) -> Result<(), LastDbError> {
-        self.read_own_changes().await;
-        let mut agents = company::list_agents(&self.db).await?;
+        // Taken out, so that a failed read leaves nothing and the next tick reads again.
+        let known = self.roster.lock().await.take();
+        let changed = self.read_own_changes().await;
+        let mut agents = match known {
+            Some(agents) if !changed => agents,
+            _ => company::list_agents(&self.db).await?,
+        };
         self.fire_alarms(&mut agents).await;
+        *self.roster.lock().await = Some(agents.clone());
         self.deliver_watches(&agents).await;
         {
             // An agent that left does not fail any more. The owner hears about failures again

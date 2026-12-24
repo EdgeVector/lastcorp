@@ -286,6 +286,11 @@ pub async fn read_agent(
     }
 }
 
+/// Whether a written AgentDoc key can be an agent's record. A key without both parts may be.
+pub fn may_be_agent_key(hash: Option<&str>, range: Option<&str>) -> bool {
+    hash.is_none_or(|h| h == COMPANY) && range.is_none_or(|r| r.starts_with(AGENT_PREFIX))
+}
+
 pub async fn list_agents(db: &LastDbClient) -> Result<Vec<Agent>, LastDbError> {
     let mut out = Vec::new();
     let mut cursor: Option<String> = None;
