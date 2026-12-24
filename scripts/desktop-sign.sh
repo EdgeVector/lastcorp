@@ -3,7 +3,11 @@
 # second argument, also build the disk image that holds the bundle (scripts/desktop-dmg.sh)
 # and sign, notarize and staple that too.
 #
-# Usage: desktop-sign.sh <LastCorp.app> [<LastCorp.dmg>]
+# Usage: desktop-sign.sh <LastCorp.app> [<LastCorp.dmg> [<LastCorp-previous.app.zip>]]
+#
+# With a third argument it also writes an older build for the update proof: the same bundle
+# with build number 1, signed with the same Developer ID and not notarized. It is never
+# published.
 #
 # Needs APPLE_CERTIFICATE (base64 PKCS#12), APPLE_CERTIFICATE_PASSWORD, APPLE_SIGNING_IDENTITY,
 # APPLE_TEAM_ID, APPLE_ID and APPLE_PASSWORD in the environment. The identity lives in a
@@ -13,6 +17,7 @@ set -euo pipefail
 
 app="$1"
 dmg="${2:-}"
+previous="${3:-}"
 [ "${GITHUB_ACTIONS:-}" = "true" ] || { echo "this script runs only on a GitHub Actions runner" >&2; exit 2; }
 [ -d "$app/Contents/MacOS" ] || { echo "not an app bundle: $app" >&2; exit 2; }
 for name in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_TEAM_ID APPLE_ID APPLE_PASSWORD; do
@@ -124,3 +129,20 @@ echo "$assessment" | grep -q 'source=Notarized Developer ID' ||
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
   echo "Disk image: signed with the Developer ID, notarized (submission ${submission}) and stapled. Gatekeeper: accepted, Notarized Developer ID." >> "$GITHUB_STEP_SUMMARY"
 fi
+
+[ -n "$previous" ] || exit 0
+
+echo "== an older build for the update proof: build number 1, the same signature =="
+older="$work/previous/LastCorp.app"
+mkdir -p "$work/previous"
+ditto "$app" "$older"
+/usr/libexec/PlistBuddy -c 'Set :CFBundleVersion 1' "$older/Contents/Info.plist"
+# The stapled ticket is for the notarized bundle, not for this one.
+rm -f "$older/Contents/CodeResources"
+# The programs inside keep their signatures. The seal on the bundle is made again, because
+# Info.plist changed.
+codesign --force --options runtime --timestamp --keychain "$keychain" --sign "$APPLE_SIGNING_IDENTITY" "$older"
+codesign --verify --deep --strict --verbose=2 "$older"
+codesign --display --verbose=4 "$older" 2>&1 | grep -qF "TeamIdentifier=$APPLE_TEAM_ID" ||
+  { echo "the older build is not signed by the configured team" >&2; exit 1; }
+ditto -c -k --keepParent "$older" "$previous"

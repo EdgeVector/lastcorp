@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
 # Prove the desktop app's first run on a Mac that has no LastDB.
 #
-# Usage: desktop-first-run-proof.sh <LastCorp.dmg or LastCorp.app.zip> <output directory> [<LastCorp.app.zip>]
+# Usage: desktop-first-run-proof.sh <LastCorp.dmg or LastCorp.app.zip> <output directory> [<LastCorp.app.zip> [<LastCorp-previous.app.zip>]]
 #
 # With a disk image it does what a person does: open the image and copy LastCorp to a folder.
 # A zip given as the third argument must hold the same bundle as the image.
+# A fourth argument is an older build with the same Developer ID signature. The proof then
+# publishes the zip and its latest.json on a local address and shows that the older build
+# updates itself to the bundle under test, once at quit and once with a restart.
 #
 # It starts the built app the way a double-click does (LaunchServices, no terminal
 # environment), lets the app press its own Install and Continue buttons
@@ -16,6 +19,7 @@ set -euo pipefail
 source="$1"
 out="$2"
 same_zip="${3:-}"
+previous_zip="${4:-}"
 mkdir -p "$out"
 summary="${GITHUB_STEP_SUMMARY:-/dev/stdout}"
 cli="$HOME/.local/bin/lastdb"
@@ -104,9 +108,28 @@ else
   esac
 fi
 
+echo "== the published files, on a local address =="
+# Every start of the app in this proof reads its updates here and not from the public
+# release, so that a build published meanwhile cannot replace the bundle under test. The
+# checks on a download are the same for both addresses.
+feed="$out/feed"
+updates="http://127.0.0.1:3199"
+mkdir -p "$feed"
+if [ -n "$same_zip" ] && [ -f "$(dirname "$same_zip")/latest.json" ]; then
+  cp "$same_zip" "$(dirname "$same_zip")/latest.json" "$feed/"
+fi
+python3 -m http.server 3199 --bind 127.0.0.1 --directory "$feed" > "$out/feed.log" 2>&1 &
+feed_pid=$!
+trap 'kill "$feed_pid" 2>/dev/null || true' EXIT
+for _ in $(seq 1 20); do
+  curl -fsS -m 2 "$updates/" -o /dev/null 2>/dev/null && break
+  sleep 1
+done
+curl -fsS -m 2 "$updates/" -o /dev/null || fail "the local address for updates does not answer"
+
 echo "== start it as a double-click does =="
 started="$(date +%s)"
-open -n "$app" --env LASTCORP_DESKTOP_AUTORUN=1 --env "LASTCORP_DESKTOP_STATUS_FILE=$status"
+open -n "$app" --env LASTCORP_DESKTOP_AUTORUN=1 --env "LASTCORP_DESKTOP_STATUS_FILE=$status" --env "LASTCORP_DESKTOP_UPDATE_URL=$updates"
 
 seen=""
 while :; do
@@ -180,6 +203,22 @@ jq -e '.native | (.working | tostring) as $working | .menu_bar != "--" and (.men
 around="menu bar text \"$(jq -r '.native.menu_bar' "$status")\" for $(jq -r '.native.employees' "$status") employees, $(jq -r '.native.unread' "$status") unread; the Dock badge matches"
 screencapture -x "$out/window.png" 2>/dev/null || true
 
+echo "== the app looks for a newer build and finds none =="
+for _ in $(seq 1 30); do
+  jq -e '.update.state != "starting"' "$status" >/dev/null 2>&1 && break
+  sleep 2
+done
+if [ "$signing" = "ad hoc" ]; then
+  jq -e '.update.state == "off"' "$status" >/dev/null || fail "an ad-hoc build must not update itself: $(jq -c '.update' "$status")"
+  current="updates are off for an ad-hoc build"
+else
+  jq -e '.update.state == "current" and .update.checks == 1 and .update.build != null' "$status" >/dev/null ||
+    fail "the app did not find itself up to date: $(jq -c '.update' "$status")"
+  jq -e --slurpfile latest "$feed/latest.json" '.update.build == $latest[0].build' "$status" >/dev/null ||
+    fail "the app's build number is not the one latest.json names: $(jq -c '.update' "$status")"
+  current="build $(jq -r '.update.build' "$status") read latest.json and found itself up to date"
+fi
+
 echo "== close the window: the app stays in the menu bar =="
 # Ask the system's accessibility interface about the app, as a person's click does. A window
 # that is put away is not in its list of windows.
@@ -251,7 +290,7 @@ for _ in $(seq 1 60); do
 done
 curl -fsS -m 5 http://127.0.0.1:3111/ -o /dev/null || fail "the owner's own lastcorp serve did not start on port 3111"
 status2="$out/status-attached.json"
-open -n "$app" --env "LASTCORP_DESKTOP_STATUS_FILE=$status2"
+open -n "$app" --env "LASTCORP_DESKTOP_STATUS_FILE=$status2" --env "LASTCORP_DESKTOP_UPDATE_URL=$updates"
 for _ in $(seq 1 90); do
   state="$(jq -r '.state // "none"' "$status2" 2>/dev/null || echo none)"
   case "$state" in
@@ -286,6 +325,103 @@ attach="the app showed the running server on port 3111 and left it running"
 kill "$owner_pid" 2>/dev/null || true
 pkill -f 'lastcorp serve --port 3111' 2>/dev/null || true
 
+updated="not exercised: an ad-hoc build has no older build with the same signature"
+if [ "$signing" != "ad hoc" ]; then
+  echo "== an older build finds the bundle under test and installs it when it quits =="
+  [ -f "$previous_zip" ] || fail "the older build for the update proof is missing"
+  [ -f "$feed/LastCorp.app.zip" ] && [ -f "$feed/latest.json" ] || fail "the update proof needs the zip and its latest.json"
+  for _ in $(seq 1 20); do
+    pgrep -x lastcorp-desktop >/dev/null || break
+    sleep 1
+  done
+  pgrep -x lastcorp-desktop >/dev/null && fail "the app of the earlier checks still runs"
+  new_build="$(jq -r '.build' "$feed/latest.json")"
+  new_hash="$(cdhash "$app")"
+  place="$out/installed"
+  installed="$place/LastCorp.app"
+  # Put the older build where a person keeps the app.
+  place_older() {
+    rm -rf "$place"
+    mkdir -p "$place"
+    ditto -x -k "$previous_zip" "$place"
+    codesign --verify --deep --strict "$installed" || fail "the older build's code signature does not verify"
+    [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$installed/Contents/Info.plist")" = "1" ] ||
+      fail "the older build does not have build number 1"
+    [ "$(cdhash "$installed")" != "$new_hash" ] || fail "the older build is the bundle under test"
+  }
+  # Wait until the older build reports that the newer one is downloaded and checked.
+  wait_ready() {
+    local file="$1"
+    for _ in $(seq 1 90); do
+      case "$(jq -r '.update.state // "none"' "$file" 2>/dev/null || echo none)" in
+        ready) return 0 ;;
+        off | failed) fail "the older build did not take the update: $(jq -c '.update' "$file")" ;;
+      esac
+      sleep 2
+    done
+    fail "the older build found no update: $(jq -c '.update' "$file" 2>/dev/null)"
+  }
+  leftovers() { find "$place" -maxdepth 1 -name '.LastCorp.app.*' | wc -l | tr -d ' '; }
+
+  place_older
+  status3="$out/status-update.json"
+  open -n "$installed" --env "LASTCORP_DESKTOP_STATUS_FILE=$status3" --env "LASTCORP_DESKTOP_UPDATE_URL=$updates"
+  wait_ready "$status3"
+  jq -e --argjson build "$new_build" '.update.build == 1 and .update.ready_build == $build' "$status3" >/dev/null ||
+    fail "the older build reports the wrong builds: $(jq -c '.update' "$status3")"
+  [ "$(cdhash "$installed")" != "$new_hash" ] || fail "the running app was replaced before it quit"
+  osascript -e 'tell application id "com.edgevector.lastcorp.desktop" to quit' >/dev/null 2>&1 || fail "could not quit the older build"
+  for _ in $(seq 1 30); do
+    pgrep -x lastcorp-desktop >/dev/null || break
+    sleep 1
+  done
+  pgrep -x lastcorp-desktop >/dev/null && fail "the older build did not quit"
+  [ "$(cdhash "$installed")" = "$new_hash" ] || fail "quitting did not install the newer build: $(cat "$HOME/Library/Logs/com.edgevector.lastcorp.desktop/update.log" 2>/dev/null)"
+  codesign --verify --deep --strict "$installed" || fail "the installed build's code signature does not verify"
+  xcrun stapler validate "$installed" >/dev/null || fail "the installed build lost its notarization ticket"
+  [ "$(leftovers)" = "0" ] || fail "the update left files beside the app: $(ls -A "$place")"
+  sleep 3
+  pgrep -x lastcorp-desktop >/dev/null && fail "the app started again after a plain quit"
+
+  echo "== Restart to update: the older build installs the newer one and starts it =="
+  place_older
+  status4="$out/status-restart.json"
+  open -n "$installed" --env LASTCORP_DESKTOP_AUTORUN=1 --env "LASTCORP_DESKTOP_STATUS_FILE=$status4" --env "LASTCORP_DESKTOP_UPDATE_URL=$updates"
+  older_pid=""
+  for _ in $(seq 1 30); do
+    older_pid="$(pgrep -x lastcorp-desktop | head -1 || true)"
+    [ -n "$older_pid" ] && break
+    sleep 1
+  done
+  [ -n "$older_pid" ] || fail "the older build did not start"
+  restarted=""
+  for _ in $(seq 1 120); do
+    now_pid="$(pgrep -x lastcorp-desktop | head -1 || true)"
+    if [ -n "$now_pid" ] && [ "$now_pid" != "$older_pid" ] && [ "$(cdhash "$installed")" = "$new_hash" ]; then
+      restarted="$now_pid"
+      break
+    fi
+    sleep 1
+  done
+  [ -n "$restarted" ] || fail "the older build did not restart as the newer one: $(jq -c '.update' "$status4" 2>/dev/null) $(cat "$HOME/Library/Logs/com.edgevector.lastcorp.desktop/update.log" 2>/dev/null)"
+  jq -e '.update.state == "ready"' "$status4" >/dev/null || fail "the older build restarted without a ready update: $(jq -c '.update' "$status4")"
+  running_from="$(ps -o comm= -p "$restarted" || true)"
+  case "$running_from" in
+    */installed/LastCorp.app/Contents/MacOS/*) ;;
+    *) fail "the app that runs after the restart is not the installed one: $running_from" ;;
+  esac
+  [ "$(leftovers)" = "0" ] || fail "the restart left files beside the app: $(ls -A "$place")"
+  screencapture -x "$out/window-updated.png" 2>/dev/null || true
+  osascript -e 'tell application id "com.edgevector.lastcorp.desktop" to quit' >/dev/null 2>&1 || pkill -x lastcorp-desktop || true
+  for _ in $(seq 1 20); do
+    pgrep -x lastcorp-desktop >/dev/null || break
+    sleep 1
+  done
+  updated="build 1 downloaded and checked build $new_build; a quit installed it; Restart to update installed it and started it"
+fi
+
+kill "$feed_pid" 2>/dev/null || true
+trap - EXIT
 collect
 {
   echo "### Desktop first run: passed"
@@ -308,6 +444,8 @@ collect
   echo "| Quit | $quit; LastDB still running |"
   echo "| LastCorp already running | $attach |"
   echo "| That server restarted | $reconnect |"
+  echo "| Looking for a newer build | $current |"
+  echo "| An older build updates itself | $updated |"
   echo "| Notification for new mail | not exercised: a new company has no mail to the owner |"
   echo "| Time from launch to the page | ${took}s |"
 } >> "$summary"
