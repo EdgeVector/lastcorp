@@ -1,0 +1,23 @@
+# What's new in LastCorp for the Mac
+
+These notes ship inside the app. **What's new** in the menu bar item shows them: the notes of
+an update that is ready, else the notes of the version that runs. Write for the owner of a
+company, one line for each thing they can see. The top section is the version in
+`src-tauri/tauri.conf.json`; the desktop workflow checks that.
+
+## 0.3.0
+
+- What's new, in the menu bar item, shows these notes. When an update is ready, it shows what the update brings.
+- Skip this update leaves one update out. The next one is offered again.
+- Update automatically, in the menu bar item, turns updates off and on.
+
+## 0.2.0
+
+- LastCorp keeps itself up to date. A newer build installs when you quit, or at once with Restart to update in the menu bar item.
+
+## 0.1.0
+
+- LastCorp in its own window. On a Mac without LastDB it installs LastDB first.
+- A menu bar item shows how many employees are working, and opens the window or the inbox.
+- The Dock icon shows unread mail, and new mail sends a notification.
+- Closing the window keeps LastCorp in the menu bar. Quit ends it.

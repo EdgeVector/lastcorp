@@ -11,7 +11,7 @@ use std::time::Duration;
 use serde::Serialize;
 use serde_json::Value;
 use tauri::image::Image;
-use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Manager, Url, Wry};
 use tauri_plugin_notification::NotificationExt;
@@ -59,6 +59,23 @@ struct Lines {
     working: MenuItem<Wry>,
     inbox: MenuItem<Wry>,
     update: MenuItem<Wry>,
+    notes: MenuItem<Wry>,
+    skip: MenuItem<Wry>,
+    automatic: CheckMenuItem<Wry>,
+}
+
+/// The updater's part of the menu. The updater decides every text and what can be chosen.
+pub struct UpdateMenu<'a> {
+    /// The line that says where the updater is. While a build is ready it is the command.
+    pub line: &'a str,
+    pub can_restart: bool,
+    pub notes: &'a str,
+    pub has_notes: bool,
+    pub skip: &'a str,
+    pub can_skip: bool,
+    pub automatic: bool,
+    /// This copy can update itself, so the owner has something to turn off.
+    pub can_choose: bool,
 }
 
 /// The setup page that ships inside the app. The window goes back to it when the server that
@@ -70,11 +87,32 @@ pub fn begin(app: &AppHandle) -> tauri::Result<()> {
     let working = MenuItem::with_id(app, "working", "Looking for LastCorp", false, None::<&str>)?;
     let inbox = MenuItem::with_id(app, "inbox", "Inbox", true, None::<&str>)?;
     let open = MenuItem::with_id(app, "open", "Open LastCorp", true, None::<&str>)?;
-    // The updater sets this line. It can be chosen only while a newer build is ready.
+    // The updater sets these four lines (`set_update_menu`). The first can be chosen only
+    // while a newer build is ready.
     let update = MenuItem::with_id(app, "update", "Checking for updates", false, None::<&str>)?;
+    let notes = MenuItem::with_id(app, "notes", "What's new", false, None::<&str>)?;
+    let skip = MenuItem::with_id(app, "skip", "Skip this update", false, None::<&str>)?;
+    let automatic = CheckMenuItem::with_id(
+        app,
+        "automatic",
+        "Update automatically",
+        false,
+        true,
+        None::<&str>,
+    )?;
     let quit = MenuItem::with_id(app, "quit", "Quit LastCorp", true, None::<&str>)?;
-    let rule = PredefinedMenuItem::separator(app)?;
-    let menu = Menu::with_items(app, &[&working, &inbox, &rule, &open, &update, &quit])?;
+    let rules = [
+        PredefinedMenuItem::separator(app)?,
+        PredefinedMenuItem::separator(app)?,
+        PredefinedMenuItem::separator(app)?,
+    ];
+    let menu = Menu::with_items(
+        app,
+        &[
+            &working, &inbox, &rules[0], &open, &rules[1], &update, &notes, &skip, &automatic,
+            &rules[2], &quit,
+        ],
+    )?;
     TrayIconBuilder::with_id(TRAY_ID)
         .icon_templated(Image::from_bytes(include_bytes!("../icons/tray.png"))?)
         .tooltip("LastCorp")
@@ -83,6 +121,9 @@ pub fn begin(app: &AppHandle) -> tauri::Result<()> {
             "open" => show_window(app, false),
             "inbox" => show_window(app, true),
             "update" => update::restart(app),
+            "notes" => update::whats_new(app),
+            "skip" => update::skip(app),
+            "automatic" => update::toggle_automatic(app),
             // The same exit as Quit in the app menu, so a server this app started is stopped.
             "quit" => app.exit(0),
             _ => {}
@@ -92,6 +133,9 @@ pub fn begin(app: &AppHandle) -> tauri::Result<()> {
         working,
         inbox,
         update,
+        notes,
+        skip,
+        automatic,
     });
     app.manage(Closed::default());
     if let Some(home) = app.get_webview_window(WINDOW).and_then(|w| w.url().ok()) {
@@ -115,6 +159,11 @@ pub fn close_window(app: &AppHandle) {
     }
 }
 
+/// The app's one window.
+pub fn window(app: &AppHandle) -> Option<tauri::WebviewWindow> {
+    app.get_webview_window(WINDOW)
+}
+
 /// Bring the window back, from the menu bar item or the Dock icon.
 pub fn show_window(app: &AppHandle, inbox: bool) {
     let Some(window) = app.get_webview_window(WINDOW) else {
@@ -131,12 +180,19 @@ pub fn show_window(app: &AppHandle, inbox: bool) {
     }
 }
 
-/// The updater's menu line: its text, and whether the owner can choose it.
-pub fn set_update_line(app: &AppHandle, text: &str, enabled: bool) {
-    if let Some(lines) = app.try_state::<Lines>() {
-        let _ = lines.update.set_text(text);
-        let _ = lines.update.set_enabled(enabled);
-    }
+/// The updater's lines: their texts, the tick, and which of them the owner can choose.
+pub fn set_update_menu(app: &AppHandle, menu: &UpdateMenu) {
+    let Some(lines) = app.try_state::<Lines>() else {
+        return;
+    };
+    let _ = lines.update.set_text(menu.line);
+    let _ = lines.update.set_enabled(menu.can_restart);
+    let _ = lines.notes.set_text(menu.notes);
+    let _ = lines.notes.set_enabled(menu.has_notes);
+    let _ = lines.skip.set_text(menu.skip);
+    let _ = lines.skip.set_enabled(menu.can_skip);
+    let _ = lines.automatic.set_checked(menu.automatic);
+    let _ = lines.automatic.set_enabled(menu.can_choose);
 }
 
 fn get(url: &str) -> Option<Value> {

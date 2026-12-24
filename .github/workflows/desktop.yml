@@ -112,6 +112,15 @@ jobs:
             --config "{\"bundle\":{\"macOS\":{\"bundleVersion\":\"$build\"}}}"
           plist=target/release/bundle/macos/LastCorp.app/Contents/Info.plist
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$plist")" = "$build"
+          # The notes that What's new shows are inside the bundle, and their top section is
+          # this version.
+          version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist")"
+          notes=target/release/bundle/macos/LastCorp.app/Contents/Resources/CHANGES.md
+          noted="$(sed -n '/^## /{s///p;q;}' "$notes")"
+          if [ "$noted" != "$version" ]; then
+            echo "desktop/CHANGES.md starts with version '$noted', and the app is version $version" >&2
+            exit 1
+          fi
           echo "Build number: $build" >> "$GITHUB_STEP_SUMMARY"
       - name: Sign with the Developer ID, notarize and staple
         if: ${{ steps.signing.outputs.mode == 'developer-id' }}

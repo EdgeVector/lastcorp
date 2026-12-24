@@ -7,7 +7,8 @@
 # A zip given as the third argument must hold the same bundle as the image.
 # A fourth argument is an older build with the same Developer ID signature. The proof then
 # publishes the zip and its latest.json on a local address and shows that the older build
-# updates itself to the bundle under test, once at quit and once with a restart.
+# updates itself to the bundle under test, once at quit and once with a restart, and that it
+# stays as it is with updates turned off and with that bundle skipped.
 #
 # It starts the built app the way a double-click does (LaunchServices, no terminal
 # environment), lets the app press its own Install and Continue buttons
@@ -212,7 +213,7 @@ if [ "$signing" = "ad hoc" ]; then
   jq -e '.update.state == "off"' "$status" >/dev/null || fail "an ad-hoc build must not update itself: $(jq -c '.update' "$status")"
   current="updates are off for an ad-hoc build"
 else
-  jq -e '.update.state == "current" and .update.checks == 1 and .update.build != null' "$status" >/dev/null ||
+  jq -e '.update.state == "current" and .update.checks == 1 and .update.build != null and .update.automatic == true' "$status" >/dev/null ||
     fail "the app did not find itself up to date: $(jq -c '.update' "$status")"
   jq -e --slurpfile latest "$feed/latest.json" '.update.build == $latest[0].build' "$status" >/dev/null ||
     fail "the app's build number is not the one latest.json names: $(jq -c '.update' "$status")"
@@ -326,6 +327,7 @@ kill "$owner_pid" 2>/dev/null || true
 pkill -f 'lastcorp serve --port 3111' 2>/dev/null || true
 
 updated="not exercised: an ad-hoc build has no older build with the same signature"
+choices="$updated"
 if [ "$signing" != "ad hoc" ]; then
   echo "== an older build finds the bundle under test and installs it when it quits =="
   [ -f "$previous_zip" ] || fail "the older build for the update proof is missing"
@@ -369,6 +371,13 @@ if [ "$signing" != "ad hoc" ]; then
   wait_ready "$status3"
   jq -e --argjson build "$new_build" '.update.build == 1 and .update.ready_build == $build' "$status3" >/dev/null ||
     fail "the older build reports the wrong builds: $(jq -c '.update' "$status3")"
+  # What's new shows the notes inside the checked bundle: every version above the older build's.
+  new_version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")"
+  first_note="$(sed -n '/^- /{s///p;q;}' "$app/Contents/Resources/CHANGES.md")"
+  [ -n "$first_note" ] || fail "the bundle under test holds no notes"
+  jq -e --arg version "$new_version" --arg note "$first_note" \
+    '.update.version == "0.0.1" and .update.ready_version == $version and (.update.ready_notes | contains("Version " + $version) and contains($note))' "$status3" >/dev/null ||
+    fail "the older build does not report the notes of the newer one: $(jq -c '.update' "$status3")"
   [ "$(cdhash "$installed")" != "$new_hash" ] || fail "the running app was replaced before it quit"
   osascript -e 'tell application id "com.edgevector.lastcorp.desktop" to quit' >/dev/null 2>&1 || fail "could not quit the older build"
   for _ in $(seq 1 30); do
@@ -420,7 +429,53 @@ if [ "$signing" != "ad hoc" ]; then
     pgrep -x lastcorp-desktop >/dev/null || break
     sleep 1
   done
-  updated="build 1 downloaded and checked build $new_build; a quit installed it; Restart to update installed it and started it"
+  updated="build 1 downloaded and checked build $new_build and reports its notes (version $new_version); a quit installed it; Restart to update installed it and started it"
+
+  # The owner's two choices are a file in the app's settings folder. The menu lines write it.
+  settings="$HOME/Library/Application Support/com.edgevector.lastcorp.desktop/update.json"
+  mkdir -p "$(dirname "$settings")"
+  # Start the older build with these choices, give it time for more than one first check, and
+  # require the state. Then quit and require that the older build is still the one installed.
+  with_choices() {
+    local choices="$1" file="$2" want="$3"
+    place_older
+    printf '%s\n' "$choices" > "$settings"
+    open -n "$installed" --env "LASTCORP_DESKTOP_STATUS_FILE=$file" --env "LASTCORP_DESKTOP_UPDATE_URL=$updates"
+    for _ in $(seq 1 60); do
+      [ "$(jq -r '.update.state // "none"' "$file" 2>/dev/null || echo none)" = "$want" ] && break
+      sleep 1
+    done
+    sleep 25
+    [ "$(jq -r '.update.state' "$file")" = "$want" ] || fail "the older build is not '$want' with $choices: $(jq -c '.update' "$file" 2>/dev/null)"
+    older_hash="$(cdhash "$installed")"
+    osascript -e 'tell application id "com.edgevector.lastcorp.desktop" to quit' >/dev/null 2>&1 || fail "could not quit the older build"
+    for _ in $(seq 1 30); do
+      pgrep -x lastcorp-desktop >/dev/null || break
+      sleep 1
+    done
+    pgrep -x lastcorp-desktop >/dev/null && fail "the older build did not quit"
+    [ "$(cdhash "$installed")" = "$older_hash" ] && [ "$older_hash" != "$new_hash" ] || fail "the older build was replaced with $choices"
+    [ "$(leftovers)" = "0" ] || fail "files were left beside the app: $(ls -A "$place")"
+  }
+  reads() { grep -c 'GET /latest.json' "$out/feed.log" || true; }
+
+  echo "== updates turned off: the older build does not look for a newer one =="
+  reads_before="$(reads)"
+  status5="$out/status-off.json"
+  with_choices '{"automatic": false, "skipped": null}' "$status5" off
+  jq -e '.update.automatic == false and .update.checks == 0 and .update.ready_build == null' "$status5" >/dev/null ||
+    fail "updates are off, and the app reports: $(jq -c '.update' "$status5")"
+  [ "$(reads)" = "$reads_before" ] || fail "the app read latest.json while updates were off"
+
+  echo "== a skipped build: the older build sees it and leaves it =="
+  status6="$out/status-skipped.json"
+  with_choices "{\"automatic\": true, \"skipped\": $new_build}" "$status6" skipped
+  jq -e --argjson build "$new_build" '.update.automatic == true and .update.skipped_build == $build and .update.ready_build == null and .update.checks == 1' "$status6" >/dev/null ||
+    fail "build $new_build is skipped, and the app reports: $(jq -c '.update' "$status6")"
+  [ "$(reads)" -gt "$reads_before" ] || fail "the app did not read latest.json with a skipped build"
+  [ ! -e "$HOME/Library/Caches/com.edgevector.lastcorp.desktop/update/$new_build" ] || fail "the skipped build was downloaded"
+  rm -f "$settings"
+  choices="with updates turned off build 1 read nothing and stayed; with build $new_build skipped it read latest.json, downloaded nothing and stayed"
 fi
 
 kill "$feed_pid" 2>/dev/null || true
@@ -449,6 +504,7 @@ collect
   echo "| That server restarted | $reconnect |"
   echo "| Looking for a newer build | $current |"
   echo "| An older build updates itself | $updated |"
+  echo "| Updates turned off, and a skipped build | $choices |"
   echo "| Notification for new mail | not exercised: a new company has no mail to the owner |"
   echo "| Time from launch to the page | ${took}s |"
 } >> "$summary"

@@ -43,6 +43,20 @@ macOS runs it from a temporary place (a download that was never moved), or when 
 cannot be written; the status file says which. `lastcorp open` installs the app when it is
 missing and never replaces one; the app's own updater does that.
 
+The menu bar item has three more lines for the owner:
+
+| Line | What it does |
+|---|---|
+| **What's new** | Shows the notes of the running version on the app's window. While a build is ready it reads **What's new in the update** and shows what that build brings: the notes of every version above the running one. |
+| **Skip this update** | Drops the build that is ready. It is not installed at quit and not downloaded again. A later build is offered again. While the newest build is the skipped one, the line reads **Get the skipped update**, which fetches it after all. |
+| **Update automatically** | Ticked on a new copy. Without the tick the app reads nothing and downloads nothing, and a build that was ready is dropped. |
+
+The notes are [`CHANGES.md`](CHANGES.md), one section for each version, and they ship inside
+the bundle. The app reads them from the bundle that passed the checks above and never from
+the address, so the notes it shows are signed with the rest of the app. The two choices are
+kept in `~/Library/Application Support/com.edgevector.lastcorp.desktop/update.json`
+(`automatic`, `skipped`).
+
 ## First run
 
 The app looks at the Mac, takes the one step its state needs, and looks again.
@@ -65,7 +79,7 @@ seconds, and all four follow from that answer.
 
 | Piece | What it shows |
 |---|---|
-| Menu bar item | The number of employees in a turn, and `· N new` when the owner has unread mail. Its menu has the same two facts in words, **Open LastCorp**, a line about updates (see Updates above), and **Quit LastCorp**. The inbox line opens the page's inbox. `--` means the server does not answer. |
+| Menu bar item | The number of employees in a turn, and `· N new` when the owner has unread mail. Its menu has the same two facts in words, **Open LastCorp**, four lines about updates (see Updates above), and **Quit LastCorp**. The inbox line opens the page's inbox. `--` means the server does not answer. |
 | Dock badge | The owner's unread mail count. No badge when there is none. |
 | Notification | One when the unread count goes up while the app runs: the sender and subject for one new message, the count for more. Mail that was already unread when the app started sends none. |
 | Reload | When the server stops answering for ten seconds and answers again, the window loads the page again. If the app started the server and it has stopped, the app starts it again, once; if that fails the window shows the error and **Try again**. A server the app did not start is never started by the app. |
@@ -131,10 +145,15 @@ notarizes and staples the image too. A run that cannot read them, such as a pull
 fork, says so in its summary, keeps the ad-hoc signature and publishes nothing.
 
 With the Developer ID the signing script also writes an older build: the same bundle with
-build number 1 and the same signature. It is never published. The first-run job serves the
-zip and its `latest.json` on a local address, starts the older build there twice, and checks
-that a quit installs the bundle under test and that **Restart to update** installs it and
-starts it.
+build number 1, version 0.0.1 and the same signature. It is never published. The first-run
+job serves the zip and its `latest.json` on a local address, starts the older build there, and
+checks that it reports the notes of the bundle under test, that a quit installs that bundle
+and that **Restart to update** installs it and starts it. It then starts the older build with
+updates turned off, and with the bundle under test skipped, and checks that it stays the
+older build both times and reads nothing in the first case. The choices are written to
+`update.json` for that; the proof does not click the menu.
+
+The build step refuses a bundle whose notes do not start with its own version.
 
 On `main`, after the first-run proof has passed, `desktop-publish` replaces the files of the
 release `desktop` (`scripts/desktop-release.sh`) and then downloads them from the public address
