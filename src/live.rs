@@ -2,10 +2,12 @@
 //! for the owner's page only. It lives in memory, holds no command output and is never stored.
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 const KEEP: usize = 40;
+/// Finished turns the owner can look back on, for each agent.
+const TURNS: usize = 30;
 const TEXT: usize = 600;
 
 /// Receives each step of a running turn, in the order they happen.
@@ -23,25 +25,23 @@ pub struct Step {
     pub at: u64,
 }
 
-#[derive(Default)]
+#[derive(Default, Serialize)]
 struct Now {
     started: u64,
     ended: Option<u64>,
-    /// The messages this turn reads.
-    reading: HashSet<String>,
     steps: VecDeque<Step>,
 }
 
 #[derive(Default)]
-pub struct Live(Mutex<HashMap<String, Now>>);
+pub struct Live(Mutex<HashMap<String, VecDeque<Now>>>);
 
 impl Live {
-    fn with<T>(&self, f: impl FnOnce(&mut HashMap<String, Now>) -> T) -> T {
+    fn with<T>(&self, f: impl FnOnce(&mut HashMap<String, VecDeque<Now>>) -> T) -> T {
         f(&mut self.0.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
-    pub fn start(&self, id: &str, reading: HashSet<String>) {
-        let text = match reading.len() {
+    pub fn start(&self, id: &str, reading: usize) {
+        let text = match reading {
             0 => "Goes on with its work".to_string(),
             1 => "Reads a new message".to_string(),
             n => format!("Reads {n} new messages"),
@@ -55,21 +55,25 @@ impl Live {
             at: now,
         };
         self.with(|all| {
-            all.insert(
-                id.into(),
-                Now {
-                    started: now,
-                    ended: None,
-                    reading,
-                    steps: VecDeque::from([first]),
-                },
-            )
+            let turns = all.entry(id.into()).or_default();
+            turns.push_back(Now {
+                started: now,
+                ended: None,
+                steps: VecDeque::from([first]),
+            });
+            while turns.len() > TURNS {
+                turns.pop_front();
+            }
         });
     }
 
     pub fn step(&self, id: &str, mut step: Step) {
         self.with(|all| {
-            let Some(now) = all.get_mut(id).filter(|now| now.ended.is_none()) else {
+            let Some(now) = all
+                .get_mut(id)
+                .and_then(VecDeque::back_mut)
+                .filter(|now| now.ended.is_none())
+            else {
                 return;
             };
             if let Some(known) = now.steps.iter_mut().find(|s| s.id == step.id) {
@@ -87,7 +91,16 @@ impl Live {
 
     pub fn end(&self, id: &str) {
         self.with(|all| {
-            if let Some(now) = all.get_mut(id) {
+            let Some(turns) = all.get_mut(id) else {
+                return;
+            };
+            // A turn that could not start did no work: there is nothing to look back on.
+            if turns
+                .back()
+                .is_some_and(|now| now.ended.is_none() && now.steps.len() <= 1)
+            {
+                turns.pop_back();
+            } else if let Some(now) = turns.back_mut().filter(|now| now.ended.is_none()) {
                 now.ended = Some(crate::time_util::now_epoch_secs());
                 for step in now.steps.iter_mut().filter(|s| s.state == "running") {
                     step.state = "done".into();
@@ -99,19 +112,16 @@ impl Live {
     /// One line for the list of agents: the agent's own last words, else its last step.
     pub fn headline(&self, id: &str) -> Option<String> {
         self.with(|all| {
-            let now = all.get(id).filter(|now| now.ended.is_none())?;
+            let now = all.get(id)?.back().filter(|now| now.ended.is_none())?;
             let said = now.steps.iter().rev().find(|s| s.kind == "says");
             said.or(now.steps.back())
                 .map(|s| s.text.chars().take(160).collect())
         })
     }
 
+    /// The last turns of an agent, oldest first; one without an end is running.
     pub fn view(&self, id: &str) -> Value {
-        self.with(|all| match all.get(id) {
-            Some(now) => json!({"started": now.started, "ended": now.ended,
-                "reading": now.reading, "steps": now.steps}),
-            None => json!({"started": null, "ended": null, "reading": [], "steps": []}),
-        })
+        self.with(|all| json!({"turns": all.get(id)}))
     }
 }
 
