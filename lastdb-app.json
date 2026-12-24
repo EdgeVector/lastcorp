@@ -12,7 +12,14 @@
   "metadata": {
     "display_name": "LastCorp",
     "description": "Agent-first autonomous software company over LastDB: chat with teammates, track shipped PRs, and govern headless coding agents.",
-    "homepage_url": "https://github.com/EdgeVector/lastcorp"
+    "homepage_url": "https://github.com/EdgeVector/lastcorp",
+    "category": "business",
+    "tags": [
+      "agents",
+      "automation",
+      "coding",
+      "teams"
+    ]
   },
   "run": {
     "runtime": "command",
