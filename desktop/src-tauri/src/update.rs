@@ -42,6 +42,9 @@ const URL_ENV: &str = "LASTCORP_DESKTOP_UPDATE_URL";
 const INDEX: &str = "latest.json";
 const FIRST_CHECK: Duration = Duration::from_secs(15);
 const CHECK_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
+/// After a check that did not finish: no network yet, or the published files were being
+/// replaced at that moment.
+const RETRY_AFTER: Duration = Duration::from_secs(10 * 60);
 const MAX_INDEX_BYTES: u64 = 4096;
 const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
 
@@ -371,6 +374,7 @@ fn watch(app: &AppHandle) {
     std::thread::sleep(FIRST_CHECK);
     loop {
         update.checks += 1;
+        let mut wait = CHECK_EVERY;
         match check(app, &own, update.ready_build.unwrap_or(own.build)) {
             Ok(Some((build, plan))) => {
                 if let Some(staged) = app.try_state::<Staged>() {
@@ -404,14 +408,17 @@ fn watch(app: &AppHandle) {
                 update.state = State::Current;
                 update.message = "LastCorp is up to date".into();
             }
-            Err(why) if update.state != State::Ready => {
-                update.state = State::Failed;
-                update.message = why;
+            Err(why) => {
+                wait = RETRY_AFTER;
+                if update.state != State::Ready {
+                    update.state = State::Failed;
+                    update.message = why;
+                }
             }
-            _ => {}
+            Ok(None) => {}
         }
         show(app, &update);
-        std::thread::sleep(CHECK_EVERY);
+        std::thread::sleep(wait);
     }
 }
 

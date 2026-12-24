@@ -20,7 +20,7 @@ the build.
 ## Updates
 
 The app keeps itself current. Fifteen seconds after it starts, and every six hours while it
-runs, it reads `latest.json` from the release. When that names a build with a higher number,
+runs, it reads `latest.json` from the release (ten minutes after a check that could not finish). When that names a build with a higher number,
 the app downloads `LastCorp.app.zip` and checks it:
 
 | Check | Why |
