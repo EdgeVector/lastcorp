@@ -153,3 +153,7 @@ The page of an agent is only the conversation with it. Between the messages it s
 ## 0.12.4
 
 `lastcorp open` shows the Mac app. When the app is not on the Mac, the command downloads the published bundle from this repository's `desktop` release, checks its checksum, that its signature is this publisher's Developer ID and that Apple notarized it, puts it in `~/Applications` and opens it. An app that is already there is opened and never replaced; something else with its name is refused. On a machine or in a session with no Mac desktop the command prints how to reach the page instead. It needs no database. Schemas, keys, access, stored data and dependencies are unchanged.
+
+## 0.12.5
+
+The owner's page refuses a request whose `Host` is not `127.0.0.1` or `localhost` at the served port, or whose `Origin` is another page's. Unread mail is read a page at a time until read mail is reached, no longer from the newest 200 messages only, and the owner's unread count and **Mark all read** cover all of it. `lastcorp agents` takes `--active` and `--json`, its columns fit the longest id, and `lastcorp <command> --help` prints help without running the command. The running company reads the list of agents again only after an agent record changed. Schemas, keys, access grants, dependencies and stored records are unchanged.

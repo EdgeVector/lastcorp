@@ -35,7 +35,8 @@ const HELP: &str = "lastcorp: a company of agents on LastDB.
   lastcorp open                      show the Mac app (the first time, fetch it)
   lastcorp files [--port 3001]       view this database's files without running agents
   lastcorp publish-file <name>       save a deliverable from standard input
-  lastcorp agents                    everyone in the company
+  lastcorp agents [--active] [--json]
+                                     everyone in the company
   lastcorp inspect <id>              one agent, with its notes and mail
   lastcorp send <id> <text> [--subject <s>]
                                      write to an agent (the CEO is `ceo`)
@@ -46,7 +47,47 @@ const HELP: &str = "lastcorp: a company of agents on LastDB.
   lastcorp tool-mcp                  scoped company tools over stdio
   lastcorp tool <op>                 an agent's tool call (inside a turn only)
   lastcorp provider-host ...         the native helper that runs model turns
-  lastcorp schemas | --version";
+  lastcorp schemas | --version
+
+`lastcorp <command> --help` describes one command and runs nothing.";
+
+/// What `lastcorp <command> --help` prints.
+fn command_help(command: &str) -> Option<&'static str> {
+    Some(match command {
+        "serve" => "usage: lastcorp serve [--port 3000]\n\nRun the company and the owner's page on 127.0.0.1. Writes to the database.",
+        "files" => "usage: lastcorp files [--port 3001]\n\nView this database's files in a browser without running agents. Reads only.",
+        "publish-file" => "usage: lastcorp publish-file <name> < input\n\nSave a deliverable from standard input and print its link as JSON. Writes.",
+        "agents" => "usage: lastcorp agents [--active] [--json]\n\nList the company as a table. Reads only.\n  --active  leave out the agents that left\n  --json    print every field as JSON",
+        "inspect" => "usage: lastcorp inspect <id>\n\nOne agent with its latest notes and mail, as JSON. Reads only.",
+        "send" | "chat" => "usage: lastcorp send <id> <text> [--subject <s>]\n\nWrite to an agent. An agent that left comes back to work. Writes.",
+        "mail" => "usage: lastcorp mail [--limit N]\n\nThe newest messages in the owner's inbox (20), as JSON. Reads only; marks nothing read.",
+        "stop" => "usage: lastcorp stop <id>\n\nStop an agent and everyone under it. Writes.",
+        "charter" => "usage: lastcorp charter [--set <file>]\n\nPrint the company charter. With --set, replace it from a file (writes).",
+        "router" => "usage: lastcorp router [status|probe]\n\nstatus (the default) prints the model providers as JSON; on a new database it first adds the\ndefault Codex record. probe calls every enabled provider's model, which uses its quota, and\nwrites the result.",
+        "tool-mcp" => "usage: lastcorp tool-mcp\n\nThe scoped company tools over stdio, for an agent's turn.",
+        "provider-host" => "usage: lastcorp provider-host serve|install|status [--data-dir <app-data>]\n\nManage the native helper that runs model turns.",
+        // `tool --help` is not here: it prints the agents' own guide.
+        "open" => "usage: lastcorp open\n\nShow the Mac app. The first time, download it and put it in ~/Applications.",
+        "schemas" => "usage: lastcorp schemas\n\nPrint the app's schemas as JSON. Needs no database.",
+        _ => return None,
+    })
+}
+
+/// The help that the arguments ask for. Where the arguments after the first one are free text
+/// or belong to another command, only the first can ask.
+fn requested_help(args: &[String]) -> Option<&'static str> {
+    let command = args.first()?;
+    let rest = &args[1..];
+    let searched = match command.as_str() {
+        "send" | "chat" | "publish-file" | "provider-host" => &rest[..rest.len().min(1)],
+        _ => rest,
+    };
+    if searched.iter().any(|a| a == "-h" || a == "--help") {
+        command_help(command)
+    } else {
+        None
+    }
+}
 
 #[tokio::main]
 async fn main() {
@@ -64,6 +105,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     provider_host::initialize_process_identity().map_err(std::io::Error::other)?;
     let args: Vec<String> = env::args().skip(1).collect();
     let subcmd = args.first().map(|s| s.as_str()).unwrap_or("serve");
+
+    // Before everything else: asking for help must never run the command.
+    if let Some(help) = requested_help(&args) {
+        println!("{help}");
+        return Ok(());
+    }
 
     match subcmd {
         "-V" | "--version" | "version" => {
@@ -153,12 +200,29 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             print_json(json!({"id": doc.id(), "link":doc.link(), "file":doc}))
         }
         "agents" => {
-            let agents = company::list_agents(&db).await?;
-            println!("{:<28} {:<9} {:<20} SUMMARY", "AGENT", "STATE", "PARENT");
+            let mut agents = company::list_agents(&db).await?;
+            if args.iter().any(|a| a == "--active") {
+                agents.retain(|a| a.state != company::LEFT);
+            }
+            if args.iter().any(|a| a == "--json") {
+                return print_json(
+                    json!({"agents": agents.iter().map(|a| a.view()).collect::<Vec<_>>()}),
+                );
+            }
+            // As wide as the longest id in the list, so that the columns stay straight.
+            let width = |ids: &mut dyn Iterator<Item = &str>| {
+                ids.map(|id| id.chars().count()).max().unwrap_or(0).max(6)
+            };
+            let id_width = width(&mut agents.iter().map(|a| a.id.as_str()));
+            let parent_width = width(&mut agents.iter().filter_map(|a| a.parent.as_deref()));
+            println!(
+                "{:<id_width$} {:<9} {:<parent_width$} SUMMARY",
+                "AGENT", "STATE", "PARENT"
+            );
             for a in agents {
                 let summary: String = a.summary.replace('\n', " ").chars().take(70).collect();
                 println!(
-                    "{:<28} {:<9} {:<20} {}",
+                    "{:<id_width$} {:<9} {:<parent_width$} {}",
                     a.id,
                     a.state,
                     a.parent.unwrap_or_else(|| "owner".into()),
@@ -275,13 +339,15 @@ async fn serve(db: LastDbClient, args: &[String]) -> Result<(), Box<dyn std::err
             std::process::exit(1);
         }
     };
+    // With `--port 0` the system picks the port.
+    let port = listener.local_addr()?.port();
     let _ = std::fs::write(&pid_file, format!("{}\n", std::process::id()));
     let router = Arc::new(router::AgentRouter::new(db.clone()));
     router.bootstrap().await?;
     let runtime = shifts::Runtime::start(db.clone(), router).await?;
     spawn_rollover_watchdog(db.socket_path(), pid_file);
-    println!("LastCorp is live at http://{addr}");
-    axum::serve(listener, web::build_router(runtime)).await?;
+    println!("LastCorp is live at http://127.0.0.1:{port}");
+    axum::serve(listener, web::build_router(runtime, port)).await?;
     Ok(())
 }
 

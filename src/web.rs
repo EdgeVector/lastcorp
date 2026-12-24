@@ -3,8 +3,9 @@
 use crate::company::{self, OWNER};
 use crate::lastdb::LastDbError;
 use crate::shifts::Runtime;
-use axum::extract::{Path, Query, State};
-use axum::http::{header, StatusCode};
+use axum::extract::{Path, Query, Request, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -19,7 +20,8 @@ const TALK: usize = 60;
 
 type App = State<Arc<Runtime>>;
 
-pub fn build_router(rt: Arc<Runtime>) -> Router {
+/// `port` is the loopback port that the page is served on.
+pub fn build_router(rt: Arc<Runtime>, port: u16) -> Router {
     Router::new()
         .route("/", get(|| async { Html(UI) }))
         .route("/api/company", get(company_view))
@@ -33,6 +35,41 @@ pub fn build_router(rt: Arc<Runtime>) -> Router {
         .route("/api/charter", get(charter).post(set_charter))
         .with_state(rt.clone())
         .merge(crate::files::router(rt.db.clone()))
+        // Last, so that it covers every route above.
+        .layer(middleware::from_fn_with_state(port, own_page_only))
+}
+
+/// The page has no login: whoever reaches it acts as the owner. A browser lets any web page
+/// send requests to a loopback address, so take only a request that names this server as its
+/// host (not a domain that resolves to it) and does not come from another page's origin.
+async fn own_page_only(State(port): State<u16>, request: Request, next: Next) -> Response {
+    if from_own_page(request.headers(), port) {
+        return next.run(request).await;
+    }
+    fail(company::error(
+        403,
+        "foreign_request",
+        format!("Open the owner's page at http://127.0.0.1:{port}/"),
+    ))
+}
+
+fn from_own_page(headers: &HeaderMap, port: u16) -> bool {
+    let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let named = ["127.0.0.1", "localhost"].iter().any(|name| {
+        // A browser leaves the default port out.
+        host.eq_ignore_ascii_case(&format!("{name}:{port}"))
+            || (port == 80 && host.eq_ignore_ascii_case(name))
+    });
+    // A request without an Origin is not a cross-origin write: a navigation, a same-origin
+    // read, or a program on this machine.
+    named
+        && headers.get(header::ORIGIN).is_none_or(|origin| {
+            origin
+                .to_str()
+                .is_ok_and(|origin| origin.eq_ignore_ascii_case(&format!("http://{host}")))
+        })
 }
 
 pub(crate) fn fail(e: LastDbError) -> Response {
@@ -56,7 +93,7 @@ async fn company_view(State(rt): App) -> Response {
         let held = rt.held().await;
         let waiting = rt.waiting().await;
         let failures = rt.failures().await;
-        let owner_unread = company::unread_mail(&rt.db, OWNER, 200).await?.len();
+        let owner_unread = company::unread_mail(&rt.db, OWNER, usize::MAX).await?.len();
         let readiness = rt.router.operational_readiness().await.ok();
         let list: Vec<Value> = agents
             .iter()
@@ -219,8 +256,11 @@ async fn owner_read_one(
 
 async fn owner_read(State(rt): App) -> Response {
     let result = async {
-        let unread = company::unread_mail(&rt.db, OWNER, 200).await?;
-        company::mark_read(&rt.db, &unread).await?;
+        let unread = company::unread_mail(&rt.db, OWNER, usize::MAX).await?;
+        // One write list holds a bounded number of writes.
+        for batch in unread.chunks(500) {
+            company::mark_read(&rt.db, batch).await?;
+        }
         Ok::<_, LastDbError>(json!({"read": unread.len()}))
     }
     .await;

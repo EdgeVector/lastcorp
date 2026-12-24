@@ -26,12 +26,16 @@ sets up LastDB and LastCorp on its first run ([desktop/](desktop/README.md)).
 ```bash
 lastcorp send ceo "Our goal is a developer alpha. Done means a new developer can install it and build an app. Ask me before anything goes public."
 lastcorp send ceo "Pause everyone except engineering until Monday."
-lastcorp agents                  # everyone, with their state
+lastcorp agents                  # everyone, with their state (--active, --json)
 lastcorp inspect <id>            # one agent: notes, mail, alarms, watches
 lastcorp mail                    # your inbox: what agents write to you
 lastcorp stop <id>               # stop an agent and everyone under it
 lastcorp charter --set file.md   # the rules every agent reads at each turn
 ```
+
+`lastcorp <command> --help` describes one command and runs nothing.
+
+The page has no login, so it answers only on `127.0.0.1` or `localhost` at its own port and refuses requests that come from another site. To reach it through a tunnel, forward the same port number.
 
 The page lists the agents. Click one to open your conversation with it: what you wrote to each other and, in between, how long it worked; click such a line to see the steps. The last line is what it does right now. A message interrupts its work. Its responsibilities and the button that stops it are under **…**. When agents cannot work, for example because the model provider is unavailable, the page says so and why. The page also has your inbox and the charter. In **Inbox**, choose **Reply** under a message to answer the sender in place. A runtime notice routes to the agent it concerns. If an older notice has no unique match, choose the recipient before sending. Replying to an agent who has left brings that agent back to work.
 
