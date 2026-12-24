@@ -144,7 +144,22 @@ jq -e '.native | (.working | tostring) as $working | .menu_bar != "--" and (.men
 around="menu bar text \"$(jq -r '.native.menu_bar' "$status")\" for $(jq -r '.native.employees' "$status") employees, $(jq -r '.native.unread' "$status") unread; the Dock badge matches"
 screencapture -x "$out/window.png" 2>/dev/null || true
 
-echo "== the server that the app started stops: the app starts it again =="
+echo "== close the window: the app stays in the menu bar =="
+# Ask the system's accessibility interface about the app, as a person's click does. A window
+# that is put away is not in its list of windows.
+ui() {
+  osascript -e "tell application \"System Events\" to tell (first application process whose bundle identifier is \"com.edgevector.lastcorp.desktop\") to $1" 2>&1
+}
+[ "$(ui 'count windows')" = "1" ] || fail "the app does not show one window before the close: $(ui 'count windows')"
+clicked="$(ui 'click (first button of window 1 whose subrole is "AXCloseButton")')" ||
+  fail "could not click the window's close button: $clicked"
+wait_native "$status" '.window_closed == true' "the app did not report that its window was closed"
+[ "$(ui 'count windows')" = "0" ] || fail "the window is still on screen after the close: $(ui 'count windows')"
+pgrep -x lastcorp-desktop >/dev/null || fail "the app quit when its window was closed"
+curl -fsS -m 20 "$url" -o /dev/null || fail "the LastCorp page stopped answering when the window was closed"
+screencapture -x "$out/window-closed.png" 2>/dev/null || true
+
+echo "== the server that the app started stops: the app starts it again, with its window closed =="
 reloads="$(jq -r '.native.reloads' "$status")"
 pkill -f "lastcorp serve --port $(jq -r '.port' "$status")" || fail "found no lastcorp serve process of the app to stop"
 for _ in $(seq 1 90); do
@@ -158,7 +173,19 @@ jq -e --arg old "$url" '.state == "ready" and .url != $old' "$status" >/dev/null
 url="$(jq -r '.url' "$status")"
 curl -fsS -m 20 "$url" -o /dev/null || fail "the restarted LastCorp page does not answer on $url"
 wait_native "$status" ".connected == true and .reloads > $reloads" "the app did not report the restart"
-restart="the app started it again and showed the new page"
+jq -e '.native.window_closed == true' "$status" >/dev/null || fail "the restart opened the window by itself"
+restart="the app started it again while its window was closed"
+
+echo "== open the app again: the same app shows its window =="
+# What a second double-click or a click on the Dock icon does: no new copy, the window returns.
+open "$app"
+wait_native "$status" '.window_closed == false' "the app did not report that its window was opened again"
+[ "$(pgrep -x lastcorp-desktop | wc -l | tr -d ' ')" = "1" ] || fail "opening the app again started a second copy"
+[ "$(ui 'count windows')" = "1" ] || fail "the window did not come back: $(ui 'count windows')"
+jq -e --arg url "$url" '.state == "ready" and .url == $url' "$status" >/dev/null ||
+  fail "the reopened window is not on the running page: $(jq -c '{state, url}' "$status")"
+screencapture -x "$out/window-reopened.png" 2>/dev/null || true
+closed="the app kept running with no window, and opening it again showed the window"
 
 echo "== quit the app; its server stops, LastDB stays =="
 quit="quit not shown"
@@ -239,6 +266,7 @@ collect
   echo "| LastCorp page | answers on a local port |"
   echo "| \`lastdb ops --json\` | caller \`lastcorp\`, $calls requests |"
   echo "| Around the page | $around |"
+  echo "| Window closed | $closed |"
   echo "| The app's server stopped | $restart |"
   echo "| Quit | $quit; LastDB still running |"
   echo "| LastCorp already running | $attach |"
