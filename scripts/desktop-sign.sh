@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# Sign the desktop bundle with the Developer ID, notarize it and staple the ticket.
+# Sign the desktop bundle with the Developer ID, notarize it and staple the ticket. With a
+# second argument, also build the disk image that holds the bundle (scripts/desktop-dmg.sh)
+# and sign, notarize and staple that too.
 #
-# Usage: desktop-sign.sh <LastCorp.app>
+# Usage: desktop-sign.sh <LastCorp.app> [<LastCorp.dmg>]
 #
 # Needs APPLE_CERTIFICATE (base64 PKCS#12), APPLE_CERTIFICATE_PASSWORD, APPLE_SIGNING_IDENTITY,
 # APPLE_TEAM_ID, APPLE_ID and APPLE_PASSWORD in the environment. The identity lives in a
@@ -10,6 +12,7 @@
 set -euo pipefail
 
 app="$1"
+dmg="${2:-}"
 [ "${GITHUB_ACTIONS:-}" = "true" ] || { echo "this script runs only on a GitHub Actions runner" >&2; exit 2; }
 [ -d "$app/Contents/MacOS" ] || { echo "not an app bundle: $app" >&2; exit 2; }
 for name in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_TEAM_ID APPLE_ID APPLE_PASSWORD; do
@@ -64,25 +67,31 @@ echo "$details" | grep -q 'flags=.*runtime' || { echo "the bundle lacks the hard
 echo "$details" | grep -q '^Timestamp=' || { echo "the bundle lacks a secure timestamp" >&2; exit 1; }
 echo "$details" | grep -qF "TeamIdentifier=$APPLE_TEAM_ID" || { echo "the bundle is not signed by the configured team" >&2; exit 1; }
 
+# Send one file to Apple's notary service and wait for the verdict. Sets $submission.
+notarize() {
+  local file="$1" verdict notary_exit
+  set +e
+  xcrun notarytool submit "$file" --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" \
+    --team-id "$APPLE_TEAM_ID" --wait --timeout 1500s --output-format json > "$work/verdict.json" 2> "$work/notary.err"
+  notary_exit=$?
+  set -e
+  submission="$(jq -r '.id // empty' "$work/verdict.json" 2>/dev/null || true)"
+  verdict="$(jq -r '.status // empty' "$work/verdict.json" 2>/dev/null || true)"
+  echo "notary submission ${submission:-none}: ${verdict:-no verdict}"
+  if [ "$notary_exit" -ne 0 ] || [ "$verdict" != "Accepted" ]; then
+    if [ -n "$submission" ]; then
+      xcrun notarytool log "$submission" --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" || true
+    fi
+    jq -r '.message // empty' "$work/verdict.json" 2>/dev/null >&2 || true
+    cat "$work/notary.err" >&2 || true
+    echo "Apple did not accept the notarization submission" >&2
+    exit 1
+  fi
+}
+
 echo "== notarize =="
 ditto -c -k --keepParent "$app" "$work/notarize.zip"
-set +e
-xcrun notarytool submit "$work/notarize.zip" --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" \
-  --team-id "$APPLE_TEAM_ID" --wait --timeout 1500s --output-format json > "$work/verdict.json" 2> "$work/notary.err"
-notary_exit=$?
-set -e
-submission="$(jq -r '.id // empty' "$work/verdict.json" 2>/dev/null || true)"
-verdict="$(jq -r '.status // empty' "$work/verdict.json" 2>/dev/null || true)"
-echo "notary submission ${submission:-none}: ${verdict:-no verdict}"
-if [ "$notary_exit" -ne 0 ] || [ "$verdict" != "Accepted" ]; then
-  if [ -n "$submission" ]; then
-    xcrun notarytool log "$submission" --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" || true
-  fi
-  jq -r '.message // empty' "$work/verdict.json" 2>/dev/null >&2 || true
-  cat "$work/notary.err" >&2 || true
-  echo "Apple did not accept the notarization submission" >&2
-  exit 1
-fi
+notarize "$work/notarize.zip"
 
 echo "== staple the ticket and ask Gatekeeper =="
 xcrun stapler staple "$app"
@@ -94,4 +103,24 @@ echo "$assessment" | grep -q 'source=Notarized Developer ID' ||
   { echo "Gatekeeper does not report a notarized Developer ID bundle" >&2; exit 1; }
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
   echo "Signing: Developer ID with the hardened runtime, notarized (submission ${submission}) and stapled. Gatekeeper: accepted, Notarized Developer ID." >> "$GITHUB_STEP_SUMMARY"
+fi
+
+[ -n "$dmg" ] || exit 0
+
+echo "== build the disk image from the stapled bundle, sign and notarize it =="
+bash "$(dirname "$0")/desktop-dmg.sh" "$app" "$dmg"
+codesign --force --timestamp --keychain "$keychain" --sign "$APPLE_SIGNING_IDENTITY" "$dmg"
+codesign --verify --verbose=2 "$dmg"
+codesign --display --verbose=4 "$dmg" 2>&1 | grep -qF "TeamIdentifier=$APPLE_TEAM_ID" ||
+  { echo "the disk image is not signed by the configured team" >&2; exit 1; }
+notarize "$dmg"
+xcrun stapler staple "$dmg"
+xcrun stapler validate "$dmg"
+assessment="$(spctl -a -t open --context context:primary-signature -vv "$dmg" 2>&1)" ||
+  { echo "$assessment" >&2; echo "Gatekeeper does not accept the disk image" >&2; exit 1; }
+echo "$assessment"
+echo "$assessment" | grep -q 'source=Notarized Developer ID' ||
+  { echo "Gatekeeper does not report a notarized Developer ID disk image" >&2; exit 1; }
+if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+  echo "Disk image: signed with the Developer ID, notarized (submission ${submission}) and stapled. Gatekeeper: accepted, Notarized Developer ID." >> "$GITHUB_STEP_SUMMARY"
 fi

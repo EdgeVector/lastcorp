@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # Prove the desktop app's first run on a Mac that has no LastDB.
 #
-# Usage: desktop-first-run-proof.sh <LastCorp.app.zip> <output directory>
+# Usage: desktop-first-run-proof.sh <LastCorp.dmg or LastCorp.app.zip> <output directory> [<LastCorp.app.zip>]
+#
+# With a disk image it does what a person does: open the image and copy LastCorp to a folder.
+# A zip given as the third argument must hold the same bundle as the image.
 #
 # It starts the built app the way a double-click does (LaunchServices, no terminal
 # environment), lets the app press its own Install and Continue buttons
@@ -10,8 +13,9 @@
 # already has LastDB, so it cannot touch a person's database.
 set -euo pipefail
 
-zip="$1"
+source="$1"
 out="$2"
+same_zip="${3:-}"
 mkdir -p "$out"
 summary="${GITHUB_STEP_SUMMARY:-/dev/stdout}"
 cli="$HOME/.local/bin/lastdb"
@@ -55,9 +59,33 @@ for tool in bun git curl; do
 done
 
 echo "== unpack the built app =="
-ditto -x -k "$zip" "$out/app"
+mkdir -p "$out/app"
+packaging="zip"
+case "$source" in
+  *.dmg)
+    volume="$out/volume"
+    mkdir -p "$volume"
+    hdiutil attach "$source" -nobrowse -readonly -mountpoint "$volume" >/dev/null || fail "the disk image does not open"
+    [ "$(readlink "$volume/Applications")" = "/Applications" ] || fail "the disk image has no link to /Applications"
+    [ -d "$volume/LastCorp.app" ] || fail "the disk image holds no LastCorp.app"
+    # The drag to Applications, into a folder of this proof.
+    ditto "$volume/LastCorp.app" "$out/app/LastCorp.app"
+    hdiutil detach "$volume" >/dev/null 2>&1 || true
+    packaging="disk image with a link to /Applications"
+    ;;
+  *) ditto -x -k "$source" "$out/app" ;;
+esac
 app="$out/app/LastCorp.app"
 codesign --verify --deep --strict "$app" || fail "the app's code signature does not verify"
+# The code hash names the signed bundle. The zip must hold the bundle that the image holds.
+cdhash() { codesign -dvvv "$1" 2>&1 | sed -n 's/^CDHash=//p'; }
+if [ -n "$same_zip" ]; then
+  ditto -x -k "$same_zip" "$out/app-from-zip"
+  codesign --verify --deep --strict "$out/app-from-zip/LastCorp.app" || fail "the zip's code signature does not verify"
+  [ -n "$(cdhash "$app")" ] && [ "$(cdhash "$app")" = "$(cdhash "$out/app-from-zip/LastCorp.app")" ] ||
+    fail "the zip and the disk image hold different bundles"
+  packaging="$packaging; the zip holds the same bundle"
+fi
 if codesign -dv "$app" 2>&1 | grep -q '^Signature=adhoc'; then
   signing="ad hoc"
 else
@@ -66,6 +94,14 @@ else
   gatekeeper="$(spctl -a -vv "$app" 2>&1)" || fail "Gatekeeper does not accept the bundle: $gatekeeper"
   echo "$gatekeeper" | grep -q 'source=Notarized Developer ID' || fail "Gatekeeper does not report a notarized Developer ID bundle"
   signing="Developer ID, hardened runtime, notarized and stapled; Gatekeeper accepts it"
+  case "$source" in
+    *.dmg)
+      xcrun stapler validate "$source" || fail "the disk image carries no valid notarization ticket"
+      image="$(spctl -a -t open --context context:primary-signature -vv "$source" 2>&1)" || fail "Gatekeeper does not accept the disk image: $image"
+      echo "$image" | grep -q 'source=Notarized Developer ID' || fail "Gatekeeper does not report a notarized Developer ID disk image"
+      packaging="$packaging; the image is signed, notarized and stapled"
+      ;;
+  esac
 fi
 
 echo "== start it as a double-click does =="
@@ -259,6 +295,7 @@ collect
   echo "| Check | Result |"
   echo "|---|---|"
   echo "| App signature | $signing |"
+  echo "| Download | $packaging |"
   echo "| LastDB before the run | not installed |"
   echo "| LastDB set up by the installer from lastdb.com | $installed_version, no Homebrew formula |"
   echo "| \`lastdb status --json\` | running, build $build |"
