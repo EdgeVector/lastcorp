@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" role="img">
+  <title>LastCorp</title>
+  <desc>Nine seats. The dark seats are an L; with the two teal seats they are a C.</desc>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="#f1f2ef" stroke="#c9cbc6" stroke-width="5"/>
+  <g fill="#d5d6d3">
+    <circle cx="512.0" cy="512.0" r="68.7"/>
+    <circle cx="690.5" cy="512.0" r="68.7"/>
+  </g>
+  <g fill="#181b19">
+    <circle cx="333.5" cy="333.5" r="68.7"/>
+    <circle cx="333.5" cy="512.0" r="68.7"/>
+    <circle cx="333.5" cy="690.5" r="68.7"/>
+    <circle cx="512.0" cy="690.5" r="68.7"/>
+    <circle cx="690.5" cy="690.5" r="68.7"/>
+  </g>
+  <g fill="#28dfc5">
+    <circle cx="512.0" cy="333.5" r="68.7"/>
+    <circle cx="690.5" cy="333.5" r="68.7"/>
+  </g>
+</svg>

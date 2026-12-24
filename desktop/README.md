@@ -93,3 +93,10 @@ ad-hoc signature.
 - `LASTCORP_DESKTOP_AUTORUN=1` presses Install and Continue without a person. It calls the
   same functions as the buttons.
 - `LASTCORP_DESKTOP_STATUS_FILE=<path>` also writes every status change to that file as JSON.
+
+## Icon
+
+Nine seats. The dark seats are an L, and with the two teal seats they are a C. The sources are
+`src-tauri/icons/logo.svg` (the app icon) and `src-tauri/icons/tray.svg` (the one-colour menu
+bar mark, where the two C seats are rings). The PNG and `icon.icns` files beside them are
+drawn from the same shapes; change the sources and the drawn files together.

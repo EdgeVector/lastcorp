@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 44 44" role="img">
+  <title>LastCorp menu bar mark</title>
+  <desc>One colour, for a template image: the L is solid and the two C seats are rings.</desc>
+  <g fill="#000">
+    <circle cx="8" cy="8" r="5.5"/>
+    <circle cx="8" cy="22" r="5.5"/>
+    <circle cx="8" cy="36" r="5.5"/>
+    <circle cx="22" cy="36" r="5.5"/>
+    <circle cx="36" cy="36" r="5.5"/>
+  </g>
+  <g fill="none" stroke="#000" stroke-width="2.4">
+    <circle cx="22" cy="8" r="4.3"/>
+    <circle cx="36" cy="8" r="4.3"/>
+  </g>
+</svg>
