@@ -11,7 +11,6 @@
   body { margin:0; font:15px/1.5 Arial, Helvetica, sans-serif; color:var(--ink); background:var(--paper); font-synthesis:none; }
   header { display:flex; align-items:center; gap:18px; padding:14px 24px; border-bottom:1px solid var(--line); background:var(--paper); position:sticky; top:0; z-index:2; }
   header h1 { font-size:22px; font-weight:600; letter-spacing:-.05em; margin:0; }
-  header .meta { color:var(--muted); font:12px/1.5 monospace; letter-spacing:.6px; text-transform:uppercase; }
   header nav { margin-left:auto; display:flex; gap:8px; }
   button { font:inherit; font-size:14px; border:1px solid var(--ink); background:transparent; color:var(--ink); padding:7px 18px; border-radius:30px; cursor:pointer; transition:background .2s, color .2s, transform .2s; }
   button:hover { background:var(--ink); color:var(--paper); }
@@ -19,20 +18,17 @@
   button.primary:hover { background:var(--hover); transform:translateY(-1px); }
   button.danger { border-color:var(--pink); color:#b0168f; }
   button.danger:hover { background:var(--pink); color:var(--ink); }
-  main { display:grid; grid-template-columns: 300px 1fr; min-height: calc(100vh - 62px); }
+  body { height:100vh; display:flex; flex-direction:column; }
+  main { flex:1; min-height:0; display:grid; grid-template-columns:240px minmax(0,1fr); }
   #tree { border-right:1px solid var(--line); padding:16px 10px; overflow:auto; }
-  .node { padding:6px 10px; border-radius:20px; cursor:pointer; display:flex; gap:9px; align-items:center; }
-  .node:hover { background:#e4e6e1; }
+  .node { width:100%; text-align:left; border:0; padding:6px 10px; border-radius:20px; cursor:pointer; display:flex; gap:9px; align-items:center; }
+  .node:hover { background:#e4e6e1; color:var(--ink); }
   .node.sel { background:var(--ink); color:var(--paper); }
-  .node.sel .state { color:#c9cdc6; }
   .node .name { font-weight:600; letter-spacing:-.01em; }
-  .node .state { font:11px/1.4 monospace; letter-spacing:.5px; text-transform:uppercase; color:var(--muted); }
   .dot { width:9px; height:9px; border-radius:50%; display:inline-block; flex:none; background:#b7bcb4; }
   .dot.working { background:var(--lime); box-shadow:0 0 0 1px var(--ink); }
   .dot.turn { background:var(--teal); box-shadow:0 0 0 3px #28dfc540; }
   .dot.left { background:transparent; box-shadow:inset 0 0 0 1px #b7bcb4; }
-  .node { flex-wrap:wrap; }
-  .node .boss { flex-basis:100%; padding-left:16px; font-size:11px; color:var(--muted); }
   #detail { padding:26px 34px; overflow:auto; }
   h2 { font-size:clamp(30px,3.2vw,44px); font-weight:600; letter-spacing:-.06em; line-height:1.05; margin:0 0 8px; }
   h3 { display:flex; align-items:center; gap:10px; font:12px/1.5 monospace; letter-spacing:1px; text-transform:uppercase; color:var(--ink); margin:28px 0 10px; }
@@ -68,34 +64,44 @@
   .pulse { animation:pulse 1.6s ease-in-out infinite; }
   @keyframes pulse { 50% { box-shadow:0 0 0 7px #28dfc518; } }
   @media (prefers-reduced-motion: reduce) { .pulse { animation:none; } }
-  #now .doing { font-size:19px; line-height:1.4; margin:10px 0 14px; white-space:pre-wrap; overflow-wrap:anywhere; }
-  #now .head { font:11px/1.5 monospace; color:var(--muted); }
-  #steps { list-style:none; margin:6px 0 0; padding:0; max-height:190px; overflow:auto; font-size:14px; }
-  #steps li { padding:3px 0; overflow-wrap:anywhere; display:grid; grid-template-columns:72px 1fr auto; gap:8px; align-items:baseline; }
-  #steps li code { justify-self:start; max-width:100%; max-height:3em; overflow:hidden; }
-  #steps li.says { font-weight:600; }
-  #steps .at { color:var(--muted); font:11px monospace; }
-  #talk { max-height:340px; overflow:auto; margin-bottom:10px; display:flex; flex-direction:column; gap:8px; }
-  .say { max-width:80%; align-self:flex-start; background:var(--card); border:1px solid var(--line); border-radius:14px; padding:9px 13px; }
-  .say.mine { align-self:flex-end; background:var(--ink); color:var(--paper); }
+  #detail:has(#chat) { padding:0; overflow:hidden; }
+  #chat { position:relative; height:100%; display:flex; flex-direction:column; }
+  #talk { flex:1; min-height:0; overflow:auto; padding:26px max(34px, calc((100% - 860px) / 2)); display:flex; flex-direction:column; gap:12px; }
+  #talk:focus-visible { outline:2px solid var(--teal); outline-offset:-2px; }
+  #talk > :first-child { margin-top:auto; }
+  .say { max-width:80%; align-self:flex-start; }
+  .say.mine { background:var(--ink); color:var(--paper); align-self:flex-end; border-radius:16px; padding:9px 14px; }
   .say b { display:block; }
+  .say .body b { display:inline; }
+  .say .body { white-space:pre-wrap; overflow-wrap:anywhere; }
   .say.mine code { background:#354335; }
-  .say .body { display:block; white-space:pre-wrap; overflow-wrap:anywhere; }
-  .say .head { display:block; font:11px/1.5 monospace; opacity:.7; margin-top:4px; }
-  details { border-top:1px solid var(--line); }
-  details summary { cursor:pointer; padding:10px 0; font-weight:600; }
+  .did, .now { font-size:14px; color:var(--muted); }
+  .did.err { color:#b0168f; }
+  .now { font-size:15px; }
+  .now .dot { margin-right:10px; }
+  .now summary { list-style:none; }
+  .now summary::-webkit-details-marker { display:none; }
+  #talk summary { cursor:pointer; overflow-wrap:anywhere; }
+  .step { padding:3px 0 0 19px; overflow-wrap:anywhere; font-size:14px; }
+  .step code { white-space:pre-wrap; }
+  #write { display:flex; flex-wrap:wrap; gap:8px; align-items:flex-end; padding:12px max(34px, calc((100% - 860px) / 2)) 20px; }
+  #write textarea { flex:1; min-width:0; min-height:0; resize:none; }
+  #write .err { flex-basis:100%; }
+  #write .err:empty { display:none; }
+  #menu { position:absolute; top:10px; right:14px; z-index:1; text-align:right; }
+  #menu > summary { list-style:none; cursor:pointer; display:inline-block; padding:0 10px 6px; font-size:22px; line-height:1; border-radius:20px; background:var(--paper); }
+  #menu > summary::-webkit-details-marker { display:none; }
+  #menu > summary:hover { background:#e4e6e1; }
+  #menu .card { width:min(480px, 80vw); max-height:70vh; overflow:auto; text-align:left; }
+  #menu .card button { margin-top:12px; }
   #trouble { margin:0; padding:10px 24px; background:var(--pink); color:var(--ink); font-weight:600; }
-  .node .doing { flex-basis:100%; padding-left:18px; font-size:12px; color:var(--muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-  .node.sel .doing { color:#c9cdc6; }
-  .node.under { margin-left:18px; }
-  .cols { display:grid; grid-template-columns:1fr 1fr; gap:28px; }
-  @media (max-width: 900px) { header { flex-wrap:wrap; gap:8px; padding:10px; } header .meta { order:3; flex-basis:100%; } nav a, nav button { padding:5px 10px; } main { grid-template-columns:1fr; } #tree { border-right:0; border-bottom:1px solid var(--line); } .cols { grid-template-columns:1fr; } #detail { padding:20px; } }
+  .node.under { margin-left:18px; width:calc(100% - 18px); }
+  @media (max-width: 900px) { header { flex-wrap:wrap; gap:8px; padding:10px; } nav a, nav button { padding:5px 10px; } main { grid-template-columns:minmax(0,1fr); grid-template-rows:auto minmax(0,1fr); } #tree { border-right:0; border-bottom:1px solid var(--line); } #tree { max-height:26vh; } #detail { padding:20px; } #talk, #write { padding-left:16px; padding-right:16px; } }
 </style>
 </head>
 <body>
 <header>
   <h1>LastCorp</h1>
-  <span class="meta" id="meta"></span>
   <nav>
     <button id="inboxBtn">Inbox</button>
     <a href="/files" target="_blank" rel="noopener">Files</a>
@@ -143,13 +149,6 @@ async function api(path, body) {
   if (!res.ok) throw new Error(data.error || res.statusText);
   return data;
 }
-function statusLabel(a) {
-  if (a.failure) return "Cannot work";
-  if (a.in_turn) return "Working";
-  if (a.waiting) return "Waiting for a free slot";
-  if (a.on_break && a.state === "resting") return "On a break";
-  return ({ working:"Ready", resting:"Resting", left:"Finished" })[a.state] || a.state;
-}
 function dotClass(a) {
   if (a.failure) return "";
   if (a.in_turn) return "turn";
@@ -169,8 +168,7 @@ function workersOf(id) {
 }
 function renderTree() {
   // One flat list of employees, whoever hired them, oldest first so the CEO leads.
-  // Workers (agents started for one job) appear on their employee's page instead.
-  const names = Object.fromEntries(company.agents.map((a) => [a.id, a.name]));
+  // Workers (agents started for one job) appear under their employee.
   const showLeft = document.getElementById("showLeft");
   const includeLeft = showLeft ? showLeft.checked : false;
   function list() {
@@ -179,14 +177,8 @@ function renderTree() {
       .slice()
       .sort((x, y) => String(x.created_at).localeCompare(String(y.created_at)))
       .map((a) => {
-        const sel = view.kind === "agent" && view.id === a.id ? " sel" : "";
-        const busy = workersOf(a.id).filter((w) => w.state !== "left").length;
-        const state = statusLabel(a) + (a.held ? ` · ${a.held} held` : "") + (busy ? ` · ${busy} worker${busy > 1 ? "s" : ""}` : "");
-        const boss = a.parent ? `<span class="boss">reports to ${esc(names[a.parent] || a.parent)}</span>` : "";
-        const doing = (x) => x.in_turn && !x.failure && x.doing ? `<span class="doing">${esc(x.doing)}</span>` : "";
-        const under = workersOf(a.id).filter((w) => w.state !== "left").map((w) =>
-          `<div class="node under${view.kind === "agent" && view.id === w.id ? " sel" : ""}" data-id="${esc(w.id)}"><span class="dot ${dotClass(w)}"></span><span class="name">${esc(w.name)}</span><span class="state">${esc(statusLabel(w))}</span>${doing(w)}</div>`).join("");
-        return `<div class="node${sel}" data-id="${esc(a.id)}"><span class="dot ${dotClass(a)}"></span><span class="name">${esc(a.name)}</span><span class="state">${esc(state)}</span>${boss}${doing(a)}</div>${under}`;
+        const node = (x, cls) => `<button type="button" class="node${cls}${view.kind === "agent" && view.id === x.id ? " sel" : ""}" data-id="${esc(x.id)}"><span class="dot ${dotClass(x)}"></span><span class="name">${esc(x.name)}</span></button>`;
+        return node(a, "") + workersOf(a.id).filter((w) => w.state !== "left" || includeLeft).map((w) => node(w, " under")).join("");
       }).join("");
   }
   const left = company.agents.filter((a) => a.employee && a.state === "left").length;
@@ -210,81 +202,105 @@ function mailCards(mail, owner = false) {
     return `<div class="card${m.unread ? " unread" : ""}">${content}</div>`;
   }).join("");
 }
-function workerRows(id) {
-  const all = workersOf(id);
-  const now = all.filter((w) => w.state !== "left");
-  const done = all.length - now.length;
-  const row = (w) => `<div class="node worker" data-id="${esc(w.id)}"><span class="dot ${dotClass(w)}"></span><span class="name">${esc(w.name)}</span><span class="state">${esc(statusLabel(w))}</span></div>`;
-  return (now.map(row).join("") || `<div class="row">None working now.</div>`) + (done ? `<div class="row muted">${done} finished</div>` : "");
-}
-// How long ago, or how long, in words.
 function span(secs) {
   secs = Math.max(0, Math.round(secs));
   if (secs < 60) return `${secs} s`;
-  if (secs < 3600) return `${Math.floor(secs / 60)} min`;
-  if (secs < 86400) return `${Math.floor(secs / 3600)} h ${Math.floor((secs % 3600) / 60)} min`;
-  return `${Math.floor(secs / 86400)} d`;
+  if (secs < 3600) return `${Math.round(secs / 60)} min`;
+  return `${Math.floor(secs / 3600)} h ${Math.floor((secs % 3600) / 60)} min`;
 }
 const clock = (secs) => new Date(secs * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
-const when = (iso) => { const d = new Date(iso); return isNaN(d) ? "" : (d.toDateString() === new Date().toDateString() ? "" : d.toLocaleDateString([], { month: "short", day: "numeric" }) + " ") + d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }); };
-
-// The page of one agent: `page.d` is its record (every 3 s), `page.live` what it does now (every second).
-let page = { id: null };
-function failureText(f, now) {
-  return `<p class="err"><b>It cannot work right now.</b> It tried ${f.times} time${f.times > 1 ? "s" : ""} since ${clock(f.since)} and tries again ${f.retry_at > now ? "in " + span(f.retry_at - now) : "now"}. Your messages wait until then.</p><div class="row">Reason: ${esc(f.why)}</div>`;
-}
+const day = (secs) => { const d = new Date(secs * 1000); return d.toDateString() === new Date().toDateString() ? "" : d.toLocaleDateString([], { month: "short", day: "numeric" }) + ", "; };
 function setHtml(el, html) {
   if (!el || el.dataset.html === html) return false;
   el.innerHTML = el.dataset.html = html;
   return true;
 }
-function renderNow() {
-  const l = page.live, a = page.d?.agent;
-  if (!l || !a) return;
-  const steps = l.steps || [];
-  const wake = (a.alarms || []).find((x) => x.id === "wake");
-  let head, line = "";
-  if (l.failure) head = failureText(l.failure, l.now);
-  else if (l.in_turn) {
-    const said = steps.findLast((s) => s.kind === "says") || steps.at(-1);
-    head = `<div class="row"><span class="dot turn pulse"></span><span>working for ${span(l.now - (l.started || l.now))}</span></div>`;
-    line = said ? said.text : "Starting";
-  } else if (l.waiting) head = `<div class="row"><span class="dot"></span>Waiting: the other agents use all places. It starts as soon as one is free.</div>`;
-  else if (a.state === "left") head = `<div class="row"><span class="dot left"></span>Finished its job.</div>`;
-  else {
-    head = `<div class="row"><span class="dot"></span>${a.on_break ? "On a break. A message starts it again." : `Resting. A message starts it at once${wake ? `; otherwise it wakes up ${esc(wake.when)}` : ""}.`}</div>`;
-  }
-  const list = steps.filter((s) => s.text !== line).slice(-14).map((s) =>
-    `<li class="${esc(s.kind)} ${esc(s.state)}"><span class="at">${esc(clock(s.at))}</span>${s.kind === "runs" ? `<code>${esc(s.text)}</code>` : `<span>${esc(s.text)}</span>`}${s.state === "running" ? ' <span class="muted">…</span>' : s.state === "failed" ? ' <span class="muted">did not work</span>' : ""}</li>`).join("");
-  const label = l.in_turn ? "Steps so far" : l.ended ? `What it did last, until ${clock(l.ended)}` : "";
-  const box = document.getElementById("steps");
-  const atEnd = !box || box.scrollTop + box.clientHeight > box.scrollHeight - 30;
-  const top = box?.scrollTop;
-  setHtml(document.getElementById("now"), head + (line ? `<p class="doing">${esc(line)}</p>` : "") + (list ? `<div class="head">${esc(label)}</div><ol id="steps">${list}</ol>` : ""));
-  const after = document.getElementById("steps");
-  if (after) after.scrollTop = atEnd ? after.scrollHeight : top;
+
+// The page of one agent is one conversation: `page.d` is its record (every 3 s), `page.live` what it does (every second).
+let page = { id: null };
+const opened = new Set();
+function stepList(steps) {
+  return steps.filter((s) => s.id !== "start").slice(-60).map((s) =>
+    `<div class="step">${s.kind === "runs" ? `<code>${esc(s.text)}</code>` : esc(s.text)}${s.state === "failed" ? " (did not work)" : ""}</div>`).join("");
 }
-function renderTalk() {
-  const d = page.d, l = page.live || {};
-  if (!d) return;
-  const reading = new Set(l.reading || []);
-  const status = (m) => {
-    if (m.from !== "owner") return "";
-    if (!m.unread) return "read";
-    if (l.failure) return "not read yet: it cannot work right now";
-    if (l.in_turn && reading.has(m.id)) return "it is working on this now";
-    if (l.waiting) return "waiting for a free place";
-    return "delivered";
+function fold(key, cls, summary, steps) {
+  const list = stepList(steps);
+  return { key, cls, html: list ? `<details data-key="${esc(key)}"${opened.has(key) ? " open" : ""}><summary>${summary}</summary>${list}</details>` : `<div>${summary}</div>` };
+}
+function conversation() {
+  const { d, live: l } = page, a = d.agent, now = l.now;
+  const turns = l.turns || [];
+  const events = (d.talk || []).map((m) => ({ at: Date.parse(m.sent_at) / 1000 || 0, m }))
+    // A turn starts within the second in which it reads the message.
+    .concat(turns.filter((t) => t.ended).map((t) => ({ at: t.started + 0.999, t })))
+    .sort((x, y) => x.at - y.at);
+  const items = [];
+  let work = null;
+  const close = () => {
+    if (!work) return;
+    const last = work.turns.at(-1).ended;
+    items.push(fold("work-" + work.turns[0].started, "did", `Worked for ${span(work.secs)}, until ${day(last)}${clock(last)}`, work.turns.flatMap((t) => t.steps)));
+    work = null;
   };
-  const html = (d.talk || []).map((m) => {
+  for (const { m, t } of events) {
+    if (t) {
+      work ||= { secs: 0, turns: [] };
+      work.secs += t.ended - t.started;
+      work.turns.push(t);
+      continue;
+    }
+    close();
     const mine = m.from === "owner";
     // The first words are the subject when the owner writes here: do not show them twice.
     const subject = m.subject && !m.body.startsWith(m.subject) ? `<b>${esc(m.subject)}</b>` : "";
-    const s = status(m);
-    return `<div class="say${mine ? " mine" : ""}">${subject}<span class="body">${prose(m.body)}</span><span class="head">${esc(when(m.sent_at))}${s ? " · " + esc(s) : ""}</span></div>`;
-  }).join("") || `<div class="row">Nothing yet.</div>`;
+    items.push({ key: m.id, cls: mine ? "say mine" : "say", html: `${subject}<span class="body">${prose(m.body)}</span>` });
+  }
+  close();
+  const current = turns.at(-1);
+  const waits = (d.talk || []).some((m) => m.from === "owner" && m.unread);
+  if (l.failure) {
+    items.push({ key: "now", cls: "did err", html: `<b>${esc(a.name)} cannot work right now${waits ? ", so your message waits" : ""}.</b> It tries again ${l.failure.retry_at > now ? "in " + span(l.failure.retry_at - now) : "now"}. Reason: ${esc(l.failure.why)}` });
+  } else if (l.in_turn && current && !current.ended) {
+    const said = current.steps.findLast((s) => s.kind === "says") || current.steps.at(-1);
+    items.push(fold("now", "now", `<span class="dot turn pulse"></span><span>${esc(said?.text || "Starting")}</span>`, current.steps));
+  } else if (l.in_turn || (waits && a.state !== "left")) {
+    items.push({ key: "now", cls: "now", html: `<span class="dot"></span><span>${l.waiting ? "Waits: the other agents use all places" : "Starting"}</span>` });
+  } else if (a.state === "left") {
+    items.push({ key: "now", cls: "did", html: `${esc(a.name)} finished its job. A message brings it back.` });
+  } else if (!items.length) {
+    items.push({ key: "now", cls: "did", html: "Nothing yet. Write a message to start." });
+  }
+  return items;
+}
+function renderTalk() {
   const box = document.getElementById("talk");
-  if (setHtml(box, html)) box.scrollTop = box.scrollHeight;
+  if (!box || !page.d || !page.live) return;
+  const atEnd = box.scrollTop + box.clientHeight > box.scrollHeight - 40;
+  const known = new Map(Array.from(box.children, (el) => [el.dataset.key, el]));
+  // Only what changed is replaced, so a selection or an open list stays.
+  let place = box.firstChild;
+  for (const item of conversation()) {
+    let el = known.get(item.key);
+    known.delete(item.key);
+    if (!el) { el = document.createElement("div"); el.dataset.key = item.key; }
+    el.className = item.cls;
+    setHtml(el, item.html);
+    if (el === place) place = el.nextSibling; else box.insertBefore(el, place);
+  }
+  for (const el of known.values()) el.remove();
+  if (atEnd || page.fresh) box.scrollTop = box.scrollHeight;
+  page.fresh = false;
+  markSeen(box);
+}
+// What the owner sees at the end of the open conversation is read; it leaves the inbox count.
+async function markSeen(box) {
+  if (!document.hasFocus() || box.scrollTop + box.clientHeight < box.scrollHeight - 40) return;
+  for (const m of page.d.talk || []) {
+    if (m.from === "owner" || !m.unread || pendingReads.has(m.id)) continue;
+    pendingReads.add(m.id);
+    try { await api(`/api/owner/mail/${encodeURIComponent(m.id)}/read`, { range: m.range }); m.unread = false; } catch (e) { /* the next refresh tries again */ }
+    pendingReads.delete(m.id);
+  }
 }
 async function pollLive() {
   if (view.kind !== "agent" || document.hidden) return;
@@ -293,74 +309,59 @@ async function pollLive() {
     const live = await api(`/api/agents/${encodeURIComponent(id)}/live`);
     if (view.kind !== "agent" || view.id !== id || page.id !== id) return;
     page.live = live;
-    renderNow();
     renderTalk();
   } catch (e) { /* the 3-second refresh shows a lost connection */ }
 }
-const openParts = new Set();
-function part(key, title, html) {
-  return `<details data-key="${key}"${openParts.has(key) ? " open" : ""}><summary>${title}</summary>${html}</details>`;
+function buildAgent(id) {
+  document.getElementById("detail").innerHTML = `<div id="chat">
+    <details id="menu"><summary aria-label="More about this agent" title="More">…</summary><div class="card"><div id="job"></div><button class="danger" id="stopBtn"></button></div></details>
+    <div id="talk" tabindex="0" role="log"></div>
+    <form id="write"><textarea id="msg" rows="1"></textarea><button class="primary" type="submit">Send</button><span class="err" role="alert"></span></form></div>`;
+  const box = document.getElementById("msg"), form = document.getElementById("write"), key = "msg:" + id;
+  const grow = () => { box.style.height = "auto"; box.style.height = Math.min(box.scrollHeight + 2, 220) + "px"; };
+  box.value = drafts[key] ?? "";
+  box.oninput = () => { drafts[key] = box.value; grow(); };
+  box.onkeydown = (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); form.requestSubmit(); } };
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    const body = box.value.trim(), error = form.querySelector(".err");
+    if (!body || form.dataset.busy) return;
+    error.textContent = "";
+    form.dataset.busy = "1";
+    try {
+      await api(`/api/agents/${encodeURIComponent(id)}/send`, { body });
+      if (box.value.trim() === body) { box.value = ""; delete drafts[key]; grow(); }
+      if (page.id === id) page.fresh = true;
+      await refresh();
+    } catch (err) { error.textContent = "Not sent: " + err.message; }
+    delete form.dataset.busy;
+  };
+  document.getElementById("talk").addEventListener("toggle", (e) => {
+    const k = e.target.dataset?.key;
+    if (k) { if (e.target.open) opened.add(k); else opened.delete(k); }
+  }, true);
+  document.getElementById("stopBtn").onclick = async () => {
+    if (!confirm(`Stop ${page.d.agent.name} and every agent under it?`)) return;
+    await api(`/api/agents/${encodeURIComponent(id)}/stop`, {});
+    refresh();
+  };
+  grow();
+  box.focus({ preventScroll: true });
 }
 async function renderAgent(id) {
-  const [d, live] = await Promise.all([api(`/api/agents/${encodeURIComponent(id)}`), api(`/api/agents/${encodeURIComponent(id)}/live`)]);
+  const path = `/api/agents/${encodeURIComponent(id)}`;
+  const [d, live] = await Promise.all([api(path), api(path + "/live")]);
   if (view.kind !== "agent" || view.id !== id) return;
-  const detail = document.getElementById("detail");
-  if (page.id !== id || !document.getElementById("now")) {
-    detail.innerHTML = `<div id="who"></div><h3>Right now</h3><div class="card" id="now"></div>
-      <h3 id="talkTitle"></h3><div id="talk"></div>
-      <textarea id="msg"></textarea>
-      <div class="row" style="margin-top:6px"><button class="primary" id="sendBtn">Send</button><button class="danger" id="stopBtn"></button><span id="status" role="status"></span></div>
-      <div id="workers"></div><div id="more"></div>`;
-    keepDraft(document.getElementById("msg"), "msg:" + id);
-    const send = async () => {
-      const box = document.getElementById("msg"), status = document.getElementById("status");
-      const body = box.value.trim();
-      if (!body) return;
-      status.textContent = "";
-      try { await api(`/api/agents/${encodeURIComponent(id)}/send`, { body }); delete drafts["msg:" + id]; box.value = ""; await refresh(); }
-      catch (e) { status.textContent = "Not sent: " + e.message; }
-    };
-    document.getElementById("sendBtn").onclick = send;
-    document.getElementById("msg").onkeydown = (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); } };
-    document.getElementById("stopBtn").onclick = async () => {
-      if (!confirm(`Stop ${page.d.agent.name} and every agent under it?`)) return;
-      await api(`/api/agents/${encodeURIComponent(id)}/stop`, {});
-      refresh();
-    };
-  }
-  page = { id, d, live };
-  const a = d.agent;
-  const wake = (a.alarms || []).find((x) => x.id === "wake");
-  const boss = a.parent ? ((company.agents.find((x) => x.id === a.parent) || {}).name || a.parent) : "you";
-  setHtml(document.getElementById("who"), `<h2>${esc(a.name)}</h2><div class="row"><span>${a.employee ? "employee" : "worker"}</span><span>· reports to ${esc(boss)}</span>${a.held ? `<span>· ${a.held} other message${a.held > 1 ? "s" : ""} waiting for the end of this work</span>` : ""}</div>
-    ${a.last_error && !live.failure ? `<p class="err">${esc(a.last_error)}</p>` : ""}${a.result ? `<div class="card"><div class="head">result</div><pre>${prose(a.result)}</pre></div>` : ""}`);
-  setHtml(document.getElementById("talkTitle"), `Talk to ${esc(a.name)}`);
-  document.getElementById("msg").placeholder = a.in_turn ? "Your message interrupts what it does now. Enter sends, Shift+Enter starts a new line." : "Your message starts it at once. Enter sends, Shift+Enter starts a new line.";
+  const fresh = page.id !== id || !document.getElementById("chat");
+  if (fresh) { opened.clear(); buildAgent(id); }
+  page = { id, d, live, fresh: fresh || page.fresh };
+  const a = d.agent, wake = (a.alarms || []).find((x) => x.id === "wake");
+  document.getElementById("msg").placeholder = "Message " + a.name;
+  document.getElementById("msg").setAttribute("aria-label", "Message " + a.name);
+  setHtml(document.getElementById("job"), `<b>${a.employee ? "Responsibilities" : "Job"}</b><pre>${prose(a.instructions)}</pre>${wake ? `<div class="row">Wakes up ${esc(wake.when)}</div>` : ""}`);
   const stop = document.getElementById("stopBtn");
   stop.hidden = a.state === "left";
   stop.textContent = `Stop ${a.name} and everyone under it`;
-  if (setHtml(document.getElementById("workers"), workersOf(a.id).length ? `<h3>Workers</h3>${workerRows(a.id)}` : "")) {
-    for (const n of document.querySelectorAll("#workers .node.worker")) n.onclick = () => { view = { kind: "agent", id: n.dataset.id }; render(); };
-  }
-  const alarms = (a.alarms || []).map((x) => `<div class="card"><div class="head">alarm ${esc(x.id)} · ${esc(x.when)}</div>${esc(x.what)}</div>`).join("") +
-    (a.watches || []).map((x) => `<div class="card"><div class="head">watch ${esc(x.id)} · ${esc(x.schema)}${x.hash ? " / " + esc(x.hash) : ""}</div>${esc(x.what)}</div>`).join("");
-  const notes = d.notes.slice().reverse().map((n) => `<div class="card"><div class="head">${esc(n.at)}</div><pre>${prose(n.text)}</pre></div>`).join("") || `<div class="row">No notes yet.</div>`;
-  const secretary = `<div class="card"><div class="head">interrupts now</div>you, ${esc(a.parent || "—")} (boss), alarms, watches${(a.secretary?.interrupt_from || []).map((x) => ", " + esc(x)).join("")}<div class="head" style="margin-top:8px">holds other messages while working for up to</div>${Math.round((a.secretary?.max_hold_secs || 300) / 60)} min<div class="head" style="margin-top:8px">instructions</div>${a.secretary?.instructions ? prose(a.secretary.instructions) : "None: the secretary uses its judgement."}${(a.secretary_log || []).length ? `<div class="head" style="margin-top:8px">recent decisions</div>` + a.secretary_log.slice(0, 12).map((x) => `<div class="row"><b>${esc(x.verdict)}</b><span>· ${esc(x.from)}: ${esc(x.subject)}</span><span class="muted">· ${esc(x.why)} (${esc(x.by)})</span></div>`).join("") : ""}</div>`;
-  const more = document.getElementById("more");
-  if (setHtml(more, `<h3>More</h3>` +
-    part("job", a.employee ? "Responsibilities" : "Job", `<div class="card">${a.employee ? `<div class="head">${wake ? `wakes up ${esc(wake.when)}` : a.on_break ? "on a break: works only when mail arrives" : "no wake-up yet"}</div>` : ""}<pre>${prose(a.instructions)}</pre></div>`) +
-    part("summary", "Latest summary", `<div class="card"><pre>${prose(a.summary || "—")}</pre></div>`) +
-    part("mail", "All its mail", mailCards(d.mail)) +
-    part("notes", "Its notes", notes) +
-    part("alarms", "Alarms and watches", alarms || `<div class="row">None.</div>`) +
-    part("secretary", "Secretary", secretary) +
-    part("about", "Details", `<div class="row"><span>${esc(a.id)}</span><span>· ${a.usage.turns} runs, ${a.usage.interrupts} interruptions</span><span>· desk ${esc(a.desk)}</span></div>`))) {
-    for (const el of more.querySelectorAll("details")) {
-      el.open = openParts.has(el.dataset.key);
-      el.ontoggle = () => { if (el.open) openParts.add(el.dataset.key); else openParts.delete(el.dataset.key); };
-    }
-  }
-  renderNow();
   renderTalk();
 }
 // Older runtime notices identified the affected agent only in their text.
@@ -528,18 +529,16 @@ async function refresh() {
     if (request < lastRefresh) return;
     lastRefresh = request;
     company = data;
-    const working = company.agents.filter((a) => a.state !== "left");
-    const inTurn = company.agents.filter((a) => a.in_turn && !a.failure).length;
     const failing = company.agents.filter((a) => a.failure && a.failure.times > 1);
     const trouble = document.getElementById("trouble");
     trouble.hidden = !failing.length;
     trouble.textContent = failing.length ? `${failing.length === 1 ? failing[0].name : failing.length + " agents"} cannot work right now, since ${clock(Math.min(...failing.map((a) => a.failure.since)))}. Messages wait until this is over.` : "";
-    const p = company.provider ? (company.provider.status || "unknown") : "unknown";
-    document.getElementById("meta").textContent = `${working.length} ${working.length === 1 ? "agent" : "agents"} · ${inTurn} working · provider ${p}`;
     document.getElementById("inboxBtn").textContent = company.owner_unread ? `Inbox (${company.owner_unread})` : "Inbox";
   } catch (e) {
     if (request < lastRefresh) return;
-    document.getElementById("meta").textContent = e.message;
+    const trouble = document.getElementById("trouble");
+    trouble.hidden = false;
+    trouble.textContent = "No connection to LastCorp: " + e.message;
   }
   const typing = document.activeElement && ["TEXTAREA", "INPUT"].includes(document.activeElement.tagName);
   // The charter view has nothing live in it: leave it alone while it is open.
