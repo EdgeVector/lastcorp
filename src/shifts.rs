@@ -74,6 +74,9 @@ pub struct Failure {
     pub at: u64,
     pub retry_at: u64,
     pub why: String,
+    /// The mail the failed turn had: a message that is not in it is new.
+    #[serde(skip)]
+    tried: HashSet<String>,
 }
 
 /// Failures in a row before the owner hears about it.
@@ -386,6 +389,16 @@ impl Runtime {
         let mut agents = company::list_agents(&self.db).await?;
         self.fire_alarms(&mut agents).await;
         self.deliver_watches(&agents).await;
+        {
+            // An agent that left does not fail any more. The owner hears about failures again
+            // only after all of them ended.
+            let mut failures = self.failures.lock().await;
+            failures.retain(|id, _| agents.iter().any(|a| a.id == *id && a.state != LEFT));
+            if failures.is_empty() {
+                self.told_failure
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
         let everyone = std::mem::take(&mut *self.all_dirty.lock().await);
         let dirty: HashSet<String> = std::mem::take(&mut *self.dirty.lock().await);
         let mut retry = HashSet::new();
@@ -488,10 +501,9 @@ impl Runtime {
                     let failed = self.failures.lock().await.get(&agent.id).cloned();
                     if failed.is_some_and(|f| {
                         now_epoch_secs() < f.retry_at
-                            && !unread.iter().any(|m| {
-                                m.from == company::OWNER
-                                    && parse_rfc3339_secs(&m.sent_at).unwrap_or(0) > f.at
-                            })
+                            && !unread
+                                .iter()
+                                .any(|m| m.from == company::OWNER && !f.tried.contains(&m.id))
                     }) {
                         continue;
                     }
@@ -836,8 +848,6 @@ impl Runtime {
         };
         if result.is_ok() {
             self.failures.lock().await.remove(id);
-            self.told_failure
-                .store(false, std::sync::atomic::Ordering::SeqCst);
         }
         match result {
             Ok(reply) if reply.outcome == "cancelled" => {
@@ -1011,6 +1021,13 @@ impl Runtime {
         })
         .await?;
         let now = now_epoch_secs();
+        let tried = self
+            .turns
+            .lock()
+            .await
+            .get(id)
+            .map(|t| t.batch.clone())
+            .unwrap_or_default();
         let times = {
             let mut failures = self.failures.lock().await;
             let f = failures.entry(id.to_string()).or_insert(Failure {
@@ -1019,9 +1036,11 @@ impl Runtime {
                 at: now,
                 retry_at: at,
                 why: String::new(),
+                tried: HashSet::new(),
             });
             (f.times, f.at, f.retry_at) = (f.times + 1, now, at);
             f.why = why.clone();
+            f.tried = tried;
             f.times
         };
         if times >= TELL_OWNER_AFTER
