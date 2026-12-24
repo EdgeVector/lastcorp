@@ -62,21 +62,22 @@ fi
 base="$server/$repo/releases/download/$tag"
 fetched="$(mktemp -d "${RUNNER_TEMP:-/tmp}/desktop-release.XXXXXX")"
 trap 'rm -rf "$fetched"' EXIT
+# The public address can serve the earlier files for a while after an upload (more than a
+# minute was seen), so the check waits up to five minutes and names the files that lag.
 ok=""
-for attempt in 1 2 3 4 5 6; do
-  if curl -fsSL -o "$fetched/LastCorp.dmg" "$base/LastCorp.dmg" &&
-    curl -fsSL -o "$fetched/LastCorp.app.zip" "$base/LastCorp.app.zip" &&
-    curl -fsSL -o "$fetched/SHA256SUMS" "$base/SHA256SUMS" &&
-    curl -fsSL -o "$fetched/latest.json" "$base/latest.json" &&
-    cmp -s "$fetched/latest.json" latest.json &&
-    cmp -s "$fetched/LastCorp.dmg" LastCorp.dmg &&
-    cmp -s "$fetched/LastCorp.app.zip" LastCorp.app.zip &&
-    cmp -s "$fetched/SHA256SUMS" SHA256SUMS; then
+for attempt in $(seq 1 20); do
+  stale=""
+  for file in LastCorp.dmg LastCorp.app.zip SHA256SUMS latest.json; do
+    if ! curl -fsSL -o "$fetched/$file" "$base/$file" || ! cmp -s "$fetched/$file" "$file"; then
+      stale="$stale $file"
+    fi
+  done
+  if [ -z "$stale" ]; then
     ok="yes"
     break
   fi
-  echo "the public files do not match yet (attempt $attempt)" >&2
-  sleep 10
+  echo "the public address does not serve this run's files yet (attempt $attempt):$stale" >&2
+  sleep 15
 done
 [ -n "$ok" ] || { echo "the public download does not serve the files of this run" >&2; exit 1; }
 
