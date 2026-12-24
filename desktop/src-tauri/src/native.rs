@@ -1,9 +1,11 @@
 //! The native pieces around the page: a menu bar item, the Dock badge, a notification for new
-//! mail, and a reload when the server comes back.
+//! mail, and a reload when the server comes back. They keep working while the window is closed:
+//! the close button only puts the window away, and the app runs until Quit.
 //!
 //! One loop reads `/api/company`, the same address the page reads, and no more often than the
 //! page does. Everything here follows from that one answer.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -43,7 +45,14 @@ pub struct Native {
     pub notifications: u32,
     /// Times the window loaded the page again after the server came back.
     pub reloads: u32,
+    /// The owner closed the window. The app still runs, and the menu bar item or the Dock icon
+    /// opens the window again.
+    pub window_closed: bool,
 }
+
+/// The window is put away. The close button sets it and opening the window clears it.
+#[derive(Default)]
+struct Closed(AtomicBool);
 
 /// The two menu lines that change.
 struct Lines {
@@ -76,6 +85,7 @@ pub fn begin(app: &AppHandle) -> tauri::Result<()> {
         })
         .build(app)?;
     app.manage(Lines { working, inbox });
+    app.manage(Closed::default());
     if let Some(home) = app.get_webview_window(WINDOW).and_then(|w| w.url().ok()) {
         app.manage(Home(home));
     }
@@ -84,13 +94,30 @@ pub fn begin(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
-fn show_window(app: &AppHandle, inbox: bool) {
+/// The close button: put the window away and keep the app, its menu bar item and a server that
+/// it started.
+pub fn close_window(app: &AppHandle) {
+    let Some(window) = app.get_webview_window(WINDOW) else {
+        return;
+    };
+    if window.hide().is_ok() {
+        if let Some(closed) = app.try_state::<Closed>() {
+            closed.0.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Bring the window back, from the menu bar item or the Dock icon.
+pub fn show_window(app: &AppHandle, inbox: bool) {
     let Some(window) = app.get_webview_window(WINDOW) else {
         return;
     };
     let _ = window.unminimize();
     let _ = window.show();
     let _ = window.set_focus();
+    if let Some(closed) = app.try_state::<Closed>() {
+        closed.0.store(false, Ordering::Relaxed);
+    }
     if inbox {
         let _ = window.eval(OPEN_INBOX);
     }
@@ -256,6 +283,9 @@ fn watch(app: &AppHandle) {
                 }
             }
         }
+        native.window_closed = app
+            .try_state::<Closed>()
+            .is_some_and(|closed| closed.0.load(Ordering::Relaxed));
         native.menu_bar = menu_bar(&native);
         native.dock_badge = match native.unread {
             0 => String::new(),
