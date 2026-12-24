@@ -132,11 +132,13 @@ fi
 
 [ -n "$previous" ] || exit 0
 
-echo "== an older build for the update proof: build number 1, the same signature =="
+echo "== an older build for the update proof: build number 1, version 0.0.1, the same signature =="
 older="$work/previous/LastCorp.app"
 mkdir -p "$work/previous"
 ditto "$app" "$older"
 /usr/libexec/PlistBuddy -c 'Set :CFBundleVersion 1' "$older/Contents/Info.plist"
+# A lower version too, so the notes of every version in the newer bundle are news to it.
+/usr/libexec/PlistBuddy -c 'Set :CFBundleShortVersionString 0.0.1' "$older/Contents/Info.plist"
 # The stapled ticket is for the notarized bundle, not for this one.
 rm -f "$older/Contents/CodeResources"
 # The programs inside keep their signatures. The seal on the bundle is made again, because

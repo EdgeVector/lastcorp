@@ -16,6 +16,16 @@
 //!
 //! A copy that is not signed with a Developer ID, runs from a place macOS chose, or sits in a
 //! folder this user cannot write to does not update itself, and says why in its status.
+//!
+//! The owner has three lines in the menu bar item beside that command:
+//!
+//! | Line | What it does |
+//! |---|---|
+//! | **What's new** | Shows the notes that ship inside the bundle (`CHANGES.md`): of the build that is ready, else of this one. |
+//! | **Skip this update** | Drops the build that is ready and does not fetch it again. A later build is offered again. |
+//! | **Update automatically** | Off: no check, no download, and a build that was ready is dropped. |
+//!
+//! The two choices are kept in `update.json` in the app's settings folder.
 
 use std::ffi::OsStr;
 use std::fs::{self, File};
@@ -24,12 +34,14 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tauri::{AppHandle, Manager};
+use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 use tauri_plugin_notification::NotificationExt;
 
 use crate::{flow, native};
@@ -47,6 +59,13 @@ const CHECK_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 const RETRY_AFTER: Duration = Duration::from_secs(10 * 60);
 const MAX_INDEX_BYTES: u64 = 4096;
 const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
+/// The notes inside a bundle. The signature covers them, so the app shows only notes of a
+/// bundle that passed the checks.
+const NOTES: &str = "CHANGES.md";
+const RESOURCES: &str = "Contents/Resources";
+const MAX_NOTES_BYTES: u64 = 16 * 1024;
+/// The owner's choices, in the app's settings folder.
+const SETTINGS: &str = "update.json";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -60,6 +79,8 @@ pub enum State {
     Current,
     /// A newer build is downloaded and checked. It is installed when the app quits.
     Ready,
+    /// The newest published build is the one the owner skipped.
+    Skipped,
     /// The last check did not finish. The next one tries again.
     Failed,
 }
@@ -70,8 +91,17 @@ pub struct Update {
     pub state: State,
     /// The build number of the running app.
     pub build: Option<u64>,
+    /// The version of the running app.
+    pub version: Option<String>,
     /// The build that is ready to install.
     pub ready_build: Option<u64>,
+    pub ready_version: Option<String>,
+    /// What the ready build brings, from the notes inside its checked bundle.
+    pub ready_notes: Option<String>,
+    /// The owner lets the app update itself. **Update automatically** changes it.
+    pub automatic: bool,
+    /// The build the owner chose not to install.
+    pub skipped_build: Option<u64>,
     /// Checks for a newer build since the app started.
     pub checks: u32,
     pub message: String,
@@ -81,6 +111,7 @@ pub struct Update {
 struct Own {
     bundle: PathBuf,
     build: u64,
+    version: String,
     requirement: String,
 }
 
@@ -89,13 +120,97 @@ struct Plan {
     bundle: PathBuf,
     fresh: PathBuf,
     folder: PathBuf,
+    build: u64,
+    version: String,
 }
 
-#[derive(Default)]
+/// What a check found.
+enum Found {
+    Nothing,
+    /// The newest build is the one the owner skipped. It was not downloaded.
+    Skipped(u64),
+    Build(Plan),
+}
+
+/// The owner's choices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+struct Settings {
+    #[serde(default = "yes")]
+    automatic: bool,
+    #[serde(default)]
+    skipped: Option<u64>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            automatic: true,
+            skipped: None,
+        }
+    }
+}
+
+/// What **What's new** shows.
+#[derive(Clone)]
+struct Notes {
+    title: String,
+    text: String,
+}
+
 struct Staged {
     plan: Mutex<Option<Plan>>,
     /// The owner asked for the new build now: start the app again after the swap.
     restart: AtomicBool,
+    settings: Mutex<Settings>,
+    notes: Mutex<Option<Notes>>,
+    /// Ends the updater's wait, so a choice in the menu takes effect at once.
+    wake: Mutex<Sender<()>>,
+}
+
+fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn settings_file(app: &AppHandle) -> Option<PathBuf> {
+    Some(app.path().app_config_dir().ok()?.join(SETTINGS))
+}
+
+/// The saved choices. A missing or damaged file means the choices a new copy has.
+fn saved_settings(app: &AppHandle) -> Settings {
+    settings_file(app)
+        .and_then(|file| fs::read(file).ok())
+        .and_then(|body| serde_json::from_slice(&body).ok())
+        .unwrap_or_default()
+}
+
+impl Staged {
+    /// Change the owner's choices, save them and end the updater's wait.
+    fn choose(&self, app: &AppHandle, change: impl FnOnce(&mut Settings)) {
+        let chosen = {
+            let mut settings = locked(&self.settings);
+            change(&mut settings);
+            *settings
+        };
+        // A choice that cannot be saved still holds until the app quits.
+        if let (Some(file), Ok(body)) = (settings_file(app), serde_json::to_vec_pretty(&chosen)) {
+            if let Some(folder) = file.parent() {
+                let _ = fs::create_dir_all(folder);
+            }
+            let _ = fs::write(file, body);
+        }
+        let _ = locked(&self.wake).send(());
+    }
+
+    /// Drop the build that is ready. Returns its build number.
+    fn drop_plan(&self) -> Option<u64> {
+        let plan = locked(&self.plan).take()?;
+        let _ = fs::remove_dir_all(&plan.folder);
+        Some(plan.build)
+    }
 }
 
 /// Run a system tool. Returns what it printed, or why it failed.
@@ -114,21 +229,72 @@ fn tool(program: &str, args: &[&OsStr], what: &str) -> Result<String, String> {
     Err(format!("{what}: {tail}"))
 }
 
-fn build_of(bundle: &Path) -> Option<u64> {
-    let plist = bundle.join("Contents/Info.plist");
-    tool(
+/// One value of a bundle's `Info.plist`.
+fn plist(bundle: &Path, key: &str) -> Option<String> {
+    let file = bundle.join("Contents/Info.plist");
+    let print = format!("Print :{key}");
+    let value = tool(
         "/usr/libexec/PlistBuddy",
-        &[
-            "-c".as_ref(),
-            "Print :CFBundleVersion".as_ref(),
-            plist.as_os_str(),
-        ],
-        "cannot read the build number",
+        &["-c".as_ref(), print.as_ref(), file.as_os_str()],
+        "cannot read the app's Info.plist",
     )
-    .ok()?
-    .trim()
-    .parse()
-    .ok()
+    .ok()?;
+    Some(value.trim().to_owned()).filter(|v| !v.is_empty())
+}
+
+fn build_of(bundle: &Path) -> Option<u64> {
+    plist(bundle, "CFBundleVersion")?.parse().ok()
+}
+
+fn version_of(bundle: &Path) -> Option<String> {
+    plist(bundle, "CFBundleShortVersionString")
+}
+
+/// A version as numbers, to tell which of two is higher.
+fn numbers(version: &str) -> Vec<u64> {
+    version
+        .split('.')
+        .map(|part| part.trim().parse().unwrap_or(0))
+        .collect()
+}
+
+/// The notes in a bundle's resources: each version with the lines under it, in the order
+/// written.
+fn notes_in(resources: &Path) -> Vec<(String, String)> {
+    let mut text = String::new();
+    if let Ok(file) = File::open(resources.join(NOTES)) {
+        let _ = file.take(MAX_NOTES_BYTES).read_to_string(&mut text);
+    }
+    let mut found: Vec<(String, Vec<String>)> = Vec::new();
+    for line in text.lines() {
+        if let Some(version) = line.strip_prefix("## ") {
+            found.push((version.trim().to_owned(), Vec::new()));
+        } else if let Some((_, lines)) = found.last_mut() {
+            lines.push(match line.strip_prefix("- ") {
+                Some(item) => format!("\u{2022} {item}"),
+                None => line.to_owned(),
+            });
+        }
+    }
+    found
+        .into_iter()
+        .map(|(version, lines)| (version, lines.join("\n").trim().to_owned()))
+        .collect()
+}
+
+/// What a build brings to an app of version `mine`: the notes of every version above it.
+fn news(fresh: &Path, version: &str, mine: &str) -> String {
+    let newer: Vec<String> = notes_in(&fresh.join(RESOURCES))
+        .into_iter()
+        .filter(|(version, _)| numbers(version) > numbers(mine))
+        .map(|(version, text)| format!("Version {version}\n{text}"))
+        .collect();
+    if newer.is_empty() {
+        return format!(
+            "No notes. This build is version {version}, the same version that runs now."
+        );
+    }
+    newer.join("\n\n")
 }
 
 impl Own {
@@ -153,6 +319,7 @@ impl Own {
             );
         }
         let build = build_of(&bundle).ok_or("this build has no build number")?;
+        let version = version_of(&bundle).ok_or("this build has no version")?;
         let shown = tool(
             "/usr/bin/codesign",
             &["-d".as_ref(), "-r-".as_ref(), bundle.as_os_str()],
@@ -172,6 +339,7 @@ impl Own {
         Ok(Own {
             bundle,
             build,
+            version,
             requirement,
         })
     }
@@ -232,8 +400,8 @@ fn downloads(app: &AppHandle) -> Result<PathBuf, String> {
         .join("update"))
 }
 
-/// Look for a build newer than `known`. Download and check it. `None` means there is none.
-fn check(app: &AppHandle, own: &Own, known: u64) -> Result<Option<(u64, Plan)>, String> {
+/// Look for a build newer than `known`. Download and check it, unless the owner skipped it.
+fn check(app: &AppHandle, own: &Own, known: u64, skipped: Option<u64>) -> Result<Found, String> {
     let (base, chosen) = source();
     let mut index = String::new();
     reader(&format!("{base}/{INDEX}"), chosen)?
@@ -246,7 +414,10 @@ fn check(app: &AppHandle, own: &Own, known: u64) -> Result<Option<(u64, Plan)>, 
         .as_u64()
         .ok_or_else(|| format!("{INDEX} names no build"))?;
     if build <= known {
-        return Ok(None);
+        return Ok(Found::Nothing);
+    }
+    if skipped == Some(build) {
+        return Ok(Found::Skipped(build));
     }
     let (Some(archive), Some(sha256)) = (index["archive"].as_str(), index["sha256"].as_str())
     else {
@@ -262,14 +433,14 @@ fn check(app: &AppHandle, own: &Own, known: u64) -> Result<Option<(u64, Plan)>, 
         let _ = fs::remove_dir_all(&folder);
     }
     let fresh = fetched?;
-    Ok(Some((
+    let version = version_of(&fresh).unwrap_or_default();
+    Ok(Found::Build(Plan {
+        bundle: own.bundle.clone(),
+        fresh,
+        folder,
         build,
-        Plan {
-            bundle: own.bundle.clone(),
-            fresh,
-            folder,
-        },
-    )))
+        version,
+    }))
 }
 
 /// Download one build into `folder` and check it. Returns the checked bundle.
@@ -339,23 +510,73 @@ fn fetch(
     Ok(fresh)
 }
 
-fn menu_line(update: &Update) -> &'static str {
-    match update.state {
-        State::Starting => "Checking for updates",
-        State::Off => "Updates are off for this copy",
-        State::Current => "LastCorp is up to date",
-        State::Ready => "Restart to update",
-        State::Failed => "Could not check for updates",
-    }
-}
-
+/// Put `update` in the menu bar item and in the status file.
 fn show(app: &AppHandle, update: &Update) {
-    native::set_update_line(app, menu_line(update), update.state == State::Ready);
+    let has_notes = app
+        .try_state::<Staged>()
+        .is_some_and(|staged| locked(&staged.notes).is_some());
+    let ready = update.state == State::Ready;
+    let skipped = update.state == State::Skipped;
+    native::set_update_menu(
+        app,
+        &native::UpdateMenu {
+            line: match update.state {
+                State::Starting => "Checking for updates",
+                State::Off if update.build.is_none() => "Updates are off for this copy",
+                State::Off => "Updates are turned off",
+                State::Current => "LastCorp is up to date",
+                State::Skipped => "The newest update is skipped",
+                State::Ready => "Restart to update",
+                State::Failed => "Could not check for updates",
+            },
+            can_restart: ready,
+            notes: if ready {
+                "What's new in the update"
+            } else {
+                "What's new"
+            },
+            has_notes,
+            skip: if skipped {
+                "Get the skipped update"
+            } else {
+                "Skip this update"
+            },
+            can_skip: ready || skipped,
+            automatic: update.automatic,
+            // A copy that cannot update itself has nothing to turn off.
+            can_choose: update.build.is_some(),
+        },
+    );
     flow::set_update(app, update.clone());
 }
 
-fn watch(app: &AppHandle) {
+/// Wait, or until the owner changes a choice in the menu.
+fn pause(wake: &Receiver<()>, wait: Duration) {
+    if wake.recv_timeout(wait) == Err(RecvTimeoutError::Disconnected) {
+        std::thread::sleep(wait);
+    }
+    while wake.try_recv().is_ok() {}
+}
+
+fn watch(app: &AppHandle, wake: &Receiver<()>) {
+    let Some(staged) = app.try_state::<Staged>() else {
+        return;
+    };
     let mut update = Update::default();
+    let mut chosen = *locked(&staged.settings);
+    update.automatic = chosen.automatic;
+    update.skipped_build = chosen.skipped;
+    // Until a build is ready, What's new shows the notes of this one.
+    let mine = app
+        .path()
+        .resource_dir()
+        .ok()
+        .and_then(|resources| notes_in(&resources).into_iter().next())
+        .map(|(version, text)| Notes {
+            title: format!("What's new in LastCorp {version}"),
+            text,
+        });
+    *locked(&staged.notes) = mine.clone();
     let own = match Own::read() {
         Ok(own) => own,
         Err(why) => {
@@ -366,31 +587,61 @@ fn watch(app: &AppHandle) {
         }
     };
     update.build = Some(own.build);
+    update.version = Some(own.version.clone());
     show(app, &update);
     // Downloads of an earlier run that was not installed.
     if let Ok(folder) = downloads(app) {
         let _ = fs::remove_dir_all(folder);
     }
-    std::thread::sleep(FIRST_CHECK);
+    // No build is ready any more: the owner skipped it or turned updates off.
+    let forget = |update: &mut Update| {
+        staged.drop_plan();
+        update.ready_build = None;
+        update.ready_version = None;
+        update.ready_notes = None;
+        *locked(&staged.notes) = mine.clone();
+    };
+    let mut wait = if chosen.automatic {
+        FIRST_CHECK
+    } else {
+        Duration::ZERO
+    };
     loop {
+        pause(wake, wait);
+        wait = CHECK_EVERY;
+        chosen = *locked(&staged.settings);
+        update.automatic = chosen.automatic;
+        update.skipped_build = chosen.skipped;
+        if !chosen.automatic {
+            forget(&mut update);
+            update.state = State::Off;
+            update.message =
+                "Updates are turned off. Update automatically in the menu bar turns them on".into();
+            show(app, &update);
+            continue;
+        }
+        if update.ready_build.is_some() && update.ready_build == chosen.skipped {
+            forget(&mut update);
+        }
         update.checks += 1;
-        let mut wait = CHECK_EVERY;
-        match check(app, &own, update.ready_build.unwrap_or(own.build)) {
-            Ok(Some((build, plan))) => {
-                if let Some(staged) = app.try_state::<Staged>() {
-                    let earlier = staged
-                        .plan
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .replace(plan);
-                    if let Some(earlier) = earlier {
-                        let _ = fs::remove_dir_all(&earlier.folder);
-                    }
-                }
+        let known = update.ready_build.unwrap_or(own.build);
+        match check(app, &own, known, chosen.skipped) {
+            Ok(Found::Build(plan)) => {
+                let text = news(&plan.fresh, &plan.version, &own.version);
                 update.state = State::Ready;
-                update.ready_build = Some(build);
+                update.ready_build = Some(plan.build);
+                update.ready_version = Some(plan.version.clone());
+                update.ready_notes = Some(text.clone());
                 update.message =
                     "A newer LastCorp is ready. It is installed when LastCorp quits".into();
+                *locked(&staged.notes) = Some(Notes {
+                    title: format!("LastCorp {} is ready", plan.version),
+                    text,
+                });
+                let earlier = locked(&staged.plan).replace(plan);
+                if let Some(earlier) = earlier {
+                    let _ = fs::remove_dir_all(&earlier.folder);
+                }
                 show(app, &update);
                 if flow::autorun() {
                     restart(app);
@@ -404,7 +655,13 @@ fn watch(app: &AppHandle) {
                     .show();
             }
             // A build that is ready stays ready, whatever a later check finds.
-            Ok(None) if update.state != State::Ready => {
+            Ok(_) if update.state == State::Ready => {}
+            Ok(Found::Skipped(build)) => {
+                update.state = State::Skipped;
+                update.message =
+                    format!("Build {build} is skipped. A later build is offered again");
+            }
+            Ok(_) => {
                 update.state = State::Current;
                 update.message = "LastCorp is up to date".into();
             }
@@ -415,18 +672,64 @@ fn watch(app: &AppHandle) {
                     update.message = why;
                 }
             }
-            Ok(None) => {}
         }
         show(app, &update);
-        std::thread::sleep(wait);
     }
 }
 
 /// Start the updater. Call it once, from the app's setup, after the menu bar item exists.
 pub fn begin(app: &AppHandle) {
-    app.manage(Staged::default());
+    let (wake, woken) = mpsc::channel();
+    app.manage(Staged {
+        plan: Mutex::new(None),
+        restart: AtomicBool::new(false),
+        settings: Mutex::new(saved_settings(app)),
+        notes: Mutex::new(None),
+        wake: Mutex::new(wake),
+    });
     let app = app.clone();
-    std::thread::spawn(move || watch(&app));
+    std::thread::spawn(move || watch(&app, &woken));
+}
+
+/// **What's new**: the notes of the build that is ready, else of the running one. They show
+/// on the app's window, which comes forward, so the notes are never behind another app.
+pub fn whats_new(app: &AppHandle) {
+    let notes = app
+        .try_state::<Staged>()
+        .and_then(|staged| locked(&staged.notes).clone());
+    let Some(notes) = notes else {
+        return;
+    };
+    native::show_window(app, false);
+    let mut dialog = app
+        .dialog()
+        .message(notes.text)
+        .title(notes.title)
+        .kind(MessageDialogKind::Info);
+    if let Some(window) = native::window(app) {
+        dialog = dialog.parent(&window);
+    }
+    dialog.show(|_| {});
+}
+
+/// **Skip this update**: drop the build that is ready and do not fetch it again. With no
+/// build ready the line reads **Get the skipped update**, and nothing is skipped any more.
+pub fn skip(app: &AppHandle) {
+    if let Some(staged) = app.try_state::<Staged>() {
+        // The build is dropped here, so a quit before the next check cannot install it.
+        let ready = staged.drop_plan();
+        staged.choose(app, |settings| settings.skipped = ready);
+    }
+}
+
+/// **Update automatically**: turn updates off, or on again.
+pub fn toggle_automatic(app: &AppHandle) {
+    if let Some(staged) = app.try_state::<Staged>() {
+        if locked(&staged.settings).automatic {
+            staged.drop_plan();
+        }
+        staged.choose(app, |settings| settings.automatic = !settings.automatic);
+    }
 }
 
 /// **Restart to update**: quit, install the ready build and start it.
@@ -494,7 +797,7 @@ pub fn finish(app: &AppHandle) {
     let Some(staged) = app.try_state::<Staged>() else {
         return;
     };
-    let plan = staged.plan.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let plan = locked(&staged.plan).take();
     let Some(plan) = plan else {
         return;
     };

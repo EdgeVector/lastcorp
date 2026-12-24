@@ -19,6 +19,7 @@ use tauri::{Manager, RunEvent, WindowEvent};
 fn main() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_dialog::init())
         .manage(flow::Shared::default())
         .invoke_handler(tauri::generate_handler![
             flow::get_status,
