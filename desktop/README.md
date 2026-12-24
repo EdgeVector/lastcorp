@@ -6,6 +6,16 @@ The registry app in the root of this repository is unchanged. This program is a 
 [Tauri](https://tauri.app) shell around it. It makes sure LastDB and the LastCorp listing are on
 the Mac, starts `lastcorp serve` through the LastDB launcher, and shows the owner's page.
 
+## Download
+
+[LastCorp.dmg](https://github.com/EdgeVector/lastcorp/releases/download/desktop/LastCorp.dmg),
+for a Mac with Apple Silicon. Open it and drag LastCorp to Applications. The app is signed with
+the Developer ID and notarized by Apple, and so is the disk image.
+
+The address does not change. Every build of `main` that touches the app replaces the file
+after it has passed the first-run proof below. The same release also holds `LastCorp.app.zip`
+(the same bundle, for a program that installs it) and `SHA256SUMS`.
+
 ## First run
 
 The app looks at the Mac, takes the one step its state needs, and looks again.
@@ -78,8 +88,9 @@ Mac, so start it only where that is what you want.
 
 ## CI
 
-`.github/workflows/desktop.yml` builds the bundle and then starts it on a GitHub macOS runner
-that has no LastDB (`scripts/desktop-first-run-proof.sh`). The job checks, from outside the app,
+`.github/workflows/desktop.yml` builds the bundle and the disk image. A GitHub macOS runner
+that has no LastDB then opens the image, copies the app out of it as a drag to Applications
+does, and starts it (`scripts/desktop-first-run-proof.sh`). The job checks, from outside the app,
 that `lastdb status --json` reports a running database, that `lastdb app status lastcorp` shows
 the listing installed, that the page answers, and that `lastdb ops --json` has a caller row for
 `lastcorp`.
@@ -87,9 +98,14 @@ the listing installed, that the page answers, and that `lastdb ops --json` has a
 The build gives the bundle an ad-hoc signature. When the run can read `APPLE_CERTIFICATE`,
 `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`, `APPLE_TEAM_ID`, `APPLE_ID` and
 `APPLE_PASSWORD`, `scripts/desktop-sign.sh` signs it with the Developer ID and the hardened
-runtime from a temporary keychain, notarizes it, staples the ticket and asks Gatekeeper. A run
-that cannot read them, such as a pull request from a fork, says so in its summary and keeps the
-ad-hoc signature.
+runtime from a temporary keychain, notarizes it, staples the ticket and asks Gatekeeper. It
+then builds the disk image from the stapled bundle (`scripts/desktop-dmg.sh`) and signs,
+notarizes and staples the image too. A run that cannot read them, such as a pull request from a
+fork, says so in its summary, keeps the ad-hoc signature and publishes nothing.
+
+On `main`, after the first-run proof has passed, `desktop-publish` replaces the files of the
+release `desktop` (`scripts/desktop-release.sh`) and then downloads them from the public address
+with no token and compares them with what it uploaded.
 
 ## Two environment variables, for the proof
 
