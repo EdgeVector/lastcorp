@@ -1,0 +1,426 @@
+import SwiftUI
+
+/// One row of a conversation: a day separator or a message.
+private enum ConversationEntry: Identifiable {
+    case day(String, key: String)
+    case message(ChatMessage)
+
+    var id: String {
+        switch self {
+        case .day(_, let key):
+            return key
+        case .message(let message):
+            return message.id
+        }
+    }
+}
+
+struct ConversationView: View {
+    @EnvironmentObject private var model: AppModel
+    let thread: AgentThread
+    @Binding var draft: String
+    /// Set where the conversation was pushed over the list.
+    let onBack: (() -> Void)?
+    @State private var sending = false
+    @State private var sendError = ""
+    @State private var showingAbout = false
+
+    private static let bottomID = "conversation-bottom"
+
+    private var messages: [ChatMessage] {
+        model.conversations[thread.id] ?? []
+    }
+
+    private var entries: [ConversationEntry] {
+        let calendar = Calendar.current
+        var out: [ConversationEntry] = []
+        var lastDay: Date?
+        for message in messages {
+            if let date = message.date {
+                let day = calendar.startOfDay(for: date)
+                if day != lastDay {
+                    lastDay = day
+                    out.append(.day(ChatFormat.day(date), key: "day-" + String(Int(day.timeIntervalSince1970))))
+                }
+            }
+            out.append(.message(message))
+        }
+        return out
+    }
+
+    private var canSend: Bool {
+        !sending && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(spacing: 10) {
+                    ForEach(entries) { entry in
+                        switch entry {
+                        case .day(let label, _):
+                            Text(verbatim: label.uppercased())
+                                .font(.caption2.weight(.bold))
+                                .tracking(0.8)
+                                .foregroundStyle(Palette.secondary)
+                                .padding(.vertical, 4)
+                                .frame(maxWidth: .infinity)
+                        case .message(let message):
+                            MessageBubble(
+                                message: message,
+                                delivered: model.delivered(message, in: thread)
+                            )
+                        }
+                    }
+                    if !thread.summary.isEmpty {
+                        NowCard(thread: thread)
+                    } else if thread.isWorking {
+                        WorkingBubble()
+                    }
+                    Color.clear
+                        .frame(height: 1)
+                        .id(Self.bottomID)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 14)
+            }
+            .defaultScrollAnchor(.bottom)
+            .onAppear {
+                proxy.scrollTo(Self.bottomID, anchor: .bottom)
+            }
+            .onChange(of: messages.last?.id) { _, _ in
+                withAnimation {
+                    proxy.scrollTo(Self.bottomID, anchor: .bottom)
+                }
+            }
+            .onChange(of: thread.isWorking) { _, _ in
+                withAnimation {
+                    proxy.scrollTo(Self.bottomID, anchor: .bottom)
+                }
+            }
+        }
+        .background(Palette.paper.ignoresSafeArea())
+        .safeAreaInset(edge: .top, spacing: 0) {
+            header
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            composer
+        }
+        .toolbar(.hidden, for: .navigationBar)
+        .sheet(isPresented: $showingAbout) {
+            AboutAgentView(thread: thread)
+        }
+    }
+
+    /// "Working · 12 min", or the state and how long ago it was written.
+    private var status: String {
+        let state = thread.isWorking ? "Working" : ChatFormat.state(thread.state)
+        return [state, ChatFormat.since(thread.updatedAt)].filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+
+    private var header: some View {
+        HStack(alignment: .center, spacing: 10) {
+            if let onBack {
+                Button(action: onBack) {
+                    Image(systemName: "chevron.left")
+                        .font(.title3.weight(.semibold))
+                        .foregroundStyle(Palette.paper)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Chats")
+            }
+            HStack(alignment: .center, spacing: 14) {
+                Avatar(agent: thread.agent, size: 42, working: thread.isWorking, surface: Palette.charcoal)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(verbatim: thread.agent.name)
+                        .font(.headline.weight(.bold))
+                        .foregroundStyle(Palette.paper)
+                        .lineLimit(1)
+                    if !status.isEmpty {
+                        Text(verbatim: status)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(thread.isWorking ? Palette.lime : Palette.dim)
+                            .lineLimit(1)
+                    }
+                }
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(.isHeader)
+            Spacer(minLength: 0)
+            Button {
+                showingAbout = true
+            } label: {
+                Image(systemName: "info.circle")
+                    .font(.title3)
+                    .foregroundStyle(Palette.paper)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(Text(verbatim: "About " + thread.agent.name))
+        }
+        .padding(.leading, onBack == nil ? 20 : 6)
+        .padding(.trailing, 10)
+        .padding(.top, 8)
+        .padding(.bottom, 14)
+        .background(
+            UnevenRoundedRectangle(bottomLeadingRadius: 24, bottomTrailingRadius: 24, style: .continuous)
+                .fill(Palette.charcoal)
+                .ignoresSafeArea(edges: .top)
+        )
+    }
+
+    private var composer: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if !sendError.isEmpty {
+                Text(verbatim: "Not sent: " + sendError)
+                    .font(.footnote)
+                    .foregroundStyle(Palette.ink)
+            }
+            HStack(alignment: .bottom, spacing: 10) {
+                TextField(
+                    String("Message " + thread.agent.name),
+                    text: $draft,
+                    prompt: Text(verbatim: "Message " + thread.agent.name).foregroundStyle(Palette.secondary),
+                    axis: .vertical
+                )
+                .lineLimit(1...5)
+                .font(.subheadline)
+                .foregroundStyle(Palette.ink)
+                .tint(Palette.ink)
+                .padding(.horizontal, 18)
+                .padding(.vertical, 10)
+                .frame(minHeight: 46)
+                .background(Palette.card, in: RoundedRectangle(cornerRadius: 23, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 23, style: .continuous)
+                        .stroke(Palette.hairline, lineWidth: 1)
+                )
+                Button(action: send) {
+                    Image(systemName: "arrow.up")
+                        .font(.body.weight(.bold))
+                        .foregroundStyle(Palette.ink)
+                        .frame(width: 46, height: 46)
+                        .background(Palette.lime, in: Circle())
+                }
+                .buttonStyle(.plain)
+                .disabled(!canSend)
+                .opacity(canSend ? 1 : 0.45)
+                .accessibilityLabel("Send")
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(Palette.paper)
+    }
+
+    private func send() {
+        let text = draft
+        sending = true
+        sendError = ""
+        Task {
+            if let problem = await model.send(to: thread.id, body: text) {
+                sendError = problem
+            } else if draft == text {
+                draft = ""
+            }
+            sending = false
+        }
+    }
+}
+
+private struct MessageBubble: View {
+    let message: ChatMessage
+    let delivered: Bool
+
+    private var mine: Bool { !message.fromAgent }
+
+    private var caption: String {
+        let time = message.date.map(ChatFormat.clock) ?? message.sentAt
+        return delivered ? time + " · Delivered" : time
+    }
+
+    /// Round corners, except the one that points at the writer.
+    private var shape: UnevenRoundedRectangle {
+        UnevenRoundedRectangle(
+            topLeadingRadius: 20,
+            bottomLeadingRadius: mine ? 20 : 6,
+            bottomTrailingRadius: mine ? 6 : 20,
+            topTrailingRadius: 20,
+            style: .continuous
+        )
+    }
+
+    var body: some View {
+        VStack(alignment: mine ? .trailing : .leading, spacing: 4) {
+            Group {
+                if mine {
+                    Text(verbatim: message.body)
+                } else {
+                    Text(ChatFormat.markdown(message.body))
+                }
+            }
+            .font(.subheadline)
+            .foregroundStyle(mine ? Palette.paper : Palette.ink)
+            .textSelection(.enabled)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 11)
+            .background(mine ? Palette.charcoal : Palette.card, in: shape)
+            Text(verbatim: caption)
+                .font(.caption2)
+                .foregroundStyle(Palette.secondary)
+                .padding(.horizontal, 6)
+        }
+        .frame(maxWidth: .infinity, alignment: mine ? .trailing : .leading)
+        .padding(mine ? .leading : .trailing, 52)
+    }
+}
+
+/// What the agent says it is doing now, at the end of the conversation.
+private struct NowCard: View {
+    let thread: AgentThread
+
+    private var caption: String {
+        ["NOW", ChatFormat.nowTime(thread.updatedAt).uppercased()]
+            .filter { !$0.isEmpty }
+            .joined(separator: " · ")
+    }
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(verbatim: caption)
+                    .font(.caption2.weight(.heavy))
+                    .tracking(0.8)
+                    .foregroundStyle(Palette.secondary)
+                Text(verbatim: thread.summary)
+                    .font(.footnote)
+                    .foregroundStyle(Palette.ink)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            if thread.isWorking {
+                HStack(spacing: 4) {
+                    ForEach([Palette.ink, Palette.secondary, Palette.hairline], id: \.self) { color in
+                        Circle()
+                            .fill(color)
+                            .frame(width: 7, height: 7)
+                    }
+                }
+                .accessibilityHidden(true)
+            }
+        }
+        .padding(.vertical, 12)
+        .padding(.leading, 19)
+        .padding(.trailing, 14)
+        .background(Palette.card)
+        .overlay(alignment: .leading) {
+            Palette.lime.frame(width: 5)
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// Shown for a working agent that has written no summary.
+private struct WorkingBubble: View {
+    var body: some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 4) {
+                ForEach(0..<3, id: \.self) { _ in
+                    Circle()
+                        .fill(Palette.secondary)
+                        .frame(width: 6, height: 6)
+                }
+            }
+            .accessibilityHidden(true)
+            Text("Working")
+                .font(.subheadline)
+                .foregroundStyle(Palette.secondary)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(
+            Palette.card,
+            in: UnevenRoundedRectangle(
+                topLeadingRadius: 20,
+                bottomLeadingRadius: 6,
+                bottomTrailingRadius: 20,
+                topTrailingRadius: 20,
+                style: .continuous
+            )
+        )
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+struct AboutAgentView: View {
+    @Environment(\.dismiss) private var dismiss
+    let thread: AgentThread
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 16) {
+                    Avatar(agent: thread.agent, size: 96)
+                        .padding(.top, 16)
+                    Text(verbatim: thread.agent.name)
+                        .font(.title2.weight(.bold))
+                        .foregroundStyle(Palette.ink)
+                        .multilineTextAlignment(.center)
+                    VStack(spacing: 0) {
+                        row("State", thread.state.isEmpty ? "Unknown" : ChatFormat.state(thread.state))
+                        Rectangle()
+                            .fill(Palette.hairline)
+                            .frame(height: 1)
+                        row("Updated", ChatFormat.dateAndTime(thread.updatedAt))
+                    }
+                    .background(Palette.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    if !thread.summary.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("Now")
+                                .font(.footnote.weight(.semibold))
+                                .foregroundStyle(Palette.secondary)
+                            Text(verbatim: thread.summary)
+                                .font(.callout)
+                                .foregroundStyle(Palette.ink)
+                                .textSelection(.enabled)
+                        }
+                        .padding(14)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Palette.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 24)
+            }
+            .background(Palette.paper)
+            .navigationTitle("About")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbarBackground(Palette.paper, for: .navigationBar)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+        .tint(Palette.ink)
+        .preferredColorScheme(.light)
+    }
+
+    private func row(_ label: String, _ value: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 12) {
+            Text(verbatim: label)
+                .font(.callout)
+                .foregroundStyle(Palette.secondary)
+            Spacer(minLength: 12)
+            Text(verbatim: value)
+                .font(.callout)
+                .foregroundStyle(Palette.ink)
+                .multilineTextAlignment(.trailing)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+    }
+}
