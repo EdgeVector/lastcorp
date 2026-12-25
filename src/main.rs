@@ -13,6 +13,7 @@ mod live;
 mod log_prune;
 mod news;
 mod open;
+mod phone;
 mod process_identity;
 mod provider_host;
 mod provider_outcome;

@@ -33,6 +33,9 @@ pub fn build_router(rt: Arc<Runtime>, port: u16) -> Router {
         .route("/api/owner/mail/read", post(owner_read))
         .route("/api/owner/mail/{id}/read", post(owner_read_one))
         .route("/api/charter", get(charter).post(set_charter))
+        .route("/api/phone/connect", get(phone_status).post(phone_connect))
+        .route("/api/phones", get(phones))
+        .route("/api/phones/{side}/remove", post(phone_remove))
         .with_state(rt.clone())
         .merge(crate::files::router(rt.db.clone()))
         // Last, so that it covers every route above.
@@ -287,5 +290,44 @@ async fn set_charter(State(rt): App, Json(body): Json<CharterBody>) -> Response 
     company::set_charter(&rt.db, &body.text)
         .await
         .map(|_| ok(json!({"saved": true})))
+        .unwrap_or_else(fail)
+}
+
+/// A new code that connects a phone. The answer holds the code, which is a secret: it goes
+/// to the owner's page once and is in no log.
+async fn phone_connect(State(rt): App) -> Response {
+    // In a task of its own: a page that goes away in the middle must not leave a node key
+    // that may write and that nothing ends.
+    let phones = rt.phones.clone();
+    let started = tokio::spawn(async move { phones.start().await })
+        .await
+        .unwrap_or_else(|_| Err(company::error(500, "phone_connect", "No code was made.")));
+    started
+        .map(|shown| {
+            ok(json!({"code": shown.code.as_str(), "qr_svg": shown.qr_svg,
+                "side": shown.side, "expires_at": shown.expires_at_ms / 1000,
+                "seconds_left": shown.expires_at_ms.saturating_sub(crate::time_util::now_epoch_ms()).div_ceil(1000)}))
+        })
+        .unwrap_or_else(fail)
+}
+
+/// Where the connection of a phone is. The page asks every 2 seconds.
+async fn phone_status(State(rt): App) -> Response {
+    ok(rt.phones.status().await)
+}
+
+async fn phones(State(rt): App) -> Response {
+    rt.phones
+        .list()
+        .await
+        .map(|phones| ok(json!({"phones": phones})))
+        .unwrap_or_else(fail)
+}
+
+async fn phone_remove(State(rt): App, Path(side): Path<String>) -> Response {
+    rt.phones
+        .remove(&side)
+        .await
+        .map(|removed| ok(json!({"removed": removed})))
         .unwrap_or_else(fail)
 }
