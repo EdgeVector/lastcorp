@@ -19,6 +19,12 @@
       "automation",
       "coding",
       "teams"
+    ],
+    "native_apps": [
+      {
+        "platform": "macos",
+        "url": "https://github.com/EdgeVector/lastcorp/releases/download/desktop/LastCorp.dmg"
+      }
     ]
   },
   "run": {
