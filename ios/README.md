@@ -2,16 +2,31 @@
 
 A chat client for the owner: read and write the owner's conversations with the company's agents. The company itself (the agents, their turns and their desks) runs on the Mac.
 
-The phone holds its own LastDB node, embedded in the app (`lastdb_ffi` from the LastDB commit in `LASTDB_SHA`). It is not paired with the Mac. It has its own identity, and it fetches one database: the chat database, which it names `lastcorp-chat`.
+The phone holds its own LastDB node, embedded in the app (`lastdb_ffi` from the LastDB commit in `LASTDB_SHA`). It is a separate node from the Mac, with its own node key, and it fetches one database: the chat database, which it names `lastcorp-chat`.
 
-## Join
+## Connect
 
-1. Open the app. It shows a recovery phrase once, then this phone's key.
-2. On the Mac, grant that key `write` on the chat database and make the share link of that database.
-3. Paste the link into the app. It adds the database and syncs until the grant arrives. The chat list is empty until the Mac's roster record arrives.
+One scan connects the phone. The Mac makes the phone's key and grants it; the phone only reads the code.
+
+1. On the Mac, open LastCorp and choose Connect a phone. It shows a QR code for five minutes.
+2. Open the app and choose Scan the code. Without a camera, or without permission to use it, choose Paste a code instead.
+3. The app shows three steps: Found your company, Getting access, Downloading your conversations. Then it opens the chat list. The list is empty until the Mac's roster record arrives.
+
+The code is `lastcorp-connect-v1.` and the base64url (no padding) of a JSON object with two fields: `seed`, the 32 bytes of the phone's node key seed as 64 lowercase hex characters, and `link`, the share link of the chat database. The code is a secret. The app never logs it and never writes it to a file.
+
+What the app does with it:
+
+- It stores the seed in the Keychain (this device only, not synced, readable after the first unlock) and opens its node with that seed on every start. It never creates an identity of its own, and the seed is not written to the node's home.
+- It accepts the link under the name `lastcorp-chat` and syncs until its role is `write`.
+- It writes the hello record, a `lastcorp/ChatThread` record with hash `company`, the phone's side as the range, `count` `0` and `last_at` the time of the hello, and syncs so the record uploads. The Mac reads it to learn that the phone connected.
+
+A new scan replaces what the phone had: the app deletes its node home, stores the new seed and starts clean. If connecting stops before the Mac's grant arrives, Try again discards the seed and the node home and returns to the first screen. A phone that has a seed but no chat database (the Keychain can outlive the app's data) shows the first screen again.
+
+Removed: the recovery phrase screen and the screen that showed the phone's key and took a share link. A build that has data from that older first run asks for a scan and then replaces that data.
 
 ## Screens
 
+- **Welcome**, **Scan**, **Paste a code** and **Connecting**: the first run, described above.
 - **Chats**: one row per agent of the roster, with the newest message, its time and an unread count. Filters: All, Needs you (unread), Working. On a wide screen the list sits beside the open conversation.
 - **Conversation**: the messages of every side, a "Working" bubble while the agent works, and a composer.
 - **About the agent**: its state, when that was updated, and what it is doing now.
@@ -50,8 +65,8 @@ CI builds LastDB and the app (`.github/workflows/ios.yml`) and keeps the simulat
 | --- | --- |
 | `LASTCORP_RELAY_URL` | the relay; default `https://api.lastdb.com` |
 | `LASTCORP_ENV` | `dev` registers with the DEV relay named by `LASTCORP_RELAY_URL` |
-| `LASTCORP_SHARE_LINK` | join with this link at start |
-| `LASTCORP_PROOF` | `1`: confirm the phrase unseen; without a share link write `Documents/stage.json` and print `LASTCORP_STAGE <json>` at the join screen; after the first read that finds a roster write `Documents/proof.json` and print `LASTCORP_PROOF <json>` |
+| `LASTCORP_CONNECT_CODE` | the whole connect code: a phone that is not connected connects with it at start, without the first-run screens |
+| `LASTCORP_PROOF` | `1`: write `Documents/stage.json` and print `LASTCORP_STAGE <json>` when the app stops at the first screen (`{"stage":"welcome","database_name":"lastcorp-chat"}`) or cannot connect (`"stage":"connect_failed"` with an `error` text); after the first read that finds a roster write `Documents/proof.json` and print `LASTCORP_PROOF <json>`, which includes `hello_written` |
 | `LASTCORP_PROOF_MESSAGE_AGENT` | with the proof: send one message to this agent id, the way the composer sends it |
 
-The app writes `Documents/node-key.txt` when its node is open. With `xcrun simctl launch`, prefix a variable with `SIMCTL_CHILD_`. The reports never hold the share link or the recovery phrase.
+The app writes `Documents/node-key.txt` when its node is open. A phone that is not connected has no node and writes no such file. With `xcrun simctl launch`, prefix a variable with `SIMCTL_CHILD_`. The reports never hold the connect code, the seed or the share link.

@@ -12,6 +12,8 @@
 		A20000000000000000000012 /* Session.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000012 /* Session.swift */; };
 		A20000000000000000000013 /* Chat.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000013 /* Chat.swift */; };
 		A20000000000000000000015 /* ChatViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000015 /* ChatViews.swift */; };
+		A20000000000000000000016 /* Connect.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000016 /* Connect.swift */; };
+		A20000000000000000000017 /* ConnectViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000017 /* ConnectViews.swift */; };
 		A20000000000000000000014 /* lastdb_ffi.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000014 /* lastdb_ffi.swift */; };
 /* End PBXBuildFile section */
 
@@ -22,6 +24,8 @@
 		A10000000000000000000012 /* Session.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Session.swift; sourceTree = "<group>"; };
 		A10000000000000000000013 /* Chat.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Chat.swift; sourceTree = "<group>"; };
 		A10000000000000000000015 /* ChatViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatViews.swift; sourceTree = "<group>"; };
+		A10000000000000000000016 /* Connect.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Connect.swift; sourceTree = "<group>"; };
+		A10000000000000000000017 /* ConnectViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConnectViews.swift; sourceTree = "<group>"; };
 		A10000000000000000000014 /* lastdb_ffi.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = lastdb_ffi.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -53,6 +57,8 @@
 				A10000000000000000000012 /* Session.swift */,
 				A10000000000000000000013 /* Chat.swift */,
 				A10000000000000000000015 /* ChatViews.swift */,
+				A10000000000000000000016 /* Connect.swift */,
+				A10000000000000000000017 /* ConnectViews.swift */,
 			);
 			path = LastCorp;
 			sourceTree = "<group>";
@@ -136,6 +142,8 @@
 				A20000000000000000000012 /* Session.swift in Sources */,
 				A20000000000000000000013 /* Chat.swift in Sources */,
 				A20000000000000000000015 /* ChatViews.swift in Sources */,
+				A20000000000000000000016 /* Connect.swift in Sources */,
+				A20000000000000000000017 /* ConnectViews.swift in Sources */,
 				A20000000000000000000014 /* lastdb_ffi.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -215,6 +223,7 @@
 				GENERATE_INFOPLIST_FILE = YES;
 				HEADER_SEARCH_PATHS = "$(PROJECT_DIR)/build/swift";
 				INFOPLIST_KEY_CFBundleDisplayName = "LastCorp";
+				INFOPLIST_KEY_NSCameraUsageDescription = "LastCorp uses the camera to scan the code your Mac shows.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
@@ -274,6 +283,7 @@
 				GENERATE_INFOPLIST_FILE = YES;
 				HEADER_SEARCH_PATHS = "$(PROJECT_DIR)/build/swift";
 				INFOPLIST_KEY_CFBundleDisplayName = "LastCorp";
+				INFOPLIST_KEY_NSCameraUsageDescription = "LastCorp uses the camera to scan the code your Mac shows.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
