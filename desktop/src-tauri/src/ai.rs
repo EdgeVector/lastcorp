@@ -105,7 +105,10 @@ pub const PROGRAMS: &[Program] = &[
         file: "grok",
         places: &["~/.local/bin", "~/.grok/bin", "/opt/homebrew/bin"],
         installer: "https://x.ai/cli/install.sh",
-        installer_env: &[],
+        // xAI's installer adds lines to the startup file of the shell it finds in SHELL.
+        // It links `grok` in `~/.local/bin`, which is on the PATH, so those lines are not
+        // needed, and with no known shell it leaves the owner's files alone.
+        installer_env: &[("SHELL", "/bin/sh")],
         team: "5Y6N3AJ54S",
         status: &["whoami", "--format", "json"],
         signed_in: SignedIn::Json("isAuthenticated"),
