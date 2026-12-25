@@ -7,6 +7,7 @@ use crate::lastdb::LastDbError;
 use crate::schemas::{SCHEMA_CHAT_ROSTER, SCHEMA_CHAT_THREAD};
 use crate::time_util::now_rfc3339;
 use serde_json::{json, Value};
+use std::collections::HashSet;
 
 /// The state word and the summary that an agent's side `a` thread shows.
 pub(super) fn status_of(agent: &Agent) -> (String, String) {
@@ -43,9 +44,17 @@ impl Bridge {
         };
         let agents_json = match &st.agents {
             Some(agents) => {
+                // Two agents never show the same short name: the later one goes without.
+                let mut taken = HashSet::new();
                 let present = agents.iter().filter(|a| a.state != LEFT);
                 json!(present
-                    .map(|a| json!({"id": a.id, "name": a.name}))
+                    .map(|a| {
+                        let mut entry = json!({"id": a.id, "name": a.name});
+                        if !a.short_name.is_empty() && taken.insert(a.short_name.to_lowercase()) {
+                            entry["short"] = json!(a.short_name);
+                        }
+                        entry
+                    })
                     .collect::<Vec<_>>())
                 .to_string()
             }

@@ -140,6 +140,10 @@ pub struct Usage {
 pub struct Agent {
     pub id: String,
     pub name: String,
+    /// What the owner's phone lists the agent as, set by whoever hired it; empty when nobody
+    /// has named it yet.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub short_name: String,
     #[serde(default)]
     pub parent: Option<String>,
     /// An employee's responsibilities, or a worker's job.
@@ -227,7 +231,8 @@ impl Agent {
 
     pub fn view(&self) -> Value {
         json!({
-            "id": self.id, "name": self.name, "parent": self.parent, "state": self.state,
+            "id": self.id, "name": self.name, "short_name": self.short_name, "parent": self.parent,
+            "state": self.state,
             "instructions": self.instructions, "desk": self.desk, "alarms": self.alarms,
             "watches": self.watches, "result": self.result, "usage": self.usage,
             "summary": self.summary, "last_error": self.last_error, "secretary": self.secretary, "employee": self.is_employee(),
@@ -399,6 +404,7 @@ pub fn new_agent(
     Agent {
         id: id.into(),
         name: name.into(),
+        short_name: String::new(),
         parent: parent.map(str::to_string),
         instructions: instructions.into(),
         desk: desk.into(),
