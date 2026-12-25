@@ -28,10 +28,14 @@
     </section>
 
     <section id="needs-ai" hidden>
-      <p class="lead">Your employees think with ChatGPT.</p>
-      <p>Every employee in LastCorp does its work with Codex, OpenAI's program, under your ChatGPT account. You need a paid ChatGPT plan. The button installs Codex with OpenAI's own installer if this Mac has none, then opens ChatGPT's sign-in page in your browser. LastCorp never sees your password.</p>
+      <p class="lead">Your employees think with an AI program.</p>
+      <p>Every employee in LastCorp does its work with an AI program, under your own account with its maker. You need a paid plan with one of them. A button installs the program with its maker's own installer if this Mac does not have it, then opens the maker's sign-in page in your browser. LastCorp never sees your password.</p>
       <p id="ai-message" class="quiet"></p>
-      <button id="sign-in" type="button">Sign in with ChatGPT</button>
+      <button id="sign-in" class="sign-in" data-program="codex" type="button">Sign in with ChatGPT</button>
+      <button class="sign-in" data-program="claude" type="button" hidden>Sign in with Claude</button>
+      <button class="sign-in" data-program="agy" type="button" hidden>Sign in with Google (Antigravity)</button>
+      <button class="sign-in" data-program="grok" type="button" hidden>Sign in with Grok</button>
+      <p id="grok-note" class="quiet" hidden>Grok cannot keep an employee inside limits. Employees work with it only after you give them full access to this Mac (<code>lastcorp access full</code>).</p>
       <button id="not-now" type="button" class="plain">Not now</button>
       <p class="quiet">Without a sign-in you can look at the company, and nobody in it can work.</p>
     </section>

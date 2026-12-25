@@ -205,7 +205,7 @@ fn run(app: &AppHandle, may_install: bool) {
             State::Notices => press_continue(app),
             // A machine cannot sign in. It presses the button, lets Codex's sign-in wait for
             // a short time, and then says not now.
-            State::NeedsAi => press_sign_in(app),
+            State::NeedsAi => press_sign_in(app, "codex"),
             _ => {}
         }
     }
@@ -293,31 +293,34 @@ fn stop_sign_in(app: &AppHandle) {
     }
 }
 
-/// Codex on this Mac. When there is none, OpenAI's installer puts it there.
-fn codex(app: &AppHandle) -> Result<PathBuf, String> {
-    if let Some(codex) = ai::find() {
-        return Ok(codex);
+/// The program on this Mac. When there is none, its maker's installer puts it there.
+fn program_file(app: &AppHandle, program: &ai::Program) -> Result<PathBuf, String> {
+    if let Some(file) = program.find() {
+        return Ok(file);
     }
     update(app, |s| {
         s.ai = Some("installing".to_owned());
-        s.message = "Installing Codex with OpenAI's installer".to_owned();
+        s.message = format!(
+            "Installing {} with {}'s installer",
+            program.name, program.maker
+        );
     });
-    let codex = ai::install(&|line| update(app, |s| s.message = line.to_owned()))?;
-    step_done(app, "codex_installed");
-    Ok(codex)
+    let file = program.install(&|line| update(app, |s| s.message = line.to_owned()))?;
+    step_done(app, &format!("{}_installed", program.id));
+    Ok(file)
 }
 
-fn sign_in(app: &AppHandle) -> Result<bool, String> {
-    let codex = codex(app)?;
-    if ai::signed_in(&codex) {
+fn sign_in(app: &AppHandle, program: &ai::Program) -> Result<bool, String> {
+    let codex = program_file(app, program)?;
+    if program.signed_in(&codex) {
         return Ok(true);
     }
     let log_dir = app.path().app_log_dir().map_err(|e| e.to_string())?;
     fs::create_dir_all(&log_dir)
         .map_err(|e| format!("cannot create {}: {e}", log_dir.display()))?;
-    let log = log_dir.join("codex-login.log");
+    let log = log_dir.join(format!("{}-login.log", program.id));
     stop_sign_in(app);
-    let child = ai::start_login(&codex, &log)?;
+    let child = program.start_login(&codex, &log)?;
     let shared = app.state::<Shared>();
     shared
         .inner
@@ -332,12 +335,15 @@ fn sign_in(app: &AppHandle) -> Result<bool, String> {
     };
     update(app, |s| {
         s.ai = Some("waiting".to_owned());
-        s.message = "Waiting for you to sign in to ChatGPT in your browser".to_owned();
+        s.message = format!(
+            "Waiting for you to sign in to {} in your browser",
+            program.account
+        );
     });
     let started = Instant::now();
     loop {
         std::thread::sleep(Duration::from_secs(2));
-        if ai::signed_in(&codex) {
+        if program.signed_in(&codex) {
             stop_sign_in(app);
             return Ok(true);
         }
@@ -351,12 +357,13 @@ fn sign_in(app: &AppHandle) -> Result<bool, String> {
         };
         if let Some(exit) = ended {
             stop_sign_in(app);
-            // Codex writes its sign-in a moment before it ends.
-            if ai::signed_in(&codex) {
+            // The program writes its sign-in a moment before it ends.
+            if program.signed_in(&codex) {
                 return Ok(true);
             }
             return Err(format!(
-                "Codex ended its sign-in without one ({exit}).\n{}",
+                "{} ended its sign-in without one ({exit}).\n{}",
+                program.name,
                 log_tail(&log)
             ));
         }
@@ -367,13 +374,39 @@ fn sign_in(app: &AppHandle) -> Result<bool, String> {
     }
 }
 
-/// What **Sign in with ChatGPT** does.
-fn press_sign_in(app: &AppHandle) {
-    in_background(app, |app| {
+/// The programs a machine presses, one after the other, before it says not now. A machine
+/// may name programs that the page does not offer, to show that their installers work.
+fn autorun_programs() -> Vec<&'static ai::Program> {
+    std::env::var("LASTCORP_DESKTOP_AUTORUN_AI")
+        .unwrap_or_else(|_| "codex".to_owned())
+        .split(',')
+        .filter_map(|id| ai::program(id.trim()))
+        .collect()
+}
+
+/// What a **Sign in with …** button does.
+fn press_sign_in(app: &AppHandle, id: &str) {
+    let Some(program) = ai::program(id) else {
+        return;
+    };
+    in_background(app, move |app| {
         if current(&app) != State::NeedsAi {
             return;
         }
-        match sign_in(&app) {
+        // A machine cannot sign in. It lets each sign-in wait for a short time.
+        let programs = if autorun() {
+            autorun_programs()
+        } else {
+            vec![program]
+        };
+        let mut result = Ok(false);
+        for program in programs {
+            result = sign_in(&app, program);
+            if !matches!(result, Ok(false)) {
+                break;
+            }
+        }
+        match result {
             Ok(true) => {
                 step_done(&app, "ai_signed_in");
                 // Start the server again, so that LastCorp reads the sign-in.
@@ -451,8 +484,8 @@ pub fn install_tools(app: AppHandle) {
 }
 
 #[tauri::command]
-pub fn sign_in_ai(app: AppHandle) {
-    press_sign_in(&app);
+pub fn sign_in_ai(app: AppHandle, program: Option<String>) {
+    press_sign_in(&app, program.as_deref().unwrap_or("codex"));
 }
 
 #[tauri::command]
@@ -665,13 +698,14 @@ fn start_company(app: &AppHandle, cli: &Path) -> Result<(), String> {
             s.steps.push("helper_installed".to_owned());
         }
     });
-    // Every turn of an employee runs in Codex under the owner's ChatGPT sign-in.
+    // Every turn of an employee runs in an AI program under the owner's sign-in to it.
+    let offered = ai::offered(tools::lastcorp_version());
     let skipped = shared
         .inner
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .ai_skipped;
-    if ai::find().is_some_and(|codex| ai::signed_in(&codex)) {
+    if ai::any_signed_in(&offered) {
         update(app, |s| s.ai = Some("signed_in".to_owned()));
     } else if skipped {
         update(app, |s| s.ai = Some("skipped".to_owned()));
@@ -679,9 +713,10 @@ fn start_company(app: &AppHandle, cli: &Path) -> Result<(), String> {
         // The server keeps running behind this screen. Both buttons end in another start.
         update(app, |s| {
             s.state = State::NeedsAi;
-            s.message = "Your employees need a ChatGPT sign-in".to_owned();
+            s.message = "Your employees need a sign-in".to_owned();
             s.error = None;
             s.ai = None;
+            s.ai_programs = offered.iter().map(|p| p.id.to_owned()).collect();
         });
         return Ok(());
     }

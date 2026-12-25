@@ -35,7 +35,11 @@ pub fn fetch(url: &str, what: &str) -> Result<Vec<u8>, String> {
         .take(MAX_INSTALLER_BYTES + 1)
         .read_to_end(&mut script)
         .map_err(|e| format!("could not read {url}: {e}"))?;
-    if script.len() as u64 > MAX_INSTALLER_BYTES || !script.starts_with(b"#!/bin/sh\n") {
+    // A shell script and nothing else: an error page or a redirect to a web page is refused.
+    let shell = [&b"#!/bin/sh\n"[..], b"#!/bin/bash\n"]
+        .iter()
+        .any(|start| script.starts_with(start));
+    if script.len() as u64 > MAX_INSTALLER_BYTES || !shell {
         return Err(format!("{url} did not return {what}"));
     }
     Ok(script)
@@ -56,7 +60,7 @@ pub fn run(
     path: OsString,
     progress: &dyn Fn(&str),
 ) -> Result<Run, String> {
-    let mut child = Command::new("/bin/sh")
+    let mut child = Command::new("/bin/bash")
         .arg("-s")
         .env("PATH", path)
         .envs(env.iter().copied())

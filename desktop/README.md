@@ -89,7 +89,23 @@ care of each (`src-tauri/src/tools.rs`).
 The helper is the login service `com.lastdb.lastcorp.provider-host`
 (`~/Library/LaunchAgents`). It keeps running when the app quits.
 
-## The sign-in to ChatGPT
+## The sign-in to an AI program
+
+Since app 0.6.0 the window offers one button for each AI program that the installed LastCorp
+can run turns with: ChatGPT (Codex) always, and Claude (Claude Code), Google (Antigravity) and
+Grok (Grok Build) when LastCorp is 0.14.0 or newer. Each button works as the ChatGPT button
+described below: the maker's own installer when the Mac does not have the program
+(`https://claude.ai/install.sh`, `https://antigravity.google/cli/install.sh`,
+`https://x.ai/cli/install.sh`), a check that the installed file carries the maker's Developer ID
+signature, then the program's own sign-in command (`claude auth login`, `agy login`,
+`grok login`). The page shows when one of the offered programs has a sign-in. Grok Build works
+only after `lastcorp access full`; the window says so next to its button.
+
+The app runs these installers with `SHELL=/bin/sh`, so that they find no shell startup file
+to edit. Google's installer still adds one line, `export PATH="$HOME/.local/bin:$PATH"`, to
+`~/.bash_profile`. The other three change no shell file.
+
+### ChatGPT
 
 LastCorp runs every turn of an employee with Codex, OpenAI's program, under the owner's
 ChatGPT account. After the app has started the server and the helper, it looks for Codex where

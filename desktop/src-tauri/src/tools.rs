@@ -183,6 +183,23 @@ fn apps_root() -> Result<PathBuf, String> {
     Ok(home()?.join(".local/share/lastdb-apps"))
 }
 
+/// The version of the installed LastCorp, from its own `--version`.
+pub fn lastcorp_version() -> Option<(u64, u64, u64)> {
+    let program = apps_root()
+        .ok()?
+        .join(APP_ID)
+        .join("current/source/dist")
+        .join(APP_COMMAND);
+    let out = lastdb::command(&program).arg("--version").output().ok()?;
+    let said = String::from_utf8_lossy(&out.stdout);
+    let mut parts = said
+        .split_whitespace()
+        .nth(1)?
+        .split(['.', '-', '+'])
+        .map(|part| part.parse::<u64>().ok());
+    Some((parts.next()??, parts.next()??, parts.next()??))
+}
+
 /// What the helper is doing after [`ensure_helper`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Helper {

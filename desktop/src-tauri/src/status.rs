@@ -54,6 +54,9 @@ pub struct Status {
     /// signs in in the browser, `skipped` when the owner said not now. Empty while this app
     /// started no server.
     pub ai: Option<String>,
+    /// The AI programs the owner can sign in to, by LastCorp's names for them: the ones the
+    /// installed LastCorp can run turns with.
+    pub ai_programs: Vec<String>,
     /// The steps that finished, in order.
     pub steps: Vec<String>,
     /// The menu bar item, the Dock badge and what else surrounds the page.

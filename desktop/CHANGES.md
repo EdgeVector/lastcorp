@@ -5,6 +5,10 @@ an update that is ready, else the notes of the version that runs. Write for the 
 company, one line for each thing they can see. The top section is the version in
 `src-tauri/tauri.conf.json`; the desktop workflow checks that.
 
+## 0.6.0
+
+- Sign in with Claude, Google (Antigravity) or Grok as well as ChatGPT, on the first start. The page offers them when your LastCorp can work with them (0.14.0 or newer). Grok works only after you give your employees full access to this Mac.
+
 ## 0.5.0
 
 - Sign in with ChatGPT, on the first start. Your employees do their work with your ChatGPT plan, and LastCorp now installs what that needs and opens the sign-in page for you.
