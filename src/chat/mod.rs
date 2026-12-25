@@ -193,14 +193,18 @@ impl Bridge {
                 Ok(()) => {
                     changed.inboxes.remove(&inbox);
                 }
-                Err(e) => failed = Some(e),
+                Err(e) => {
+                    failed.get_or_insert(e);
+                }
             }
         }
         if !changed.mail.is_empty() {
             let mut st = self.state.lock().await;
             match self.mirror_keys(rt, &mut st, &changed.mail).await {
                 Ok(()) => changed.mail.clear(),
-                Err(e) => failed = Some(e),
+                Err(e) => {
+                    failed.get_or_insert(e);
+                }
             }
         }
         {
@@ -215,7 +219,9 @@ impl Bridge {
                 Ok(()) => {
                     changed.phones.remove(&(agent, side));
                 }
-                Err(e) => failed = Some(e),
+                Err(e) => {
+                    failed.get_or_insert(e);
+                }
             }
         }
         failed.map_or(Ok(()), Err)

@@ -176,7 +176,7 @@ pub async fn owner_send(
     subject: &str,
     body: &str,
 ) -> Result<String, LastDbError> {
-    if body.trim().is_empty() || body.len() > 60_000 {
+    if body.trim().is_empty() || body.len() > company::OWNER_MAIL_BYTES {
         return Err(company::error(400, "body_invalid", "Write 1-60000 bytes"));
     }
     let (agent, _) = company::read_agent(&rt.db, id)
