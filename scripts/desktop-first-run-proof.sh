@@ -16,6 +16,11 @@
 # (LASTCORP_DESKTOP_AUTORUN=1 runs the same functions as the buttons), and then checks the
 # result from outside the app. It refuses to run outside GitHub Actions and on a machine that
 # already has LastDB, so it cannot touch a person's database.
+#
+# The runner has no Bun either. The proof checks that the app installs the Bun release it
+# names, and that after the first run the helper that runs model turns is a login service of
+# the installed LastCorp. The runner has Xcode, so the step that asks for Apple's developer
+# tools never runs here.
 set -euo pipefail
 
 source="$1"
@@ -60,9 +65,19 @@ if command -v lastdb >/dev/null 2>&1 || [ -e "$HOME/.lastdb" ] || [ -e "$cli" ] 
   [ -e /opt/homebrew/bin/lastdb ] || [ -e /usr/local/bin/lastdb ]; then
   fail "LastDB is already on this machine, so this would not be a first run"
 fi
-for tool in bun git curl; do
-  command -v "$tool" >/dev/null 2>&1 || fail "$tool is missing; the install steps of the registry apps need it"
+for tool in git curl; do
+  command -v "$tool" >/dev/null 2>&1 || fail "$tool is missing"
 done
+echo "== the Mac has no Bun and no helper =="
+if command -v bun >/dev/null 2>&1 || [ -e "$HOME/.bun/bin/bun" ] || [ -e /opt/homebrew/bin/bun ] || [ -e /usr/local/bin/bun ]; then
+  fail "Bun is already on this machine, so the app would not install it"
+fi
+helper_label="com.lastdb.lastcorp.provider-host"
+shell_files() { cat "$HOME/.zshrc" "$HOME/.zprofile" "$HOME/.zshenv" "$HOME/.bash_profile" "$HOME/.bashrc" "$HOME/.profile" 2>/dev/null | shasum -a 256; }
+shell_before="$(shell_files)"
+if [ -e "$HOME/Library/LaunchAgents/$helper_label.plist" ]; then
+  fail "the helper is already installed on this machine"
+fi
 
 echo "== unpack the built app =="
 mkdir -p "$out/app"
@@ -152,7 +167,7 @@ done
 took="$(( $(date +%s) - started ))"
 
 echo "== check the result from outside the app =="
-for step in lastdb_installed app_set_up notices_acknowledged company_serving; do
+for step in lastdb_installed bun_installed app_set_up notices_acknowledged company_serving helper_installed; do
   jq -e --arg step "$step" '.steps | index($step) != null' "$status" >/dev/null || fail "the app did not record the step $step"
 done
 jq -e '.lastdb_installed_by_app == true' "$status" >/dev/null || fail "the app did not install LastDB itself"
@@ -177,6 +192,27 @@ listing="$(jq -r '.items[] | select(.app == "lastcorp") | "\(.receipt.app_versio
 url="$(jq -r '.url' "$status")"
 curl -fsS -m 20 "$url" -o "$out/page.html" || fail "the LastCorp page does not answer on $url"
 grep -qi "lastcorp" "$out/page.html" || fail "the page on $url is not the LastCorp page"
+
+# Bun: the release the app names, in the folder Bun's own installer uses, and no shell file.
+bun_version="$(jq -r '.bun_installed' "$status")"
+[ "$("$HOME/.bun/bin/bun" --version)" = "$bun_version" ] || fail "the app reports Bun $bun_version but ~/.bun/bin/bun is another version or missing"
+[ "$(shell_files)" = "$shell_before" ] || fail "the first run changed a shell file"
+
+# The helper that runs model turns: a login service that runs the installed LastCorp.
+jq -e '.helper == "installed"' "$status" >/dev/null || fail "the app does not report that it installed the helper: $(jq -c '{helper, steps}' "$status")"
+launchctl print "gui/$(id -u)/$helper_label" > "$out/helper-launchd.log" 2>&1 || fail "launchd has no service $helper_label"
+grep -q 'state = running' "$out/helper-launchd.log" || fail "the helper's login service does not run"
+apps="$HOME/.local/share/lastdb-apps"
+"$apps/lastcorp/current/source/dist/lastcorp" provider-host status --data-dir "$apps/lastcorp/data" > "$out/helper-status.json" ||
+  fail "the installed LastCorp cannot reach its helper"
+jq -e '.provider_host == "running" and .accepting == true and .matching_binary == true' "$out/helper-status.json" >/dev/null ||
+  fail "the helper does not run the installed LastCorp: $(jq -c . "$out/helper-status.json")"
+helper_pid="$(jq -r '.pid' "$out/helper-status.json")"
+helper_now() {
+  "$apps/lastcorp/current/source/dist/lastcorp" provider-host status --data-dir "$apps/lastcorp/data" 2>/dev/null |
+    jq -r 'select(.provider_host == "running" and .accepting == true) | .pid'
+}
+helper="the app installed it as a login service; it runs the installed LastCorp (PID $helper_pid)"
 
 "$cli" ops --json > "$out/ops.json" || fail "lastdb ops failed"
 jq -e '.calls | any(.caller == "lastcorp")' "$out/ops.json" >/dev/null || fail "lastdb ops has no caller row for lastcorp"
@@ -251,7 +287,11 @@ url="$(jq -r '.url' "$status")"
 curl -fsS -m 20 "$url" -o /dev/null || fail "the restarted LastCorp page does not answer on $url"
 wait_native "$status" ".connected == true and .reloads > $reloads" "the app did not report the restart"
 jq -e '.native.window_closed == true' "$status" >/dev/null || fail "the restart opened the window by itself"
-restart="the app started it again while its window was closed"
+# The second start of the server finds the helper and leaves it as it is.
+jq -e '.helper == "running" and ([.steps[] | select(. == "helper_installed")] | length) == 1' "$status" >/dev/null ||
+  fail "the second start did not leave the helper alone: $(jq -c '{helper, steps}' "$status")"
+[ "$(helper_now)" = "$helper_pid" ] || fail "the helper is not the same process after the app started its server again"
+restart="the app started it again while its window was closed, and left the helper running"
 
 echo "== open the app again: the same app shows its window =="
 # What a second double-click or a click on the Dock icon does: no new copy, the window returns.
@@ -279,6 +319,7 @@ else
   pkill -x lastcorp-desktop || true
 fi
 "$cli" status --json | jq -e '.running == true' >/dev/null || fail "LastDB stopped when the app quit"
+[ "$(helper_now)" = "$helper_pid" ] || fail "the helper stopped when the app quit"
 
 echo "== LastCorp already runs: the app shows that server and leaves it running =="
 attach="attach not shown"
@@ -301,6 +342,7 @@ for _ in $(seq 1 90); do
   esac
   sleep 2
 done
+jq -e '.helper == null' "$status2" >/dev/null || fail "the app touched the helper of a LastCorp it did not start"
 jq -e '.state == "ready" and .attached == true and .url == "http://127.0.0.1:3111/"' "$status2" >/dev/null ||
   fail "the app did not show the LastCorp that was already running: $(jq -c '{state, url, attached, error}' "$status2" 2>/dev/null)"
 
@@ -549,6 +591,10 @@ collect
   echo "| \`lastdb app status lastcorp\` | installed: $listing |"
   echo "| LastCorp page | answers on a local port |"
   echo "| \`lastdb ops --json\` | caller \`lastcorp\`, $calls requests |"
+  echo "| Bun | not installed before; the app installed $bun_version in \`~/.bun/bin\` and changed no shell file |"
+  echo "| Helper that runs model turns | $helper |"
+  echo "| Apple's developer tools | already on the runner; the step that asks for them did not run |"
+  echo "| An employee's turn | not exercised: the runner has no AI program that is signed in |"
   echo "| Around the page | $around |"
   echo "| Window closed | $closed |"
   echo "| The app's server stopped | $restart |"

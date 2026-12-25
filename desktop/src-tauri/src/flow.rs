@@ -3,8 +3,8 @@
 //! | State of the Mac | Step |
 //! |---|---|
 //! | LastDB is not installed | Wait for the Install button, then run the installer that LastDB publishes. |
-//! | LastDB is installed and stopped, or the app's listing is not installed | `lastdb setup --app`. |
-//! | Ready | Start `lastcorp serve` through the launcher and show its page. When LastCorp already runs, show that one. |
+//! | LastDB is installed and stopped, or the app's listing is not installed | `lastdb setup --app`. Before it: wait for the button that opens Apple's installer when the Mac has no developer tools, and install Bun when the Mac has none (`tools.rs`). |
+//! | Ready | Start `lastcorp serve` through the launcher, make sure the helper that runs model turns is installed, and show the page. When LastCorp already runs, show that one and leave its helper alone. |
 
 use std::fs::{self, File};
 use std::net::TcpListener;
@@ -20,6 +20,7 @@ use crate::installer;
 use crate::lastdb::{self, Probe, APP_COMMAND, APP_ID};
 use crate::native::Native;
 use crate::status::{State, Status};
+use crate::tools;
 use crate::update::Update;
 
 /// Set to `1` to press Install, Continue and Restart to update without a person. The same
@@ -27,6 +28,8 @@ use crate::update::Update;
 const AUTORUN_ENV: &str = "LASTCORP_DESKTOP_AUTORUN";
 const NOTICES_MARKER: &str = "notices-pending";
 const SERVE_WAIT: Duration = Duration::from_secs(120);
+/// Apple's installer downloads the developer tools. On a slow line that takes a long time.
+const TOOLS_WAIT: Duration = Duration::from_secs(2 * 60 * 60);
 /// LastCorp runs one server for a company and refuses a second one with this line. It is
 /// printed by `serve` in `src/main.rs` of this repository.
 const ALREADY_RUNS: &str = "lastcorp serve already runs as PID ";
@@ -110,6 +113,24 @@ fn drive(app: &AppHandle, mut may_install: bool) -> Result<(), String> {
                 return Ok(());
             }
             Probe::NeedsSetup(cli) => {
+                // LastDB fetches each app's source with git, and the apps LastCorp depends on
+                // call Bun when they install.
+                if !tools::developer_tools() {
+                    enter(
+                        app,
+                        State::NeedsTools,
+                        "Apple's developer tools are not installed",
+                    );
+                    return Ok(());
+                }
+                if !tools::has_bun() {
+                    enter(app, State::Installing, "Installing Bun");
+                    tools::install_bun()?;
+                    update(app, |s| {
+                        s.bun_installed = Some(tools::BUN_VERSION.to_owned());
+                        s.steps.push("bun_installed".to_owned());
+                    });
+                }
                 enter(app, State::SettingUp, "Setting up LastCorp in LastDB");
                 lastdb::setup(&cli, true)?;
                 step_done(app, "app_set_up");
@@ -164,6 +185,41 @@ fn press_install(app: &AppHandle) {
     in_background(app, |app| run(&app, true));
 }
 
+/// What the button for Apple's developer tools does: open Apple's installer, wait until the
+/// tools are there, and go on.
+fn press_tools(app: &AppHandle) {
+    in_background(app, |app| {
+        {
+            let shared = app.state::<Shared>();
+            let mut inner = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.busy {
+                return;
+            }
+            inner.busy = true;
+        }
+        enter(
+            &app,
+            State::Installing,
+            "Apple is installing its developer tools. Follow Apple's window; LastCorp goes on when it is done",
+        );
+        tools::ask_for_developer_tools();
+        let started = Instant::now();
+        while !tools::developer_tools() && started.elapsed() < TOOLS_WAIT {
+            std::thread::sleep(Duration::from_secs(5));
+        }
+        app.state::<Shared>()
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .busy = false;
+        if tools::developer_tools() {
+            step_done(&app, "developer_tools_installed");
+        }
+        // Without the tools this shows the button again.
+        run(&app, false);
+    });
+}
+
 /// What the Continue button under the notices does.
 fn press_continue(app: &AppHandle) {
     in_background(app, |app| {
@@ -192,6 +248,11 @@ pub fn get_status(shared: Managed<'_, Shared>) -> Status {
 #[tauri::command]
 pub fn install_lastdb(app: AppHandle) {
     press_install(&app);
+}
+
+#[tauri::command]
+pub fn install_tools(app: AppHandle) {
+    press_tools(&app);
 }
 
 #[tauri::command]
@@ -374,6 +435,22 @@ fn start_company(app: &AppHandle, cli: &Path) -> Result<(), String> {
         }
         std::thread::sleep(Duration::from_millis(500));
     }
+    // This app started the server, so it also looks after the helper that runs model turns.
+    // A LastCorp that was already running keeps the helper its owner gave it.
+    enter(app, State::Starting, "Starting the helper that runs the AI");
+    let helper = match tools::ensure_helper() {
+        Ok(helper) => helper,
+        Err(message) => {
+            stop_company(app);
+            return Err(message);
+        }
+    };
+    update(app, |s| {
+        s.helper = Some(helper.word().to_owned());
+        if helper != tools::Helper::Running {
+            s.steps.push("helper_installed".to_owned());
+        }
+    });
     update(app, |s| {
         s.state = State::Ready;
         s.message = "LastCorp is running".to_owned();

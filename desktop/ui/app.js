@@ -1,15 +1,16 @@
 // The setup page. The Rust side does the work and sends a status after every change;
-// this page shows the status and passes on three buttons.
+// this page shows the status and passes on four buttons.
 const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 
-const sections = ['working', 'needs-lastdb', 'notices', 'failed'];
+const sections = ['working', 'needs-lastdb', 'needs-tools', 'notices', 'failed'];
 const sectionOf = {
   checking: 'working',
   installing: 'working',
   setting_up: 'working',
   starting: 'working',
   needs_lastdb: 'needs-lastdb',
+  needs_tools: 'needs-tools',
   notices: 'notices',
   failed: 'failed',
 };
@@ -38,6 +39,7 @@ function press(id, command) {
 }
 
 press('install', 'install_lastdb');
+press('tools', 'install_tools');
 press('continue', 'acknowledge_notices');
 press('retry', 'retry');
 

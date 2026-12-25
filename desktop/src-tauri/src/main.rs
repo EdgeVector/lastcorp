@@ -1,8 +1,8 @@
 //! LastCorp in a window.
 //!
 //! The registry app (`lastcorp`, the root package of this repository) is unchanged. This program
-//! makes sure LastDB and that app are on the Mac, starts `lastcorp serve` through the LastDB
-//! launcher, and shows its page. Around the page it keeps a menu bar item, the Dock badge and a
+//! makes sure LastDB, that app and what its install needs are on the Mac (`tools.rs`), starts
+//! `lastcorp serve` through the LastDB launcher, and shows its page. Around the page it keeps a menu bar item, the Dock badge and a
 //! notification for new mail (`native.rs`). Closing the window leaves the app in the menu bar;
 //! Quit ends it. The app replaces itself with a newer published build (`update.rs`).
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
@@ -12,6 +12,7 @@ mod installer;
 mod lastdb;
 mod native;
 mod status;
+mod tools;
 mod update;
 
 use tauri::{Manager, RunEvent, WindowEvent};
@@ -24,6 +25,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             flow::get_status,
             flow::install_lastdb,
+            flow::install_tools,
             flow::acknowledge_notices,
             flow::retry
         ])

@@ -17,6 +17,9 @@ pub enum State {
     Checking,
     /// LastDB is not on this Mac. The window waits for the Install button.
     NeedsLastdb,
+    /// Apple's developer tools are not on this Mac. The window waits for the button that
+    /// opens Apple's installer.
+    NeedsTools,
     Installing,
     SettingUp,
     /// The app installed LastDB. The window waits for the owner to read the notices.
@@ -39,6 +42,11 @@ pub struct Status {
     /// The LastDB version this app installed, when it installed one.
     pub lastdb_version: Option<String>,
     pub lastdb_installed_by_app: bool,
+    /// The Bun version this app installed, when the Mac had none.
+    pub bun_installed: Option<String>,
+    /// The helper that runs model turns, after the last start of the server: `running`,
+    /// `installed` or `changing_versions`. Empty while this app started no server.
+    pub helper: Option<String>,
     /// The steps that finished, in order.
     pub steps: Vec<String>,
     /// The menu bar item, the Dock badge and what else surrounds the page.

@@ -5,6 +5,11 @@ an update that is ready, else the notes of the version that runs. Write for the 
 company, one line for each thing they can see. The top section is the version in
 `src-tauri/tauri.conf.json`; the desktop workflow checks that.
 
+## 0.4.0
+
+- A new Mac needs nothing installed first. LastCorp fetches the tool its parts are built with (Bun) and asks Apple's installer for the developer tools when they are missing.
+- LastCorp installs the helper that runs the AI for your employees, and keeps it on the same version as LastCorp.
+
 ## 0.3.1
 
 - Restart to update looks for a newer build first, so one restart always ends on the newest LastCorp.
