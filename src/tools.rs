@@ -529,7 +529,15 @@ pub async fn handle(
             }))
         }
         "headline" => {
-            let line = text(args, "text", 1000)?;
+            let line = text(args, "text", 1000)?.trim().to_string();
+            // The phone shows it whole or not at all: a longer line is the agent's to shorten.
+            if line.is_empty() || line.chars().count() > 90 || line.contains(['\n', '\r']) {
+                return Err(company::error(
+                    400,
+                    "invalid_headline",
+                    "A headline is one line of at most 90 characters.",
+                ));
+            }
             company::update_agent(db, me, |a| {
                 a.headline = line.clone();
                 Ok(())
