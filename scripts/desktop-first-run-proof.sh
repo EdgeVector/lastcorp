@@ -87,20 +87,34 @@ for other in claude agy grok; do
 done
 helper_label="com.lastdb.lastcorp.provider-host"
 # One checksum over the shell files that exist. A missing file adds nothing.
-shell_files() {
-  { cat "$HOME/.zshrc" "$HOME/.zprofile" "$HOME/.zshenv" "$HOME/.bash_profile" "$HOME/.bashrc" "$HOME/.profile" 2>/dev/null || true; } | shasum -a 256
-}
-shell_before="$(shell_files)"
 shell_names=".zshrc .zprofile .zshenv .bash_profile .bashrc .profile"
 shell_kept="$(mktemp -d "${RUNNER_TEMP:-/tmp}/shell-before.XXXXXX")"
 for name in $shell_names; do cp "$HOME/$name" "$shell_kept/$name" 2>/dev/null || true; done
-# Which startup file changed, and the lines that are new in it.
+# Which startup file changed, and how. Google's installer for Antigravity ends with
+# `agy install`, which adds its own PATH line to a startup file and offers no way to skip it
+# from the installer; that line alone is let through. With "antigravity" it prints that line's
+# file instead.
 shell_changes() {
-  for name in $shell_names; do
-    if ! cmp -s "$HOME/$name" "$shell_kept/$name" 2>/dev/null && { [ -e "$HOME/$name" ] || [ -e "$shell_kept/$name" ]; }; then
-      echo "~/$name: $(diff "$shell_kept/$name" "$HOME/$name" 2>/dev/null | grep '^>' | head -n 6 | tr '\n' ' ')"
-    fi
-  done
+  /usr/bin/python3 - "$HOME" "$shell_kept" "${1:-other}" $shell_names <<'PY'
+import os, sys
+home, kept, want, names = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
+def lines(path):
+    try:
+        return open(path, errors="replace").read().splitlines()
+    except OSError:
+        return []
+theirs = {"# Added by Antigravity CLI installer", 'export PATH="%s/.local/bin:$PATH"' % home}
+for name in names:
+    old, new = lines(os.path.join(kept, name)), lines(os.path.join(home, name))
+    added = [l for l in new if l.strip() and l not in old]
+    gone = [l for l in old if l.strip() and l not in new]
+    other = [l for l in added if l not in theirs]
+    if want == "antigravity":
+        if any(l in theirs for l in added):
+            print("~/" + name)
+    elif other or gone:
+        print("~/%s: new %r, gone %r" % (name, other[:6], gone[:6]))
+PY
 }
 if [ -e "$HOME/Library/LaunchAgents/$helper_label.plist" ]; then
   fail "the helper is already installed on this machine"
@@ -223,7 +237,7 @@ grep -qi "lastcorp" "$out/page.html" || fail "the page on $url is not the LastCo
 # Bun: the release the app names, in the folder Bun's own installer uses, and no shell file.
 bun_version="$(jq -r '.bun_installed' "$status")"
 [ "$("$HOME/.bun/bin/bun" --version)" = "$bun_version" ] || fail "the app reports Bun $bun_version but ~/.bun/bin/bun is another version or missing"
-[ "$(shell_files)" = "$shell_before" ] || fail "the first run changed a shell file: $(shell_changes)"
+[ -z "$(shell_changes)" ] || fail "the first run changed a shell file: $(shell_changes)"
 
 # The helper that runs model turns: a login service that runs the installed LastCorp.
 jq -e '.helper == "running"' "$status" >/dev/null || fail "the app does not report a running helper: $(jq -c '{helper, steps}' "$status")"
@@ -257,7 +271,7 @@ sign_in_host="$(grep -o 'https://[^/ ]*' "$login_log" | head -n 1)"
 if "$codex" login status >/dev/null 2>&1; then fail "Codex reports a sign-in that nobody made"; fi
 pgrep -f "$codex login" >/dev/null && fail "Codex's sign-in still runs after not now"
 jq -e '.ai == "skipped"' "$status" >/dev/null || fail "the app does not report that the sign-in was left for later: $(jq -c '{ai, steps}' "$status")"
-[ "$(shell_files)" = "$shell_before" ] || fail "installing Codex changed a shell file"
+[ -z "$(shell_changes)" ] || fail "installing an AI program changed a shell file: $(shell_changes)"
 ai="the app ran OpenAI's installer ($codex_version, signed by OpenAI) and started Codex's sign-in, which offered a page on $sign_in_host; nobody signed in, and Not now went on to the page"
 
 # The other three programs. The page offers them when the installed LastCorp can run turns
@@ -281,6 +295,8 @@ for entry in "claude:Q6L2SF6YDW:Anthropic" "agy:EQHXZ8M8AV:Google" "grok:5Y6N3AJ
   others="$others $name (signed by $maker; its sign-in wrote $(wc -c < "$log" | tr -d ' ') bytes)"
 done
 ai="$ai. It also ran the installers and started the sign-ins of:$others"
+agy_line="$(shell_changes antigravity | tr '\n' ' ')"
+if [ -n "$agy_line" ]; then ai="$ai. Google's installer added its PATH line to $agy_line; no other shell file changed"; fi
 
 "$cli" ops --json > "$out/ops.json" || fail "lastdb ops failed"
 jq -e '.calls | any(.caller == "lastcorp")' "$out/ops.json" >/dev/null || fail "lastdb ops has no caller row for lastcorp"

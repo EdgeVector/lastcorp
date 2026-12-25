@@ -101,6 +101,10 @@ signature, then the program's own sign-in command (`claude auth login`, `agy log
 `grok login`). The page shows when one of the offered programs has a sign-in. Grok Build works
 only after `lastcorp access full`; the window says so next to its button.
 
+The app runs these installers with `SHELL=/bin/sh`, so that they find no shell startup file
+to edit. Google's installer still adds one line, `export PATH="$HOME/.local/bin:$PATH"`, to
+`~/.bash_profile`. The other three change no shell file.
+
 ### ChatGPT
 
 LastCorp runs every turn of an employee with Codex, OpenAI's program, under the owner's

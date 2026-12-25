@@ -51,7 +51,9 @@ pub struct Program {
 
 /// An installer may add lines to the startup file of the shell it finds in SHELL. Each of
 /// these puts the program in `~/.local/bin`, which is on the PATH, so those lines are not
-/// needed; with no shell it knows, it leaves the owner's files alone.
+/// needed. With no shell it knows, xAI's installer leaves the owner's files alone.
+/// Google's still adds one PATH line, to `~/.bash_profile`: it ends with `agy install`, and
+/// the installer passes no way to skip that.
 const NO_SHELL: &[(&str, &str)] = &[("SHELL", "/bin/sh")];
 
 pub const PROGRAMS: &[Program] = &[
