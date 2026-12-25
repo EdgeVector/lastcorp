@@ -84,6 +84,8 @@ const TELL_OWNER_AFTER: u32 = 3;
 
 pub struct Runtime {
     pub db: LastDbClient,
+    /// The owner's conversations as chat records, beside the mail.
+    pub chat: crate::chat::Bridge,
     pub router: Arc<Router>,
     socket: PathBuf,
     tool_bin: String,
@@ -153,6 +155,7 @@ impl Runtime {
             .display()
             .to_string();
         let runtime = Arc::new(Self {
+            chat: crate::chat::Bridge::new(db.chat()),
             db,
             router,
             socket,
@@ -186,6 +189,7 @@ impl Runtime {
         let waker = runtime.clone();
         tokio::spawn(async move { waker.run().await });
         tokio::spawn(crate::news::run(runtime.clone()));
+        tokio::spawn(crate::chat::run(runtime.clone()));
         Ok(runtime)
     }
 
@@ -369,11 +373,13 @@ impl Runtime {
             Ok(reply) => reply,
             Err(_) => {
                 *self.all_dirty.lock().await = true;
+                self.chat.note_all();
                 return true;
             }
         };
         if cursor.is_none() || reply.gap {
             *self.all_dirty.lock().await = true;
+            self.chat.note_all();
             *cursor = Some(reply.head);
             return true;
         }
@@ -383,6 +389,9 @@ impl Runtime {
             if change.schema == SCHEMA_COMM_MESSAGE {
                 if let Some(hash) = &change.key.hash {
                     dirty.insert(hash.clone());
+                    if !change.deleted {
+                        self.chat.note_mail(hash, change.key.range.as_deref());
+                    }
                 }
             } else if change.schema == SCHEMA_AGENT_DOC {
                 // Notes, files and the charter live in the same schema and are not agents.
@@ -393,6 +402,9 @@ impl Runtime {
             }
         }
         *cursor = Some(reply.through);
+        if agents_changed {
+            self.chat.note_agents();
+        }
         agents_changed
     }
 

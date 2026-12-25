@@ -121,29 +121,24 @@ async fn agent_view(State(rt): App, Path(id): Path<String>) -> Response {
             .ok_or_else(|| company::error(404, "agent_not_found", format!("No agent {id}")))?;
         let notes = company::recent_notes(&rt.db, &id, 50).await?;
         let mut mail = company::recent_mail(&rt.db, &id, 200).await?;
-        // What the owner and this agent wrote to each other, oldest first.
-        let mut talk: Vec<company::Mail> = mail
-            .iter()
-            .filter(|m| m.from == OWNER)
-            .take(TALK)
-            .cloned()
-            .collect();
-        talk.extend(
-            company::recent_mail(&rt.db, OWNER, 200)
-                .await?
-                .into_iter()
-                .filter(|m| m.from == id)
-                .take(TALK),
-        );
-        talk.sort_by(|a, b| a.sent_at.cmp(&b.sent_at));
-        let talk = talk.split_off(talk.len().saturating_sub(TALK));
+        let owner_mail = company::recent_mail(&rt.db, OWNER, 200).await?;
+        // What the owner and this agent wrote to each other, oldest first, from the chat
+        // records. The two inboxes only say what is still unread.
+        rt.chat.backfill(&rt, &id).await;
+        let talk = rt.chat.talk(&id, &mail, &owner_mail, TALK).await;
         mail.truncate(50);
         let mut v = agent.view();
         v["in_turn"] = json!(rt.active().await.contains(&id));
         v["waiting"] = json!(rt.waiting().await.contains(&id));
         v["held"] = json!(rt.held().await.get(&id).copied().unwrap_or(0));
         v["secretary_log"] = json!(rt.decisions(&id).await);
-        Ok::<_, LastDbError>(json!({"agent": v, "notes": notes, "mail": mail, "talk": talk.iter().map(with_range).collect::<Vec<_>>()}))
+        let mut view = json!({"agent": v, "notes": notes, "mail": mail});
+        // The rest of the page does not depend on the chat database.
+        match talk {
+            Ok(talk) => view["talk"] = json!(talk),
+            Err(e) => view["talk_error"] = json!(format!("{}: {}", e.code, e.message)),
+        }
+        Ok::<_, LastDbError>(view)
     }
     .await;
     result.map(ok).unwrap_or_else(fail)
@@ -199,6 +194,8 @@ pub async fn owner_send(
     };
     let m = company::send(&rt.db, OWNER, id, "message", &subject, body).await?;
     rt.nudge(Some(id));
+    // Before the answer, so that the page's next read of the conversation has the message.
+    rt.chat.mirror(rt, id).await;
     Ok(m)
 }
 

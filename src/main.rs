@@ -1,6 +1,7 @@
 mod access;
 mod agent_role;
 mod ask;
+mod chat;
 mod company;
 mod config_env;
 mod deps;

@@ -8,6 +8,9 @@ pub const SCHEMA_COMM_MESSAGE: &str = "lastcorp/CommMessage";
 pub const SCHEMA_ACTION_LEDGER: &str = "lastcorp/ActionLedger";
 pub const SCHEMA_PROVIDER_CREDIT: &str = "lastcorp/ProviderCredit";
 pub const SCHEMA_ROUTE_LOG: &str = "lastcorp/RouteDecisionLog";
+pub const SCHEMA_CHAT_ROSTER: &str = "lastcorp/ChatRoster";
+pub const SCHEMA_CHAT_THREAD: &str = "lastcorp/ChatThread";
+pub const SCHEMA_CHAT_MESSAGE: &str = "lastcorp/ChatMessage";
 
 fn manifest() -> &'static Value {
     static MANIFEST: OnceLock<Value> = OnceLock::new();

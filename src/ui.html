@@ -256,6 +256,7 @@ function conversation() {
     items.push({ key: m.id, cls: mine ? "say mine" : "say", html: `${subject}<span class="body">${prose(m.body)}</span>` });
   }
   close();
+  if (d.talk_error) items.push({ key: "talk-error", cls: "did err", html: `<b>The conversation cannot be read.</b> Reason: ${esc(d.talk_error)}` });
   const current = turns.at(-1);
   const waits = (d.talk || []).some((m) => m.from === "owner" && m.unread);
   if (l.failure) {

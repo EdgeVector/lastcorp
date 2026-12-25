@@ -92,6 +92,19 @@ pub fn parse_rfc3339_secs(s: &str) -> Option<u64> {
     Some(days as u64 * 86_400 + hh * 3600 + mm * 60 + ss)
 }
 
+/// Epoch milliseconds of the exact `YYYY-MM-DDTHH:MM:SS.mmmZ` shape that
+/// `format_rfc3339_millis` writes. Any other text, or a date that does not exist, is `None`.
+pub fn parse_rfc3339_millis(s: &str) -> Option<u64> {
+    let b = s.as_bytes();
+    if b.len() != 24 || b[19] != b'.' || b[23] != b'Z' {
+        return None;
+    }
+    let secs = parse_rfc3339_secs(&format!("{}Z", s.get(..19)?))?;
+    let ms: u64 = s.get(20..23)?.parse().ok()?;
+    let epoch_ms = secs * 1000 + ms;
+    (format_rfc3339_millis(epoch_ms) == s).then_some(epoch_ms)
+}
+
 /// Inverted millisecond key so ascending range reads return newest entries first.
 pub fn inv_ts_range_key(epoch_ms: u64, suffix: &str) -> String {
     let inv = INV_MAX_MS.saturating_sub(epoch_ms);
