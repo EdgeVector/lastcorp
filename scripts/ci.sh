@@ -76,7 +76,7 @@ jq -e --arg version "$want_version" '
   and (.install.links == [{"source": "dist/lastcorp", "command": "lastcorp"}])
   and ([.install.prepare[], .install.probe[], .install.post_install[]] | all((.timeout_ms | type == "number" and . == floor and . >= 1000 and . <= 600000)))
   and (.install.probe | map(.argv) == [["./dist/lastcorp", "--version"]])
-  and (.access.extensions == ["changes", "app_bind"])
+  and (.access.extensions == ["changes", "app_bind", "databases"])
   and (.access.read | length == 14)
   and (.access.write | length == 14)
 ' lastdb-app.json >/dev/null || {

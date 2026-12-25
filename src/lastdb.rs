@@ -9,9 +9,10 @@
 
 use lastdb_api::limits::READS_PER_REQUEST;
 use lastdb_api::{
-    DatabaseName, KeyInput, OrderValue, Range, RangeAll, RangeBounds, RangeFieldPrefix,
-    RangePrefix, RangeSorted, ReadByKey, ReadByRange, ReadKeyList, ReadRecordsPage, Record,
-    SchemaName,
+    DatabaseName, DatabaseSelector, DatabasesGrantRequest, DatabasesGrantsRequest,
+    DatabasesRemoveMemberRequest, DatabasesShareLinkRequest, GranteeSelector, KeyInput, OrderValue,
+    Range, RangeAll, RangeBounds, RangeFieldPrefix, RangePrefix, RangeSorted, ReadByKey,
+    ReadByRange, ReadKeyList, ReadRecordsPage, Record, Role, SchemaName,
 };
 use lastdb_app_client::{
     ApiError, CallOptions, ChangesRequest, Client, Error, ErrorCode, ReadItem, ReadRequest,
@@ -200,6 +201,16 @@ impl From<Record> for StoredRecord {
 pub struct RangePage {
     pub records: Vec<StoredRecord>,
     pub next_cursor: Option<String>,
+}
+
+/// One node that may use a database now, from the database's grants.
+#[derive(Debug, Clone)]
+pub struct Member {
+    /// The node key: 64 lowercase hex characters.
+    pub key: String,
+    /// Until when the grant is renewed, in milliseconds since the epoch. At or before now:
+    /// the member is being removed.
+    pub renew_until_ms: Option<u64>,
 }
 
 /// The changes-list reply, as the contract types it.
@@ -724,6 +735,108 @@ impl LastDbClient {
             index: None,
             reason: Some("revision".to_string()),
         })
+    }
+
+    /// The database that this client names, or `None` for the default database of the socket.
+    pub fn database(&self) -> Option<&str> {
+        self.database.as_ref().map(|name| name.0.as_str())
+    }
+
+    fn selector(&self) -> Option<DatabaseSelector> {
+        self.database
+            .as_ref()
+            .map(|name| DatabaseSelector(name.0.clone()))
+    }
+
+    fn grantee(node_key: &str) -> Result<GranteeSelector, LastDbError> {
+        match GranteeSelector::parse(node_key) {
+            Some(grantee @ GranteeSelector::Member(_)) => Ok(grantee),
+            _ => Err(Error::Request("a node key is 64 lowercase hex characters".into()).into()),
+        }
+    }
+
+    /// Let the node with `node_key` write this client's database (`POST /app/v6/x/databases`,
+    /// action `grant`). The node renews the grant, one period at a time, until `renew_until_ms`.
+    /// A busy refusal is sent once more only, so that the caller answers soon.
+    pub async fn grant_write(
+        &self,
+        node_key: &str,
+        renew_until_ms: u64,
+    ) -> Result<(), LastDbError> {
+        let mut request = DatabasesGrantRequest::new(Self::grantee(node_key)?, Role::Write);
+        request.database = self.selector();
+        request.renew_until_ms = Some(renew_until_ms);
+        let options = CallOptions {
+            retry: Some(Retry {
+                attempts: 2,
+                ..Retry::DEFAULT
+            }),
+            ..CallOptions::NONE
+        };
+        blocking(&self.client, move |c| {
+            c.databases_grant_action(&request, &options)
+        })
+        .await?;
+        Ok(())
+    }
+
+    /// The share link of this client's database (action `share_link`): what another node
+    /// needs to open the database. An answer that cannot be read is reported without its text.
+    pub async fn share_link(&self) -> Result<String, LastDbError> {
+        let mut request = DatabasesShareLinkRequest::new();
+        request.database = self.selector();
+        let reply = blocking(&self.client, move |c| {
+            c.databases_share_link_action(&request, &CallOptions::NONE)
+        })
+        .await;
+        match reply {
+            Ok(reply) => Ok(reply.link),
+            Err(error) if error.api().is_some() => Err(error.into()),
+            Err(error @ (Error::NoSocket(_) | Error::Transport(_))) => Err(error.into()),
+            Err(_) => {
+                Err(Error::Unexpected("the share link answer could not be read".into()).into())
+            }
+        }
+    }
+
+    /// Stop renewing the grant of the node with `node_key` (action `remove_member`). Its
+    /// access ends at the end of the current grant period. `false`: it held no grant.
+    pub async fn remove_member(&self, node_key: &str) -> Result<bool, LastDbError> {
+        let mut request = DatabasesRemoveMemberRequest::new(Self::grantee(node_key)?);
+        request.database = self.selector();
+        let removed = blocking(&self.client, move |c| {
+            c.databases_remove_member_action(&request, &CallOptions::NONE)
+        })
+        .await;
+        match removed {
+            Ok(_) => Ok(true),
+            Err(error)
+                if error
+                    .api()
+                    .is_some_and(|api| api.error.code == ErrorCode::NotFound) =>
+            {
+                Ok(false)
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// The nodes that may use this client's database now (action `grants`).
+    pub async fn members(&self) -> Result<Vec<Member>, LastDbError> {
+        let mut request = DatabasesGrantsRequest::new();
+        request.database = self.selector();
+        let reply = blocking(&self.client, move |c| {
+            c.databases_grants_action(&request, &CallOptions::NONE)
+        })
+        .await?;
+        Ok(reply
+            .members
+            .into_iter()
+            .map(|member| Member {
+                key: member.signer,
+                renew_until_ms: member.renew_until_ms,
+            })
+            .collect())
     }
 
     /// Read LastDB change stream (`POST /app/v6/x/changes`).
