@@ -41,7 +41,7 @@ pub fn find_cli() -> Option<PathBuf> {
 
 /// A program started from the Finder gets a short PATH. Install steps of registry apps call
 /// tools that live elsewhere, so add the usual folders after what is already there.
-fn tool_path() -> OsString {
+pub fn tool_path() -> OsString {
     let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
         .map(|p| std::env::split_paths(&p).collect())
         .unwrap_or_default();

@@ -84,10 +84,27 @@ care of each (`src-tauri/src/tools.rs`).
 |---|---|---|
 | Apple's developer tools | LastDB fetches each app's source with `git`, and on a Mac `git` comes with these tools. | When `xcode-select -p` finds none, the window says so and shows **Install Apple's tools**. The button runs `xcode-select --install`, which opens Apple's own installer. The app waits, up to two hours, and goes on when the tools are there. |
 | Bun | The install steps of the apps LastCorp depends on call `bun`. | When no `bun` is in the folders the app searches, it downloads Bun 1.3.10 for Apple Silicon from Bun's releases on GitHub, checks the file against the SHA-256 that Bun published for it (the value is in the source), and puts `bun` in `~/.bun/bin`, the folder Bun's own installer uses. It edits no shell file. A Mac that has Bun keeps its own. |
-| The helper | LastCorp runs inside LastDB's sandbox and cannot start a program from there. Each turn of an employee is run by an AI program on the Mac (Codex, Claude Code, Antigravity or Grok). The helper is a small login service outside the sandbox: LastCorp hands it a turn, it starts the AI program and hands the answer back. | After the app has started the server, it runs the installed LastCorp's own `provider-host status`. When the helper is missing, or runs an older LastCorp than the one installed, the app runs `provider-host install`. That happens at every start of the server, because LastDB replaces LastCorp with newer versions by itself. |
+| The helper | LastCorp runs inside LastDB's sandbox and cannot start a program from there. Each turn of an employee is run by an AI program on the Mac (Codex). The helper is a small login service outside the sandbox: LastCorp hands it a turn, it starts the AI program and hands the answer back. | After the app has started the server, it runs the installed LastCorp's own `provider-host status`. When the helper is missing, or runs an older LastCorp than the one installed, the app runs `provider-host install`. That happens at every start of the server, because LastDB replaces LastCorp with newer versions by itself. |
 
 The helper is the login service `com.lastdb.lastcorp.provider-host`
 (`~/Library/LaunchAgents`). It keeps running when the app quits.
+
+## The sign-in to ChatGPT
+
+LastCorp runs every turn of an employee with Codex, OpenAI's program, under the owner's
+ChatGPT account. After the app has started the server and the helper, it looks for Codex where
+LastCorp looks for it and runs `codex login status`. With a sign-in the page shows. Without
+one, or without Codex, the window shows **Sign in with ChatGPT** and **Not now**
+(`src-tauri/src/ai.rs`).
+
+| Button | What it does |
+|---|---|
+| **Sign in with ChatGPT** | When the Mac has no Codex, the app runs OpenAI's installer, the `install.sh` of the newest Codex release on GitHub, with `CODEX_NON_INTERACTIVE=1`. The installer checks its download against the checksum OpenAI published and links `codex` in `~/.local/bin`; that folder is on the `PATH` it gets, so it edits no shell file. The app then checks that the file carries the Developer ID signature of OpenAI's team and uses no other. Then it runs `codex login`. Codex opens ChatGPT's sign-in page in the browser and keeps the result in its own files. The app waits up to 15 minutes and asks `codex login status` every two seconds. After a sign-in it starts the server again, so that LastCorp reads it. |
+| **Not now** | Ends a sign-in that waits, and shows the page. The company is there and nobody in it can work. The app asks again at its next start. |
+
+The app has no sign-in code. It never sees a password or a token. What Codex prints during the
+sign-in is in `~/Library/Logs/com.edgevector.lastcorp.desktop/codex-login.log`. When LastCorp
+was already running, the app shows no sign-in screen.
 
 ## Around the page
 
@@ -129,10 +146,8 @@ It pins no key and no hash of the script.
 ## What a Mac still needs
 
 - Apple Silicon. LastDB has no Intel build.
-- An AI program that is installed and signed in: Codex with a ChatGPT plan, Claude Code,
-  Antigravity or Grok. The helper starts it for every turn. This app does not install one or
-  sign in to one yet, so until the owner does, the page shows the company and says why no
-  employee can work.
+- A paid ChatGPT plan. The app installs Codex and opens the sign-in; the account is the
+  owner's. LastCorp runs employees' turns with Codex only.
 
 A program started from the Finder gets a short `PATH`, so the app adds `~/.bun/bin`,
 `~/.local/bin`, `~/.cargo/bin` and the Homebrew folders for the commands it runs.
@@ -161,7 +176,10 @@ the run, and checks afterwards that `~/.bun/bin/bun` is the version the app name
 shell file changed, and that the helper is a running login service of the installed LastCorp.
 A second start of the server must leave that helper process as it is, and a quit must leave
 it running. The runner has Xcode, so the step that asks for Apple's developer tools does not
-run there, and it has no AI program that is signed in, so no employee takes a turn.
+run there. The runner has no Codex either: the job checks that the app installs it with
+OpenAI's installer, that the file is signed by OpenAI, and that the app's own sign-in button
+starts Codex's sign-in without a terminal and that it offers a page. Nobody can sign in to
+ChatGPT on a runner, so the app then says not now, and no employee takes a turn.
 
 The build gives the bundle an ad-hoc signature. When the run can read `APPLE_CERTIFICATE`,
 `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`, `APPLE_TEAM_ID`, `APPLE_ID` and
@@ -194,7 +212,8 @@ older than the published one replaces nothing.
 ## Three environment variables, for the proof
 
 - `LASTCORP_DESKTOP_AUTORUN=1` presses Install, Continue and Restart to update without a
-  person. It calls the same functions as the buttons.
+  person. It calls the same functions as the buttons. It also presses **Sign in with
+  ChatGPT**, lets Codex's sign-in wait for ten seconds, and then presses **Not now**.
 - `LASTCORP_DESKTOP_STATUS_FILE=<path>` also writes every status change to that file as JSON.
 - `LASTCORP_DESKTOP_UPDATE_URL=<address>` reads `latest.json` and the archive from another
   address. The checks on the download stay the same.

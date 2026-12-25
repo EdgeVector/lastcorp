@@ -25,6 +25,9 @@ pub enum State {
     /// The app installed LastDB. The window waits for the owner to read the notices.
     Notices,
     Starting,
+    /// The server runs, and Codex is missing or has no sign-in. The window waits for the
+    /// owner to sign in to ChatGPT or to say not now.
+    NeedsAi,
     Ready,
     Failed,
 }
@@ -47,6 +50,10 @@ pub struct Status {
     /// The helper that runs model turns, after the last start of the server: `running`,
     /// `installed` or `changing_versions`. Empty while this app started no server.
     pub helper: Option<String>,
+    /// The AI program that does the employees' work: `signed_in`, `waiting` while the owner
+    /// signs in in the browser, `skipped` when the owner said not now. Empty while this app
+    /// started no server.
+    pub ai: Option<String>,
     /// The steps that finished, in order.
     pub steps: Vec<String>,
     /// The menu bar item, the Dock badge and what else surrounds the page.
