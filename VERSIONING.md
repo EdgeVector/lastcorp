@@ -157,3 +157,7 @@ The page of an agent is only the conversation with it. Between the messages it s
 ## 0.12.5
 
 The owner's page refuses a request whose `Host` is not `127.0.0.1` or `localhost` at the served port, or whose `Origin` is another page's. Unread mail is read a page at a time until read mail is reached, no longer from the newest 200 messages only, and the owner's unread count and **Mark all read** cover all of it. `lastcorp agents` takes `--active` and `--json`, its columns fit the longest id, and `lastcorp <command> --help` prints help without running the command. The running company reads the list of agents again only after an agent record changed. Schemas, keys, access grants, dependencies and stored records are unchanged.
+
+## 0.12.6
+
+The company's records can live in a database of their own. `LASTCORP_DATABASE`, or the one line of the file `company-database` in the app data folder, names it, and every read, write and changes call of LastCorp then names that database. The app still starts on its ordinary socket, so its dependencies keep their own database. With neither set, LastCorp uses the default database as before. A value that is not a database name stops the command. Place the schemas first with `lastdb --db <name> app prepare lastcorp`. LastCorp copies no records between databases. Schemas, keys, access grants, dependencies and stored records are unchanged.

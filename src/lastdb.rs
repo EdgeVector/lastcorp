@@ -9,8 +9,8 @@
 
 use lastdb_api::limits::READS_PER_REQUEST;
 use lastdb_api::{
-    KeyInput, OrderValue, Range, RangeAll, RangeFieldPrefix, RangePrefix, RangeSorted, ReadByKey,
-    ReadByRange, ReadKeyList, ReadRecordsPage, Record, SchemaName,
+    DatabaseName, KeyInput, OrderValue, Range, RangeAll, RangeFieldPrefix, RangePrefix,
+    RangeSorted, ReadByKey, ReadByRange, ReadKeyList, ReadRecordsPage, Record, SchemaName,
 };
 use lastdb_app_client::{
     ApiError, CallOptions, ChangesRequest, Client, Error, ErrorCode, ReadItem, ReadRequest,
@@ -23,6 +23,72 @@ use std::time::Duration;
 #[derive(Clone, Debug)]
 pub struct LastDbClient {
     client: Client,
+    /// The database that holds the company's records. `None`: the default database of the
+    /// socket. Every read, write and changes call of this facade names it.
+    database: Option<DatabaseName>,
+}
+
+/// The variable that names the company's database.
+const DATABASE_ENV: &str = "LASTCORP_DATABASE";
+/// The file in the app data folder that names it when the variable is absent.
+const DATABASE_FILE: &str = "company-database";
+
+/// A database name or id as the contract types it: 1 to 64 ASCII letters, digits, hyphens
+/// and underscores. Anything else is no selector.
+fn database_name(raw: &str) -> Option<DatabaseName> {
+    let name = raw.trim();
+    let valid = (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    valid.then(|| DatabaseName(name.to_owned()))
+}
+
+/// The company's database: `LASTCORP_DATABASE`, else the one line of `company-database` in
+/// the app data folder (`LASTDB_APP_DATA`). The file makes every start of the app agree: the
+/// server, a command in a terminal, and a child an agent starts. A value that is set and is
+/// not a database name stops the program, so that no command reads another database by mistake.
+fn company_database() -> Option<DatabaseName> {
+    let from_env = std::env::var(DATABASE_ENV)
+        .ok()
+        .filter(|v| !v.trim().is_empty());
+    let (source, raw) = match from_env {
+        Some(value) => (DATABASE_ENV.to_owned(), value),
+        None => {
+            let path =
+                std::path::PathBuf::from(std::env::var_os("LASTDB_APP_DATA")?).join(DATABASE_FILE);
+            let text = std::fs::read_to_string(&path).ok()?;
+            if text.trim().is_empty() {
+                return None;
+            }
+            (path.display().to_string(), text)
+        }
+    };
+    match database_name(&raw) {
+        Some(name) => Some(name),
+        None => {
+            eprintln!("error: {source} does not hold a database name");
+            std::process::exit(2);
+        }
+    }
+}
+
+/// Name `database` in a read, unless the read already names one.
+fn in_database(mut read: ReadItem, database: Option<&DatabaseName>) -> ReadItem {
+    let Some(database) = database else {
+        return read;
+    };
+    let slot = match &mut read {
+        ReadItem::ByKey(item) => &mut item.database,
+        ReadItem::ByRange(item) => &mut item.database,
+        ReadItem::KeyList(item) => &mut item.database,
+        #[allow(unreachable_patterns)]
+        _ => return read,
+    };
+    if slot.is_none() {
+        *slot = Some(database.clone());
+    }
+    read
 }
 
 #[derive(Debug, Clone)]
@@ -286,6 +352,7 @@ impl LastDbClient {
         let socket = lastdb_app_client::socket_path().unwrap_or_default();
         Self {
             client: Client::at(&socket, "lastcorp"),
+            database: company_database(),
         }
     }
 
@@ -306,6 +373,10 @@ impl LastDbClient {
     /// one answer per read in order. last-corp keeps no copy of records: every read goes to
     /// LastDB, whose warm set is the only cache.
     async fn read_list(&self, reads: Vec<ReadItem>) -> Result<Vec<ReadResult>, LastDbError> {
+        let reads: Vec<ReadItem> = reads
+            .into_iter()
+            .map(|read| in_database(read, self.database.as_ref()))
+            .collect();
         let calls: Vec<Vec<ReadItem>> = reads
             .chunks(READS_PER_REQUEST)
             .map(<[ReadItem]>::to_vec)
@@ -469,6 +540,7 @@ impl LastDbClient {
     }
 
     async fn read_range_item(&self, read: ReadItem) -> Result<RangePage, LastDbError> {
+        let read = in_database(read, self.database.as_ref());
         let page = blocking(&self.client, move |c| {
             match read_blocking(&c, vec![read], KEY_FILLING_ATTEMPTS)?
                 .into_iter()
@@ -501,10 +573,9 @@ impl LastDbClient {
                 Error::Request("an atomic write cannot exceed 1024 mutations".into()).into(),
             );
         }
-        let written = blocking(&self.client, move |c| {
-            c.write(&WriteRequest::new(mutations), &CallOptions::NONE)
-        })
-        .await;
+        let mut request = WriteRequest::new(mutations);
+        request.database = self.database.clone();
+        let written = blocking(&self.client, move |c| c.write(&request, &CallOptions::NONE)).await;
         match written? {
             WriteReply::Applied(applied) => Ok(applied.revisions),
             WriteReply::Pending(_) => Err(Error::Unexpected(
@@ -598,6 +669,7 @@ impl LastDbClient {
         limit: usize,
     ) -> Result<ChangesReply, LastDbError> {
         let mut request = ChangesRequest::new();
+        request.database = self.database.clone();
         request.after = Some(after);
         request.limit = Some(limit.min(500));
         request.schemas = schemas.map(|list| list.iter().map(|s| s.to_string()).collect());
