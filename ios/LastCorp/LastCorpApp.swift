@@ -4,10 +4,6 @@ import SwiftUI
 struct LastCorpApp: App {
     @StateObject private var model = AppModel()
 
-    init() {
-        PhoneSession.suppressRecoveryPhraseLogging()
-    }
-
     var body: some Scene {
         WindowGroup {
             RootView()
@@ -16,23 +12,40 @@ struct LastCorpApp: App {
     }
 }
 
-/// What the screen shows, and the steps that move it on: open the node, confirm the phrase,
-/// register, accept the share link, wait for the Mac's grant, then read the conversations.
+/// What the screen shows, and the steps that move it on: read the Mac's connect code, keep
+/// its seed, open the node with it, accept the share link, wait for the Mac's grant, write
+/// the hello record, then read the conversations.
 @MainActor
 final class AppModel: ObservableObject {
     enum Stage: Equatable {
         case starting
-        case phrase(String)
-        case join
-        case syncing
+        case welcome
+        case connecting
         case ready
         case failed(String)
     }
 
+    /// The lines of the connecting screen, in order.
+    enum ConnectStep: Int, CaseIterable {
+        case found
+        case access
+        case download
+
+        var title: String {
+            switch self {
+            case .found: return "Found your company"
+            case .access: return "Getting access"
+            case .download: return "Downloading your conversations"
+            }
+        }
+    }
+
     @Published var stage: Stage = .starting
+    /// The step in progress. The steps before it are done.
+    @Published var connectStep = ConnectStep.found
+    /// Why connecting stopped, or empty while it runs.
+    @Published var connectError = ""
     @Published var nodeKey = ""
-    @Published var link = PhoneSession.environment("LASTCORP_SHARE_LINK") ?? ""
-    @Published var progress = ""
     @Published var lastError = ""
     @Published var role = ""
     @Published var busy = false
@@ -45,11 +58,21 @@ final class AppModel: ObservableObject {
     private let session = PhoneSession()
     private var database: String?
     private var started = false
+    private var connecting = false
+    private var environmentCodeUsed = false
+    /// True while this node is not registered with LastDB Cloud.
+    private var registrationPending = false
+    /// True once the Mac's grant was seen on this node.
+    private var gotAccess = false
+    /// True when a scan is finishing, false when a connected phone is starting.
+    private var firstConnect = false
+    private var helloPresent = false
     private var proofWritten = false
     private var openAgent: String?
 
     private static let proofMode = PhoneSession.environment("LASTCORP_PROOF") == "1"
     private static let syncTurnsPerWait = 240
+    private static let downloadTurns = 20
     private static let proofMessage = "A message from the LastCorp phone app, written by its proof run."
 
     /// This phone's side of every conversation.
@@ -59,108 +82,183 @@ final class AppModel: ObservableObject {
         guard !started else { return }
         started = true
         do {
-            if let phrase = try await session.open() {
-                if Self.proofMode {
-                    // An unattended run has nobody to read the words. They are never shown or logged.
-                    try await session.confirmPhrase()
-                } else {
-                    stage = .phrase(phrase)
-                    return
-                }
+            guard let seed = try SeedStore.load() else {
+                await welcomeOrEnvironmentCode()
+                return
             }
-            await afterPhrase()
-        } catch {
-            stage = .failed(error.localizedDescription)
-        }
-    }
-
-    func confirmPhrase() async {
-        do {
-            try await session.confirmPhrase()
-            await afterPhrase()
-        } catch {
-            stage = .failed(error.localizedDescription)
-        }
-    }
-
-    private func afterPhrase() async {
-        do {
-            nodeKey = try await session.nodeKey()
-            Proof.noteNodeKey(nodeKey)
-            do {
-                try await session.connect()
-            } catch {
-                lastError = "LastDB Cloud: \(error.localizedDescription)"
-            }
+            try await session.open(seed: seed)
+            try await identify()
             database = try await session.joinedDatabase()
             if database != nil {
-                await waitForChat()
-            } else if !link.isEmpty {
-                await join()
+                firstConnect = false
+                await enter()
             } else {
-                showJoin()
+                // A seed without the database: the app's data is new. A scan starts clean.
+                await welcomeOrEnvironmentCode()
             }
         } catch {
             stage = .failed(error.localizedDescription)
         }
     }
 
-    private func showJoin() {
-        stage = .join
+    private func welcomeOrEnvironmentCode() async {
+        if !environmentCodeUsed, let code = PhoneSession.environment("LASTCORP_CONNECT_CODE") {
+            environmentCodeUsed = true
+            await connect(code: code)
+        } else {
+            showWelcome()
+        }
+    }
+
+    private func showWelcome() {
+        stage = .welcome
         if Self.proofMode {
-            Proof.noteStage("join", database: PhoneSession.databaseName, side: side)
+            Proof.noteStage("welcome", database: PhoneSession.databaseName)
         }
     }
 
-    func join() async {
-        let entered = link.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !entered.isEmpty else { return }
-        busy = true
-        defer { busy = false }
+    private func stopConnecting(_ message: String) {
+        connectError = message
+        if Self.proofMode {
+            Proof.noteStage("connect_failed", database: PhoneSession.databaseName, error: message)
+        }
+    }
+
+    /// The node key, and registration with LastDB Cloud. A failed registration is tried
+    /// again with each sync turn of the wait for access.
+    private func identify() async throws {
+        nodeKey = try await session.nodeKey()
+        Proof.noteNodeKey(nodeKey)
         do {
-            if lastError.hasPrefix("LastDB Cloud:") {
-                try await session.connect()
-                lastError = ""
-            }
-            database = try await session.join(link: entered)
-            link = ""
-            await waitForChat()
+            try await session.connect()
+            registrationPending = false
         } catch {
-            lastError = error.localizedDescription
-            showJoin()
+            registrationPending = true
+            lastError = "LastDB Cloud: \(error.localizedDescription)"
         }
     }
 
-    /// Sync until the Mac's grant arrived. The roster may arrive later: the chat list
-    /// shows an empty state until it does.
-    func waitForChat() async {
-        guard let database else {
-            showJoin()
+    /// Connect with the code the Mac shows. Any identity and data this phone had are replaced.
+    func connect(code: String) async {
+        guard !connecting else { return }
+        connecting = true
+        defer { connecting = false }
+        stage = .connecting
+        connectStep = .found
+        connectError = ""
+        lastError = ""
+        gotAccess = false
+        firstConnect = true
+        helloPresent = false
+        do {
+            let decoded = try ConnectCode.decode(code)
+            try await session.closeAndDeleteHome()
+            database = nil
+            nodeKey = ""
+            role = ""
+            chat = ChatState()
+            conversations = [:]
+            shown = [:]
+            try SeedStore.save(decoded.seed)
+            try await session.open(seed: decoded.seed)
+            try await identify()
+            database = try await session.join(link: decoded.link)
+        } catch {
+            stopConnecting(error.localizedDescription)
             return
         }
-        stage = .syncing
-        for turn in 1...Self.syncTurnsPerWait {
-            progress = "Sync turn \(turn)"
+        await enter()
+    }
+
+    /// The button under a connecting error. A node that got access goes on from where it
+    /// stopped. A node that never got access is discarded with its seed, and the welcome
+    /// screen asks for a new code.
+    func tryAgain() async {
+        guard !connecting else { return }
+        if gotAccess, database != nil {
+            connecting = true
+            defer { connecting = false }
+            await enter()
+            return
+        }
+        try? await session.closeAndDeleteHome()
+        SeedStore.delete()
+        database = nil
+        nodeKey = ""
+        role = ""
+        lastError = ""
+        connectError = ""
+        showWelcome()
+    }
+
+    /// Sync until the Mac's grant shows, write the hello record, then read the conversations.
+    /// A scan needs `write`. A phone that is already connected goes on with any role. The
+    /// roster may arrive later: the chat list shows an empty state until it does.
+    private func enter() async {
+        guard let database else {
+            showWelcome()
+            return
+        }
+        stage = .connecting
+        connectStep = .access
+        connectError = ""
+        var held: String?
+        var granted = false
+        for _ in 1...Self.syncTurnsPerWait {
+            if registrationPending, (try? await session.connect()) != nil {
+                registrationPending = false
+            }
             do {
                 _ = try await session.syncTick()
                 lastError = ""
             } catch {
                 lastError = error.localizedDescription
             }
-            let held = (try? await session.role(database: database)) ?? nil
+            held = (try? await session.role(database: database)) ?? nil
             role = held ?? ""
-            if held != nil {
-                await reload()
-                stage = .ready
-                await writeProofIfReady()
-                return
-            }
-            progress = "Sync turn \(turn): waiting for the Mac to grant this phone's key"
+            granted = firstConnect ? held == "write" : held != nil
+            if granted { break }
             try? await Task.sleep(nanoseconds: 500_000_000)
         }
-        if lastError.isEmpty {
-            lastError = "The grant did not arrive. Check the grant on the Mac, then try again."
+        guard granted else {
+            stopConnecting(
+                lastError.isEmpty
+                    ? "Your Mac did not give this phone access. On your Mac, choose Connect a phone again, then scan the new code."
+                    : lastError
+            )
+            return
         }
+        gotAccess = true
+        connectStep = .download
+
+        if held == "write" {
+            do {
+                _ = try await ChatStore.hello(session: session, database: database, phoneSide: side)
+                helloPresent = true
+            } catch {
+                stopConnecting(error.localizedDescription)
+                return
+            }
+        }
+        if firstConnect {
+            // Upload the hello record and wait a short time for the roster.
+            for _ in 0..<Self.downloadTurns {
+                do {
+                    _ = try await session.syncTick()
+                    lastError = ""
+                } catch {
+                    lastError = error.localizedDescription
+                }
+                await reload()
+                let pending = (try? await session.uploadPending()) ?? false
+                if chat.rosterFound, !pending { break }
+                try? await Task.sleep(nanoseconds: 500_000_000)
+            }
+        } else {
+            await reload()
+        }
+        stage = .ready
+        await writeProofIfReady()
     }
 
     /// One sync turn, then read again when the turn reports a change or `force` is set.
@@ -310,15 +408,16 @@ final class AppModel: ObservableObject {
             "threads_with_messages": chat.threads.filter(\.hasMessages).count,
             "newest_agent_message_at": newest,
             "last_error": lastError,
+            "hello_written": helloPresent,
             "message_written": messageWritten,
             "message_n": messageNumber,
         ])
     }
 }
 
-/// What an unattended run leaves behind: the node key as soon as the node is open, the join
-/// screen when the run has no share link, and one report after the roster was read. None of
-/// them holds the recovery phrase or the share link.
+/// What an unattended run leaves behind: the node key when a node is open, the screen the
+/// run stopped at when it has no connect code or could not connect, and one report after the
+/// roster was read. None of them holds the connect code, the seed or the share link.
 enum Proof {
     private static func documents() -> URL? {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
@@ -332,8 +431,12 @@ enum Proof {
         }
     }
 
-    static func noteStage(_ stage: String, database: String, side: String) {
-        emit(["stage": stage, "database_name": database, "side": side], tag: "LASTCORP_STAGE", file: "stage.json")
+    static func noteStage(_ stage: String, database: String, error: String? = nil) {
+        var report = ["stage": stage, "database_name": database]
+        if let error {
+            report["error"] = PhoneSession.redact(error)
+        }
+        emit(report, tag: "LASTCORP_STAGE", file: "stage.json")
     }
 
     static func write(_ report: [String: Any]) {

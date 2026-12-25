@@ -12,6 +12,8 @@ enum ChatSchema {
 enum ChatKeys {
     static let rosterHash = "company"
     static let rosterRange = "roster"
+    /// The hash of a phone's hello record. It is not an agent id.
+    static let helloHash = "company"
     static let agentSide = "a"
     /// How many of a side's newest messages a conversation reads.
     static let newestPerSide = 40
@@ -374,6 +376,34 @@ enum ChatStore {
                 json: try threadJSON(agentID: agentID, side: phoneSide, count: n, lastAt: sentAt, lastBody: text)
             )
             return n
+        }
+    }
+
+    /// The hello record of the connect contract: a thread record of this phone's side under
+    /// the hash `company`, with count 0. The Mac reads it to learn that the phone connected.
+    /// It is written once. Returns false when it was already there.
+    static func hello(session: PhoneSession, database: String, phoneSide: String) async throws -> Bool {
+        guard !phoneSide.contains("#") else {
+            throw PhoneError("this phone has no valid side")
+        }
+        let now = ChatTime.stamp(Date())
+        return try await session.run { node in
+            if try PhoneSession.fetch(
+                node, database: database, schema: ChatSchema.thread, hash: ChatKeys.helloHash, range: phoneSide
+            ) != nil {
+                return false
+            }
+            try PhoneSession.store(
+                node,
+                database: database,
+                schema: ChatSchema.thread,
+                hash: ChatKeys.helloHash,
+                range: phoneSide,
+                json: try threadJSON(
+                    agentID: ChatKeys.helloHash, side: phoneSide, count: 0, lastAt: now, lastBody: ""
+                )
+            )
+            return true
         }
     }
 
