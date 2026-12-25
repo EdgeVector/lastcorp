@@ -61,12 +61,16 @@ if [[ -z "$UNIFFI" ]]; then
   exit 1
 fi
 TOOL="$BUILD/uniffi-cli"
+# The CLI needs crates LastDB's lock file does not name. Cargo picks the newest
+# of each that this compiler supports, not the newest published.
+RUSTC_VERSION=$(rustc --version | awk '{ print $2 }' | cut -d- -f1)
 mkdir -p "$TOOL/src"
 cat > "$TOOL/Cargo.toml" << EOF
 [package]
 name = "uniffi-cli"
 version = "0.0.0"
 edition = "2021"
+rust-version = "$RUSTC_VERSION"
 publish = false
 
 [[bin]]
@@ -85,7 +89,8 @@ HOST_TARGET="$BUILD/target-host"
 HOST_LOG="$BUILD/host-build.log"
 (
   unset SDKROOT
-  CARGO_TARGET_DIR="$HOST_TARGET" cargo build --manifest-path "$TOOL/Cargo.toml" --bin uniffi-bindgen
+  CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback \
+    CARGO_TARGET_DIR="$HOST_TARGET" cargo build --manifest-path "$TOOL/Cargo.toml" --bin uniffi-bindgen
 ) > "$HOST_LOG" 2>&1 &
 HOST_PID=$!
 wait_for() {
