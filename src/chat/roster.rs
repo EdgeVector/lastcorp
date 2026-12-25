@@ -1,20 +1,35 @@
 //! The roster, and each agent's state and summary on its side `a` thread.
 use super::records::{text, thread_fields, ROSTER_RANGE, SIDE_AGENT};
-use super::{Bridge, Roster, State};
+use super::{Bridge, Roster, State, Status};
 use crate::company::{self, Agent, LEFT};
 use crate::lastdb::mutation::Fields;
 use crate::lastdb::LastDbError;
 use crate::schemas::{SCHEMA_CHAT_ROSTER, SCHEMA_CHAT_THREAD};
-use crate::time_util::now_rfc3339;
+use crate::time_util::{format_rfc3339_millis, now_epoch_ms, now_rfc3339};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 
-/// The state word and the summary that an agent's side `a` thread shows.
-pub(super) fn status_of(agent: &Agent) -> (String, String) {
-    (
-        agent.state.clone(),
-        agent.summary.chars().take(500).collect(),
-    )
+impl Status {
+    /// Set these values on a side `a` thread, with the time they were seen.
+    pub(super) fn put(&self, thread: &mut Fields) {
+        thread.insert("state".into(), json!(self.state));
+        thread.insert("summary".into(), json!(self.summary));
+        // Absent until the agent has written one.
+        if !self.headline.is_empty() {
+            thread.insert("headline".into(), json!(self.headline));
+        }
+        let seen = format_rfc3339_millis(now_epoch_ms());
+        thread.insert("active_at".into(), json!(seen));
+    }
+}
+
+/// The state word, the summary and the headline that an agent's side `a` thread shows.
+pub(super) fn status_of(agent: &Agent) -> Status {
+    Status {
+        state: agent.state.clone(),
+        summary: agent.summary.chars().take(500).collect(),
+        headline: agent.headline.chars().take(90).collect(),
+    }
 }
 
 impl Bridge {
@@ -86,11 +101,11 @@ impl Bridge {
         Ok(())
     }
 
-    /// Bring the roster and each agent's state and summary on its side `a` thread up to the
-    /// listed agents. Only a value that differs from the stored one is written.
+    /// Bring the roster and each agent's status on its side `a` thread up to the listed
+    /// agents. Only a value that differs from the stored one is written.
     pub(super) async fn sync_status(&self, st: &mut State) -> Result<(), LastDbError> {
         self.sync_roster(st, None).await?;
-        let stale: Vec<(String, (String, String))> = st
+        let stale: Vec<(String, Status)> = st
             .agents
             .iter()
             .flatten()
@@ -107,16 +122,21 @@ impl Bridge {
         let rows = self.db.read_keys(&keys).await?;
         for ((id, want), row) in stale.into_iter().zip(rows) {
             let differs = match &row {
-                Some(row) => (text(&row.record, "state"), text(&row.record, "summary")) != want,
+                Some(row) => {
+                    let stored = Status {
+                        state: text(&row.record, "state"),
+                        summary: text(&row.record, "summary"),
+                        headline: text(&row.record, "headline"),
+                    };
+                    stored != want
+                }
                 // An agent that left and never talked with the owner needs no thread.
-                None => want.0 != LEFT,
+                None => want.state != LEFT,
             };
             if differs {
-                self.update_agent_thread(&id, |thread| {
-                    thread.insert("state".into(), json!(want.0));
-                    thread.insert("summary".into(), json!(want.1));
-                })
-                .await?;
+                // A thread with no change keeps the time it has.
+                self.update_agent_thread(&id, |thread| want.put(thread))
+                    .await?;
             }
             st.status.insert(id, want);
         }

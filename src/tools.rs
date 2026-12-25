@@ -25,6 +25,7 @@ pub const GUIDE: &str = "\
 - alarm_cancel {id} : cancel one alarm.
 - watch {schema, hash?, what} : wake when records of a LastDB schema that LastCorp may read change (its own schemas, for example CommMessage).
 - unwatch {id} : stop one watch.
+- headline {text} : your status line on the owner's phone: one plain sentence for the owner about what you are doing or last finished, at most 90 characters, with no code, hashes, revision ids or internal verdict words. Set it before you end a turn whenever that changed.\n\
 - rest {until?} : end your shift until mail arrives (or until the time, written like an alarm).
 - secretary {instructions?, interrupt_from?, max_hold?} : configure your secretary. Mail from the owner, your boss, alarms and watches always interrupts. Other mail is read by your secretary, a fast model, which interrupts you or queues the mail as high, normal or low by your instructions (plain words, for example \"interrupt me for build failures; progress reports can wait\"). interrupt_from lists agent ids whose mail always interrupts; max_hold (for example \"2m\", at most \"1h\") is how long queued mail may wait while you work (default 5m). No arguments: read the settings and recent decisions.
 - leave {result} : your job is done for good; your parent gets the result, which is your report: do not also send a separate message. Agents under you move to your parent. If more work may still come to you (review fixes, questions, a next round), send your result and rest instead; whoever started you can stop you when it is over.
@@ -526,6 +527,15 @@ pub async fn handle(
                 "instructions": agent.secretary.instructions,
                 "recent_decisions": rt.decisions(me).await.into_iter().take(10).collect::<Vec<_>>(),
             }))
+        }
+        "headline" => {
+            let line = text(args, "text", 1000)?;
+            company::update_agent(db, me, |a| {
+                a.headline = line.clone();
+                Ok(())
+            })
+            .await?;
+            Ok(json!({"headline": line}))
         }
         "rest" => {
             let until = match optional(args, "until", 100)? {

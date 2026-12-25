@@ -160,6 +160,9 @@ pub struct Agent {
     pub usage: Usage,
     #[serde(default)]
     pub summary: String,
+    /// The agent's one sentence for the owner on what it does or last finished.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub headline: String,
     #[serde(default)]
     pub last_error: Option<String>,
     #[serde(default)]
@@ -235,7 +238,7 @@ impl Agent {
             "state": self.state,
             "instructions": self.instructions, "desk": self.desk, "alarms": self.alarms,
             "watches": self.watches, "result": self.result, "usage": self.usage,
-            "summary": self.summary, "last_error": self.last_error, "secretary": self.secretary, "employee": self.is_employee(),
+            "summary": self.summary, "headline": self.headline, "last_error": self.last_error, "secretary": self.secretary, "employee": self.is_employee(),
             "on_break": self.on_break,
             "created_at": self.created_at, "updated_at": self.updated_at,
         })
@@ -414,6 +417,7 @@ pub fn new_agent(
         result: None,
         usage: Usage::default(),
         summary: String::new(),
+        headline: String::new(),
         last_error: None,
         secretary: Secretary::default(),
         employee: parent.is_none(),

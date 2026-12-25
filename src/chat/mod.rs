@@ -10,7 +10,7 @@
 //! - mirror: mail from the owner to an agent becomes a side `m` message, and mail from an
 //!   agent to the owner a side `a` message, once each;
 //! - deliver: a message on a phone's side goes into the agent's inbox as mail from the owner;
-//! - the roster, and each agent's state and summary on its side `a` thread, stay current.
+//! - the roster, and each agent's status on its side `a` thread, stay current.
 //!
 //! The bridge runs beside the runtime. An error here is logged and the work is tried again;
 //! no agent waits for it.
@@ -80,10 +80,17 @@ struct State {
     /// Inboxes whose history was mirrored since this start.
     synced: HashSet<String>,
     roster: Option<Roster>,
-    /// The state and summary on each agent's side `a` thread, as last compared.
-    status: HashMap<String, (String, String)>,
+    /// What each agent's side `a` thread shows, as last compared.
+    status: HashMap<String, Status>,
     /// Where the next read of the chat database's change list starts.
     cursor: Option<u64>,
+}
+
+#[derive(PartialEq)]
+struct Status {
+    state: String,
+    summary: String,
+    headline: String,
 }
 
 #[derive(Default)]

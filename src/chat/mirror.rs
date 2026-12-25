@@ -223,9 +223,7 @@ impl Bridge {
         if revision.is_none() && side == SIDE_AGENT {
             // A new side `a` thread starts with the agent's state.
             if let Some(a) = st.agents.iter().flatten().find(|a| a.id == agent) {
-                let (state, summary) = status_of(a);
-                thread.insert("state".into(), json!(state));
-                thread.insert("summary".into(), json!(summary));
+                status_of(a).put(&mut thread);
             }
         }
         let mut adopted = false;
