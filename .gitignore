@@ -10,3 +10,6 @@
 *.log.gz
 *.stdout
 *.stderr
+
+# iOS build output: the pinned LastDB checkout, the FFI library and the app.
+/ios/build/
