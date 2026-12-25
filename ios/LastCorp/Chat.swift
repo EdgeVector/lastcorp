@@ -55,18 +55,27 @@ struct Fields {
         Fields.int(object[key])
     }
 
+    /// The largest number a message key can hold: 8 decimal digits.
+    static let largestNumber = 99_999_999
+
+    /// A count or a message number, from 0 to `largestNumber`. A value that is negative,
+    /// larger, not finite or not a number is 0.
     static func int(_ value: Any?) -> Int {
+        var real: Double?
         switch value {
         case let text as String:
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            if let whole = Int(trimmed) { return max(0, whole) }
-            if let real = Double(trimmed), real.isFinite { return max(0, Int(real)) }
-            return 0
+            if let whole = Int(trimmed) {
+                return (0...largestNumber).contains(whole) ? whole : 0
+            }
+            real = Double(trimmed)
         case let number as NSNumber:
-            return max(0, number.intValue)
+            real = number.doubleValue
         default:
-            return 0
+            break
         }
+        guard let real, real.isFinite, real >= 0, real <= Double(largestNumber) else { return 0 }
+        return Int(exactly: real.rounded(.towardZero)) ?? 0
     }
 
     /// A field that holds JSON as a string, or the JSON value itself.
@@ -185,8 +194,37 @@ struct ChatState: Equatable {
     }
 }
 
+/// What a send did. `stranded` is a message record that was written while the thread record
+/// that counts it was not: the message is on this phone, and nobody reads it yet.
+enum SendOutcome {
+    case sent(Int)
+    case stranded(n: Int, problem: String)
+}
+
 enum ChatStore {
+    /// The message records of this phone's side above `count`, left by a write that stopped
+    /// before the thread record. Returns the new count and the newest of them, or nil.
+    private static func orphans(
+        _ node: Node, database: String, agentID: String, phoneSide: String, above count: Int
+    ) throws -> (count: Int, newest: Fields)? {
+        var count = count
+        var newest: Fields?
+        while count < Fields.largestNumber, let record = try PhoneSession.fetch(
+            node,
+            database: database,
+            schema: ChatSchema.message,
+            hash: agentID,
+            range: ChatKeys.messageRange(side: phoneSide, n: count + 1)
+        ) {
+            count += 1
+            newest = Fields(json: record.json)
+        }
+        return newest.map { (count, $0) }
+    }
+
     /// Read the roster, then every agent's thread record for side `a` and each owner side.
+    /// A message of this phone's side that its thread record does not count yet is adopted
+    /// here, so it is delivered without waiting for the next send.
     static func load(session: PhoneSession, database: String, phoneSide: String) async throws -> ChatState {
         try await session.run { node in
             var state = ChatState()
@@ -242,13 +280,38 @@ enum ChatStore {
                         }
                     }
                 }
+                let counted = thread.sides[phoneSide]?.count ?? 0
+                if let found = try orphans(
+                    node, database: database, agentID: id, phoneSide: phoneSide, above: counted
+                ) {
+                    let lastAt = found.newest.string("sent_at")
+                    let body = found.newest.string("body")
+                    // A write that is refused leaves the messages for the next read.
+                    if (try? PhoneSession.store(
+                        node,
+                        database: database,
+                        schema: ChatSchema.thread,
+                        hash: id,
+                        range: phoneSide,
+                        json: threadJSON(agentID: id, side: phoneSide, count: found.count, lastAt: lastAt, lastBody: body)
+                    )) != nil {
+                        thread.sides[phoneSide] = SideThread(
+                            side: phoneSide,
+                            count: found.count,
+                            lastAt: lastAt,
+                            lastPreview: String(body.prefix(140))
+                        )
+                    }
+                }
                 state.threads.append(thread)
             }
             return state
         }
     }
 
-    /// The newest messages of every side by number, merged by `sent_at`.
+    /// The newest messages of every side by number, merged by `sent_at`. A side with more
+    /// messages than are read starts later than the others, so everything older than the
+    /// latest such start is left out: what is shown has no holes.
     static func conversation(
         session: PhoneSession, database: String, thread: AgentThread
     ) async throws -> [ChatMessage] {
@@ -256,8 +319,10 @@ enum ChatStore {
         let sides = thread.sides.values.filter { $0.count > 0 }.sorted { $0.side < $1.side }
         return try await session.run { node in
             var messages: [ChatMessage] = []
+            var cutoff: Date?
             for side in sides {
                 let first = max(1, side.count - ChatKeys.newestPerSide + 1)
+                var oldest: Date?
                 for n in first...side.count {
                     guard let record = try PhoneSession.fetch(
                         node,
@@ -268,15 +333,25 @@ enum ChatStore {
                     ) else { continue }
                     let row = Fields(json: record.json)
                     let sentAt = row.string("sent_at")
+                    let date = ChatTime.parse(sentAt)
+                    if let date, oldest.map({ date < $0 }) ?? true {
+                        oldest = date
+                    }
                     messages.append(ChatMessage(
                         side: side.side,
                         n: n,
                         subject: row.string("subject"),
                         body: row.string("body"),
                         sentAt: sentAt,
-                        date: ChatTime.parse(sentAt)
+                        date: date
                     ))
                 }
+                if first > 1, let oldest, cutoff.map({ oldest > $0 }) ?? true {
+                    cutoff = oldest
+                }
+            }
+            if let cutoff {
+                messages.removeAll { ($0.date ?? Date.distantPast) < cutoff }
             }
             return messages.sorted(by: ChatStore.earlier)
         }
@@ -293,10 +368,11 @@ enum ChatStore {
     /// Write one message of this phone's side and return its number. The message record is
     /// written first, then the thread record with the new count. A message that already sits
     /// above the count is left by a write that stopped between the two: it is adopted into
-    /// the count and never overwritten.
+    /// the count and never overwritten. When the newest such message has the text that is
+    /// being sent, it is the same send, stopped halfway: it is finished, not written again.
     static func send(
         session: PhoneSession, database: String, agentID: String, phoneSide: String, body: String
-    ) async throws -> Int {
+    ) async throws -> SendOutcome {
         let text = body.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, text.utf8.count <= 60_000 else {
             throw PhoneError("Write 1 to 60000 bytes")
@@ -316,23 +392,10 @@ enum ChatStore {
                 count = Fields(json: record.json).int("count")
             }
 
-            var adopted: Fields?
-            var probes = 0
-            while let record = try PhoneSession.fetch(
-                node,
-                database: database,
-                schema: ChatSchema.message,
-                hash: agentID,
-                range: ChatKeys.messageRange(side: phoneSide, n: count + 1)
+            if let found = try orphans(
+                node, database: database, agentID: agentID, phoneSide: phoneSide, above: count
             ) {
-                count += 1
-                adopted = Fields(json: record.json)
-                probes += 1
-                if probes > 10_000 {
-                    throw PhoneError("this phone's thread could not be read")
-                }
-            }
-            if let adopted {
+                count = found.count
                 try PhoneSession.store(
                     node,
                     database: database,
@@ -343,10 +406,16 @@ enum ChatStore {
                         agentID: agentID,
                         side: phoneSide,
                         count: count,
-                        lastAt: adopted.string("sent_at"),
-                        lastBody: adopted.string("body")
+                        lastAt: found.newest.string("sent_at"),
+                        lastBody: found.newest.string("body")
                     )
                 )
+                if found.newest.string("body") == text {
+                    return .sent(count)
+                }
+            }
+            guard count < Fields.largestNumber else {
+                throw PhoneError("This conversation is full.")
             }
 
             let n = count + 1
@@ -367,15 +436,15 @@ enum ChatStore {
                 range: ChatKeys.messageRange(side: phoneSide, n: n),
                 json: try encode(message)
             )
-            try PhoneSession.store(
-                node,
-                database: database,
-                schema: ChatSchema.thread,
-                hash: agentID,
-                range: phoneSide,
-                json: try threadJSON(agentID: agentID, side: phoneSide, count: n, lastAt: sentAt, lastBody: text)
-            )
-            return n
+            let thread = try threadJSON(agentID: agentID, side: phoneSide, count: n, lastAt: sentAt, lastBody: text)
+            do {
+                try PhoneSession.store(
+                    node, database: database, schema: ChatSchema.thread, hash: agentID, range: phoneSide, json: thread
+                )
+            } catch {
+                return .stranded(n: n, problem: PhoneSession.redact(error.localizedDescription))
+            }
+            return .sent(n)
         }
     }
 
@@ -407,6 +476,25 @@ enum ChatStore {
         }
     }
 
+    /// True when this phone holds the record that shows it connected: its hello record, or
+    /// the Mac's roster, which arrives only after the Mac gave access.
+    static func connectedRecords(session: PhoneSession, database: String, phoneSide: String) async throws -> Bool {
+        try await session.run { node in
+            if try PhoneSession.fetch(
+                node, database: database, schema: ChatSchema.thread, hash: ChatKeys.helloHash, range: phoneSide
+            ) != nil {
+                return true
+            }
+            return try PhoneSession.fetch(
+                node,
+                database: database,
+                schema: ChatSchema.roster,
+                hash: ChatKeys.rosterHash,
+                range: ChatKeys.rosterRange
+            ) != nil
+        }
+    }
+
     /// An owner side's thread record. The fields that only side `a` uses are empty strings.
     private static func threadJSON(
         agentID: String, side: String, count: Int, lastAt: String, lastBody: String
@@ -435,16 +523,63 @@ enum ChatStore {
 
 /// The last agent-side count this phone showed, per agent. Read state is local to the phone.
 enum ReadState {
-    private static func key(database: String, agentID: String) -> String {
-        "lastcorp.chat.shown." + database + "." + agentID
+    private static func prefix(_ database: String) -> String {
+        "lastcorp.chat.shown." + database + "."
     }
 
-    /// Nil until this phone has seen the agent's thread once.
+    private static func baselineKey(_ database: String) -> String {
+        "lastcorp.chat.baseline." + database
+    }
+
+    /// Nil until this phone has stored a count for the agent.
     static func shown(database: String, agentID: String) -> Int? {
-        UserDefaults.standard.object(forKey: key(database: database, agentID: agentID)) as? Int
+        UserDefaults.standard.object(forKey: prefix(database) + agentID) as? Int
     }
 
     static func setShown(_ count: Int, database: String, agentID: String) {
-        UserDefaults.standard.set(count, forKey: key(database: database, agentID: agentID))
+        UserDefaults.standard.set(count, forKey: prefix(database) + agentID)
+    }
+
+    /// True once the history that was there when this phone connected has been marked as
+    /// shown. An agent that appears after that starts with nothing shown.
+    static func baselineDone(database: String) -> Bool {
+        UserDefaults.standard.bool(forKey: baselineKey(database))
+    }
+
+    static func setBaselineDone(database: String) {
+        UserDefaults.standard.set(true, forKey: baselineKey(database))
+    }
+
+    static func forget(database: String) {
+        let defaults = UserDefaults.standard
+        let shownPrefix = prefix(database)
+        for key in defaults.dictionaryRepresentation().keys where key.hasPrefix(shownPrefix) {
+            defaults.removeObject(forKey: key)
+        }
+        defaults.removeObject(forKey: baselineKey(database))
+    }
+}
+
+/// The id of the chat database this phone has been connected to. It is not a secret. It is
+/// what tells a connected phone whose Mac is away from a phone that never connected.
+enum ConnectedState {
+    private static let key = "lastcorp.connected.database"
+
+    static var database: String? {
+        UserDefaults.standard.string(forKey: key)
+    }
+
+    static func has(_ database: String) -> Bool {
+        self.database == database
+    }
+
+    static func mark(_ database: String) {
+        if !has(database) {
+            UserDefaults.standard.set(database, forKey: key)
+        }
+    }
+
+    static func clear() {
+        UserDefaults.standard.removeObject(forKey: key)
     }
 }

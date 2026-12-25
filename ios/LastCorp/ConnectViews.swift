@@ -41,6 +41,18 @@ private struct PlainInkButtonStyle: ButtonStyle {
     }
 }
 
+extension View {
+    /// The question before this phone's identity and conversations are removed.
+    func connectAgainQuestion(isPresented: Binding<Bool>, confirm: @escaping () -> Void) -> some View {
+        alert("Connect again?", isPresented: isPresented) {
+            Button("Remove and connect again", role: .destructive, action: confirm)
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("The conversations on this phone will be removed. You will need a new code from your Mac.")
+        }
+    }
+}
+
 /// The first screen of a phone that is not connected: what the app is, and the two ways
 /// to give it the Mac's code.
 struct WelcomeView: View {
@@ -417,9 +429,58 @@ private struct PasteView: View {
     }
 }
 
+/// The app could not open what it keeps on this phone. It can start once more, or the
+/// owner can choose to connect again.
+struct FailedView: View {
+    @EnvironmentObject private var model: AppModel
+    let message: String
+    @State private var askingToConnectAgain = false
+
+    var body: some View {
+        InkScreen {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    Text("LASTCORP")
+                        .font(.footnote.weight(.semibold))
+                        .kerning(2)
+                        .foregroundStyle(Palette.lime)
+                    Text("LastCorp could not start")
+                        .font(.largeTitle.weight(.bold))
+                        .foregroundStyle(Palette.paper)
+                        .accessibilityAddTraits(.isHeader)
+                    Text(verbatim: message)
+                        .font(.callout)
+                        .foregroundStyle(Palette.paper)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 24)
+                .padding(.top, 24)
+                .padding(.bottom, 16)
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                VStack(spacing: 6) {
+                    Button("Try again") {
+                        Task { await model.retryStart() }
+                    }
+                    .buttonStyle(LimeButtonStyle())
+                    Button("Connect again") { askingToConnectAgain = true }
+                        .buttonStyle(PlainInkButtonStyle())
+                }
+                .padding(.horizontal, 24)
+                .padding(.vertical, 12)
+                .background(Palette.charcoal)
+            }
+        }
+        .connectAgainQuestion(isPresented: $askingToConnectAgain) {
+            Task { await model.connectAgain() }
+        }
+    }
+}
+
 /// The three steps of connecting, or why it stopped.
 struct ConnectingView: View {
     @EnvironmentObject private var model: AppModel
+    @State private var askingToConnectAgain = false
 
     var body: some View {
         InkScreen {
@@ -453,15 +514,25 @@ struct ConnectingView: View {
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if !model.connectError.isEmpty {
-                    Button("Try again") {
-                        Task { await model.tryAgain() }
+                    VStack(spacing: 6) {
+                        Button("Try again") {
+                            Task { await model.tryAgain() }
+                        }
+                        .buttonStyle(LimeButtonStyle())
+                        // A phone scanned just now holds nothing: "Try again" starts it over.
+                        if model.keepsDataOnTryAgain {
+                            Button("Connect again") { askingToConnectAgain = true }
+                                .buttonStyle(PlainInkButtonStyle())
+                        }
                     }
-                    .buttonStyle(LimeButtonStyle())
                     .padding(.horizontal, 24)
                     .padding(.vertical, 12)
                     .background(Palette.charcoal)
                 }
             }
+        }
+        .connectAgainQuestion(isPresented: $askingToConnectAgain) {
+            Task { await model.connectAgain() }
         }
     }
 

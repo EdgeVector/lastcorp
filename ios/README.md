@@ -20,7 +20,9 @@ What the app does with it:
 - It accepts the link under the name `lastcorp-chat` and syncs until its role is `write`.
 - It writes the hello record, a `lastcorp/ChatThread` record with hash `company`, the phone's side as the range, `count` `0` and `last_at` the time of the hello, and syncs so the record uploads. The Mac reads it to learn that the phone connected.
 
-A new scan replaces what the phone had: the app deletes its node home, stores the new seed and starts clean. If connecting stops before the Mac's grant arrives, Try again discards the seed and the node home and returns to the first screen. A phone that has a seed but no chat database (the Keychain can outlive the app's data) shows the first screen again.
+A new scan replaces what the phone had: the app deletes its node home, stores the new seed and starts clean. If connecting stops right after a scan, before the Mac's grant arrives, Try again discards the seed and the node home and returns to the first screen. A phone that has a seed but no chat database (the Keychain can outlive the app's data) shows the first screen again.
+
+A phone that has been connected is never discarded without a question. The app remembers the id of the chat database it connected to (in its preferences; the id is not a secret) and opens the conversations it holds at once, with or without the Mac. The Mac renews the phone's access a day at a time, so after the Mac was off for longer the phone has no access until the Mac is back: the chats then say "Waiting for your Mac", the phone keeps syncing, and a message written meanwhile waits on the phone. After two minutes without access the chats also offer Connect again, which asks first, then removes the seed, the node home and the conversations and returns to the first screen. The screen for a start that failed offers Try again and the same Connect again.
 
 Removed: the recovery phrase screen and the screen that showed the phone's key and took a share link. A build that has data from that older first run asks for a scan and then replaces that data.
 
@@ -43,16 +45,17 @@ A side names one writer of a conversation: `a` is the agent, `m` is the owner at
 | `lastcorp/ChatThread` | hash the agent's id, range the side | that side | `count`, `last_at`, `last_preview`; side `a` also `state`, `summary`, `delivered_json` |
 | `lastcorp/ChatMessage` | hash the agent's id, range `<side>#<n as 8 digits>` | that side | `msg_id`, `subject`, `body`, `sent_at` |
 
-The phone reads the roster, then each agent's thread record for side `a` and every owner side, then the newest 40 messages of each side by number, and merges them by `sent_at`.
+The phone reads the roster, then each agent's thread record for side `a` and every owner side, then the newest 40 messages of each side by number, and merges them by `sent_at`. When a side has more than 40, the conversation starts at the latest first-read message of such a side, so the part that is shown has no holes.
 
-To send, the phone writes the message at its side's `count + 1`, then its thread record with the new count. A message that already sits above the count was left by a write that stopped between the two; the phone adds it to the count and does not overwrite it. The Mac puts the message in the agent's inbox and raises `delivered_json` for the phone's side; the app then shows "Delivered".
+To send, the phone writes the message at its side's `count + 1`, then its thread record with the new count. A message that already sits above the count was left by a write that stopped between the two; the phone adds it to the count and does not overwrite it. It does that on every read of the chats, and when the newest such message has the text being sent, the send finishes that message and writes no second one. The Mac puts the message in the agent's inbox and raises `delivered_json` for the phone's side; the app then shows "Delivered".
 
 ## What it does not do
 
 - No attachments, and message text is shown as written (markdown is not rendered).
 - Owner and agent only: it does not show mail between agents, the digest, or work items.
 - A conversation shows the newest 40 messages of each side, not the whole history.
-- Read state is local: the unread count is the agent's message count minus the count this phone last showed. Nothing about it is written to the database, so another device does not see it.
+- Read state is local: the unread count is the agent's message count minus the count this phone last showed. What is there when the phone connects counts as shown; an agent that joins later starts with nothing shown.
+- A link in an agent's message opens only when it is a web link (`http` or `https`), and only after the app asked with the host's name. Nothing about it is written to the database, so another device does not see it.
 - No notifications. The app syncs while it is open, every 15 seconds and on pull to refresh.
 
 ## Build
@@ -69,4 +72,4 @@ CI builds LastDB and the app (`.github/workflows/ios.yml`) and keeps the simulat
 | `LASTCORP_PROOF` | `1`: write `Documents/stage.json` and print `LASTCORP_STAGE <json>` when the app stops at the first screen (`{"stage":"welcome","database_name":"lastcorp-chat"}`) or cannot connect (`"stage":"connect_failed"` with an `error` text); after the first read that finds a roster write `Documents/proof.json` and print `LASTCORP_PROOF <json>`, which includes `hello_written` |
 | `LASTCORP_PROOF_MESSAGE_AGENT` | with the proof: send one message to this agent id, the way the composer sends it |
 
-The app writes `Documents/node-key.txt` when its node is open. A phone that is not connected has no node and writes no such file. With `xcrun simctl launch`, prefix a variable with `SIMCTL_CHILD_`. The reports never hold the connect code, the seed or the share link.
+With `LASTCORP_PROOF=1` the app also writes `Documents/node-key.txt` and prints `LASTCORP_NODE_KEY <key>` when its node is open. A phone that is not connected has no node and writes no such file. Without the variable the app writes none of these. With `xcrun simctl launch`, prefix a variable with `SIMCTL_CHILD_`. The reports never hold the connect code, the seed or the share link.

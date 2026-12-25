@@ -17,13 +17,16 @@ private enum ConversationEntry: Identifiable {
 
 struct ConversationView: View {
     @EnvironmentObject private var model: AppModel
+    /// The system's way to open an address. The messages get a stricter one below.
+    @Environment(\.openURL) private var openURL
     let thread: AgentThread
     @Binding var draft: String
     /// Set where the conversation was pushed over the list.
     let onBack: (() -> Void)?
-    @State private var sending = false
-    @State private var sendError = ""
     @State private var showingAbout = false
+    /// A web link of a message, held until the owner says to open it.
+    @State private var askedLink: URL?
+    @State private var askedHost = ""
 
     private static let bottomID = "conversation-bottom"
 
@@ -48,8 +51,23 @@ struct ConversationView: View {
         return out
     }
 
+    private var sendError: String { model.sendErrors[thread.id] ?? "" }
+
     private var canSend: Bool {
-        !sending && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        !model.sending.contains(thread.id) && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// A link in a message opens nothing by itself. A web link asks first and names its
+    /// host; a link of any other kind does nothing.
+    private var linkGate: OpenURLAction {
+        OpenURLAction { url in
+            let scheme = url.scheme?.lowercased() ?? ""
+            if scheme == "http" || scheme == "https", let host = url.host, !host.isEmpty {
+                askedHost = host
+                askedLink = url
+            }
+            return .handled
+        }
     }
 
     var body: some View {
@@ -85,6 +103,7 @@ struct ConversationView: View {
                 .padding(.vertical, 14)
             }
             .defaultScrollAnchor(.bottom)
+            .environment(\.openURL, linkGate)
             .onAppear {
                 proxy.scrollTo(Self.bottomID, anchor: .bottom)
             }
@@ -109,6 +128,19 @@ struct ConversationView: View {
         .toolbar(.hidden, for: .navigationBar)
         .sheet(isPresented: $showingAbout) {
             AboutAgentView(thread: thread)
+        }
+        .alert(
+            Text(verbatim: "Open " + askedHost + "?"),
+            isPresented: Binding(
+                get: { askedLink != nil },
+                set: { if !$0 { askedLink = nil } }
+            ),
+            presenting: askedLink
+        ) { url in
+            Button("Open") { openURL(url) }
+            Button("Cancel", role: .cancel) {}
+        } message: { url in
+            Text(verbatim: String(url.absoluteString.prefix(300)))
         }
     }
 
@@ -174,6 +206,11 @@ struct ConversationView: View {
 
     private var composer: some View {
         VStack(alignment: .leading, spacing: 6) {
+            if model.waitingForMac {
+                Text("Waiting for your Mac. Messages will send when it is back.")
+                    .font(.footnote)
+                    .foregroundStyle(Palette.secondary)
+            }
             if !sendError.isEmpty {
                 Text(verbatim: "Not sent: " + sendError)
                     .font(.footnote)
@@ -217,17 +254,8 @@ struct ConversationView: View {
     }
 
     private func send() {
-        let text = draft
-        sending = true
-        sendError = ""
-        Task {
-            if let problem = await model.send(to: thread.id, body: text) {
-                sendError = problem
-            } else if draft == text {
-                draft = ""
-            }
-            sending = false
-        }
+        let agentID = thread.id
+        Task { await model.send(to: agentID) }
     }
 }
 
