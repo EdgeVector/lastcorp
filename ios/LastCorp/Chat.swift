@@ -122,6 +122,28 @@ enum ChatTime {
 struct ChatAgent: Identifiable, Hashable {
     var id: String
     var name: String
+    /// The roster's short name for lists. Empty when the roster has none.
+    var short = ""
+    /// The agent's 0-based position in the roster. An avatar takes its color from it.
+    var tint = 0
+
+    var displayName: String { short.isEmpty ? name : short }
+
+    /// The first letters of the first two words of `displayName`, or the first two letters of
+    /// its only word. A part with no letters, such as "&", is not a word.
+    var initials: String {
+        let words = displayName
+            .split(whereSeparator: { $0.isWhitespace || $0 == "-" || $0 == "/" || $0 == "_" })
+            .map { $0.filter(\.isLetter) }
+            .filter { !$0.isEmpty }
+        let letters: String
+        if words.count >= 2 {
+            letters = String(words[0].prefix(1)) + String(words[1].prefix(1))
+        } else {
+            letters = String((words.first ?? id).prefix(2))
+        }
+        return letters.uppercased()
+    }
 }
 
 /// One side's ChatThread record.
@@ -138,6 +160,10 @@ struct AgentThread: Identifiable, Equatable {
     var state = ""
     var summary = ""
     var updatedAt = ""
+    /// One sentence for the owner about what the agent is doing or last finished.
+    var headline = ""
+    /// When the agent's state or summary last changed.
+    var activeAt = ""
     /// Owner side -> the highest message number the Mac has delivered to the agent.
     var delivered: [String: Int] = [:]
     var sides: [String: SideThread] = [:]
@@ -167,6 +193,13 @@ struct AgentThread: Identifiable, Equatable {
     }
 
     var newestDate: Date? { newest.flatMap { ChatTime.parse($0.lastAt) } }
+
+    var statusLine: String { headline.isEmpty ? summary : headline }
+
+    /// `active_at`, else `updated_at`, else the newest message time.
+    var activeDate: Date? {
+        ChatTime.parse(activeAt) ?? ChatTime.parse(updatedAt) ?? newestDate
+    }
 }
 
 struct ChatMessage: Identifiable, Equatable {
@@ -191,6 +224,11 @@ struct ChatState: Equatable {
 
     func thread(_ agentID: String) -> AgentThread? {
         threads.first { $0.id == agentID }
+    }
+
+    /// The latest activity or message time over all threads.
+    var lastActivity: Date? {
+        threads.flatMap { [$0.activeDate, $0.newestDate] }.compactMap { $0 }.max()
     }
 }
 
@@ -259,7 +297,12 @@ enum ChatStore {
                 else { continue }
                 seen.insert(id)
                 let name = (entry["name"] as? String) ?? ""
-                var thread = AgentThread(agent: ChatAgent(id: id, name: name.isEmpty ? id : name))
+                var thread = AgentThread(agent: ChatAgent(
+                    id: id,
+                    name: name.isEmpty ? id : name,
+                    short: (entry["short"] as? String) ?? "",
+                    tint: state.threads.count
+                ))
                 for side in [ChatKeys.agentSide] + sides {
                     guard let record = try PhoneSession.fetch(
                         node, database: database, schema: ChatSchema.thread, hash: id, range: side
@@ -275,6 +318,8 @@ enum ChatStore {
                         thread.state = row.string("state")
                         thread.summary = row.string("summary")
                         thread.updatedAt = row.string("updated_at")
+                        thread.headline = row.string("headline")
+                        thread.activeAt = row.string("active_at")
                         for (owner, number) in (row.nested("delivered_json") as? [String: Any]) ?? [:] {
                             thread.delivered[owner] = Fields.int(number)
                         }

@@ -90,7 +90,7 @@ struct ConversationView: View {
                             )
                         }
                     }
-                    if !thread.summary.isEmpty {
+                    if !thread.statusLine.isEmpty {
                         NowCard(thread: thread)
                     } else if thread.isWorking {
                         WorkingBubble()
@@ -166,10 +166,11 @@ struct ConversationView: View {
             HStack(alignment: .center, spacing: 14) {
                 Avatar(agent: thread.agent, size: 42, working: thread.isWorking, surface: Palette.charcoal)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(verbatim: thread.agent.name)
+                    Text(verbatim: thread.agent.displayName)
                         .font(.headline.weight(.bold))
                         .foregroundStyle(Palette.paper)
                         .lineLimit(1)
+                        .accessibilityLabel(Text(verbatim: thread.agent.name))
                     if !status.isEmpty {
                         Text(verbatim: status)
                             .font(.caption.weight(.semibold))
@@ -323,9 +324,16 @@ private struct NowCard: View {
                     .font(.caption2.weight(.heavy))
                     .tracking(0.8)
                     .foregroundStyle(Palette.secondary)
-                Text(verbatim: thread.summary)
-                    .font(.footnote)
-                    .foregroundStyle(Palette.ink)
+                if !thread.headline.isEmpty && thread.headline != thread.summary {
+                    Text(verbatim: thread.headline)
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(Palette.ink)
+                }
+                if !thread.summary.isEmpty {
+                    Text(verbatim: thread.summary)
+                        .font(.footnote)
+                        .foregroundStyle(Palette.ink)
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             if thread.isWorking {
@@ -397,6 +405,12 @@ struct AboutAgentView: View {
                         .font(.title2.weight(.bold))
                         .foregroundStyle(Palette.ink)
                         .multilineTextAlignment(.center)
+                    if thread.agent.displayName != thread.agent.name {
+                        Text(verbatim: thread.agent.displayName)
+                            .font(.callout)
+                            .foregroundStyle(Palette.secondary)
+                            .multilineTextAlignment(.center)
+                    }
                     VStack(spacing: 0) {
                         row("State", thread.state.isEmpty ? "Unknown" : ChatFormat.state(thread.state))
                         Rectangle()

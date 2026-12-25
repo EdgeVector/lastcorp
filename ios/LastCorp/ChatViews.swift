@@ -70,7 +70,8 @@ struct ChatsView: View {
             }
         }
         return kept.sorted { left, right in
-            switch (left.newestDate, right.newestDate) {
+            // The time a row shows is the time it sorts by.
+            switch (left.newestDate ?? left.activeDate, right.newestDate ?? right.activeDate) {
             case let (leftDate?, rightDate?):
                 if leftDate != rightDate { return leftDate > rightDate }
             case (_?, nil):
@@ -101,6 +102,23 @@ struct ChatsView: View {
         return rows.isEmpty ? "No conversations match this filter." : ""
     }
 
+    /// The lines of the "Today" section under the rows. Empty when the section is not shown.
+    private var todayLines: [String] {
+        guard filter == .all, !threads.isEmpty else { return [] }
+        var lines: [String] = []
+        if needsYouCount > 0 {
+            lines.append(needsYouCount == 1
+                ? "1 conversation needs you"
+                : String(needsYouCount) + " conversations need you")
+        }
+        if workingCount > 0 {
+            lines.append(workingCount == 1
+                ? "1 agent is working"
+                : String(workingCount) + " agents are working")
+        }
+        return lines.isEmpty ? ["Nothing is waiting for you."] : lines
+    }
+
     private func title(_ item: ChatFilter) -> String {
         let count: Int
         switch item {
@@ -128,7 +146,11 @@ struct ChatsView: View {
         )) {
             VStack(spacing: 0) {
                 VStack(alignment: .leading, spacing: 14) {
-                    ChatsHeader(working: workingCount, total: threads.count) {
+                    ChatsHeader(
+                        working: workingCount,
+                        total: threads.count,
+                        lastActivity: model.chat.lastActivity
+                    ) {
                         composing = true
                     }
                     if let pinned {
@@ -147,7 +169,8 @@ struct ChatsView: View {
                         rows: rows,
                         selection: nil,
                         onCharcoal: false,
-                        emptyText: emptyText
+                        emptyText: emptyText,
+                        today: todayLines
                     ) { agentID in
                         selection = agentID
                     }
@@ -169,7 +192,11 @@ struct ChatsView: View {
     private var wide: some View {
         HStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 0) {
-                ChatsHeader(working: workingCount, total: threads.count) {
+                ChatsHeader(
+                    working: workingCount,
+                    total: threads.count,
+                    lastActivity: model.chat.lastActivity
+                ) {
                     composing = true
                 }
                 .padding(.horizontal, 20)
@@ -180,7 +207,8 @@ struct ChatsView: View {
                     rows: rows,
                     selection: selection,
                     onCharcoal: true,
-                    emptyText: emptyText
+                    emptyText: emptyText,
+                    today: todayLines
                 ) { agentID in
                     selection = agentID
                 }
@@ -272,6 +300,7 @@ struct ChatsView: View {
 private struct ChatsHeader: View {
     let working: Int
     let total: Int
+    let lastActivity: Date?
     let compose: () -> Void
 
     private var pulseLabel: AttributedString {
@@ -280,6 +309,14 @@ private struct ChatsHeader: View {
         var rest = AttributedString("  ·  " + String(max(0, total - working)) + " resting")
         rest.swiftUI.foregroundColor = Palette.dim
         return lead + rest
+    }
+
+    private var restingLine: String {
+        guard let lastActivity else { return "Everyone is resting" }
+        let time = Calendar.current.isDateInYesterday(lastActivity)
+            ? "yesterday"
+            : ChatFormat.listTime(lastActivity)
+        return "Everyone is resting · last activity " + time
     }
 
     var body: some View {
@@ -307,7 +344,11 @@ private struct ChatsHeader: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel("New message")
             }
-            if total > 0 {
+            if total > 0 && working == 0 {
+                Text(verbatim: restingLine)
+                    .font(.footnote)
+                    .foregroundStyle(Palette.dim)
+            } else if total > 0 {
                 VStack(alignment: .leading, spacing: 8) {
                     // One segment per agent, the working ones first.
                     HStack(spacing: total > 40 ? 1 : 4) {
@@ -337,18 +378,19 @@ private struct WorkingCard: View {
                 Avatar(agent: thread.agent, size: 44, working: true, surface: Palette.charcoal2)
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Text(verbatim: thread.agent.name)
+                        Text(verbatim: thread.agent.displayName)
                             .font(.subheadline.weight(.bold))
                             .foregroundStyle(Palette.paper)
                             .lineLimit(1)
+                            .accessibilityLabel(Text(verbatim: thread.agent.name))
                         Spacer(minLength: 8)
                         Text("working")
                             .font(.caption.weight(.bold))
                             .foregroundStyle(Palette.lime)
                             .lineLimit(1)
                     }
-                    if !thread.summary.isEmpty {
-                        Text(verbatim: ChatFormat.flat(thread.summary))
+                    if !thread.statusLine.isEmpty {
+                        Text(verbatim: ChatFormat.flat(thread.statusLine))
                             .font(.footnote)
                             .foregroundStyle(Palette.dim)
                             .lineLimit(2)
@@ -404,6 +446,7 @@ private struct ChatList: View {
     let selection: String?
     let onCharcoal: Bool
     let emptyText: String
+    let today: [String]
     let open: (String) -> Void
 
     init(
@@ -411,12 +454,14 @@ private struct ChatList: View {
         selection: String?,
         onCharcoal: Bool,
         emptyText: String,
+        today: [String],
         open: @escaping (String) -> Void
     ) {
         self.rows = rows
         self.selection = selection
         self.onCharcoal = onCharcoal
         self.emptyText = emptyText
+        self.today = today
         self.open = open
         Palette.tintRefreshSpinner(onCharcoal: onCharcoal)
     }
@@ -438,6 +483,9 @@ private struct ChatList: View {
                     .buttonStyle(.plain)
                     .accessibilityAddTraits(selection == thread.id ? .isSelected : [])
                 }
+                if !today.isEmpty {
+                    TodaySection(lines: today, onCharcoal: onCharcoal)
+                }
             }
             .padding(.horizontal, onCharcoal ? 12 : 0)
             .padding(.top, 4)
@@ -453,6 +501,29 @@ private struct ChatList: View {
             }
         }
         .refreshable { await model.refresh(force: true) }
+    }
+}
+
+/// A short summary under the last row. It is text only.
+private struct TodaySection: View {
+    let lines: [String]
+    let onCharcoal: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("Today")
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(onCharcoal ? Palette.paper : Palette.ink)
+            ForEach(lines, id: \.self) { line in
+                Text(verbatim: line)
+                    .font(.footnote)
+                    .foregroundStyle(onCharcoal ? Palette.dim : Palette.secondary)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, onCharcoal ? 12 : 20)
+        .padding(.top, 22)
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -482,7 +553,10 @@ private struct ChatRow: View {
             lead.swiftUI.foregroundColor = onCharcoal ? Palette.lime : Palette.ink
             out += lead
         }
-        let status = thread.isWorking ? ChatFormat.flat(thread.summary) : ChatFormat.subtitle(thread)
+        let now = ChatFormat.flat(thread.statusLine)
+        let status = thread.isWorking
+            ? now
+            : [ChatFormat.state(thread.state), now].filter { !$0.isEmpty }.joined(separator: " · ")
         var rest = AttributedString(preview.isEmpty ? status : preview)
         rest.swiftUI.foregroundColor = unread > 0 ? primary : quiet
         out += rest
@@ -494,12 +568,13 @@ private struct ChatRow: View {
             Avatar(agent: thread.agent, size: 46, working: thread.isWorking, surface: surface)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text(verbatim: thread.agent.name)
+                    Text(verbatim: thread.agent.displayName)
                         .font(.callout.weight(unread > 0 || thread.isWorking ? .bold : .semibold))
                         .foregroundStyle(primary)
                         .lineLimit(1)
+                        .accessibilityLabel(Text(verbatim: thread.agent.name))
                     Spacer(minLength: 8)
-                    if let date = thread.newestDate {
+                    if let date = thread.newestDate ?? thread.activeDate {
                         Text(verbatim: ChatFormat.listTime(date))
                             .font(.caption)
                             .foregroundStyle(quiet)
