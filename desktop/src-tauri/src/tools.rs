@@ -28,6 +28,8 @@ const BUN_IN_ARCHIVE: &str = "bun-darwin-aarch64/bun";
 const MAX_BUN_BYTES: u64 = 128 * 1024 * 1024;
 
 const XCODE_SELECT: &str = "/usr/bin/xcode-select";
+const DEVELOPER_TOOLS_INSTALLER: &str =
+    "/System/Library/CoreServices/Install Command Line Developer Tools.app/";
 
 fn home() -> Result<PathBuf, String> {
     std::env::var_os("HOME")
@@ -50,13 +52,32 @@ pub fn developer_tools() -> bool {
 }
 
 /// Open Apple's installer for the developer tools. It shows its own window and does the work.
-pub fn ask_for_developer_tools() {
-    let _ = Command::new(XCODE_SELECT)
+/// The command only reports whether macOS accepted the request; installation is observed
+/// separately with [`developer_tools`] and [`developer_tools_installer_open`].
+pub fn ask_for_developer_tools() -> Result<(), String> {
+    let status = Command::new(XCODE_SELECT)
         .arg("--install")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status();
+        .status()
+        .map_err(|_| "Apple's developer-tools installer did not open. Try again.".to_owned())?;
+    if !status.success() {
+        return Err("Apple's developer-tools installer did not open. Try again.".to_owned());
+    }
+    Ok(())
+}
+
+/// Whether Apple's command-line-tools installer window or its installation is still active.
+/// `pgrep` writes nothing: LastCorp observes only whether the Apple-owned process exists.
+pub fn developer_tools_installer_open() -> bool {
+    Command::new("/usr/bin/pgrep")
+        .args(["-f", DEVELOPER_TOOLS_INSTALLER])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
 }
 
 pub fn has_bun() -> bool {

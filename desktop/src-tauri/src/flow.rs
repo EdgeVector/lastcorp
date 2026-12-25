@@ -34,6 +34,8 @@ const NOTICES_MARKER: &str = "notices-pending";
 const SERVE_WAIT: Duration = Duration::from_secs(120);
 /// Apple's installer downloads the developer tools. On a slow line that takes a long time.
 const TOOLS_WAIT: Duration = Duration::from_secs(2 * 60 * 60);
+/// Give macOS a moment to show the installer process after `xcode-select --install` returns.
+const TOOLS_LAUNCH_WAIT: Duration = Duration::from_secs(10);
 /// How long Codex's sign-in page may stay open in the browser.
 const SIGN_IN_WAIT: Duration = Duration::from_secs(15 * 60);
 /// The same wait when no person is there (`LASTCORP_DESKTOP_AUTORUN`).
@@ -51,11 +53,19 @@ pub struct Shared {
 struct Inner {
     status: Status,
     busy: bool,
+    retry: Retry,
     company: Option<Child>,
     /// The owner said not now to the sign-in. It holds until the app quits.
     ai_skipped: bool,
     /// Codex's sign-in, while the browser shows ChatGPT's page.
     sign_in: Option<Child>,
+}
+
+#[derive(Clone, Copy, Default)]
+enum Retry {
+    #[default]
+    Run,
+    DeveloperTools,
 }
 
 pub fn autorun() -> bool {
@@ -78,6 +88,16 @@ fn enter(app: &AppHandle, state: State, message: &str) {
         s.state = state;
         s.message = message.to_owned();
         s.error = None;
+    });
+}
+
+fn fail_tools(app: &AppHandle, message: String) {
+    let shared = app.state::<Shared>();
+    shared.inner.lock().unwrap_or_else(|e| e.into_inner()).retry = Retry::DeveloperTools;
+    update(app, |s| {
+        s.state = State::Failed;
+        s.message = "Apple's developer tools are not installed".to_owned();
+        s.error = Some(message);
     });
 }
 
@@ -172,6 +192,7 @@ fn run(app: &AppHandle, may_install: bool) {
     let outcome = drive(app, may_install);
     shared.inner.lock().unwrap_or_else(|e| e.into_inner()).busy = false;
     if let Err(message) = outcome {
+        shared.inner.lock().unwrap_or_else(|e| e.into_inner()).retry = Retry::Run;
         update(app, |s| {
             s.state = State::Failed;
             s.error = Some(message);
@@ -211,27 +232,50 @@ fn press_tools(app: &AppHandle) {
                 return;
             }
             inner.busy = true;
+            inner.retry = Retry::Run;
+        }
+        if let Err(message) = tools::ask_for_developer_tools() {
+            app.state::<Shared>()
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .busy = false;
+            fail_tools(&app, message);
+            return;
         }
         enter(
             &app,
             State::Installing,
-            "Apple is installing its developer tools. Follow Apple's window; LastCorp goes on when it is done",
+            "Apple's developer-tools installer is open. Choose Install in Apple's window. The download may take a while; LastCorp continues when it finishes",
         );
-        tools::ask_for_developer_tools();
         let started = Instant::now();
-        while !tools::developer_tools() && started.elapsed() < TOOLS_WAIT {
-            std::thread::sleep(Duration::from_secs(5));
-        }
+        let mut installer_seen = false;
+        let outcome = loop {
+            if tools::developer_tools() {
+                break Ok(());
+            }
+            let installer_open = tools::developer_tools_installer_open();
+            installer_seen |= installer_open;
+            if !installer_open && (installer_seen || started.elapsed() >= TOOLS_LAUNCH_WAIT) {
+                break Err("Apple's developer tools are not installed. Try again.".to_owned());
+            }
+            if started.elapsed() >= TOOLS_WAIT {
+                break Err("Apple's developer-tools installation timed out. Try again.".to_owned());
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        };
         app.state::<Shared>()
             .inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .busy = false;
-        if tools::developer_tools() {
-            step_done(&app, "developer_tools_installed");
+        match outcome {
+            Ok(()) => {
+                step_done(&app, "developer_tools_installed");
+                run(&app, false);
+            }
+            Err(message) => fail_tools(&app, message),
         }
-        // Without the tools this shows the button again.
-        run(&app, false);
     });
 }
 
@@ -423,7 +467,16 @@ pub fn acknowledge_notices(app: AppHandle) {
 
 #[tauri::command]
 pub fn retry(app: AppHandle) {
-    in_background(&app, |app| run(&app, false));
+    let retry = app
+        .state::<Shared>()
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retry;
+    match retry {
+        Retry::Run => in_background(&app, |app| run(&app, false)),
+        Retry::DeveloperTools => press_tools(&app),
+    }
 }
 
 /// The page's address while the window shows it, and whether another process serves it.
