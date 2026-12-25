@@ -376,18 +376,6 @@ impl OperationalReadiness {
     }
 }
 
-/// At most one new look at every program's sign-in each minute, and only while no
-/// provider is ready.
-fn auth_refresh_due() -> bool {
-    static LAST: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
-    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    if last.is_some_and(|at| at.elapsed() < Duration::from_secs(60)) {
-        return false;
-    }
-    *last = Some(Instant::now());
-    true
-}
-
 fn has_health_backoff(status: &str) -> bool {
     matches!(status, "exhausted" | "rate_limited" | "transient_errors")
 }
@@ -891,12 +879,11 @@ impl AgentRouter {
         &self,
     ) -> Result<(Option<Value>, OperationalReadiness), LastDbError> {
         self.ensure_operational_providers().await?;
-        let mut chosen = self.first_ready_provider().await?;
-        // A sign-in made while the server runs shows only in a new look at the programs.
-        if chosen.0.is_none() && auth_refresh_due() {
-            self.refresh_zero_token_auth().await?;
-            chosen = self.first_ready_provider().await?;
-        }
+        // A stored ready state is not authentication. Reconfirm every program's
+        // zero-token sign-in before deterministic selection, so a revoked or
+        // indeterminate session can never start an acting turn.
+        self.refresh_zero_token_auth().await?;
+        let chosen = self.first_ready_provider().await?;
         let (provider, mut readiness) = chosen;
         if matches!(&readiness, OperationalReadiness::Ready) {
             readiness = match crate::provider_host::readiness().await {
@@ -1459,7 +1446,11 @@ async fn check_provider_auth_zero_token(provider_id: &str) -> (String, bool, Str
                 }
                 return (bin, false, truncate_clean(&combined, 120));
             }
-            (bin, true, "Installed".to_string())
+            (
+                bin,
+                false,
+                "Codex did not answer its sign-in check".to_string(),
+            )
         }
         "claude" => {
             let tok = resolve_claude_oauth_token().await;
@@ -1494,7 +1485,11 @@ async fn check_provider_auth_zero_token(provider_id: &str) -> (String, bool, Str
                         .to_string(),
                 );
             }
-            (bin, tok.is_some(), "Claude CLI installed".to_string())
+            (
+                bin,
+                false,
+                "Claude did not answer its sign-in check".to_string(),
+            )
         }
         "agy" => {
             let mut cmd = Command::new(&bin);
