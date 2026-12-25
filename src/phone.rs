@@ -34,7 +34,10 @@ const SIDE_PREFIX: &str = "p-";
 const SIDE_HEX: usize = 8;
 /// How long a code can be used.
 const CODE_LIFE: Duration = Duration::from_secs(300);
-/// How long the phone's grant is renewed.
+/// How long the grant of a code lasts before its phone says hello. Removing a member only
+/// stops renewal, so this is what ends the access of a code that nobody used.
+const TRIAL_MS: u64 = 600 * 1000;
+/// How long the grant of a phone that said hello is renewed.
 const RENEW_MS: u64 = 365 * 24 * 60 * 60 * 1000;
 /// The wait before another try to end a grant that could not be ended.
 const REMOVE_RETRY: Duration = Duration::from_secs(60);
@@ -129,6 +132,7 @@ impl Phones {
         if let Some(old) = self.pending() {
             // A phone that said hello while no page asked keeps its access.
             if self.said_hello(&old.side).await? {
+                self.keep(&old.node_key).await?;
                 *self.stage() = Stage::Connected { side: old.side };
             } else {
                 self.end_grant(&old.node_key).await?;
@@ -139,7 +143,7 @@ impl Phones {
         let side = side_of(&node_key);
         self.0
             .db
-            .grant_write(&node_key, now_epoch_ms() + RENEW_MS)
+            .grant_write(&node_key, Some(TRIAL_MS), None)
             .await
             .map_err(readable)?;
         let shown = match self.code_for(&seed).await {
@@ -196,10 +200,13 @@ impl Phones {
             };
             // The phone may have said hello while no page asked.
             let reason = match self.said_hello(&pending.side).await {
-                Ok(true) => {
-                    self.settle(id, Stage::Connected { side: pending.side });
-                    return;
-                }
+                Ok(true) => match self.keep(&pending.node_key).await {
+                    Ok(()) => {
+                        self.settle(id, Stage::Connected { side: pending.side });
+                        return;
+                    }
+                    Err(e) => e.code,
+                },
                 Ok(false) => match self.end_grant(&pending.node_key).await {
                     Ok(()) => {
                         self.settle(id, Stage::Expired { side: pending.side });
@@ -230,6 +237,15 @@ impl Phones {
         }
     }
 
+    /// The phone said hello: its grant is renewed from now on.
+    async fn keep(&self, node_key: &str) -> Result<(), LastDbError> {
+        self.0
+            .db
+            .grant_write(node_key, None, Some(now_epoch_ms() + RENEW_MS))
+            .await
+            .map_err(readable)
+    }
+
     async fn end_grant(&self, node_key: &str) -> Result<(), LastDbError> {
         // A key that holds no grant needs no removal.
         self.0
@@ -255,7 +271,9 @@ impl Phones {
         if let Some(pending) = self.pending() {
             let now = now_epoch_ms();
             // At the end of the code's life the expiry task decides, with one last look.
-            if now < pending.expires_at_ms && self.said_hello(&pending.side).await.unwrap_or(false)
+            if now < pending.expires_at_ms
+                && self.said_hello(&pending.side).await.unwrap_or(false)
+                && self.keep(&pending.node_key).await.is_ok()
             {
                 self.settle(
                     pending.id,

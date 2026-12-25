@@ -756,16 +756,20 @@ impl LastDbClient {
     }
 
     /// Let the node with `node_key` write this client's database (`POST /app/v6/x/databases`,
-    /// action `grant`). The node renews the grant, one period at a time, until `renew_until_ms`.
+    /// action `grant`). With `period_ms` the grant ends that long from now, else after the
+    /// node's default period. With `renew_until_ms` the node renews the grant, one period at a
+    /// time, until then; without it the grant ends by itself.
     /// A busy refusal is sent once more only, so that the caller answers soon.
     pub async fn grant_write(
         &self,
         node_key: &str,
-        renew_until_ms: u64,
+        period_ms: Option<u64>,
+        renew_until_ms: Option<u64>,
     ) -> Result<(), LastDbError> {
         let mut request = DatabasesGrantRequest::new(Self::grantee(node_key)?, Role::Write);
         request.database = self.selector();
-        request.renew_until_ms = Some(renew_until_ms);
+        request.period_ms = period_ms;
+        request.renew_until_ms = renew_until_ms;
         let options = CallOptions {
             retry: Some(Retry {
                 attempts: 2,
