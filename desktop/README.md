@@ -84,7 +84,7 @@ care of each (`src-tauri/src/tools.rs`).
 |---|---|---|
 | Apple's developer tools | LastDB fetches each app's source with `git`, and on a Mac `git` comes with these tools. | When `xcode-select -p` finds none, the window says so and shows **Install Apple's tools**. The button runs `xcode-select --install`, which opens Apple's own installer. The app waits, up to two hours, and goes on when the tools are there. |
 | Bun | The install steps of the apps LastCorp depends on call `bun`. | When no `bun` is in the folders the app searches, it downloads Bun 1.3.10 for Apple Silicon from Bun's releases on GitHub, checks the file against the SHA-256 that Bun published for it (the value is in the source), and puts `bun` in `~/.bun/bin`, the folder Bun's own installer uses. It edits no shell file. A Mac that has Bun keeps its own. |
-| The helper | LastCorp runs inside LastDB's sandbox and cannot start a program from there. Each turn of an employee is run by an AI program on the Mac (Codex). The helper is a small login service outside the sandbox: LastCorp hands it a turn, it starts the AI program and hands the answer back. | After the app has started the server, it runs the installed LastCorp's own `provider-host status`. When the helper is missing, or runs an older LastCorp than the one installed, the app runs `provider-host install`. That happens at every start of the server, because LastDB replaces LastCorp with newer versions by itself. |
+| The helper | LastCorp runs inside LastDB's sandbox and cannot start a program from there. Each turn of an employee is run by a supported AI program on the Mac. The helper is a small login service outside the sandbox: LastCorp hands it a turn, it starts the AI program and hands the answer back. | After the app has started the server, it runs the installed LastCorp's own `provider-host status`. When the helper is missing, or runs an older LastCorp than the one installed, the app runs `provider-host install`. That happens at every start of the server, because LastDB replaces LastCorp with newer versions by itself. |
 
 The helper is the login service `com.lastdb.lastcorp.provider-host`
 (`~/Library/LaunchAgents`). It keeps running when the app quits.
@@ -162,8 +162,9 @@ It pins no key and no hash of the script.
 ## What a Mac still needs
 
 - Apple Silicon. LastDB has no Intel build.
-- A paid ChatGPT plan. The app installs Codex and opens the sign-in; the account is the
-  owner's. LastCorp runs employees' turns with Codex only.
+- An account that can use at least one supported AI program: ChatGPT (Codex), Claude (Claude
+  Code), Google (Antigravity) or Grok (Grok Build). The app installs the program the owner
+  chooses and opens its own sign-in.
 
 A program started from the Finder gets a short `PATH`, so the app adds `~/.bun/bin`,
 `~/.local/bin`, `~/.cargo/bin` and the Homebrew folders for the commands it runs.
