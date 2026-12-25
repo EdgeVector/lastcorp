@@ -73,7 +73,10 @@ if command -v bun >/dev/null 2>&1 || [ -e "$HOME/.bun/bin/bun" ] || [ -e /opt/ho
   fail "Bun is already on this machine, so the app would not install it"
 fi
 helper_label="com.lastdb.lastcorp.provider-host"
-shell_files() { cat "$HOME/.zshrc" "$HOME/.zprofile" "$HOME/.zshenv" "$HOME/.bash_profile" "$HOME/.bashrc" "$HOME/.profile" 2>/dev/null | shasum -a 256; }
+# One checksum over the shell files that exist. A missing file adds nothing.
+shell_files() {
+  { cat "$HOME/.zshrc" "$HOME/.zprofile" "$HOME/.zshenv" "$HOME/.bash_profile" "$HOME/.bashrc" "$HOME/.profile" 2>/dev/null || true; } | shasum -a 256
+}
 shell_before="$(shell_files)"
 if [ -e "$HOME/Library/LaunchAgents/$helper_label.plist" ]; then
   fail "the helper is already installed on this machine"
@@ -209,7 +212,7 @@ jq -e '.provider_host == "running" and .accepting == true and .matching_binary =
   fail "the helper does not run the installed LastCorp: $(jq -c . "$out/helper-status.json")"
 helper_pid="$(jq -r '.pid' "$out/helper-status.json")"
 helper_now() {
-  "$apps/lastcorp/current/source/dist/lastcorp" provider-host status --data-dir "$apps/lastcorp/data" 2>/dev/null |
+  { "$apps/lastcorp/current/source/dist/lastcorp" provider-host status --data-dir "$apps/lastcorp/data" 2>/dev/null || true; } |
     jq -r 'select(.provider_host == "running" and .accepting == true) | .pid'
 }
 helper="the app installed it as a login service; it runs the installed LastCorp (PID $helper_pid)"
