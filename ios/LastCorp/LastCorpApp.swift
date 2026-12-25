@@ -534,7 +534,6 @@ final class AppModel: ObservableObject {
         sending.insert(agentID)
         defer { sending.remove(agentID) }
         sendErrors[agentID] = nil
-        stranded[agentID] = nil
         do {
             let outcome = try await ChatStore.send(
                 session: session, database: database, agentID: agentID, phoneSide: side, body: text
@@ -542,6 +541,8 @@ final class AppModel: ObservableObject {
             guard self.database == database else { return }
             switch outcome {
             case .sent:
+                // A message stranded earlier stays tracked until a send or a read settles it.
+                stranded[agentID] = nil
                 if drafts[agentID] == text {
                     drafts[agentID] = ""
                 }
