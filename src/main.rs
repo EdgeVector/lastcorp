@@ -8,6 +8,7 @@ mod files;
 mod github;
 mod lastdb;
 mod live;
+mod log_prune;
 mod news;
 mod open;
 mod process_identity;
@@ -353,6 +354,7 @@ async fn serve(db: LastDbClient, args: &[String]) -> Result<(), Box<dyn std::err
     let router = Arc::new(router::AgentRouter::new(db.clone()));
     router.bootstrap().await?;
     let runtime = shifts::Runtime::start(db.clone(), router).await?;
+    log_prune::spawn(db.clone());
     spawn_rollover_watchdog(db.socket_path(), pid_file);
     println!("LastCorp is live at http://127.0.0.1:{port}");
     axum::serve(listener, web::build_router(runtime, port)).await?;

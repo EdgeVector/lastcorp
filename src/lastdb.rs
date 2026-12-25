@@ -9,8 +9,9 @@
 
 use lastdb_api::limits::READS_PER_REQUEST;
 use lastdb_api::{
-    DatabaseName, KeyInput, OrderValue, Range, RangeAll, RangeFieldPrefix, RangePrefix,
-    RangeSorted, ReadByKey, ReadByRange, ReadKeyList, ReadRecordsPage, Record, SchemaName,
+    DatabaseName, KeyInput, OrderValue, Range, RangeAll, RangeBounds, RangeFieldPrefix,
+    RangePrefix, RangeSorted, ReadByKey, ReadByRange, ReadKeyList, ReadRecordsPage, Record,
+    SchemaName,
 };
 use lastdb_app_client::{
     ApiError, CallOptions, ChangesRequest, Client, Error, ErrorCode, ReadItem, ReadRequest,
@@ -201,7 +202,7 @@ pub use lastdb_app_client::ChangesReply;
 /// Constructors of the contract mutation types (`WriteItem`, `KeyInput`). The app sends the
 /// primary key and the complete record; LastDB computes the entries of marked fields.
 pub mod mutation {
-    use lastdb_api::{FieldValues, KeyInput, SchemaName, WriteCreate, WriteReplace};
+    use lastdb_api::{FieldValues, KeyInput, SchemaName, WriteCreate, WriteDelete, WriteReplace};
     use lastdb_app_client::WriteItem;
     use serde_json::{Map, Value};
 
@@ -258,6 +259,15 @@ pub mod mutation {
             SchemaName(schema.to_owned()),
             key,
             FieldValues(record),
+            revision.to_owned(),
+        ))
+    }
+
+    /// `op: delete` at `revision`.
+    pub fn delete(schema: &str, key: KeyInput, revision: &str) -> WriteItem {
+        WriteItem::Delete(WriteDelete::new(
+            SchemaName(schema.to_owned()),
+            key,
             revision.to_owned(),
         ))
     }
@@ -537,6 +547,45 @@ impl LastDbClient {
     ) -> Result<RangePage, LastDbError> {
         self.read_range_item(range_read(schema, Some(hash), prefix, via, cursor, limit))
             .await
+    }
+
+    /// One page of the records under `hash` whose range is from `start` (included) up to
+    /// `end` (not included), in range order.
+    pub async fn read_range_bounds(
+        &self,
+        schema: &str,
+        hash: &str,
+        start: &str,
+        end: &str,
+        limit: usize,
+    ) -> Result<Vec<StoredRecord>, LastDbError> {
+        let range = Range::Bounds(RangeBounds::new(
+            hash.to_owned(),
+            start.to_owned(),
+            end.to_owned(),
+        ));
+        let mut read = ReadByRange::new(SchemaName(schema.to_owned()), range);
+        read.limit = Some(limit.min(1000));
+        Ok(self.read_range_item(ReadItem::ByRange(read)).await?.records)
+    }
+
+    /// Delete these records of one schema, each at the revision that was read, in one write.
+    pub async fn delete_records(
+        &self,
+        schema: &str,
+        records: &[StoredRecord],
+    ) -> Result<(), LastDbError> {
+        let mutations = records
+            .iter()
+            .map(|r| {
+                mutation::delete(
+                    schema,
+                    key_of(&r.key.hash, r.key.range.as_deref()),
+                    &r.revision,
+                )
+            })
+            .collect();
+        self.write_list(mutations).await.map(|_| ())
     }
 
     async fn read_range_item(&self, read: ReadItem) -> Result<RangePage, LastDbError> {
