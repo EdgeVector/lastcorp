@@ -21,6 +21,11 @@
 # names, and that after the first run the helper that runs model turns is a login service of
 # the installed LastCorp. The runner has Xcode, so the step that asks for Apple's developer
 # tools never runs here.
+#
+# The runner has no Codex. The proof checks that the app installs it with OpenAI's installer,
+# that the file carries OpenAI's signature, and that the app starts Codex's own sign-in, which
+# offers a page to sign in on. Nobody signs in on a runner, so the app then says not now, and
+# no employee takes a turn.
 set -euo pipefail
 
 source="$1"
@@ -71,6 +76,9 @@ done
 echo "== the Mac has no Bun and no helper =="
 if command -v bun >/dev/null 2>&1 || [ -e "$HOME/.bun/bin/bun" ] || [ -e /opt/homebrew/bin/bun ] || [ -e /usr/local/bin/bun ]; then
   fail "Bun is already on this machine, so the app would not install it"
+fi
+if command -v codex >/dev/null 2>&1 || [ -e "$HOME/.local/bin/codex" ] || [ -e /opt/homebrew/bin/codex ] || [ -e "$HOME/.codex" ]; then
+  fail "Codex is already on this machine, so the app would not install it"
 fi
 helper_label="com.lastdb.lastcorp.provider-host"
 # One checksum over the shell files that exist. A missing file adds nothing.
@@ -170,7 +178,7 @@ done
 took="$(( $(date +%s) - started ))"
 
 echo "== check the result from outside the app =="
-for step in lastdb_installed bun_installed app_set_up notices_acknowledged company_serving helper_installed; do
+for step in lastdb_installed bun_installed app_set_up notices_acknowledged helper_installed codex_installed sign_in_started ai_skipped company_serving; do
   jq -e --arg step "$step" '.steps | index($step) != null' "$status" >/dev/null || fail "the app did not record the step $step"
 done
 jq -e '.lastdb_installed_by_app == true' "$status" >/dev/null || fail "the app did not install LastDB itself"
@@ -202,7 +210,7 @@ bun_version="$(jq -r '.bun_installed' "$status")"
 [ "$(shell_files)" = "$shell_before" ] || fail "the first run changed a shell file"
 
 # The helper that runs model turns: a login service that runs the installed LastCorp.
-jq -e '.helper == "installed"' "$status" >/dev/null || fail "the app does not report that it installed the helper: $(jq -c '{helper, steps}' "$status")"
+jq -e '.helper == "running"' "$status" >/dev/null || fail "the app does not report a running helper: $(jq -c '{helper, steps}' "$status")"
 launchctl print "gui/$(id -u)/$helper_label" > "$out/helper-launchd.log" 2>&1 || fail "launchd has no service $helper_label"
 grep -q 'state = running' "$out/helper-launchd.log" || fail "the helper's login service does not run"
 apps="$HOME/.local/share/lastdb-apps"
@@ -216,6 +224,25 @@ helper_now() {
     jq -r 'select(.provider_host == "running" and .accepting == true) | .pid'
 }
 helper="the app installed it as a login service; it runs the installed LastCorp (PID $helper_pid)"
+
+# Codex: installed by OpenAI's installer, signed by OpenAI, and without a sign-in.
+codex="$HOME/.local/bin/codex"
+[ -x "$codex" ] || fail "OpenAI's installer left no codex in ~/.local/bin"
+codex_version="$("$codex" --version 2>/dev/null | head -n 1)"
+[ -n "$codex_version" ] || fail "the installed codex does not start"
+codesign --verify --strict \
+  -R='anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "2DC432GLL2"' \
+  "$(/usr/bin/python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$codex")" || fail "the installed codex is not signed by OpenAI"
+# The app pressed its own sign-in button: Codex's sign-in ran without a terminal and offered
+# a page. Nobody signed in, so the app said not now. The log stays on the runner.
+login_log="$HOME/Library/Logs/com.edgevector.lastcorp.desktop/codex-login.log"
+grep -q 'https://' "$login_log" || fail "Codex's sign-in offered no page: $(wc -c < "$login_log" 2>/dev/null) bytes in its log"
+sign_in_host="$(grep -o 'https://[^/ ]*' "$login_log" | head -n 1)"
+if "$codex" login status >/dev/null 2>&1; then fail "Codex reports a sign-in that nobody made"; fi
+pgrep -f "$codex login" >/dev/null && fail "Codex's sign-in still runs after not now"
+jq -e '.ai == "skipped"' "$status" >/dev/null || fail "the app does not report that the sign-in was left for later: $(jq -c '{ai, steps}' "$status")"
+[ "$(shell_files)" = "$shell_before" ] || fail "installing Codex changed a shell file"
+ai="the app ran OpenAI's installer ($codex_version, signed by OpenAI) and started Codex's sign-in, which offered a page on $sign_in_host; nobody signed in, and Not now went on to the page"
 
 "$cli" ops --json > "$out/ops.json" || fail "lastdb ops failed"
 jq -e '.calls | any(.caller == "lastcorp")' "$out/ops.json" >/dev/null || fail "lastdb ops has no caller row for lastcorp"
@@ -291,7 +318,7 @@ curl -fsS -m 20 "$url" -o /dev/null || fail "the restarted LastCorp page does no
 wait_native "$status" ".connected == true and .reloads > $reloads" "the app did not report the restart"
 jq -e '.native.window_closed == true' "$status" >/dev/null || fail "the restart opened the window by itself"
 # The second start of the server finds the helper and leaves it as it is.
-jq -e '.helper == "running" and ([.steps[] | select(. == "helper_installed")] | length) == 1' "$status" >/dev/null ||
+jq -e '.helper == "running" and .ai == "skipped" and ([.steps[] | select(. == "helper_installed")] | length) == 1 and ([.steps[] | select(. == "sign_in_started")] | length) == 1' "$status" >/dev/null ||
   fail "the second start did not leave the helper alone: $(jq -c '{helper, steps}' "$status")"
 [ "$(helper_now)" = "$helper_pid" ] || fail "the helper is not the same process after the app started its server again"
 restart="the app started it again while its window was closed, and left the helper running"
@@ -345,7 +372,7 @@ for _ in $(seq 1 90); do
   esac
   sleep 2
 done
-jq -e '.helper == null' "$status2" >/dev/null || fail "the app touched the helper of a LastCorp it did not start"
+jq -e '.helper == null and .ai == null' "$status2" >/dev/null || fail "the app touched the helper or asked for a sign-in for a LastCorp it did not start"
 jq -e '.state == "ready" and .attached == true and .url == "http://127.0.0.1:3111/"' "$status2" >/dev/null ||
   fail "the app did not show the LastCorp that was already running: $(jq -c '{state, url, attached, error}' "$status2" 2>/dev/null)"
 
@@ -597,7 +624,8 @@ collect
   echo "| Bun | not installed before; the app installed $bun_version in \`~/.bun/bin\` and changed no shell file |"
   echo "| Helper that runs model turns | $helper |"
   echo "| Apple's developer tools | already on the runner; the step that asks for them did not run |"
-  echo "| An employee's turn | not exercised: the runner has no AI program that is signed in |"
+  echo "| Codex and the sign-in to ChatGPT | $ai |"
+  echo "| An employee's turn | not exercised: nobody can sign in to ChatGPT on a runner |"
   echo "| Around the page | $around |"
   echo "| Window closed | $closed |"
   echo "| The app's server stopped | $restart |"

@@ -5,6 +5,7 @@
 //! | LastDB is not installed | Wait for the Install button, then run the installer that LastDB publishes. |
 //! | LastDB is installed and stopped, or the app's listing is not installed | `lastdb setup --app`. Before it: wait for the button that opens Apple's installer when the Mac has no developer tools, and install Bun when the Mac has none (`tools.rs`). |
 //! | Ready | Start `lastcorp serve` through the launcher, make sure the helper that runs model turns is installed, and show the page. When LastCorp already runs, show that one and leave its helper alone. |
+//! | The server runs, and Codex is missing or has no sign-in | Wait for **Sign in with ChatGPT** or **Not now** (`ai.rs`). After a sign-in the server starts again, so that LastCorp reads it. |
 
 use std::fs::{self, File};
 use std::net::TcpListener;
@@ -16,6 +17,7 @@ use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Emitter, Manager, State as Managed};
 
+use crate::ai;
 use crate::installer;
 use crate::lastdb::{self, Probe, APP_COMMAND, APP_ID};
 use crate::native::Native;
@@ -24,12 +26,18 @@ use crate::tools;
 use crate::update::Update;
 
 /// Set to `1` to press Install, Continue and Restart to update without a person. The same
-/// functions run as for the buttons. It exists so that a machine can prove the first run.
+/// functions run as for the buttons. It exists so that a machine can prove the first run. A
+/// machine cannot sign in to ChatGPT: it presses that button, waits a short time, and then
+/// presses Not now.
 const AUTORUN_ENV: &str = "LASTCORP_DESKTOP_AUTORUN";
 const NOTICES_MARKER: &str = "notices-pending";
 const SERVE_WAIT: Duration = Duration::from_secs(120);
 /// Apple's installer downloads the developer tools. On a slow line that takes a long time.
 const TOOLS_WAIT: Duration = Duration::from_secs(2 * 60 * 60);
+/// How long Codex's sign-in page may stay open in the browser.
+const SIGN_IN_WAIT: Duration = Duration::from_secs(15 * 60);
+/// The same wait when no person is there (`LASTCORP_DESKTOP_AUTORUN`).
+const SIGN_IN_WAIT_ALONE: Duration = Duration::from_secs(10);
 /// LastCorp runs one server for a company and refuses a second one with this line. It is
 /// printed by `serve` in `src/main.rs` of this repository.
 const ALREADY_RUNS: &str = "lastcorp serve already runs as PID ";
@@ -44,6 +52,10 @@ struct Inner {
     status: Status,
     busy: bool,
     company: Option<Child>,
+    /// The owner said not now to the sign-in. It holds until the app quits.
+    ai_skipped: bool,
+    /// Codex's sign-in, while the browser shows ChatGPT's page.
+    sign_in: Option<Child>,
 }
 
 pub fn autorun() -> bool {
@@ -170,6 +182,9 @@ fn run(app: &AppHandle, may_install: bool) {
         match current(app) {
             State::NeedsLastdb => press_install(app),
             State::Notices => press_continue(app),
+            // A machine cannot sign in. It presses the button, lets Codex's sign-in wait for
+            // a short time, and then says not now.
+            State::NeedsAi => press_sign_in(app),
             _ => {}
         }
     }
@@ -220,6 +235,142 @@ fn press_tools(app: &AppHandle) {
     });
 }
 
+fn stop_sign_in(app: &AppHandle) {
+    let child = app
+        .state::<Shared>()
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .sign_in
+        .take();
+    if let Some(mut child) = child {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+/// Codex on this Mac. When there is none, OpenAI's installer puts it there.
+fn codex(app: &AppHandle) -> Result<PathBuf, String> {
+    if let Some(codex) = ai::find() {
+        return Ok(codex);
+    }
+    update(app, |s| {
+        s.ai = Some("installing".to_owned());
+        s.message = "Installing Codex with OpenAI's installer".to_owned();
+    });
+    let codex = ai::install(&|line| update(app, |s| s.message = line.to_owned()))?;
+    step_done(app, "codex_installed");
+    Ok(codex)
+}
+
+fn sign_in(app: &AppHandle) -> Result<bool, String> {
+    let codex = codex(app)?;
+    if ai::signed_in(&codex) {
+        return Ok(true);
+    }
+    let log_dir = app.path().app_log_dir().map_err(|e| e.to_string())?;
+    fs::create_dir_all(&log_dir)
+        .map_err(|e| format!("cannot create {}: {e}", log_dir.display()))?;
+    let log = log_dir.join("codex-login.log");
+    stop_sign_in(app);
+    let child = ai::start_login(&codex, &log)?;
+    let shared = app.state::<Shared>();
+    shared
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .sign_in = Some(child);
+    step_done(app, "sign_in_started");
+    let wait = if autorun() {
+        SIGN_IN_WAIT_ALONE
+    } else {
+        SIGN_IN_WAIT
+    };
+    update(app, |s| {
+        s.ai = Some("waiting".to_owned());
+        s.message = "Waiting for you to sign in to ChatGPT in your browser".to_owned();
+    });
+    let started = Instant::now();
+    loop {
+        std::thread::sleep(Duration::from_secs(2));
+        if ai::signed_in(&codex) {
+            stop_sign_in(app);
+            return Ok(true);
+        }
+        let ended = {
+            let mut inner = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+            match inner.sign_in.as_mut() {
+                // Not now, or a second press of the button, took it away.
+                None => return Ok(false),
+                Some(child) => child.try_wait().map_err(|e| e.to_string())?,
+            }
+        };
+        if let Some(exit) = ended {
+            stop_sign_in(app);
+            // Codex writes its sign-in a moment before it ends.
+            if ai::signed_in(&codex) {
+                return Ok(true);
+            }
+            return Err(format!(
+                "Codex ended its sign-in without one ({exit}).\n{}",
+                log_tail(&log)
+            ));
+        }
+        if started.elapsed() > wait {
+            stop_sign_in(app);
+            return Ok(false);
+        }
+    }
+}
+
+/// What **Sign in with ChatGPT** does.
+fn press_sign_in(app: &AppHandle) {
+    in_background(app, |app| {
+        if current(&app) != State::NeedsAi {
+            return;
+        }
+        match sign_in(&app) {
+            Ok(true) => {
+                step_done(&app, "ai_signed_in");
+                // Start the server again, so that LastCorp reads the sign-in.
+                run(&app, false);
+            }
+            Ok(false) => {
+                update(&app, |s| {
+                    if s.state == State::NeedsAi {
+                        s.ai = None;
+                        s.message = "Nobody signed in".to_owned();
+                    }
+                });
+                if autorun() {
+                    press_skip_ai(&app);
+                }
+            }
+            Err(message) => update(&app, |s| {
+                s.state = State::Failed;
+                s.error = Some(message);
+            }),
+        }
+    });
+}
+
+/// What **Not now** does.
+fn press_skip_ai(app: &AppHandle) {
+    in_background(app, |app| {
+        if current(&app) != State::NeedsAi {
+            return;
+        }
+        stop_sign_in(&app);
+        app.state::<Shared>()
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .ai_skipped = true;
+        step_done(&app, "ai_skipped");
+        run(&app, false);
+    });
+}
+
 /// What the Continue button under the notices does.
 fn press_continue(app: &AppHandle) {
     in_background(app, |app| {
@@ -253,6 +404,16 @@ pub fn install_lastdb(app: AppHandle) {
 #[tauri::command]
 pub fn install_tools(app: AppHandle) {
     press_tools(&app);
+}
+
+#[tauri::command]
+pub fn sign_in_ai(app: AppHandle) {
+    press_sign_in(&app);
+}
+
+#[tauri::command]
+pub fn skip_ai(app: AppHandle) {
+    press_skip_ai(&app);
 }
 
 #[tauri::command]
@@ -451,6 +612,26 @@ fn start_company(app: &AppHandle, cli: &Path) -> Result<(), String> {
             s.steps.push("helper_installed".to_owned());
         }
     });
+    // Every turn of an employee runs in Codex under the owner's ChatGPT sign-in.
+    let skipped = shared
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .ai_skipped;
+    if ai::find().is_some_and(|codex| ai::signed_in(&codex)) {
+        update(app, |s| s.ai = Some("signed_in".to_owned()));
+    } else if skipped {
+        update(app, |s| s.ai = Some("skipped".to_owned()));
+    } else {
+        // The server keeps running behind this screen. Both buttons end in another start.
+        update(app, |s| {
+            s.state = State::NeedsAi;
+            s.message = "Your employees need a ChatGPT sign-in".to_owned();
+            s.error = None;
+            s.ai = None;
+        });
+        return Ok(());
+    }
     update(app, |s| {
         s.state = State::Ready;
         s.message = "LastCorp is running".to_owned();
@@ -470,8 +651,10 @@ fn signal_group(child: &Child, signal: &str) {
         .status();
 }
 
-/// Stop the server this window started. LastDB itself keeps running.
+/// Stop the server this window started, and a sign-in that still waits. LastDB itself keeps
+/// running.
 pub fn stop_company(app: &AppHandle) {
+    stop_sign_in(app);
     let child = app
         .state::<Shared>()
         .inner

@@ -7,6 +7,7 @@
 //! Quit ends it. The app replaces itself with a newer published build (`update.rs`).
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod ai;
 mod flow;
 mod installer;
 mod lastdb;
@@ -26,6 +27,8 @@ fn main() {
             flow::get_status,
             flow::install_lastdb,
             flow::install_tools,
+            flow::sign_in_ai,
+            flow::skip_ai,
             flow::acknowledge_notices,
             flow::retry
         ])
