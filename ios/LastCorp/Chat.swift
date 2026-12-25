@@ -409,8 +409,9 @@ enum ReadState {
         "lastcorp.chat.shown." + database + "." + agentID
     }
 
-    static func shown(database: String, agentID: String) -> Int {
-        UserDefaults.standard.integer(forKey: key(database: database, agentID: agentID))
+    /// Nil until this phone has seen the agent's thread once.
+    static func shown(database: String, agentID: String) -> Int? {
+        UserDefaults.standard.object(forKey: key(database: database, agentID: agentID)) as? Int
     }
 
     static func setShown(_ count: Int, database: String, agentID: String) {

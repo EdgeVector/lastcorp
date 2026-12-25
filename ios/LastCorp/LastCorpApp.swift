@@ -191,7 +191,13 @@ final class AppModel: ObservableObject {
             let read = try await ChatStore.load(session: session, database: database, phoneSide: side)
             var counts: [String: Int] = [:]
             for thread in read.threads {
-                counts[thread.id] = ReadState.shown(database: database, agentID: thread.id)
+                if let seen = ReadState.shown(database: database, agentID: thread.id) {
+                    counts[thread.id] = seen
+                } else {
+                    // The first sight of a thread: its history is not news.
+                    ReadState.setShown(thread.agentCount, database: database, agentID: thread.id)
+                    counts[thread.id] = thread.agentCount
+                }
             }
             if read != chat { chat = read }
             if counts != shown { shown = counts }

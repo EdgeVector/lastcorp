@@ -169,6 +169,29 @@ struct ChatsView: View {
         return rows.isEmpty ? "No conversations match this filter." : ""
     }
 
+    /// The title and the compose button. Drawn here, not by the navigation bar, so the title
+    /// is the same on a phone and in the sidebar of a wide screen.
+    private var header: some View {
+        HStack(alignment: .center) {
+            Text("Chats")
+                .font(.largeTitle.weight(.bold))
+                .foregroundStyle(Palette.ink)
+                .accessibilityAddTraits(.isHeader)
+            Spacer()
+            Button {
+                composing = true
+            } label: {
+                Image(systemName: "square.and.pencil")
+                    .font(.title3)
+                    .foregroundStyle(Palette.ink)
+                    .frame(minWidth: 44, minHeight: 44)
+            }
+            .accessibilityLabel("New message")
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 4)
+    }
+
     private var sidebar: some View {
         List(selection: $selection) {
             ForEach(rows) { thread in
@@ -194,22 +217,15 @@ struct ChatsView: View {
             }
         }
         .safeAreaInset(edge: .top, spacing: 0) {
-            filterBar
+            VStack(spacing: 0) {
+                header
+                filterBar
+            }
+            .background(Palette.paper)
         }
         .refreshable { await model.refresh(force: true) }
         .navigationTitle("Chats")
-        .toolbarBackground(Palette.paper, for: .navigationBar)
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Button {
-                    composing = true
-                } label: {
-                    Image(systemName: "square.and.pencil")
-                        .frame(minWidth: 44, minHeight: 44)
-                }
-                .accessibilityLabel("New message")
-            }
-        }
+        .toolbar(.hidden, for: .navigationBar)
         .sheet(isPresented: $composing) {
             AgentPicker { agentID in
                 selection = agentID
