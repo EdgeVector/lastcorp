@@ -164,26 +164,13 @@ final class PhoneSession: @unchecked Sendable {
         }
     }
 
-    /// One sync turn. Returns false only when the core says that nothing changed.
+    /// One sync turn. Returns whether any database's turn ran, so its records may have changed.
     func syncTick() async throws -> Bool {
         try await core.run { [self] in
             let node = try opened()
-            let outcome: Any = try Self.redacted { try node.syncTick() }
-            return Self.reportsChange(outcome)
+            let changed = try Self.redacted { try node.syncChanged() }
+            return !changed.isEmpty
         }
-    }
-
-    /// Read what a sync turn returned without naming its type: a Bool, a count, or a record
-    /// with a `changed` field. Anything else counts as a change, so the caller reads again.
-    static func reportsChange(_ outcome: Any) -> Bool {
-        if let flag = outcome as? Bool { return flag }
-        if let count = outcome as? NSNumber { return count.boolValue }
-        for child in Mirror(reflecting: outcome).children {
-            guard let label = child.label?.lowercased(), label.contains("changed") else { continue }
-            if let flag = child.value as? Bool { return flag }
-            if let count = child.value as? NSNumber { return count.boolValue }
-        }
-        return true
     }
 
     /// `read`, `submit`, `write`, or nil while this node holds no grant.
