@@ -124,10 +124,10 @@ jobs:
             ios/build/LastDBFFI.xcframework
             ios/build/liblastdb_ffi-sim.a
           key: ${{ steps.outputs.outputs.cache-primary-key }}
-      # The app opens its own node and writes its node key. Its relay is a closed
-      # loopback port, so it registers nowhere and reaches no LastDB Cloud. It has
-      # no share link, so it stops at the join screen and reports that screen, the
-      # local name of the chat database and this phone's side of a conversation.
+      # The app has no connect code and no stored seed, so it has no identity: it opens
+      # no node, stops at the welcome screen and reports that screen and the local name
+      # of the chat database. It must not write a node key or a proof report. Its relay
+      # is a closed loopback port, so nothing here could reach LastDB Cloud.
       - name: Install and launch LastCorp
         timeout-minutes: 10
         env:
@@ -138,22 +138,15 @@ jobs:
           set -euo pipefail
           app=ios/build/DerivedData/Build/Products/Debug-iphonesimulator/LastCorp.app
           bundle=$(plutil -extract CFBundleIdentifier raw -o - "$app/Info.plist")
+          camera=$(plutil -extract NSCameraUsageDescription raw -o - "$app/Info.plist")
+          if [[ -z "$camera" ]]; then
+            echo "the app does not say why it uses the camera"
+            exit 1
+          fi
           xcrun simctl bootstatus "$UDID" -b
           xcrun simctl install "$UDID" "$app"
           xcrun simctl launch "$UDID" "$bundle"
           data=$(xcrun simctl get_app_container "$UDID" "$bundle" data)
-          for _ in $(seq 1 60); do
-            if [[ -s "$data/Documents/node-key.txt" ]]; then
-              break
-            fi
-            sleep 2
-          done
-          key=$(tr -d '[:space:]' < "$data/Documents/node-key.txt")
-          if [[ ! "$key" =~ ^[0-9a-f]{64}$ ]]; then
-            echo "the app did not open its node"
-            exit 1
-          fi
-          echo "the app opened its node and wrote a 64-character node key"
           for _ in $(seq 1 60); do
             if [[ -s "$data/Documents/stage.json" ]]; then
               break
@@ -161,21 +154,32 @@ jobs:
             sleep 2
           done
           if [[ ! -s "$data/Documents/stage.json" ]]; then
-            echo "the app did not reach the join screen"
+            echo "the app did not reach the welcome screen"
             exit 1
           fi
-          python3 - "$data/Documents/stage.json" "$key" << 'PY'
+          python3 - "$data/Documents/stage.json" << 'PY'
           import json, sys
           report = json.load(open(sys.argv[1], encoding="utf-8"))
-          want = {"stage": "join", "database_name": "lastcorp-chat", "side": "p-" + sys.argv[2][:8]}
+          want = {"stage": "welcome", "database_name": "lastcorp-chat"}
           if report != want:
-              raise SystemExit(f"the join screen report is {report}, expected {want}")
-          print("the app stopped at the join screen:", json.dumps(report, sort_keys=True))
+              raise SystemExit(f"the welcome screen report is {report}, expected {want}")
+          print("the app stopped at the welcome screen:", json.dumps(report, sort_keys=True))
           PY
-          if [[ -e "$data/Documents/proof.json" ]]; then
-            echo "the app wrote a proof report without a share link"
+          # Give a wrong start time to show itself before the absence checks.
+          sleep 10
+          if [[ -e "$data/Documents/node-key.txt" ]]; then
+            echo "the app opened a node without a connect code"
             exit 1
           fi
+          if [[ -e "$data/Documents/proof.json" ]]; then
+            echo "the app wrote a proof report without a connect code"
+            exit 1
+          fi
+          if [[ -d "$data/Library/Application Support/LastCorp/node" ]]; then
+            echo "the app made a node home without a connect code"
+            exit 1
+          fi
+          echo "no node key, no node home and no proof report: the app has no identity"
           ditto -c -k --keepParent "$app" "$RUNNER_TEMP/LastCorp.app.zip"
       - name: Keep the simulator app
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

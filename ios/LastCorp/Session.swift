@@ -48,9 +48,9 @@ struct PhoneRecord: Sendable {
     var json: String
 }
 
-/// The phone's own LastDB node, in Application Support. The phone is not paired with the
-/// Mac: it has its own identity, and the Mac grants that identity access to the chat
-/// database. The seed stays in the core.
+/// The phone's own LastDB node, in Application Support. The phone is a separate node from
+/// the Mac. Its seed comes from the Mac's connect code and is kept in the Keychain: the
+/// node is always opened with that seed and never creates an identity of its own.
 final class PhoneSession: @unchecked Sendable {
     static let databaseName = "lastcorp-chat"
     static let defaultRelay = "https://api.lastdb.com"
@@ -73,20 +73,19 @@ final class PhoneSession: @unchecked Sendable {
         environment("LASTCORP_ENV") == "dev"
     }
 
-    static func suppressRecoveryPhraseLogging() {
-        setenv("LASTDB_SUPPRESS_RECOVERY_PHRASE", "1", 1)
-    }
-
-    static func homeURL() throws -> URL {
-        let base = try FileManager.default.url(
+    private static func homeLocation() throws -> URL {
+        try FileManager.default.url(
             for: .applicationSupportDirectory,
             in: .userDomainMask,
             appropriateFor: nil,
             create: true
         )
-        let home = base
-            .appendingPathComponent("LastCorp", isDirectory: true)
-            .appendingPathComponent("node", isDirectory: true)
+        .appendingPathComponent("LastCorp", isDirectory: true)
+        .appendingPathComponent("node", isDirectory: true)
+    }
+
+    static func homeURL() throws -> URL {
+        let home = try homeLocation()
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: home.path)
         return home
@@ -97,28 +96,29 @@ final class PhoneSession: @unchecked Sendable {
         return node
     }
 
-    /// Open the node. Returns the recovery phrase when this start created the node, and nil
-    /// when the node already existed.
-    func open() async throws -> String? {
-        Self.suppressRecoveryPhraseLogging()
+    /// Open the node with the stored seed. The core does not write the seed to the home.
+    func open(seed: Data) async throws {
         let home = try Self.homeURL()
         let relay = Self.relayURL
-        return try await core.run { [self] in
-            let started = try Self.redacted {
-                try Node.open(dataDir: home.path, relayUrl: relay)
+        try await core.run { [self] in
+            node = try Self.redacted {
+                try Node.openWithSeed(dataDir: home.path, relayUrl: relay, seed: seed)
             }
-            node = started
-            // A node that already existed has no phrase to show, and says so with an error.
-            guard let phrase = try? started.recoveryPhrase() else { return nil }
-            let words = phrase.split(whereSeparator: { $0.isWhitespace })
-            return words.count == 24 ? phrase : nil
         }
     }
 
-    func confirmPhrase() async throws {
+    /// Close the node and delete its home, so the next open starts clean. The node's
+    /// lock on the home ends when the node is released.
+    func closeAndDeleteHome() async throws {
+        let home = try Self.homeLocation()
         try await core.run { [self] in
-            let node = try opened()
-            try Self.redacted { try node.confirmRecoveryPhrase() }
+            if let open = node {
+                try? open.close()
+            }
+            node = nil
+            if FileManager.default.fileExists(atPath: home.path) {
+                try FileManager.default.removeItem(at: home)
+            }
         }
     }
 
@@ -173,6 +173,14 @@ final class PhoneSession: @unchecked Sendable {
         }
     }
 
+    /// True while a record this phone wrote has not reached the relay.
+    func uploadPending() async throws -> Bool {
+        try await core.run { [self] in
+            let node = try opened()
+            return try Self.redacted { try node.spoolPending() }
+        }
+    }
+
     /// `read`, `submit`, `write`, or nil while this node holds no grant.
     func role(database: String) async throws -> String? {
         try await core.run { [self] in
@@ -223,21 +231,10 @@ final class PhoneSession: @unchecked Sendable {
         }
     }
 
-    /// Drop an error that looks like recovery-phrase words or carries a share link.
+    /// Drop an error that carries a share link or a connect code.
     static func redact(_ text: String) -> String {
-        if text.contains("lastdb-read-v") {
-            return "an error included a share link and was redacted"
-        }
-        let words = text.split(whereSeparator: { $0.isWhitespace })
-        if words.count >= 12 {
-            for start in 0...(words.count - 12) {
-                let window = words[start..<(start + 12)]
-                if window.allSatisfy({ word in
-                    word.count > 2 && word.allSatisfy { $0.isASCII && $0.isLetter }
-                }) {
-                    return "an error included recovery-phrase words and was redacted"
-                }
-            }
+        if text.contains("lastdb-read-v") || text.contains(ConnectCode.family) {
+            return "an error included a secret and was redacted"
         }
         return text
     }
