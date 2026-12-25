@@ -21,12 +21,19 @@
       <button id="install" type="button">Install LastDB</button>
     </section>
 
+    <section id="needs-tools" hidden>
+      <p class="lead">LastCorp needs Apple's developer tools on this Mac.</p>
+      <p>LastDB fetches each app with <code>git</code>, and <code>git</code> comes with Apple's developer tools. The button opens Apple's own installer. Choose <strong>Install</strong> in Apple's window. The download is large and can take a while. LastCorp goes on by itself when it is done.</p>
+      <button id="tools" type="button">Install Apple's tools</button>
+    </section>
+
     <section id="notices" hidden>
-      <p class="lead">LastDB is installed. Three things to know.</p>
+      <p class="lead">LastDB is installed. Four things to know.</p>
       <ol>
         <li><strong>Your recovery phrase.</strong> LastDB made an identity for you with a 24-word recovery phrase. The phrase is the only way to restore a LastDB Cloud backup on another Mac. To see it, open Terminal and run <code>lastdb identity recovery-phrase</code>, then keep it somewhere safe.</li>
         <li><strong>Usage counts.</strong> LastDB sends anonymous usage counts by default. They hold no data, names or paths. To turn them off, run <code>lastdb telemetry usage off</code>.</li>
         <li><strong>A background service.</strong> LastDB keeps running after you quit LastCorp and starts when you log in. Other LastDB apps use the same database. LastDB updates itself.</li>
+        <li><strong>Two more pieces.</strong> LastCorp's parts are built with a tool named Bun. If this Mac had none, LastCorp put it in <code>~/.bun</code>. When LastCorp starts, it also installs a small helper that starts when you log in. The helper runs the AI program for your employees, because LastCorp itself is not allowed to start programs.</li>
       </ol>
       <button id="continue" type="button">Continue</button>
     </section>

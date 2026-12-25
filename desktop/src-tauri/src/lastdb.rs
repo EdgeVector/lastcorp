@@ -69,6 +69,13 @@ fn tool_path() -> OsString {
     std::env::join_paths(dirs).unwrap_or_default()
 }
 
+/// A tool by name, in the folders of the tool PATH.
+pub fn find_tool(name: &str) -> Option<PathBuf> {
+    std::env::split_paths(&tool_path())
+        .map(|dir| dir.join(name))
+        .find(|file| file.is_file())
+}
+
 /// A command with the tool PATH and no terminal.
 pub fn command(program: &Path) -> Command {
     let mut cmd = Command::new(program);

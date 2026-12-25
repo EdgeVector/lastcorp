@@ -67,12 +67,27 @@ The app looks at the Mac, takes the one step its state needs, and looks again.
 | State of the Mac | What the app does |
 |---|---|
 | LastDB is not installed | Shows "LastCorp keeps your data in LastDB on this Mac" and an **Install LastDB** button. The button fetches the installer from `https://lastdb.com/install.sh` and runs it. The installer downloads the newest active stable LastDB, checks it, and runs its `lastdb setup --non-interactive --json`. |
-| LastDB is installed and stopped, or the LastCorp listing is not installed | Runs `lastdb setup --app lastcorp --non-interactive --json`. LastDB installs the listing and the apps it depends on. |
-| Ready | Starts `lastdb app run lastcorp lastcorp serve --port <free port>` and loads `http://127.0.0.1:<port>/`. Quitting the app stops that server. LastDB keeps running. When LastCorp already serves on this Mac (`lastcorp serve` refuses a second server), the app shows that server's page, starts nothing and stops nothing when it quits. |
+| LastDB is installed and stopped, or the LastCorp listing is not installed | Gets what the install needs (see the next section), then runs `lastdb setup --app lastcorp --non-interactive --json`. LastDB installs the listing and the apps it depends on. |
+| Ready | Starts `lastdb app run lastcorp lastcorp serve --port <free port>`, makes sure the helper that runs model turns is installed, and loads `http://127.0.0.1:<port>/`. Quitting the app stops that server. LastDB and the helper keep running. When LastCorp already serves on this Mac (`lastcorp serve` refuses a second server), the app shows that server's page, starts nothing, leaves that owner's helper alone and stops nothing when it quits. |
 
-After an install that the app started, it shows three notices once, before the page: the
+After an install that the app started, it shows four notices once, before the page: the
 recovery phrase exists and how to see it (`lastdb identity recovery-phrase`; the app never reads
-it), anonymous usage counts are on by default, and LastDB keeps running as a background service.
+it), anonymous usage counts are on by default, LastDB keeps running as a background service,
+and what else the app put on the Mac (Bun and the helper).
+
+## What the install needs, and the helper
+
+Three things besides LastDB stand between a new Mac and an employee that works. The app takes
+care of each (`src-tauri/src/tools.rs`).
+
+| Piece | Why | What the app does |
+|---|---|---|
+| Apple's developer tools | LastDB fetches each app's source with `git`, and on a Mac `git` comes with these tools. | When `xcode-select -p` finds none, the window says so and shows **Install Apple's tools**. The button runs `xcode-select --install`, which opens Apple's own installer. The app waits, up to two hours, and goes on when the tools are there. |
+| Bun | The install steps of the apps LastCorp depends on call `bun`. | When no `bun` is in the folders the app searches, it downloads Bun 1.3.10 for Apple Silicon from Bun's releases on GitHub, checks the file against the SHA-256 that Bun published for it (the value is in the source), and puts `bun` in `~/.bun/bin`, the folder Bun's own installer uses. It edits no shell file. A Mac that has Bun keeps its own. |
+| The helper | LastCorp runs inside LastDB's sandbox and cannot start a program from there. Each turn of an employee is run by an AI program on the Mac (Codex, Claude Code, Antigravity or Grok). The helper is a small login service outside the sandbox: LastCorp hands it a turn, it starts the AI program and hands the answer back. | After the app has started the server, it runs the installed LastCorp's own `provider-host status`. When the helper is missing, or runs an older LastCorp than the one installed, the app runs `provider-host install`. That happens at every start of the server, because LastDB replaces LastCorp with newer versions by itself. |
+
+The helper is the login service `com.lastdb.lastcorp.provider-host`
+(`~/Library/LaunchAgents`). It keeps running when the app quits.
 
 ## Around the page
 
@@ -114,11 +129,13 @@ It pins no key and no hash of the script.
 ## What a Mac still needs
 
 - Apple Silicon. LastDB has no Intel build.
-- `bun` and `git`. The install steps of the registry apps call them, and this app does not
-  install them. A program started from the Finder gets a short `PATH`, so the app adds
-  `~/.bun/bin`, `~/.local/bin`, `~/.cargo/bin` and the Homebrew folders for the commands it runs.
-- Model turns need LastCorp's native helper (`lastcorp provider-host install`). This app does
-  not install it.
+- An AI program that is installed and signed in: Codex with a ChatGPT plan, Claude Code,
+  Antigravity or Grok. The helper starts it for every turn. This app does not install one or
+  sign in to one yet, so until the owner does, the page shows the company and says why no
+  employee can work.
+
+A program started from the Finder gets a short `PATH`, so the app adds `~/.bun/bin`,
+`~/.local/bin`, `~/.cargo/bin` and the Homebrew folders for the commands it runs.
 
 ## Build
 
@@ -138,6 +155,13 @@ does, and starts it (`scripts/desktop-first-run-proof.sh`). The job checks, from
 that `lastdb status --json` reports a running database, that `lastdb app status lastcorp` shows
 the listing installed, that the page answers, and that `lastdb ops --json` has a caller row for
 `lastcorp`.
+
+The runner has no Bun, and the workflow sets none up. The job fails when it finds one before
+the run, and checks afterwards that `~/.bun/bin/bun` is the version the app names, that no
+shell file changed, and that the helper is a running login service of the installed LastCorp.
+A second start of the server must leave that helper process as it is, and a quit must leave
+it running. The runner has Xcode, so the step that asks for Apple's developer tools does not
+run there, and it has no AI program that is signed in, so no employee takes a turn.
 
 The build gives the bundle an ad-hoc signature. When the run can read `APPLE_CERTIFICATE`,
 `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`, `APPLE_TEAM_ID`, `APPLE_ID` and
