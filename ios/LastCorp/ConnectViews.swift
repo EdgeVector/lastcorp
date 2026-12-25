@@ -2,8 +2,8 @@ import AVFoundation
 import SwiftUI
 import UIKit
 
-/// The ink screens of the first run. The navigation bar is empty and ink, which also
-/// gives the status bar light text.
+/// The charcoal screens of the first run. The navigation bar is empty and charcoal, which
+/// also gives the status bar light text.
 private struct InkScreen<Content: View>: View {
     @ViewBuilder var content: Content
 
@@ -11,9 +11,9 @@ private struct InkScreen<Content: View>: View {
         NavigationStack {
             content
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(Palette.ink.ignoresSafeArea())
+                .background(Palette.charcoal.ignoresSafeArea())
                 .navigationBarTitleDisplayMode(.inline)
-                .toolbarBackground(Palette.ink, for: .navigationBar)
+                .toolbarBackground(Palette.charcoal, for: .navigationBar)
                 .toolbarBackground(.visible, for: .navigationBar)
                 .toolbarColorScheme(.dark, for: .navigationBar)
         }
@@ -85,7 +85,7 @@ struct WelcomeView: View {
                     .accessibilityAddTraits(.isHeader)
                 Text("Your agents run on your Mac. This phone connects to it and keeps a private copy of your conversations.")
                     .font(.body)
-                    .foregroundStyle(Palette.paper.opacity(0.8))
+                    .foregroundStyle(Palette.dim)
                 VStack(alignment: .leading, spacing: 18) {
                     WelcomeStep(
                         number: 1,
@@ -114,7 +114,7 @@ struct WelcomeView: View {
             }
             .padding(.horizontal, 24)
             .padding(.vertical, 12)
-            .background(Palette.ink)
+            .background(Palette.charcoal)
         }
     }
 }
@@ -137,7 +137,7 @@ private struct WelcomeStep: View {
                     .foregroundStyle(Palette.paper)
                 Text(detail)
                     .font(.subheadline)
-                    .foregroundStyle(Palette.paper.opacity(0.7))
+                    .foregroundStyle(Palette.dim)
             }
         }
         .accessibilityElement(children: .combine)
@@ -459,7 +459,7 @@ struct ConnectingView: View {
                     .buttonStyle(LimeButtonStyle())
                     .padding(.horizontal, 24)
                     .padding(.vertical, 12)
-                    .background(Palette.ink)
+                    .background(Palette.charcoal)
                 }
             }
         }
@@ -488,7 +488,7 @@ private struct ConnectStepRow: View {
             Group {
                 switch state {
                 case .pending:
-                    Image(systemName: "circle").foregroundStyle(Palette.paper.opacity(0.4))
+                    Image(systemName: "circle").foregroundStyle(Palette.charcoal3)
                 case .active:
                     ProgressView().tint(Palette.lime)
                 case .done:
@@ -501,7 +501,7 @@ private struct ConnectStepRow: View {
             .frame(width: 28, height: 28)
             Text(title)
                 .font(.body.weight(state == .pending ? .regular : .medium))
-                .foregroundStyle(Palette.paper.opacity(state == .pending ? 0.5 : 1))
+                .foregroundStyle(state == .pending ? Palette.dim : Palette.paper)
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(title)
