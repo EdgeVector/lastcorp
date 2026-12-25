@@ -14,7 +14,8 @@ struct LastCorpApp: App {
 
 /// What the screen shows, and the steps that move it on: read the Mac's connect code, keep
 /// its seed, open the node with it, accept the share link, wait for the Mac's grant, write
-/// the hello record, then read the conversations.
+/// the hello record, then read the conversations. A phone that has been connected opens its
+/// conversations at once, with or without the Mac, and is never discarded without a question.
 @MainActor
 final class AppModel: ObservableObject {
     enum Stage: Equatable {
@@ -48,12 +49,23 @@ final class AppModel: ObservableObject {
     @Published var nodeKey = ""
     @Published var lastError = ""
     @Published var role = ""
-    @Published var busy = false
+    /// True while a sync turn runs.
+    @Published private(set) var busy = false
     @Published var chat = ChatState()
     /// Agent id -> the messages of the conversation that is open or was open.
     @Published var conversations: [String: [ChatMessage]] = [:]
     /// Agent id -> the agent-side count this phone last showed.
     @Published var shown: [String: Int] = [:]
+    /// Agent id -> the text in the composer.
+    @Published var drafts: [String: String] = [:]
+    /// The agents a message is being written to.
+    @Published private(set) var sending: Set<String> = []
+    /// Agent id -> why the last send did not go through.
+    @Published private(set) var sendErrors: [String: String] = [:]
+    /// True while the chats are open and the Mac has not renewed this phone's access.
+    @Published private(set) var waitingForMac = false
+    /// True once access has been missing for as long as connecting waits for it.
+    @Published private(set) var canConnectAgain = false
 
     private let session = PhoneSession()
     private var database: String?
@@ -62,21 +74,33 @@ final class AppModel: ObservableObject {
     private var environmentCodeUsed = false
     /// True while this node is not registered with LastDB Cloud.
     private var registrationPending = false
-    /// True once the Mac's grant was seen on this node.
-    private var gotAccess = false
-    /// True when a scan is finishing, false when a connected phone is starting.
+    /// True from a scan in this run until the phone is discarded or the app ends. Only then
+    /// may a failed connect discard the phone without asking: the scan has just emptied it.
     private var firstConnect = false
     private var helloPresent = false
     private var proofWritten = false
     private var openAgent: String?
+    /// Callers that wait for the running sync turn to end.
+    private var turnWaiters: [CheckedContinuation<Void, Never>] = []
+    /// True when a read failed after a change: the next turn reads again.
+    private var reloadOwed = false
+    private var accessMissingSince: Date?
+    /// Agent id -> a message that was written while its thread record was not.
+    private var stranded: [String: (n: Int, text: String)] = [:]
 
     private static let proofMode = PhoneSession.environment("LASTCORP_PROOF") == "1"
     private static let syncTurnsPerWait = 240
     private static let downloadTurns = 20
+    /// How long connecting waits for access: `syncTurnsPerWait` half seconds.
+    private static let accessWait: TimeInterval = 120
     private static let proofMessage = "A message from the LastCorp phone app, written by its proof run."
 
     /// This phone's side of every conversation.
     var side: String { ChatKeys.phoneSide(nodeKey: nodeKey) }
+
+    /// True under a connecting error when "Try again" keeps what is on this phone. The
+    /// screen then also offers "Connect again", which asks first.
+    var keepsDataOnTryAgain: Bool { !firstConnect }
 
     func start() async {
         guard !started else { return }
@@ -89,16 +113,33 @@ final class AppModel: ObservableObject {
             try await session.open(seed: seed)
             try await identify()
             database = try await session.joinedDatabase()
-            if database != nil {
-                firstConnect = false
-                await enter()
-            } else {
+            guard let database else {
                 // A seed without the database: the app's data is new. A scan starts clean.
                 await welcomeOrEnvironmentCode()
+                return
+            }
+            firstConnect = false
+            if !ConnectedState.has(database),
+               (try? await ChatStore.connectedRecords(session: session, database: database, phoneSide: side)) == true {
+                ConnectedState.mark(database)
+            }
+            if ConnectedState.has(database) {
+                await openChats()
+            } else {
+                await enter()
             }
         } catch {
             stage = .failed(error.localizedDescription)
         }
+    }
+
+    /// The button of the screen that says the app could not start: start once more.
+    func retryStart() async {
+        guard case .failed = stage else { return }
+        stage = .starting
+        await session.close()
+        started = false
+        await start()
     }
 
     private func welcomeOrEnvironmentCode() async {
@@ -128,7 +169,9 @@ final class AppModel: ObservableObject {
     /// again with each sync turn of the wait for access.
     private func identify() async throws {
         nodeKey = try await session.nodeKey()
-        Proof.noteNodeKey(nodeKey)
+        if Self.proofMode {
+            Proof.noteNodeKey(nodeKey)
+        }
         do {
             try await session.connect()
             registrationPending = false
@@ -139,6 +182,7 @@ final class AppModel: ObservableObject {
     }
 
     /// Connect with the code the Mac shows. Any identity and data this phone had are replaced.
+    /// Only the welcome screen leads here, and a connected phone never shows it.
     func connect(code: String) async {
         guard !connecting else { return }
         connecting = true
@@ -147,18 +191,11 @@ final class AppModel: ObservableObject {
         connectStep = .found
         connectError = ""
         lastError = ""
-        gotAccess = false
         firstConnect = true
-        helloPresent = false
         do {
             let decoded = try ConnectCode.decode(code)
             try await session.closeAndDeleteHome()
-            database = nil
-            nodeKey = ""
-            role = ""
-            chat = ChatState()
-            conversations = [:]
-            shown = [:]
+            forget()
             try SeedStore.save(decoded.seed)
             try await session.open(seed: decoded.seed)
             try await identify()
@@ -170,25 +207,116 @@ final class AppModel: ObservableObject {
         await enter()
     }
 
-    /// The button under a connecting error. A node that got access goes on from where it
-    /// stopped. A node that never got access is discarded with its seed, and the welcome
-    /// screen asks for a new code.
-    func tryAgain() async {
-        guard !connecting else { return }
-        if gotAccess, database != nil {
-            connecting = true
-            defer { connecting = false }
-            await enter()
-            return
+    /// Everything this run knows about the database, and what the phone stored about it
+    /// outside the node home.
+    private func forget() {
+        if let database {
+            ReadState.forget(database: database)
         }
-        try? await session.closeAndDeleteHome()
-        SeedStore.delete()
+        ConnectedState.clear()
         database = nil
         nodeKey = ""
         role = ""
+        chat = ChatState()
+        conversations = [:]
+        shown = [:]
+        drafts = [:]
+        sending = []
+        sendErrors = [:]
+        stranded = [:]
+        openAgent = nil
+        helloPresent = false
+        reloadOwed = false
+        accessMissingSince = nil
+        waitingForMac = false
+        canConnectAgain = false
+    }
+
+    /// The button under a connecting error. A phone that has been connected opens its
+    /// conversations. A phone that was scanned in this run and did not get through is
+    /// discarded with its seed, and the welcome screen asks for a new code. Any other phone
+    /// waits for access once more and keeps what it has.
+    func tryAgain() async {
+        guard !connecting else { return }
+        connecting = true
+        defer { connecting = false }
+        if let database {
+            if ConnectedState.has(database) {
+                await openChats()
+                return
+            }
+            if !firstConnect {
+                await enter()
+                return
+            }
+        }
+        await discard()
+    }
+
+    /// Remove this phone's identity and its conversations, then ask for a new code. The
+    /// views call this only after the owner confirmed it.
+    func connectAgain() async {
+        guard !connecting else { return }
+        connecting = true
+        defer { connecting = false }
+        // No new sync turn starts outside the chats; the running one ends first.
+        stage = .starting
+        while busy {
+            await withCheckedContinuation { turnWaiters.append($0) }
+        }
+        await discard()
+    }
+
+    private func discard() async {
+        try? await session.closeAndDeleteHome()
+        SeedStore.delete()
+        forget()
+        firstConnect = false
         lastError = ""
         connectError = ""
         showWelcome()
+    }
+
+    /// Show the conversations this phone holds, then sync. The Mac may be away: the chats
+    /// say so, and what is written here waits on this phone until access is back.
+    private func openChats() async {
+        guard let database else {
+            showWelcome()
+            return
+        }
+        connectError = ""
+        role = ((try? await session.role(database: database)) ?? nil) ?? ""
+        await reload()
+        stage = .ready
+        await refresh(force: true)
+    }
+
+    /// What the role this phone holds now means for the screen.
+    private func noteAccess() {
+        guard let database else { return }
+        if !role.isEmpty {
+            ConnectedState.mark(database)
+        }
+        var waiting = false
+        var offer = false
+        if role == "write" {
+            accessMissingSince = nil
+        } else {
+            let since = accessMissingSince ?? Date()
+            accessMissingSince = since
+            waiting = true
+            offer = Date().timeIntervalSince(since) >= Self.accessWait
+        }
+        if waitingForMac != waiting { waitingForMac = waiting }
+        if canConnectAgain != offer { canConnectAgain = offer }
+    }
+
+    /// Write the hello record when this phone may write and has not yet seen its own.
+    private func ensureHello() async {
+        guard let database, role == "write", !helloPresent else { return }
+        if (try? await ChatStore.hello(session: session, database: database, phoneSide: side)) != nil {
+            helloPresent = true
+        }
     }
 
     /// Sync until the Mac's grant shows, write the hello record, then read the conversations.
@@ -221,14 +349,13 @@ final class AppModel: ObservableObject {
             try? await Task.sleep(nanoseconds: 500_000_000)
         }
         guard granted else {
-            stopConnecting(
-                lastError.isEmpty
-                    ? "Your Mac did not give this phone access. On your Mac, choose Connect a phone again, then scan the new code."
-                    : lastError
-            )
+            let advice = firstConnect
+                ? "Your Mac did not give this phone access. On your Mac, choose Connect a phone again, then scan the new code."
+                : "Your Mac did not give this phone access. Check that LastCorp is open on your Mac, then try again."
+            stopConnecting(lastError.isEmpty ? advice : lastError)
             return
         }
-        gotAccess = true
+        ConnectedState.mark(database)
         connectStep = .download
 
         if held == "write" {
@@ -258,15 +385,33 @@ final class AppModel: ObservableObject {
             await reload()
         }
         stage = .ready
+        firstConnect = false
+        noteAccess()
         await writeProofIfReady()
     }
 
-    /// One sync turn, then read again when the turn reports a change or `force` is set.
+    /// One sync turn, then read again when the turn reports a change, a read is owed or
+    /// `force` is set. One turn runs at a time. A forced call waits for the running turn and
+    /// then runs its own; any other call leaves while a turn runs.
     func refresh(force: Bool = false) async {
-        guard let database, stage == .ready, !busy else { return }
+        while busy {
+            guard force else { return }
+            await withCheckedContinuation { turnWaiters.append($0) }
+        }
+        guard let database, stage == .ready else { return }
         busy = true
-        defer { busy = false }
-        var changed = force || !chat.rosterFound
+        defer {
+            busy = false
+            let waiters = turnWaiters
+            turnWaiters = []
+            for waiter in waiters {
+                waiter.resume()
+            }
+        }
+        if registrationPending, (try? await session.connect()) != nil {
+            registrationPending = false
+        }
+        var changed = force || !chat.rosterFound || reloadOwed
         do {
             if try await session.syncTick() {
                 changed = true
@@ -276,40 +421,67 @@ final class AppModel: ObservableObject {
             lastError = error.localizedDescription
         }
         role = ((try? await session.role(database: database)) ?? nil) ?? ""
+        noteAccess()
+        await ensureHello()
         if changed {
             await reload()
             await writeProofIfReady()
         }
     }
 
-    /// Read the roster and the thread records, then the open conversation.
+    /// Read the roster and the thread records, then the open conversation. A read that
+    /// fails is owed: the next sync turn reads again.
     private func reload() async {
         guard let database else { return }
         do {
             let read = try await ChatStore.load(session: session, database: database, phoneSide: side)
+            guard self.database == database else { return }
+            // Until every agent of the roster has arrived with its thread record once, what
+            // is there is history and not news. After that a new agent starts with nothing shown.
+            let baselineDone = ReadState.baselineDone(database: database)
             var counts: [String: Int] = [:]
             for thread in read.threads {
                 if let seen = ReadState.shown(database: database, agentID: thread.id) {
                     counts[thread.id] = seen
+                } else if baselineDone {
+                    counts[thread.id] = 0
                 } else {
-                    // The first sight of a thread: its history is not news.
-                    ReadState.setShown(thread.agentCount, database: database, agentID: thread.id)
+                    if thread.sides[ChatKeys.agentSide] != nil {
+                        ReadState.setShown(thread.agentCount, database: database, agentID: thread.id)
+                    }
                     counts[thread.id] = thread.agentCount
+                }
+            }
+            if !baselineDone, read.rosterFound,
+               read.threads.allSatisfy({ $0.sides[ChatKeys.agentSide] != nil }) {
+                ReadState.setBaselineDone(database: database)
+            }
+            // A stranded message that the read adopted was sent: its text leaves the composer.
+            for (agentID, left) in stranded
+            where (read.thread(agentID)?.sides[side]?.count ?? 0) >= left.n {
+                stranded[agentID] = nil
+                sendErrors[agentID] = nil
+                if drafts[agentID] == left.text {
+                    drafts[agentID] = ""
                 }
             }
             if read != chat { chat = read }
             if counts != shown { shown = counts }
         } catch {
             lastError = error.localizedDescription
+            reloadOwed = true
             return
         }
-        if let openAgent {
-            await loadConversation(openAgent)
+        reloadOwed = false
+        if let openAgent, !(await loadConversation(openAgent)) {
+            reloadOwed = true
         }
     }
 
-    private func loadConversation(_ agentID: String) async {
-        guard let database, let thread = chat.thread(agentID) else { return }
+    /// Returns false when the messages could not be read.
+    @discardableResult
+    private func loadConversation(_ agentID: String) async -> Bool {
+        guard let database, let thread = chat.thread(agentID) else { return true }
         do {
             let messages = try await ChatStore.conversation(session: session, database: database, thread: thread)
             if conversations[agentID] != messages {
@@ -318,8 +490,10 @@ final class AppModel: ObservableObject {
             if openAgent == agentID {
                 markShown(thread)
             }
+            return true
         } catch {
             lastError = error.localizedDescription
+            return false
         }
     }
 
@@ -350,26 +524,45 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// Write one message to an agent. Returns an error text, or nil when it was written.
-    func send(to agentID: String, body: String) async -> String? {
-        guard let database else { return "This phone has not joined a database." }
+    /// Write the text in an agent's composer as one message. One send per agent runs at a
+    /// time, whichever view asked. The text leaves the composer when it was written; a
+    /// failure stays in `sendErrors` and keeps the text.
+    func send(to agentID: String) async {
+        guard let database, !sending.contains(agentID) else { return }
+        let text = drafts[agentID] ?? ""
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        sending.insert(agentID)
+        defer { sending.remove(agentID) }
+        sendErrors[agentID] = nil
         do {
-            _ = try await ChatStore.send(
-                session: session, database: database, agentID: agentID, phoneSide: side, body: body
+            let outcome = try await ChatStore.send(
+                session: session, database: database, agentID: agentID, phoneSide: side, body: text
             )
+            guard self.database == database else { return }
+            switch outcome {
+            case .sent:
+                // A message stranded earlier stays tracked until a send or a read settles it.
+                stranded[agentID] = nil
+                if drafts[agentID] == text {
+                    drafts[agentID] = ""
+                }
+            case .stranded(let n, let problem):
+                // The read below adopts it when it can, and then clears the composer.
+                stranded[agentID] = (n, text)
+                sendErrors[agentID] = problem
+            }
         } catch {
-            return error.localizedDescription
+            if self.database == database {
+                sendErrors[agentID] = error.localizedDescription
+            }
+            return
         }
         await reload()
         if openAgent != agentID {
             await loadConversation(agentID)
         }
-        // Push the new records now, without holding the composer. The loop's next turn
-        // retries a push that failed.
-        Task { [session] in
-            _ = try? await session.syncTick()
-        }
-        return nil
+        // Push the new records without holding the composer, and show what the turn brings.
+        Task { await self.refresh(force: true) }
     }
 
     /// The report of an unattended run, written once, after the first read that found a roster.
@@ -380,11 +573,13 @@ final class AppModel: ObservableObject {
         var messageNumber: Any = NSNull()
         if let agent = PhoneSession.environment("LASTCORP_PROOF_MESSAGE_AGENT") {
             do {
-                let n = try await ChatStore.send(
+                let outcome = try await ChatStore.send(
                     session: session, database: database, agentID: agent, phoneSide: side, body: Self.proofMessage
                 )
-                messageWritten = true
-                messageNumber = n
+                if case .sent(let n) = outcome {
+                    messageWritten = true
+                    messageNumber = n
+                }
                 for _ in 0..<20 {
                     _ = try await session.syncTick()
                 }
@@ -415,7 +610,7 @@ final class AppModel: ObservableObject {
     }
 }
 
-/// What an unattended run leaves behind: the node key when a node is open, the screen the
+/// What a proof run leaves behind: the node key when a node is open, the screen the
 /// run stopped at when it has no connect code or could not connect, and one report after the
 /// roster was read. None of them holds the connect code, the seed or the share link.
 enum Proof {

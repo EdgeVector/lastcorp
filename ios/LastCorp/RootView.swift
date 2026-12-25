@@ -16,11 +16,7 @@ struct RootView: View {
             case .ready:
                 ChatsView()
             case .failed(let message):
-                VStack(spacing: 12) {
-                    Text("LastCorp could not start").font(.headline)
-                    Text(message).font(.footnote).foregroundStyle(.secondary)
-                }
-                .padding()
+                FailedView(message: message)
             }
         }
         .tint(Palette.ink)

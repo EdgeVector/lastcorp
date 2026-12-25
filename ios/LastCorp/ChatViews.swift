@@ -16,8 +16,7 @@ struct ChatsView: View {
     @State private var selection: String?
     @State private var filter = ChatFilter.all
     @State private var composing = false
-    /// Unsent text per agent. Kept here so it survives a change of layout.
-    @State private var drafts: [String: String] = [:]
+    @State private var askingToConnectAgain = false
 
     var body: some View {
         Group {
@@ -40,10 +39,14 @@ struct ChatsView: View {
                 Task { await model.openConversation(new) }
             }
         }
+        .connectAgainQuestion(isPresented: $askingToConnectAgain) {
+            Task { await model.connectAgain() }
+        }
         .task {
-            // Sync while the chats are on screen.
+            // Sync while the chats are on screen, more often during the first wait for the Mac.
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 15_000_000_000)
+                let seconds: UInt64 = model.waitingForMac && !model.canConnectAgain ? 5 : 15
+                try? await Task.sleep(nanoseconds: seconds * 1_000_000_000)
                 await model.refresh()
             }
         }
@@ -113,8 +116,8 @@ struct ChatsView: View {
 
     private func draft(_ agentID: String) -> Binding<String> {
         Binding(
-            get: { drafts[agentID] ?? "" },
-            set: { drafts[agentID] = $0 }
+            get: { model.drafts[agentID] ?? "" },
+            set: { model.drafts[agentID] = $0 }
         )
     }
 
@@ -200,6 +203,26 @@ struct ChatsView: View {
                     }
                 }
                 .padding(.horizontal, inset)
+            }
+            if model.waitingForMac {
+                VStack(alignment: .leading, spacing: 0) {
+                    Text("Waiting for your Mac. Messages will send when it is back.")
+                        .font(.footnote)
+                        .foregroundStyle(onCharcoal ? Palette.dim : Palette.secondary)
+                    if model.canConnectAgain {
+                        Button("Connect again") {
+                            askingToConnectAgain = true
+                        }
+                        .buttonStyle(.plain)
+                        .font(.footnote.weight(.semibold))
+                        .underline()
+                        .foregroundStyle(onCharcoal ? Palette.paper : Palette.ink)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                }
+                .padding(.horizontal, inset)
+                .padding(.bottom, 6)
             }
             if !model.lastError.isEmpty {
                 Text(verbatim: model.lastError)

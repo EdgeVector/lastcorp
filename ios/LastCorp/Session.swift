@@ -107,6 +107,16 @@ final class PhoneSession: @unchecked Sendable {
         }
     }
 
+    /// Close the node and keep its home, so it can be opened again.
+    func close() async {
+        try? await core.run { [self] in
+            if let open = node {
+                try? open.close()
+            }
+            node = nil
+        }
+    }
+
     /// Close the node and delete its home, so the next open starts clean. The node's
     /// lock on the home ends when the node is released.
     func closeAndDeleteHome() async throws {
