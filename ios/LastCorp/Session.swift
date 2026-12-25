@@ -49,10 +49,10 @@ struct PhoneRecord: Sendable {
 }
 
 /// The phone's own LastDB node, in Application Support. The phone is not paired with the
-/// Mac: it has its own identity, and the Mac grants that identity access to the company's
+/// Mac: it has its own identity, and the Mac grants that identity access to the chat
 /// database. The seed stays in the core.
 final class PhoneSession: @unchecked Sendable {
-    static let databaseName = "lastcorp"
+    static let databaseName = "lastcorp-chat"
     static let defaultRelay = "https://api.lastdb.com"
 
     private let core = CoreThread()
@@ -144,7 +144,7 @@ final class PhoneSession: @unchecked Sendable {
         }
     }
 
-    /// The id of the company's database on this phone, or nil before the link was accepted.
+    /// The id of the chat database on this phone, or nil before the link was accepted.
     func joinedDatabase() async throws -> String? {
         try await core.run { [self] in
             let node = try opened()
@@ -164,11 +164,26 @@ final class PhoneSession: @unchecked Sendable {
         }
     }
 
-    func syncTick() async throws {
+    /// One sync turn. Returns false only when the core says that nothing changed.
+    func syncTick() async throws -> Bool {
         try await core.run { [self] in
             let node = try opened()
-            try Self.redacted { try node.syncTick() }
+            let outcome: Any = try Self.redacted { try node.syncTick() }
+            return Self.reportsChange(outcome)
         }
+    }
+
+    /// Read what a sync turn returned without naming its type: a Bool, a count, or a record
+    /// with a `changed` field. Anything else counts as a change, so the caller reads again.
+    static func reportsChange(_ outcome: Any) -> Bool {
+        if let flag = outcome as? Bool { return flag }
+        if let count = outcome as? NSNumber { return count.boolValue }
+        for child in Mirror(reflecting: outcome).children {
+            guard let label = child.label?.lowercased(), label.contains("changed") else { continue }
+            if let flag = child.value as? Bool { return flag }
+            if let count = child.value as? NSNumber { return count.boolValue }
+        }
+        return true
     }
 
     /// `read`, `submit`, `write`, or nil while this node holds no grant.
@@ -179,64 +194,36 @@ final class PhoneSession: @unchecked Sendable {
         }
     }
 
-    func get(database: String, schema: String, hash: String, range: String?) async throws -> PhoneRecord? {
+    /// Run several reads and writes in one visit to the core thread. Nothing else reaches
+    /// the node between them, so a count read here is still true when the write follows.
+    func run<T>(_ work: @escaping (Node) throws -> T) async throws -> T {
         try await core.run { [self] in
             let node = try opened()
-            let found = try Self.redacted {
-                try node.getRecord(database: database, schema: schema, hash: hash, range: range)
-            }
-            return found.map { PhoneRecord(hash: $0.hash, range: $0.range, json: $0.recordJson) }
+            return try Self.redacted { try work(node) }
         }
     }
 
-    /// The primary keys of a schema. LastDB returns at most 4096 and refuses a longer list.
-    func keys(database: String, schema: String) async throws -> [(hash: String, range: String?)] {
-        try await core.run { [self] in
-            let node = try opened()
-            let rows = try Self.redacted {
-                try node.listRecords(database: database, schema: schema)
-            }
-            return rows.map { (hash: $0.hash, range: $0.range) }
-        }
+    /// One record by exact key, or nil when there is none.
+    static func fetch(
+        _ node: Node, database: String, schema: String, hash: String, range: String?
+    ) throws -> PhoneRecord? {
+        let found = try node.getRecord(database: database, schema: schema, hash: hash, range: range)
+        return found.map { PhoneRecord(hash: $0.hash, range: $0.range, json: $0.recordJson) }
     }
 
-    /// Read many records by key in one visit to the core thread. A key with no record is left out.
-    func getMany(
-        database: String,
-        schema: String,
-        keys: [(hash: String, range: String?)]
-    ) async throws -> [PhoneRecord] {
-        try await core.run { [self] in
-            let node = try opened()
-            var out: [PhoneRecord] = []
-            out.reserveCapacity(keys.count)
-            for key in keys {
-                let found = try Self.redacted {
-                    try node.getRecord(database: database, schema: schema, hash: key.hash, range: key.range)
-                }
-                if let found {
-                    out.append(PhoneRecord(hash: found.hash, range: found.range, json: found.recordJson))
-                }
-            }
-            return out
-        }
-    }
-
-    func put(database: String, schema: String, hash: String, range: String?, json: String) async throws {
-        try await core.run { [self] in
-            let node = try opened()
-            _ = try Self.redacted {
-                try node.putRecord(write: RecordWrite(
-                    database: database,
-                    schema: schema,
-                    hash: hash,
-                    range: range,
-                    recordJson: json,
-                    file: nil,
-                    inlineFile: nil
-                ))
-            }
-        }
+    /// Create or replace one record.
+    static func store(
+        _ node: Node, database: String, schema: String, hash: String, range: String?, json: String
+    ) throws {
+        _ = try node.putRecord(write: RecordWrite(
+            database: database,
+            schema: schema,
+            hash: hash,
+            range: range,
+            recordJson: json,
+            file: nil,
+            inlineFile: nil
+        ))
     }
 
     static func redacted<T>(_ body: () throws -> T) throws -> T {

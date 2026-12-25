@@ -126,7 +126,8 @@ jobs:
           key: ${{ steps.outputs.outputs.cache-primary-key }}
       # The app opens its own node and writes its node key. Its relay is a closed
       # loopback port, so it registers nowhere and reaches no LastDB Cloud. It has
-      # no share link, so it stops at the join screen.
+      # no share link, so it stops at the join screen and reports that screen, the
+      # local name of the chat database and this phone's side of a conversation.
       - name: Install and launch LastCorp
         timeout-minutes: 10
         env:
@@ -153,6 +154,28 @@ jobs:
             exit 1
           fi
           echo "the app opened its node and wrote a 64-character node key"
+          for _ in $(seq 1 60); do
+            if [[ -s "$data/Documents/stage.json" ]]; then
+              break
+            fi
+            sleep 2
+          done
+          if [[ ! -s "$data/Documents/stage.json" ]]; then
+            echo "the app did not reach the join screen"
+            exit 1
+          fi
+          python3 - "$data/Documents/stage.json" "$key" << 'PY'
+          import json, sys
+          report = json.load(open(sys.argv[1], encoding="utf-8"))
+          want = {"stage": "join", "database_name": "lastcorp-chat", "side": "p-" + sys.argv[2][:8]}
+          if report != want:
+              raise SystemExit(f"the join screen report is {report}, expected {want}")
+          print("the app stopped at the join screen:", json.dumps(report, sort_keys=True))
+          PY
+          if [[ -e "$data/Documents/proof.json" ]]; then
+            echo "the app wrote a proof report without a share link"
+            exit 1
+          fi
           ditto -c -k --keepParent "$app" "$RUNNER_TEMP/LastCorp.app.zip"
       - name: Keep the simulator app
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
