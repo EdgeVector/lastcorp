@@ -86,6 +86,8 @@ pub struct Runtime {
     pub db: LastDbClient,
     /// The owner's conversations as chat records, beside the mail.
     pub chat: crate::chat::Bridge,
+    /// The phones that hold the chat database, and the code that connects a new one.
+    pub phones: crate::phone::Phones,
     pub router: Arc<Router>,
     socket: PathBuf,
     tool_bin: String,
@@ -156,6 +158,7 @@ impl Runtime {
             .to_string();
         let runtime = Arc::new(Self {
             chat: crate::chat::Bridge::new(db.chat()),
+            phones: crate::phone::Phones::new(db.chat(), &db),
             db,
             router,
             socket,
