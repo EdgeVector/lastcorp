@@ -93,6 +93,7 @@ LastCorp does not know where your machine keeps claims and worktrees. `LASTCORP_
 | `LASTCORP_WORK_COMMAND` | unset | the absolute path of the program that knows the claims and worktrees on this machine; without it, `work` shows situation notes and pull requests |
 | `SITUATIONS_PROJECT` | `default` | the project in the Situations app that is about this company |
 | `LASTCORP_DATABASE` | unset | the name or id of the database that holds the company's records; without it, the one line of `company-database` in the app data folder, and without that, the default database |
+| `LASTCORP_CHAT_DATABASE` | unset | the name or id of the database that holds your conversations with the agents as chat records, for example one that is shared with a phone; without it, the one line of `chat-database` in the app data folder, and without that, the database of the company's records |
 | `LASTCORP_GITHUB_SECRET` | `github-token` | the LastSecrets key for GitHub |
 | `LASTCORP_GITHUB_ORG` | none | the company's GitHub organization, which `github_search` and `ask_owner` search; without it they search only Brain |
 | `LASTCORP_GITHUB_TOKEN` | unset | a GitHub token for development and CI, used before LastSecrets; agents never see it |

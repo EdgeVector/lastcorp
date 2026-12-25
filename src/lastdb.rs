@@ -33,6 +33,9 @@ pub struct LastDbClient {
 const DATABASE_ENV: &str = "LASTCORP_DATABASE";
 /// The file in the app data folder that names it when the variable is absent.
 const DATABASE_FILE: &str = "company-database";
+/// The same pair for the database that holds the owner's chat records.
+const CHAT_DATABASE_ENV: &str = "LASTCORP_CHAT_DATABASE";
+const CHAT_DATABASE_FILE: &str = "chat-database";
 
 /// A database name or id as the contract types it: 1 to 64 ASCII letters, digits, hyphens
 /// and underscores. Anything else is no selector.
@@ -50,14 +53,17 @@ fn database_name(raw: &str) -> Option<DatabaseName> {
 /// server, a command in a terminal, and a child an agent starts. A value that is set and is
 /// not a database name stops the program, so that no command reads another database by mistake.
 fn company_database() -> Option<DatabaseName> {
-    let from_env = std::env::var(DATABASE_ENV)
-        .ok()
-        .filter(|v| !v.trim().is_empty());
+    named_database(DATABASE_ENV, DATABASE_FILE)
+}
+
+/// The database that the variable `env` names, else the one line of `file` in the app data
+/// folder.
+fn named_database(env: &str, file: &str) -> Option<DatabaseName> {
+    let from_env = std::env::var(env).ok().filter(|v| !v.trim().is_empty());
     let (source, raw) = match from_env {
-        Some(value) => (DATABASE_ENV.to_owned(), value),
+        Some(value) => (env.to_owned(), value),
         None => {
-            let path =
-                std::path::PathBuf::from(std::env::var_os("LASTDB_APP_DATA")?).join(DATABASE_FILE);
+            let path = std::path::PathBuf::from(std::env::var_os("LASTDB_APP_DATA")?).join(file);
             let text = std::fs::read_to_string(&path).ok()?;
             if text.trim().is_empty() {
                 return None;
@@ -363,6 +369,16 @@ impl LastDbClient {
         Self {
             client: Client::at(&socket, "lastcorp"),
             database: company_database(),
+        }
+    }
+
+    /// A client of the chat database on the same socket: `LASTCORP_CHAT_DATABASE`, else the
+    /// one line of `chat-database` in the app data folder, else this client's own database.
+    pub fn chat(&self) -> Self {
+        Self {
+            client: self.client.clone(),
+            database: named_database(CHAT_DATABASE_ENV, CHAT_DATABASE_FILE)
+                .or_else(|| self.database.clone()),
         }
     }
 

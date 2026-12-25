@@ -1,7 +1,7 @@
 {
   "app_id": "lastcorp",
   "app_api_version": 6,
-  "version": "0.12.9",
+  "version": "0.13.0",
   "skills": {
     "lastcorp-inspect-company": {
       "path": "skills/lastcorp-inspect-company/SKILL.md",
@@ -72,7 +72,10 @@
       "lastcorp/CompanyConfig",
       "lastcorp/ProviderCredit",
       "lastcorp/RouteDecisionLog",
-      "lastcorp/ProjectRun"
+      "lastcorp/ProjectRun",
+      "lastcorp/ChatRoster",
+      "lastcorp/ChatThread",
+      "lastcorp/ChatMessage"
     ],
     "write": [
       "lastcorp/AgentRegistry",
@@ -85,7 +88,10 @@
       "lastcorp/CompanyConfig",
       "lastcorp/ProviderCredit",
       "lastcorp/RouteDecisionLog",
-      "lastcorp/ProjectRun"
+      "lastcorp/ProjectRun",
+      "lastcorp/ChatRoster",
+      "lastcorp/ChatThread",
+      "lastcorp/ChatMessage"
     ],
     "extensions": [
       "changes",
@@ -837,6 +843,140 @@
         "updated_at": {
           "type": "string",
           "description": "UTC time of the last project session update.",
+          "version": 1
+        }
+      }
+    },
+    {
+      "name": "ChatRoster",
+      "descriptive_name": "Chat Roster",
+      "purpose_statement": "The agents the owner can talk to and the owner sides that have written. One record: hash company, range roster. Written by the Mac only.",
+      "record_keys": {
+        "primary": {
+          "kind": "hash_range",
+          "range_type": "string"
+        }
+      },
+      "fields": {
+        "agents_json": {
+          "type": "string",
+          "description": "JSON array with one object of id and name for each agent that has not left.",
+          "version": 1
+        },
+        "sides_json": {
+          "type": "string",
+          "description": "JSON array of every owner side that has written, for example m and p-3c62c8dd.",
+          "version": 1
+        },
+        "updated_at": {
+          "type": "string",
+          "description": "RFC 3339 UTC timestamp of the last change.",
+          "version": 1
+        }
+      }
+    },
+    {
+      "name": "ChatThread",
+      "descriptive_name": "Chat Thread",
+      "purpose_statement": "One side of the owner's conversation with one agent. The hash is the agent id and the range is the side: a for the agent, m for the owner at the Mac, p-<8 hex> for the owner on one phone. Each record has one writer, the side itself.",
+      "record_keys": {
+        "primary": {
+          "kind": "hash_range",
+          "range_type": "string"
+        }
+      },
+      "fields": {
+        "agent_id": {
+          "type": "string",
+          "description": "The agent of the conversation; hash key.",
+          "version": 1
+        },
+        "side": {
+          "type": "string",
+          "description": "The side that writes this record; range key.",
+          "version": 1
+        },
+        "count": {
+          "type": "string",
+          "description": "Messages this side has written in this thread, as a decimal string.",
+          "version": 1
+        },
+        "last_at": {
+          "type": "string",
+          "description": "The sent_at of this side's newest message, or empty.",
+          "version": 1
+        },
+        "last_preview": {
+          "type": "string",
+          "description": "The first 140 characters of this side's newest message body.",
+          "version": 1
+        },
+        "state": {
+          "type": "string",
+          "description": "Side a only: the agent's state word, for example working, resting or left. Empty on other sides.",
+          "version": 1
+        },
+        "summary": {
+          "type": "string",
+          "description": "Side a only: what the agent does now, at most 500 characters. Empty on other sides.",
+          "version": 1
+        },
+        "delivered_json": {
+          "type": "string",
+          "description": "Side a only: JSON object from owner side to the highest message number of that side that is in the agent's inbox. Empty on other sides.",
+          "version": 1
+        },
+        "updated_at": {
+          "type": "string",
+          "description": "Side a only: RFC 3339 UTC timestamp of the last change. Empty on other sides.",
+          "version": 1
+        }
+      }
+    },
+    {
+      "name": "ChatMessage",
+      "descriptive_name": "Chat Message",
+      "purpose_statement": "One message of the owner's conversation with one agent. The hash is the agent id and the range is <side>#<n as 8 decimal digits>, with n from 1. Written by the side itself.",
+      "record_keys": {
+        "primary": {
+          "kind": "hash_range",
+          "range_type": "string"
+        }
+      },
+      "fields": {
+        "agent_id": {
+          "type": "string",
+          "description": "The agent of the conversation; hash key.",
+          "version": 1
+        },
+        "side": {
+          "type": "string",
+          "description": "The side that wrote the message.",
+          "version": 1
+        },
+        "n": {
+          "type": "string",
+          "description": "The number of the message on its side, as a decimal string without padding.",
+          "version": 1
+        },
+        "msg_id": {
+          "type": "string",
+          "description": "The msg_id of the CommMessage that this record mirrors, or mp- and 16 hex characters for a message written on a phone.",
+          "version": 1
+        },
+        "subject": {
+          "type": "string",
+          "description": "Subject line; may be empty.",
+          "version": 1
+        },
+        "body": {
+          "type": "string",
+          "description": "Message body.",
+          "version": 1
+        },
+        "sent_at": {
+          "type": "string",
+          "description": "UTC instant the message was sent, RFC 3339 with milliseconds and a Z, for example 2026-12-25T18:55:07.854Z.",
           "version": 1
         }
       }

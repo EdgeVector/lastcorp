@@ -12,7 +12,7 @@ use crate::lastdb::{LastDbClient, LastDbError, StoredRecord};
 use crate::schemas::{SCHEMA_AGENT_DOC, SCHEMA_COMM_MESSAGE};
 use crate::time_util::{
     format_rfc3339_millis, format_rfc3339_secs, inv_ts_range_key, now_epoch_ms, now_epoch_secs,
-    now_rfc3339, parse_rfc3339_secs,
+    now_rfc3339, parse_rfc3339_millis, parse_rfc3339_secs,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -535,7 +535,7 @@ pub struct Mail {
     pub record: Value,
 }
 
-fn mail_from(row: StoredRecord) -> Mail {
+pub(crate) fn mail_from(row: StoredRecord) -> Mail {
     let r = &row.record;
     let s = |k: &str| r[k].as_str().unwrap_or("").to_string();
     Mail {
@@ -600,6 +600,38 @@ pub async fn send_with_priority(
     )])
     .await?;
     Ok(id)
+}
+
+/// Put a message that the owner wrote on another device in an agent's inbox, with the id and
+/// the time it already has. The key comes from those two alone, so a second delivery of the
+/// same message is a create conflict and never a second message. False when it was there.
+pub async fn deliver_from_owner(
+    db: &LastDbClient,
+    to: &str,
+    id: &str,
+    sent_at: &str,
+    subject: &str,
+    body: &str,
+) -> Result<bool, LastDbError> {
+    let epoch = parse_rfc3339_millis(sent_at)
+        .ok_or_else(|| error(400, "sent_at_invalid", "The message has no valid time"))?;
+    let record = json!({
+        "msg_id": id, "thread_id": format!("inbox/{to}"), "inbox_id": to, "sender_id": OWNER,
+        "recipient_id": to, "msg_kind": "message", "subject": subject, "body": body,
+        "msg_status": "unread", "related_work_id": "",
+        "created_at": now_rfc3339(),
+        "sent_at": sent_at,
+    });
+    let write = mutation::create(
+        SCHEMA_COMM_MESSAGE,
+        mutation::key_range(to, &inv_ts_range_key(epoch, id)),
+        mutation::object(record)?,
+    );
+    match db.write_list(vec![write]).await {
+        Ok(_) => Ok(true),
+        Err(e) if e.is_conflict() => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// The newest `limit` messages of an inbox, newest first.

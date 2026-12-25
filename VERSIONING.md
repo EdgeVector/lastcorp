@@ -173,3 +173,11 @@ The Situations dependency is `situations: >=0.8.0 <0.10.0` (was `^0.8.0`), so La
 ## 0.12.9
 
 The action ledger and the route log keep 30 days. `lastcorp serve` deletes their older rows when it starts and then once a day. Nothing in LastCorp reads the two logs. A LastDB manifest cannot give a schema an expiry, so the app deletes the rows itself, with the write grant it already has on its own schemas. The first start with this release deletes every row of the two logs that is older than 30 days. The release changes no schema, key layout, access grant or dependency.
+
+## 0.13.0
+
+The owner's conversations with the agents are chat records. Three new schemas hold them: `lastcorp/ChatRoster` (the agents and the sides that have written), `lastcorp/ChatThread` (one record for each side of a conversation) and `lastcorp/ChatMessage` (that side's numbered messages). A side is `a` for the agent, `m` for the owner at this computer, or `p-` and 8 hex characters for the owner on one phone; each record has one writer. `lastcorp serve` copies the mail between the owner and an agent into these records, once for each message. The first start copies the newest 200 messages of the owner's inbox and of the inbox of each agent that has not left; an agent that left gets its history when its page is opened. A message that a phone writes on its side goes into the agent's inbox as mail from the owner, with the same id and time. The owner's page reads a conversation from the chat records. Mail (`CommMessage`) and the agents' work are unchanged.
+
+The chat records can live in a database of their own, so that a phone holds them and nothing else. `LASTCORP_CHAT_DATABASE`, or the one line of the file `chat-database` in the app data folder, names it; with neither set, they are in the database of the company's records. A value that is not a database name stops the command. Place the schemas first with `lastdb --db <name> app prepare lastcorp`. LastCorp copies no chat records between databases; after a change of the chat database, the first start copies the mail again as above.
+
+The manifest declares the three schemas and gives the app read and write access to them. Existing schemas, keys, dependencies and stored records are unchanged.

@@ -1,0 +1,133 @@
+//! The roster, and each agent's state and summary on its side `a` thread.
+use super::records::{text, thread_fields, ROSTER_RANGE, SIDE_AGENT};
+use super::{Bridge, Roster, State};
+use crate::company::{self, Agent, LEFT};
+use crate::lastdb::mutation::Fields;
+use crate::lastdb::LastDbError;
+use crate::schemas::{SCHEMA_CHAT_ROSTER, SCHEMA_CHAT_THREAD};
+use crate::time_util::now_rfc3339;
+use serde_json::{json, Value};
+
+/// The state word and the summary that an agent's side `a` thread shows.
+pub(super) fn status_of(agent: &Agent) -> (String, String) {
+    (
+        agent.state.clone(),
+        agent.summary.chars().take(500).collect(),
+    )
+}
+
+impl Bridge {
+    /// Write the roster when its agents changed or `side` is new on it.
+    pub(super) async fn sync_roster(
+        &self,
+        st: &mut State,
+        side: Option<&str>,
+    ) -> Result<(), LastDbError> {
+        if st.roster.is_none() {
+            let row = self
+                .db
+                .read_one(SCHEMA_CHAT_ROSTER, company::COMPANY, Some(ROSTER_RANGE))
+                .await?;
+            st.roster = Some(match row {
+                Some(row) => Roster {
+                    stored: true,
+                    agents_json: text(&row.record, "agents_json"),
+                    sides: serde_json::from_str(&text(&row.record, "sides_json"))
+                        .unwrap_or_default(),
+                },
+                None => Roster::default(),
+            });
+        }
+        let Some(roster) = &st.roster else {
+            return Ok(());
+        };
+        let agents_json = match &st.agents {
+            Some(agents) => {
+                let present = agents.iter().filter(|a| a.state != LEFT);
+                json!(present
+                    .map(|a| json!({"id": a.id, "name": a.name}))
+                    .collect::<Vec<_>>())
+                .to_string()
+            }
+            None if roster.stored => roster.agents_json.clone(),
+            None => "[]".to_string(),
+        };
+        let mut sides = roster.sides.clone();
+        if let Some(side) = side.filter(|side| !sides.iter().any(|s| s == side)) {
+            sides.push(side.to_string());
+        }
+        if roster.stored && agents_json == roster.agents_json && sides == roster.sides {
+            return Ok(());
+        }
+        let record = json!({"agents_json": agents_json, "sides_json": json!(sides).to_string(),
+            "updated_at": now_rfc3339()});
+        self.db
+            .upsert_with(
+                SCHEMA_CHAT_ROSTER,
+                company::COMPANY,
+                Some(ROSTER_RANGE),
+                |_| record.clone(),
+            )
+            .await?;
+        st.roster = Some(Roster {
+            stored: true,
+            agents_json,
+            sides,
+        });
+        Ok(())
+    }
+
+    /// Bring the roster and each agent's state and summary on its side `a` thread up to the
+    /// listed agents. Only a value that differs from the stored one is written.
+    pub(super) async fn sync_status(&self, st: &mut State) -> Result<(), LastDbError> {
+        self.sync_roster(st, None).await?;
+        let stale: Vec<(String, (String, String))> = st
+            .agents
+            .iter()
+            .flatten()
+            .map(|a| (a.id.clone(), status_of(a)))
+            .filter(|(id, want)| st.status.get(id) != Some(want))
+            .collect();
+        if stale.is_empty() {
+            return Ok(());
+        }
+        let keys: Vec<(&str, &str, Option<&str>)> = stale
+            .iter()
+            .map(|(id, _)| (SCHEMA_CHAT_THREAD, id.as_str(), Some(SIDE_AGENT)))
+            .collect();
+        let rows = self.db.read_keys(&keys).await?;
+        for ((id, want), row) in stale.into_iter().zip(rows) {
+            let differs = match &row {
+                Some(row) => (text(&row.record, "state"), text(&row.record, "summary")) != want,
+                // An agent that left and never talked with the owner needs no thread.
+                None => want.0 != LEFT,
+            };
+            if differs {
+                self.update_agent_thread(&id, |thread| {
+                    thread.insert("state".into(), json!(want.0));
+                    thread.insert("summary".into(), json!(want.1));
+                })
+                .await?;
+            }
+            st.status.insert(id, want);
+        }
+        Ok(())
+    }
+
+    /// Read, change and write an agent's side `a` thread.
+    pub(super) async fn update_agent_thread(
+        &self,
+        agent: &str,
+        change: impl Fn(&mut Fields),
+    ) -> Result<(), LastDbError> {
+        self.db
+            .upsert_with(SCHEMA_CHAT_THREAD, agent, Some(SIDE_AGENT), |stored| {
+                let mut thread = thread_fields(stored.map(|r| &r.record), agent, SIDE_AGENT);
+                change(&mut thread);
+                thread.insert("updated_at".into(), json!(now_rfc3339()));
+                Value::Object(thread)
+            })
+            .await
+            .map(|_| ())
+    }
+}
