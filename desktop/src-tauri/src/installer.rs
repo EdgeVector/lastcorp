@@ -56,7 +56,7 @@ pub fn run(
     path: OsString,
     progress: &dyn Fn(&str),
 ) -> Result<Run, String> {
-    let mut child = Command::new("/bin/sh")
+    let mut child = Command::new("/bin/bash")
         .arg("-s")
         .env("PATH", path)
         .envs(env.iter().copied())

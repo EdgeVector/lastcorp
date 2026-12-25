@@ -1,5 +1,5 @@
 // The setup page. The Rust side does the work and sends a status after every change;
-// this page shows the status and passes on six buttons.
+// this page shows the status and passes on its buttons.
 const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 
@@ -30,9 +30,14 @@ function show(status) {
   for (const button of document.querySelectorAll('button')) {
     button.disabled = false;
   }
-  // While Codex installs or the browser shows the sign-in, only Not now can be pressed.
+  // While a program installs or the browser shows the sign-in, only Not now can be pressed.
   const busy = status.state === 'needs_ai' && Boolean(status.ai);
-  document.getElementById('sign-in').disabled = busy;
+  const offered = status.ai_programs && status.ai_programs.length ? status.ai_programs : ['codex'];
+  for (const button of document.querySelectorAll('button.sign-in')) {
+    button.hidden = !offered.includes(button.dataset.program);
+    button.disabled = busy;
+  }
+  document.getElementById('grok-note').hidden = !offered.includes('grok');
   document.getElementById('ai-message').textContent = busy ? status.message : '';
 }
 
@@ -45,7 +50,12 @@ function press(id, command) {
 
 press('install', 'install_lastdb');
 press('tools', 'install_tools');
-press('sign-in', 'sign_in_ai');
+for (const button of document.querySelectorAll('button.sign-in')) {
+  button.addEventListener('click', () => {
+    button.disabled = true;
+    invoke('sign_in_ai', { program: button.dataset.program });
+  });
+}
 press('not-now', 'skip_ai');
 press('continue', 'acknowledge_notices');
 press('retry', 'retry');

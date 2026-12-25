@@ -80,6 +80,11 @@ fi
 if command -v codex >/dev/null 2>&1 || [ -e "$HOME/.local/bin/codex" ] || [ -e /opt/homebrew/bin/codex ] || [ -e "$HOME/.codex" ]; then
   fail "Codex is already on this machine, so the app would not install it"
 fi
+for other in claude agy grok; do
+  if command -v "$other" >/dev/null 2>&1 || [ -e "$HOME/.local/bin/$other" ]; then
+    fail "$other is already on this machine, so the app would not install it"
+  fi
+done
 helper_label="com.lastdb.lastcorp.provider-host"
 # One checksum over the shell files that exist. A missing file adds nothing.
 shell_files() {
@@ -157,7 +162,7 @@ curl -fsS -m 2 "$updates/" -o /dev/null || fail "the local address for updates d
 
 echo "== start it as a double-click does =="
 started="$(date +%s)"
-open -n "$app" --env LASTCORP_DESKTOP_AUTORUN=1 --env "LASTCORP_DESKTOP_STATUS_FILE=$status" --env "LASTCORP_DESKTOP_UPDATE_URL=$updates"
+open -n "$app" --env LASTCORP_DESKTOP_AUTORUN=1 --env LASTCORP_DESKTOP_AUTORUN_AI=codex,claude,agy,grok --env "LASTCORP_DESKTOP_STATUS_FILE=$status" --env "LASTCORP_DESKTOP_UPDATE_URL=$updates"
 
 seen=""
 while :; do
@@ -178,7 +183,7 @@ done
 took="$(( $(date +%s) - started ))"
 
 echo "== check the result from outside the app =="
-for step in lastdb_installed bun_installed app_set_up notices_acknowledged helper_installed codex_installed sign_in_started ai_skipped company_serving; do
+for step in lastdb_installed bun_installed app_set_up notices_acknowledged helper_installed codex_installed claude_installed agy_installed grok_installed sign_in_started ai_skipped company_serving; do
   jq -e --arg step "$step" '.steps | index($step) != null' "$status" >/dev/null || fail "the app did not record the step $step"
 done
 jq -e '.lastdb_installed_by_app == true' "$status" >/dev/null || fail "the app did not install LastDB itself"
@@ -243,6 +248,28 @@ pgrep -f "$codex login" >/dev/null && fail "Codex's sign-in still runs after not
 jq -e '.ai == "skipped"' "$status" >/dev/null || fail "the app does not report that the sign-in was left for later: $(jq -c '{ai, steps}' "$status")"
 [ "$(shell_files)" = "$shell_before" ] || fail "installing Codex changed a shell file"
 ai="the app ran OpenAI's installer ($codex_version, signed by OpenAI) and started Codex's sign-in, which offered a page on $sign_in_host; nobody signed in, and Not now went on to the page"
+
+# The other three programs. The page offers them when the installed LastCorp can run turns
+# with them; the machine pressed them all the same, to show that each maker's installer and
+# sign-in command work from this app on a Mac that never had them.
+jq -e '.ai_programs == ["codex"]' "$status" >/dev/null || fail "the page offers programs that this LastCorp cannot use: $(jq -c '.ai_programs' "$status")"
+others=""
+for entry in "claude:Q6L2SF6YDW:Anthropic" "agy:EQHXZ8M8AV:Google" "grok:5Y6N3AJ54S:xAI"; do
+  name="${entry%%:*}"; rest="${entry#*:}"; team="${rest%%:*}"; maker="${rest#*:}"
+  file=""
+  for place in "$HOME/.local/bin/$name" "$HOME/.grok/bin/$name" "/opt/homebrew/bin/$name"; do
+    if [ -x "$place" ]; then file="$place"; break; fi
+  done
+  [ -n "$file" ] || fail "$maker's installer left no $name where LastCorp looks for it"
+  codesign --verify --strict \
+    -R="anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"$team\"" \
+    "$(/usr/bin/python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$file")" || fail "the installed $name is not signed by $maker"
+  log="$HOME/Library/Logs/com.edgevector.lastcorp.desktop/$name-login.log"
+  [ -f "$log" ] || fail "the app did not start the sign-in of $name"
+  pgrep -f "$file " >/dev/null && fail "the sign-in of $name still runs after not now"
+  others="$others $name (signed by $maker; its sign-in wrote $(wc -c < "$log" | tr -d ' ') bytes)"
+done
+ai="$ai. It also ran the installers and started the sign-ins of:$others"
 
 "$cli" ops --json > "$out/ops.json" || fail "lastdb ops failed"
 jq -e '.calls | any(.caller == "lastcorp")' "$out/ops.json" >/dev/null || fail "lastdb ops has no caller row for lastcorp"
@@ -318,7 +345,7 @@ curl -fsS -m 20 "$url" -o /dev/null || fail "the restarted LastCorp page does no
 wait_native "$status" ".connected == true and .reloads > $reloads" "the app did not report the restart"
 jq -e '.native.window_closed == true' "$status" >/dev/null || fail "the restart opened the window by itself"
 # The second start of the server finds the helper and leaves it as it is.
-jq -e '.helper == "running" and .ai == "skipped" and ([.steps[] | select(. == "helper_installed")] | length) == 1 and ([.steps[] | select(. == "sign_in_started")] | length) == 1' "$status" >/dev/null ||
+jq -e '.helper == "running" and .ai == "skipped" and ([.steps[] | select(. == "helper_installed")] | length) == 1 and ([.steps[] | select(. == "sign_in_started")] | length) == 4' "$status" >/dev/null ||
   fail "the second start did not leave the helper alone: $(jq -c '{helper, steps}' "$status")"
 [ "$(helper_now)" = "$helper_pid" ] || fail "the helper is not the same process after the app started its server again"
 restart="the app started it again while its window was closed, and left the helper running"
