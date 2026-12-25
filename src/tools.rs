@@ -12,8 +12,8 @@ pub const GUIDE: &str = "\
 - whoami {} : your own record.
 - agents {} : everyone in the company.
 - inspect {id} : one agent, with its notes and latest mail.
-- spawn {name, instructions, desk?, employee?, wake?} : start a new agent under you; it starts working at once. employee: true hires a permanent employee: instructions are its responsibilities, and it wakes up regularly (wake, default \"every 4h\") to ask what it can do next. Default false starts a worker for one job, which leaves when the job is done. desk: \"own\" (default, a new empty directory) or \"mine\" (share your desk).
-- assign {id, responsibilities?, wake?} : change an employee under you. responsibilities replaces the whole text and is mailed to it. wake is how often it wakes up by itself (\"every 2h\", \"every day 9am\"), or \"off\" to give it a break: it then works only when mail arrives. New responsibilities or a new wake end a break. The first agent also assigns its own.
+- spawn {name, short_name, instructions, desk?, employee?, wake?} : start a new agent under you; it starts working at once. short_name is what the owner's phone lists it as: 1 to 18 characters, plain words for its role, different from every other agent's. employee: true hires a permanent employee: instructions are its responsibilities, and it wakes up regularly (wake, default \"every 4h\") to ask what it can do next. Default false starts a worker for one job, which leaves when the job is done. desk: \"own\" (default, a new empty directory) or \"mine\" (share your desk).
+- assign {id, responsibilities?, wake?, short_name?} : change an employee under you, or the short_name of any agent under you. responsibilities replaces the whole text and is mailed to it. wake is how often it wakes up by itself (\"every 2h\", \"every day 9am\"), or \"off\" to give it a break: it then works only when mail arrives. New responsibilities or a new wake end a break. The first agent also assigns its own.
 - save_file {name, text} : create a text deliverable directly in LastDB. Return the resulting link verbatim in mail, notes or reports.
 - publish_file {path} : save an existing binary or text output (up to 32 MiB) from your desk or its deliverables/ folder in LastDB. Use the returned link, never a local path.
 - read_file {id} : read a saved text file back (up to 128 KiB). id is the file's id or its /files/ link. Use it to check a deliverable instead of trusting a report.
@@ -25,6 +25,7 @@ pub const GUIDE: &str = "\
 - alarm_cancel {id} : cancel one alarm.
 - watch {schema, hash?, what} : wake when records of a LastDB schema that LastCorp may read change (its own schemas, for example CommMessage).
 - unwatch {id} : stop one watch.
+- headline {text} : your status line on the owner's phone: one plain sentence for the owner about what you are doing or last finished, at most 90 characters, with no code, hashes, revision ids or internal verdict words. Set it before you end a turn whenever that changed.\n\
 - rest {until?} : end your shift until mail arrives (or until the time, written like an alarm).
 - secretary {instructions?, interrupt_from?, max_hold?} : configure your secretary. Mail from the owner, your boss, alarms and watches always interrupts. Other mail is read by your secretary, a fast model, which interrupts you or queues the mail as high, normal or low by your instructions (plain words, for example \"interrupt me for build failures; progress reports can wait\"). interrupt_from lists agent ids whose mail always interrupts; max_hold (for example \"2m\", at most \"1h\") is how long queued mail may wait while you work (default 5m). No arguments: read the settings and recent decisions.
 - leave {result} : your job is done for good; your parent gets the result, which is your report: do not also send a separate message. Agents under you move to your parent. If more work may still come to you (review fixes, questions, a next round), send your result and rest instead; whoever started you can stop you when it is over.
@@ -82,6 +83,22 @@ fn short_id(prefix: &str) -> String {
     )
 }
 
+/// The `short_name` argument: a few words that fit in a list on a phone.
+fn short_name(args: &Value) -> Result<Option<String>, LastDbError> {
+    let name = optional(args, "short_name", 200)?;
+    if name
+        .as_deref()
+        .is_some_and(|n| n.chars().count() > 18 || n.chars().any(char::is_control))
+    {
+        return Err(error(
+            400,
+            "invalid_arguments",
+            "`short_name` needs 1-18 characters on one line",
+        ));
+    }
+    Ok(name)
+}
+
 /// True when `boss` is above `id`, at any depth.
 fn is_under(agents: &[company::Agent], id: &str, boss: &str) -> bool {
     let parent = |id: &str| {
@@ -120,7 +137,8 @@ pub async fn handle(
                 .iter()
                 .map(|a| {
                     let summary: String = a.summary.chars().take(300).collect();
-                    json!({"id": a.id, "name": a.name, "parent": a.parent, "state": a.state,
+                    json!({"id": a.id, "name": a.name, "short_name": a.short_name,
+                        "parent": a.parent, "state": a.state,
                         "in_turn": active.contains(&a.id), "summary": summary, "result": a.result,
                         "employee": a.is_employee(), "on_break": a.on_break,
                         "wake": a.wake().map(|w| w.when.as_str())})
@@ -156,6 +174,7 @@ pub async fn handle(
                 &instructions,
                 &child_desk.display().to_string(),
             );
+            child.short_name = short_name(args)?.unwrap_or_default();
             child.employee = args["employee"].as_bool().unwrap_or(false);
             match optional(args, "wake", 100)? {
                 Some(_) if !child.employee => {
@@ -188,11 +207,13 @@ pub async fn handle(
             let id = text(args, "id", 64)?;
             let duties = optional(args, "responsibilities", 20_000)?;
             let wake = optional(args, "wake", 100)?;
-            if duties.is_none() && wake.is_none() {
+            let short = short_name(args)?;
+            let role = duties.is_some() || wake.is_some();
+            if !role && short.is_none() {
                 return Err(error(
                     400,
                     "invalid_arguments",
-                    "Give `responsibilities`, `wake` or both",
+                    "Give `responsibilities`, `wake` or `short_name`",
                 ));
             }
             let own = id == me;
@@ -205,7 +226,7 @@ pub async fn handle(
                 return Err(error(
                     403,
                     "not_yours",
-                    "You can assign only employees under you; ask your boss to change your own role",
+                    "You can assign only agents under you; ask your boss to change your own role",
                 ));
             }
             let mut was_on_break = false;
@@ -217,7 +238,7 @@ pub async fn handle(
                         format!("{id} has left the company"),
                     ));
                 }
-                if !a.is_employee() {
+                if role && !a.is_employee() {
                     return Err(error(
                         409,
                         "not_an_employee",
@@ -225,6 +246,9 @@ pub async fn handle(
                     ));
                 }
                 was_on_break = a.on_break;
+                if let Some(short) = &short {
+                    a.short_name = short.clone();
+                }
                 if let Some(duties) = &duties {
                     a.instructions = duties.clone();
                     a.on_break = false;
@@ -256,8 +280,10 @@ pub async fn handle(
                 company::send(db, me, &id, "role", subject, body).await?;
                 rt.nudge(Some(&id));
             }
-            Ok(json!({"id": id, "responsibilities": changed.instructions,
-                "on_break": changed.on_break, "wake": changed.wake()}))
+            Ok(
+                json!({"id": id, "short_name": changed.short_name, "responsibilities": changed.instructions,
+                "on_break": changed.on_break, "wake": changed.wake()}),
+            )
         }
         "save_file" | "publish_file" => {
             let doc = if op == "save_file" {
@@ -501,6 +527,23 @@ pub async fn handle(
                 "instructions": agent.secretary.instructions,
                 "recent_decisions": rt.decisions(me).await.into_iter().take(10).collect::<Vec<_>>(),
             }))
+        }
+        "headline" => {
+            let line = text(args, "text", 1000)?.trim().to_string();
+            // The phone shows it whole or not at all: a longer line is the agent's to shorten.
+            if line.is_empty() || line.chars().count() > 90 || line.contains(['\n', '\r']) {
+                return Err(company::error(
+                    400,
+                    "invalid_headline",
+                    "A headline is one line of at most 90 characters.",
+                ));
+            }
+            company::update_agent(db, me, |a| {
+                a.headline = line.clone();
+                Ok(())
+            })
+            .await?;
+            Ok(json!({"headline": line}))
         }
         "rest" => {
             let until = match optional(args, "until", 100)? {

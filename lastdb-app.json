@@ -1,7 +1,7 @@
 {
   "app_id": "lastcorp",
   "app_api_version": 6,
-  "version": "0.15.1",
+  "version": "0.16.0",
   "skills": {
     "lastcorp-inspect-company": {
       "path": "skills/lastcorp-inspect-company/SKILL.md",
@@ -936,6 +936,16 @@
         "updated_at": {
           "type": "string",
           "description": "Side a only: RFC 3339 UTC timestamp of the last change. Empty on other sides.",
+          "version": 1
+        },
+        "headline": {
+          "type": "string",
+          "description": "Side a only: the agent's one sentence for the owner on what it does or last finished, at most 90 characters. Absent until the agent writes one.",
+          "version": 1
+        },
+        "active_at": {
+          "type": "string",
+          "description": "Side a only: RFC 3339 UTC time with milliseconds of the last change of state, summary or headline.",
           "version": 1
         }
       }
