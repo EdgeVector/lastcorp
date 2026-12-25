@@ -4,13 +4,21 @@
 //! that key write the chat database, and shows one code that holds the key's seed and the
 //! share link of the chat database. The phone opens its node with the seed, joins the chat
 //! database and writes a hello record on its side. The hello record is how this computer
-//! knows that the phone is connected.
+//! knows that the phone is connected: the record of the side that the database says was
+//! created by that side's own node key. Every member with the write role can write a record
+//! at any key, so a hello with another creator, or with none, does not count.
+//!
+//! What decides is in the database, not in this process. A code's grant is a trial: it ends
+//! by itself and is not renewed. A member with a trial grant and a hello of its own is a
+//! phone that connected, and its grant is renewed from the moment this computer sees that:
+//! when the page asks, when the phones are listed, and at the start. Removing a member
+//! writes a renewal end in the past, so a removed phone is never taken for a trial.
 //!
 //! The seed and the code are secrets. They are made for one answer to the owner's page and
 //! wiped when that answer is built; nothing here logs them, stores them or puts them in an
 //! error. What stays in memory until the connection ends is the node key, which is public.
-use crate::company::error;
-use crate::lastdb::{LastDbClient, LastDbError, Member};
+use crate::company::{self, error};
+use crate::lastdb::{LastDbClient, LastDbError, Member, StoredRecord};
 use crate::schemas::SCHEMA_CHAT_THREAD;
 use crate::time_util::now_epoch_ms;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -37,12 +45,13 @@ const CODE_LIFE: Duration = Duration::from_secs(300);
 /// How long the grant of a code lasts before its phone says hello. Removing a member only
 /// stops renewal, so this is what ends the access of a code that nobody used.
 const TRIAL_MS: u64 = 600 * 1000;
+/// A trial is not renewed in its last seconds: a renewal that is signed after the trial's
+/// end would be a new grant.
+const TRIAL_MARGIN_MS: u64 = 10 * 1000;
+/// How long before the end of a trial the last look for a late hello is.
+const LAST_LOOK_MS: u64 = 30 * 1000;
 /// How long the grant of a phone that said hello is renewed.
 const RENEW_MS: u64 = 365 * 24 * 60 * 60 * 1000;
-/// The wait before another try to end a grant that could not be ended.
-const REMOVE_RETRY: Duration = Duration::from_secs(60);
-/// The most hello records that one list reads.
-const PHONES: usize = 200;
 
 #[derive(Clone)]
 pub struct Phones(Arc<Inner>);
@@ -50,15 +59,23 @@ pub struct Phones(Arc<Inner>);
 struct Inner {
     /// The chat database.
     db: LastDbClient,
+    /// The database of the company's records, which no phone can write.
+    company: LastDbClient,
     /// The chat records have a database of their own. A phone gets the whole database it
     /// joins, so it joins no database that also holds the company's records.
     separate: bool,
     stage: Mutex<Stage>,
     /// The number of the newest code.
     codes: AtomicU64,
-    /// Held by every start and every end of a connection, so that they run one at a time.
+    /// Held by every start and every end of a connection, and by everything that renews a
+    /// grant, so that they run one at a time.
     flow: tokio::sync::Mutex<()>,
+    /// This computer's node key, once it is known.
+    own: Mutex<Option<String>>,
 }
+
+/// Proof that the caller holds `flow`.
+type Flow<'a> = tokio::sync::MutexGuard<'a, ()>;
 
 #[derive(Default)]
 enum Stage {
@@ -70,6 +87,9 @@ enum Stage {
     },
     Expired {
         side: String,
+        /// The code's life ended without a hello, and its trial may still be in force: a
+        /// hello that arrives before the trial ends still connects the phone.
+        late: Option<Pending>,
     },
 }
 
@@ -81,6 +101,8 @@ struct Pending {
     node_key: String,
     side: String,
     expires_at_ms: u64,
+    /// Until when a hello makes this computer renew the grant.
+    trial_ends_ms: u64,
 }
 
 /// What the owner's page gets once for a new code.
@@ -97,10 +119,12 @@ impl Phones {
         let separate = chat.database().is_some() && chat.database() != company.database();
         Self(Arc::new(Inner {
             db: chat,
+            company: company.clone(),
             separate,
             stage: Mutex::default(),
             codes: AtomicU64::new(0),
             flow: tokio::sync::Mutex::new(()),
+            own: Mutex::default(),
         }))
     }
 
@@ -108,9 +132,14 @@ impl Phones {
         self.0.stage.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn pending(&self) -> Option<Pending> {
+    /// The code whose phone can still connect: the pending one, or one whose life ended
+    /// while its trial has not.
+    fn waiting(&self) -> Option<Pending> {
         match &*self.stage() {
-            Stage::Pending(pending) => Some(pending.clone()),
+            Stage::Pending(code)
+            | Stage::Expired {
+                late: Some(code), ..
+            } => Some(code.clone()),
             _ => None,
         }
     }
@@ -128,19 +157,26 @@ impl Phones {
                  the README.",
             ));
         }
-        let _flow = self.0.flow.lock().await;
-        if let Some(old) = self.pending() {
+        let flow = self.0.flow.lock().await;
+        if let Some(old) = self.waiting() {
             // A phone that said hello while no page asked keeps its access.
-            if self.said_hello(&old.side).await? {
-                self.keep(&old.node_key).await?;
+            if self.hello(&old.node_key).await?.is_some() && now_epoch_ms() < old.trial_ends_ms {
+                self.keep(&flow, &old.node_key).await?;
                 *self.stage() = Stage::Connected { side: old.side };
             } else {
+                // The owner asked for another code: this one is removed, so that no later
+                // hello counts for it.
                 self.end_grant(&old.node_key).await?;
-                *self.stage() = Stage::Expired { side: old.side };
+                *self.stage() = Stage::Expired {
+                    side: old.side,
+                    late: None,
+                };
             }
         }
         let (seed, node_key) = new_identity()?;
         let side = side_of(&node_key);
+        // From before the grant is signed, so that it is not after the grant's end.
+        let trial_ends_ms = now_epoch_ms() + TRIAL_MS - TRIAL_MARGIN_MS;
         self.0
             .db
             .grant_write(&node_key, Some(TRIAL_MS), None)
@@ -173,8 +209,9 @@ impl Phones {
             node_key,
             side,
             expires_at_ms: shown.expires_at_ms,
+            trial_ends_ms,
         });
-        tokio::spawn(self.clone().expire_later(id));
+        tokio::spawn(self.clone().expire_later(id, trial_ends_ms));
         Ok(shown)
     }
 
@@ -186,64 +223,71 @@ impl Phones {
         Ok((code, qr))
     }
 
-    /// After the life of code `id`: when the phone did not say hello, end its grant. Runs
-    /// whether or not a page asks for the state, and tries again until the grant is ended
-    /// or a newer code took this one's place.
-    async fn expire_later(self, id: u64) {
+    /// After the life of code `id`: the page is told that the code ended. Runs whether or
+    /// not a page asks for the state. The grant is not removed: it is a trial that ends by
+    /// itself, and a removal would only make a hello that arrives a little late count for
+    /// nothing. A last look shortly before the trial ends renews the grant of such a phone
+    /// when no page asked meanwhile.
+    async fn expire_later(self, id: u64, trial_ends_ms: u64) {
         tokio::time::sleep(CODE_LIFE).await;
-        // The reason of the last failure, so that a retry does not print it again.
-        let mut logged = String::new();
-        loop {
-            let flow = self.0.flow.lock().await;
-            let Some(pending) = self.pending().filter(|pending| pending.id == id) else {
-                return;
-            };
-            // The phone may have said hello while no page asked.
-            let reason = match self.said_hello(&pending.side).await {
-                Ok(true) => match self.keep(&pending.node_key).await {
-                    Ok(()) => {
-                        self.settle(id, Stage::Connected { side: pending.side });
-                        return;
-                    }
-                    Err(e) => e.code,
-                },
-                Ok(false) => match self.end_grant(&pending.node_key).await {
-                    Ok(()) => {
-                        self.settle(id, Stage::Expired { side: pending.side });
-                        return;
-                    }
-                    Err(e) => e.code,
-                },
-                Err(e) => e.code,
-            };
-            if reason != logged {
-                eprintln!(
-                    "lastcorp: phone: the unused access of {} could not be ended ({reason}); \
-                     trying again every minute",
-                    pending.side
-                );
-                logged = reason;
-            }
-            drop(flow);
-            tokio::time::sleep(REMOVE_RETRY).await;
+        if !self.look(id, false).await {
+            return;
         }
+        let last_look = trial_ends_ms.saturating_sub(LAST_LOOK_MS);
+        tokio::time::sleep(Duration::from_millis(
+            last_look.saturating_sub(now_epoch_ms()),
+        ))
+        .await;
+        self.look(id, true).await;
     }
 
-    /// Replace the pending code `id` with `stage`, unless a newer code took its place.
-    fn settle(&self, id: u64, stage: Stage) {
-        let mut current = self.stage();
-        if matches!(&*current, Stage::Pending(pending) if pending.id == id) {
-            *current = stage;
+    /// Look for the hello of code `id` and settle the code: connected with a hello, else
+    /// expired. After the `last` look nothing waits for a hello any more. True while the
+    /// code still waits for one.
+    async fn look(&self, id: u64, last: bool) -> bool {
+        let flow = self.0.flow.lock().await;
+        let Some(code) = self.waiting().filter(|code| code.id == id) else {
+            return false;
+        };
+        match self.connect(&flow, &code).await {
+            Ok(true) => return false,
+            Ok(false) => {}
+            // A later look, or the next list of the phones, tries again.
+            Err(e) => eprintln!(
+                "lastcorp: phone: the hello of {} could not be answered ({})",
+                code.side, e.code
+            ),
         }
+        *self.stage() = Stage::Expired {
+            side: code.side.clone(),
+            late: (!last).then_some(code),
+        };
+        !last
     }
 
-    /// The phone said hello: its grant is renewed from now on.
-    async fn keep(&self, node_key: &str) -> Result<(), LastDbError> {
+    /// Renew the grant of `code` when its phone said hello and its trial has not ended.
+    /// The caller holds `flow` and has read `code` from the stage while holding it, so no
+    /// newer code, removal or other look ended this code since.
+    async fn connect(&self, flow: &Flow<'_>, code: &Pending) -> Result<bool, LastDbError> {
+        if now_epoch_ms() >= code.trial_ends_ms || self.hello(&code.node_key).await?.is_none() {
+            return Ok(false);
+        }
+        self.keep(flow, &code.node_key).await?;
+        *self.stage() = Stage::Connected {
+            side: code.side.clone(),
+        };
+        Ok(true)
+    }
+
+    /// The phone said hello: its grant is renewed from now on. The end of the renewal.
+    async fn keep(&self, _flow: &Flow<'_>, node_key: &str) -> Result<u64, LastDbError> {
+        let until = now_epoch_ms() + RENEW_MS;
         self.0
             .db
-            .grant_write(node_key, None, Some(now_epoch_ms() + RENEW_MS))
+            .grant_write(node_key, None, Some(until))
             .await
-            .map_err(readable)
+            .map_err(readable)?;
+        Ok(until)
     }
 
     async fn end_grant(&self, node_key: &str) -> Result<(), LastDbError> {
@@ -256,39 +300,98 @@ impl Phones {
             .map_err(readable)
     }
 
-    /// The hello record of `side` exists in the chat database.
-    async fn said_hello(&self, side: &str) -> Result<bool, LastDbError> {
-        Ok(self
+    /// The time in the hello record of the phone with `node_key`. Only the record that the
+    /// database says this node key created counts: any member can write a record at the
+    /// key of another side, but not as that side's key.
+    async fn hello(&self, node_key: &str) -> Result<Option<String>, LastDbError> {
+        let row = self
             .0
             .db
-            .read_one(SCHEMA_CHAT_THREAD, HELLO_HASH, Some(side))
-            .await?
-            .is_some())
+            .read_one(SCHEMA_CHAT_THREAD, HELLO_HASH, Some(&side_of(node_key)))
+            .await?;
+        Ok(row.and_then(|row| hello_time(&row, node_key)))
+    }
+
+    /// This computer's node key: the creator of the first agent's record, which this
+    /// computer writes at its start in a database that no phone can write.
+    async fn own_key(&self) -> Option<String> {
+        if let Some(own) = self.0.own.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            return Some(own);
+        }
+        let own = company::first_writer(&self.0.company).await.ok()??;
+        *self.0.own.lock().unwrap_or_else(|e| e.into_inner()) = Some(own.clone());
+        Some(own)
+    }
+
+    /// The members of the chat database other than this computer, after the grant of every
+    /// member with a trial and a hello of its own was renewed. This is what connects a phone
+    /// whose hello no code in memory waited for: after a start of this program, or after
+    /// the code's life.
+    async fn members(&self, flow: &Flow<'_>) -> Result<Vec<Member>, LastDbError> {
+        let mut members = self.0.db.members().await.map_err(readable)?;
+        if let Some(own) = self.own_key().await {
+            members.retain(|member| member.key != own);
+        }
+        for member in &mut members {
+            // A renewal end, also one in the past (a removed member), is no trial.
+            if member.renew_until_ms.is_some() || self.hello(&member.key).await?.is_none() {
+                continue;
+            }
+            member.renew_until_ms = Some(self.keep(flow, &member.key).await?);
+            let mut stage = self.stage();
+            let code = match &*stage {
+                Stage::Pending(code)
+                | Stage::Expired {
+                    late: Some(code), ..
+                } => code,
+                _ => continue,
+            };
+            if code.node_key == member.key {
+                let side = code.side.clone();
+                *stage = Stage::Connected { side };
+            }
+        }
+        Ok(members)
+    }
+
+    /// At the start of this program: renew the grant of each phone that said hello while a
+    /// code waited that the program has forgotten.
+    pub async fn recover(&self) {
+        if !self.0.separate {
+            return;
+        }
+        let flow = self.0.flow.lock().await;
+        if let Err(e) = self.members(&flow).await {
+            eprintln!(
+                "lastcorp: phone: the phones could not be read at the start ({})",
+                e.code
+            );
+        }
     }
 
     /// Where the connection is: none, pending, connected or expired. Never the code.
     pub async fn status(&self) -> Value {
-        if let Some(pending) = self.pending() {
-            let now = now_epoch_ms();
-            // At the end of the code's life the expiry task decides, with one last look.
-            if now < pending.expires_at_ms
-                && self.said_hello(&pending.side).await.unwrap_or(false)
-                && self.keep(&pending.node_key).await.is_ok()
-            {
-                self.settle(
-                    pending.id,
-                    Stage::Connected {
-                        side: pending.side.clone(),
-                    },
-                );
+        if let Some(code) = self.waiting() {
+            // A look without `flow` first, so that the page's questions do not wait.
+            if matches!(self.hello(&code.node_key).await, Ok(Some(_))) {
+                let flow = self.0.flow.lock().await;
+                // Again, now that nothing else can end the code.
+                if let Some(code) = self.waiting().filter(|now| now.id == code.id) {
+                    // After a failure the next question of the page tries again.
+                    let _ = self.connect(&flow, &code).await;
+                }
             }
         }
+        let now = now_epoch_ms();
+        // While this is above 0, a hello can still connect the phone of an expired code.
+        let waits = |code: &Pending| code.trial_ends_ms.saturating_sub(now).div_ceil(1000);
         match &*self.stage() {
             Stage::None => json!({"state": "none"}),
             Stage::Pending(pending) => {
-                let left = pending.expires_at_ms.saturating_sub(now_epoch_ms());
+                let left = pending.expires_at_ms.saturating_sub(now);
                 if left == 0 {
-                    json!({"state": "expired", "side": pending.side})
+                    json!({"state": "expired", "side": pending.side,
+                        "waits_seconds": waits(pending)})
                 } else {
                     json!({"state": "pending", "side": pending.side,
                         "seconds_left": left.div_ceil(1000),
@@ -296,78 +399,121 @@ impl Phones {
                 }
             }
             Stage::Connected { side } => json!({"state": "connected", "side": side}),
-            Stage::Expired { side } => json!({"state": "expired", "side": side}),
+            Stage::Expired { side, late } => json!({"state": "expired", "side": side,
+                "waits_seconds": late.as_ref().map_or(0, waits)}),
         }
     }
 
-    /// The phones that said hello, oldest first. A phone is removed when its node key no
-    /// longer has a grant that is renewed.
+    /// The phones that hold the chat database, oldest first: every member other than this
+    /// computer whose grant is or was renewed. The list comes from the grants, which only
+    /// this computer writes, so a phone cannot leave it or add to it. A hello record gives
+    /// only the time of the connection. A phone is removed when its renewal has ended.
     pub async fn list(&self) -> Result<Vec<Value>, LastDbError> {
-        let hellos = self
-            .0
-            .db
-            .read_range(
-                SCHEMA_CHAT_THREAD,
-                HELLO_HASH,
-                Some(SIDE_PREFIX),
-                None,
-                PHONES,
-            )
-            .await?;
-        let mut phones: Vec<(String, String)> = hellos
+        if !self.0.separate {
+            return Ok(Vec::new());
+        }
+        let members = {
+            let flow = self.0.flow.lock().await;
+            self.members(&flow).await?
+        };
+        // A trial without a hello is a code that no phone used yet.
+        let phones: Vec<(String, Member)> = members
             .into_iter()
-            .filter_map(|hello| {
-                let side = hello.key.range.filter(|side| is_phone_side(side))?;
-                let at = hello.record["last_at"].as_str().unwrap_or("").to_string();
-                Some((side, at))
-            })
+            .filter(|member| member.renew_until_ms.is_some())
+            .map(|member| (side_of(&member.key), member))
             .collect();
         if phones.is_empty() {
             return Ok(Vec::new());
         }
-        phones.sort_by(|x, y| x.1.cmp(&y.1));
-        let members = self.0.db.members().await.map_err(readable)?;
+        let keys: Vec<(&str, &str, Option<&str>)> = phones
+            .iter()
+            .map(|(side, _)| (SCHEMA_CHAT_THREAD, HELLO_HASH, Some(side.as_str())))
+            .collect();
+        let hellos = self.0.db.read_keys(&keys).await?;
         let now = now_epoch_ms();
-        Ok(phones
+        let mut list: Vec<(String, String, bool)> = phones
+            .iter()
+            .zip(hellos)
+            .map(|((side, member), hello)| {
+                let connected_at = hello
+                    .and_then(|row| hello_time(&row, &member.key))
+                    .unwrap_or_default();
+                let removed = member.renew_until_ms.is_some_and(|until| until <= now);
+                (connected_at, side.clone(), removed)
+            })
+            .collect();
+        list.sort();
+        Ok(list
             .into_iter()
-            .map(|(side, connected_at)| {
-                let removed = !keys_of(&members, &side)
-                    .any(|member| member.renew_until_ms.is_none_or(|until| until > now));
+            .map(|(connected_at, side, removed)| {
                 json!({"side": side, "connected_at": connected_at, "removed": removed})
             })
             .collect())
     }
 
     /// Take the chat database away from the phone with `side`. Its hello record stays: only
-    /// the phone writes it. The number of node keys that lost their grant.
-    pub async fn remove(&self, side: &str) -> Result<usize, LastDbError> {
-        if !is_phone_side(side) {
+    /// the phone writes it. A side is the start of a node key, so it must name one member.
+    pub async fn remove(&self, side: &str) -> Result<(), LastDbError> {
+        let unknown = || error(404, "phone_unknown", "This phone is not connected.");
+        let Some(start) = side
+            .strip_prefix(SIDE_PREFIX)
+            .filter(|_| is_phone_side(side))
+        else {
             return Err(error(400, "phone_unknown", "This is not a phone."));
+        };
+        if !self.0.separate {
+            return Err(unknown());
         }
         let _flow = self.0.flow.lock().await;
-        let members = self.0.db.members().await.map_err(readable)?;
-        let mut removed = 0;
-        for member in keys_of(&members, side) {
-            if self
-                .0
-                .db
-                .remove_member(&member.key)
-                .await
-                .map_err(readable)?
-            {
-                removed += 1;
+        let mut members = self.0.db.members().await.map_err(readable)?;
+        // Never this computer's own key.
+        let own = self.own_key().await;
+        members.retain(|member| member.key.starts_with(start) && Some(&member.key) != own.as_ref());
+        let node_key = match members.as_slice() {
+            [] => None,
+            [member] => Some(member.key.as_str()),
+            _ => {
+                return Err(error(
+                    409,
+                    "phone_ambiguous",
+                    "More than one member of your conversations has this name, so LastCorp \
+                     cannot tell which one to remove. Nothing was removed.",
+                ));
             }
+        };
+        let removed = match node_key {
+            Some(node_key) => self.0.db.remove_member(node_key).await.map_err(readable)?,
+            None => false,
+        };
+        // A code for this phone ends here, so that no later look renews its grant.
+        let mut stage = self.stage();
+        let code = match &*stage {
+            Stage::Pending(code)
+            | Stage::Expired {
+                late: Some(code), ..
+            } => Some(code),
+            _ => None,
+        };
+        if code.is_some_and(|code| {
+            code.side == side && node_key.is_none_or(|key| key == code.node_key)
+        }) {
+            *stage = Stage::Expired {
+                side: side.to_string(),
+                late: None,
+            };
         }
-        Ok(removed)
+        if removed {
+            Ok(())
+        } else {
+            Err(unknown())
+        }
     }
 }
 
-/// The grants whose node key belongs to `side`. A hello record names only the side.
-fn keys_of<'a>(members: &'a [Member], side: &str) -> impl Iterator<Item = &'a Member> {
-    let start = side.strip_prefix(SIDE_PREFIX).unwrap_or(side).to_string();
-    members
-        .iter()
-        .filter(move |member| member.key.starts_with(&start))
+/// The time in a hello record, when the database says that `node_key` created the record.
+fn hello_time(row: &StoredRecord, node_key: &str) -> Option<String> {
+    (row.created_by.as_deref() == Some(node_key))
+        .then(|| row.record["last_at"].as_str().unwrap_or("").to_string())
 }
 
 /// A new seed from the operating system's secure random source, and its node key: the
@@ -388,7 +534,10 @@ fn new_identity() -> Result<(Zeroizing<[u8; 32]>, String), LastDbError> {
 
 /// The side of the phone with this node key.
 fn side_of(node_key: &str) -> String {
-    format!("{SIDE_PREFIX}{}", &node_key[..SIDE_HEX])
+    format!(
+        "{SIDE_PREFIX}{}",
+        node_key.get(..SIDE_HEX).unwrap_or(node_key)
+    )
 }
 
 fn is_phone_side(side: &str) -> bool {

@@ -3,13 +3,21 @@ use super::records::{
     count_of, delivered_of, is_phone_id, message_range, phone_side, text, SIDE_AGENT,
 };
 use super::{Bridge, State, READ_BATCH};
-use crate::company::{self, LEFT, RESTING};
+use crate::company::{self, LEFT, OWNER_MAIL_BYTES, RESTING};
 use crate::lastdb::LastDbError;
 use crate::schemas::{SCHEMA_CHAT_MESSAGE, SCHEMA_CHAT_THREAD};
 use crate::shifts::Runtime;
-use crate::time_util::parse_rfc3339_millis;
+use crate::time_util::{format_rfc3339_millis, now_epoch_ms, parse_rfc3339_millis};
 use serde_json::{json, Value};
 use std::collections::HashSet;
+
+/// A phone's message that was sent at most this long ago is filed in the inbox under its own
+/// time. An older one (the phone was away) would land below the mail that the agent has
+/// read, where the agent does not look, so it is filed under the time of its delivery.
+const OWN_TIME_MS: u64 = 120_000;
+/// The key in `delivered_json` that holds, for each side, the delivery time chosen for one
+/// message before that message is put in the inbox. It is no side, so no phone reads it.
+const PENDING: &str = "_pending";
 
 impl Bridge {
     /// The phone threads written since the last look, from the chat database's change list.
@@ -53,9 +61,13 @@ impl Bridge {
     /// Put each message of a phone's side that is above `delivered_json[side]` in the agent's
     /// inbox, wake the agent, then raise `delivered_json`.
     ///
-    /// Exactly once: the CommMessage key comes from the message's own time and id, and the
+    /// Exactly once: the CommMessage key comes from a time and the message's id, and the
     /// write is a create. After a stop between the inbox write and the raise, the same
-    /// messages are tried again and each create is refused as a conflict.
+    /// messages are tried again with the same time, and each create is refused as a conflict.
+    /// The time is the message's own while that is recent. Otherwise it is a delivery time,
+    /// which is written to `delivered_json` under `_pending` before the inbox write, so a
+    /// later try finds it there. A message that was filed under its own time and is not
+    /// recent any more at the next try is found by that key first.
     pub(super) async fn deliver(
         &self,
         rt: &Runtime,
@@ -69,10 +81,11 @@ impl Bridge {
         ];
         let mut rows = self.db.read_keys(&threads).await?.into_iter();
         let count = rows.next().flatten().map_or(0, |r| count_of(&r.record));
-        let mut delivered = rows
-            .next()
-            .flatten()
+        let agent_thread = rows.next().flatten();
+        let mut delivered = agent_thread
+            .as_ref()
             .map_or(0, |r| delivered_of(&r.record, side));
+        let mut pending = agent_thread.and_then(|r| pending_of(&r.record, side));
         if count == 0 {
             return Ok(());
         }
@@ -84,15 +97,9 @@ impl Bridge {
             eprintln!("lastcorp: chat: {side} wrote to {agent}, which is not an agent");
             return Ok(());
         };
-        if record.state == LEFT {
-            // As on the owner's page: a message brings an agent that left back to work.
-            company::update_agent(&rt.db, agent, |a| {
-                a.state = RESTING.into();
-                a.result = None;
-                Ok(())
-            })
-            .await?;
-        }
+        let mut left = record.state == LEFT;
+        // The newest delivery time of this pass, so that late messages keep their order.
+        let mut filed_last = 0;
         while delivered < count {
             let upto = count.min(delivered + READ_BATCH);
             let ranges: Vec<String> = (delivered + 1..=upto)
@@ -103,60 +110,178 @@ impl Bridge {
                 .map(|range| (SCHEMA_CHAT_MESSAGE, agent, Some(range.as_str())))
                 .collect();
             let mut reached = delivered;
+            // A message is in the inbox that the agent has not been woken for.
+            let mut waits = false;
             for row in self.db.read_keys(&keys).await? {
                 // The thread arrived before this message. The message's own write is a
                 // change, which brings the bridge back here.
                 let Some(row) = row else { break };
-                put_in_inbox(rt, agent, side, &row.record).await?;
-                reached += 1;
+                let n = reached + 1;
+                let Some(mail) = phone_mail(&row.record) else {
+                    eprintln!(
+                        "lastcorp: chat: message {n} of {side} to {agent} is not valid; passed over"
+                    );
+                    reached = n;
+                    continue;
+                };
+                let now = now_epoch_ms();
+                let filed_ms = match pending {
+                    Some((of, at)) if of == n => at,
+                    _ if mail.sent_ms <= now && now - mail.sent_ms <= OWN_TIME_MS => mail.sent_ms,
+                    // Put there under its own time before a stop, when that time was recent.
+                    _ if company::owner_mail_filed(&rt.db, agent, &mail.id, mail.sent_ms)
+                        .await? =>
+                    {
+                        waits = true;
+                        reached = n;
+                        continue;
+                    }
+                    _ => {
+                        let at = now.max(filed_last + 1);
+                        // This write also raises the number to the messages before this one.
+                        if waits {
+                            wake(rt, agent, &mut left).await?;
+                        }
+                        self.mark_delivered(agent, side, reached, Some((n, at)))
+                            .await?;
+                        pending = Some((n, at));
+                        at
+                    }
+                };
+                filed_last = filed_last.max(filed_ms);
+                company::deliver_from_owner(
+                    &rt.db,
+                    agent,
+                    &mail.id,
+                    &mail.sent_at,
+                    filed_ms,
+                    &mail.subject,
+                    &mail.body,
+                )
+                .await?;
+                waits = true;
+                reached = n;
             }
             if reached == delivered {
                 break;
             }
             delivered = reached;
-            rt.nudge(Some(agent));
-            self.update_agent_thread(agent, |thread| {
-                let mut map = thread
-                    .get("delivered_json")
-                    .and_then(Value::as_str)
-                    .and_then(|stored| serde_json::from_str::<Value>(stored).ok())
-                    .filter(Value::is_object)
-                    .unwrap_or_else(|| json!({}));
-                map[side] = json!(delivered);
-                thread.insert("delivered_json".into(), json!(map.to_string()));
-            })
-            .await?;
+            if waits {
+                wake(rt, agent, &mut left).await?;
+            }
+            self.mark_delivered(agent, side, delivered, None).await?;
             if delivered < upto {
                 break;
             }
         }
         Ok(())
     }
+
+    /// Write `delivered_json[side]`, and under `_pending` the delivery time `at` chosen for
+    /// message `n` of the side, or nothing for the side when all its messages are delivered.
+    async fn mark_delivered(
+        &self,
+        agent: &str,
+        side: &str,
+        delivered: u64,
+        pending: Option<(u64, u64)>,
+    ) -> Result<(), LastDbError> {
+        self.update_agent_thread(agent, |thread| {
+            let mut map = thread
+                .get("delivered_json")
+                .and_then(Value::as_str)
+                .and_then(|stored| serde_json::from_str::<Value>(stored).ok())
+                .filter(Value::is_object)
+                .unwrap_or_else(|| json!({}));
+            map[side] = json!(delivered);
+            let mut waiting = map[PENDING].as_object().cloned().unwrap_or_default();
+            match pending {
+                Some((n, at)) => {
+                    let entry = json!({"n": n, "at": format_rfc3339_millis(at)});
+                    waiting.insert(side.to_string(), entry);
+                }
+                None => {
+                    waiting.remove(side);
+                }
+            }
+            if let Some(fields) = map.as_object_mut() {
+                if waiting.is_empty() {
+                    fields.remove(PENDING);
+                } else {
+                    fields.insert(PENDING.into(), Value::Object(waiting));
+                }
+            }
+            thread.insert("delivered_json".into(), json!(map.to_string()));
+        })
+        .await
+    }
 }
 
-/// One phone message as mail from the owner. A message that could not be mail (no phone id,
-/// no valid time, no text) is logged and passed over, so that it does not hold back the
-/// messages after it.
-async fn put_in_inbox(
-    rt: &Runtime,
-    agent: &str,
-    side: &str,
-    record: &Value,
-) -> Result<(), LastDbError> {
-    let (id, sent_at, body) = (
+/// The message number and the delivery time that a side `a` thread holds for `side`.
+fn pending_of(record: &Value, side: &str) -> Option<(u64, u64)> {
+    let map: Value = serde_json::from_str(record["delivered_json"].as_str()?).ok()?;
+    let entry = &map[PENDING][side];
+    Some((
+        entry["n"].as_u64()?,
+        parse_rfc3339_millis(entry["at"].as_str()?)?,
+    ))
+}
+
+/// A valid message is in the agent's inbox. As on the owner's page, that brings an agent
+/// that left back to work; then the agent is woken.
+async fn wake(rt: &Runtime, agent: &str, left: &mut bool) -> Result<(), LastDbError> {
+    if *left {
+        company::update_agent(&rt.db, agent, |a| {
+            if a.state == LEFT {
+                a.state = RESTING.into();
+                a.result = None;
+            }
+            Ok(())
+        })
+        .await?;
+        *left = false;
+    }
+    rt.nudge(Some(agent));
+    Ok(())
+}
+
+/// One phone message as mail from the owner.
+struct PhoneMail {
+    id: String,
+    sent_at: String,
+    sent_ms: u64,
+    subject: String,
+    body: String,
+}
+
+/// The mail of one phone message. None for a message that cannot be mail (no phone id, no
+/// valid time, no text, or more text than the owner's page takes): the caller logs it and
+/// passes it over, so that it does not hold back the messages after it.
+fn phone_mail(record: &Value) -> Option<PhoneMail> {
+    let (id, sent_at, body, subject) = (
         text(record, "msg_id"),
         text(record, "sent_at"),
         text(record, "body"),
+        text(record, "subject"),
     );
-    if !is_phone_id(&id) || parse_rfc3339_millis(&sent_at).is_none() || body.trim().is_empty() {
-        let n = text(record, "n");
-        eprintln!("lastcorp: chat: message {n} of {side} to {agent} is not valid; passed over");
-        return Ok(());
+    let sent_ms = parse_rfc3339_millis(&sent_at)?;
+    if !is_phone_id(&id)
+        || body.trim().is_empty()
+        || body.len() > OWNER_MAIL_BYTES
+        || subject.len() > OWNER_MAIL_BYTES
+    {
+        return None;
     }
-    let subject = match text(record, "subject") {
-        subject if subject.trim().is_empty() => body.chars().take(80).collect(),
-        subject => subject,
+    let subject = if subject.trim().is_empty() {
+        body.chars().take(80).collect()
+    } else {
+        subject
     };
-    company::deliver_from_owner(&rt.db, agent, &id, &sent_at, &subject, &body).await?;
-    Ok(())
+    Some(PhoneMail {
+        id,
+        sent_at,
+        sent_ms,
+        subject,
+        body,
+    })
 }

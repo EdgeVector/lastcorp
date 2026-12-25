@@ -11,8 +11,8 @@ use crate::lastdb::LastDbError;
 use crate::schemas::{SCHEMA_CHAT_MESSAGE, SCHEMA_CHAT_THREAD, SCHEMA_COMM_MESSAGE};
 use crate::shifts::Runtime;
 use crate::time_util::{format_rfc3339_millis, now_rfc3339, parse_rfc3339_millis};
-use serde_json::json;
-use std::collections::{BTreeMap, HashSet};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 /// Where a mail message belongs in the chat records.
 enum Place {
@@ -72,20 +72,38 @@ impl Bridge {
         st: &mut State,
         keys: &HashSet<(String, String)>,
     ) -> Result<(), LastDbError> {
+        // History first. A message that is appended before the history of its inbox would
+        // make that history older than what the chat holds, and `append` leaves such mail out.
+        let unsynced: BTreeSet<&str> = keys
+            .iter()
+            .map(|(inbox, _)| inbox.as_str())
+            .filter(|inbox| !st.synced.contains(*inbox))
+            .collect();
+        // An inbox whose history fails does not hold up the others: its keys wait for the
+        // retry, and the first error is the answer.
+        let mut failed = None;
+        for inbox in unsynced {
+            if let Err(e) = self.mirror_inbox(rt, st, inbox).await {
+                failed.get_or_insert(e);
+            }
+        }
         let wanted: Vec<(&str, &str, Option<&str>)> = keys
             .iter()
-            .filter(|(_, range)| {
-                records::id_in_mail_range(range)
-                    .is_none_or(|id| !id.starts_with(PHONE_ID_PREFIX) && !st.done.contains(&id))
+            .filter(|(inbox, range)| {
+                st.synced.contains(inbox)
+                    && records::id_in_mail_range(range)
+                        .is_none_or(|id| !id.starts_with(PHONE_ID_PREFIX) && !st.done.contains(&id))
             })
             .map(|(inbox, range)| (SCHEMA_COMM_MESSAGE, inbox.as_str(), Some(range.as_str())))
             .collect();
-        if wanted.is_empty() {
-            return Ok(());
+        if !wanted.is_empty() {
+            let rows = rt.db.read_keys(&wanted).await?;
+            let mail = rows.into_iter().flatten().map(company::mail_from).collect();
+            if let Err(e) = self.mirror_mail(st, mail).await {
+                failed.get_or_insert(e);
+            }
         }
-        let rows = rt.db.read_keys(&wanted).await?;
-        let mail = rows.into_iter().flatten().map(company::mail_from).collect();
-        self.mirror_mail(st, mail).await
+        failed.map_or(Ok(()), Err)
     }
 
     async fn mirror_mail(&self, st: &mut State, mail: Vec<Mail>) -> Result<(), LastDbError> {
@@ -100,11 +118,16 @@ impl Bridge {
                 Place::Unknown => {}
             }
         }
+        // One thread that fails does not stop the others. The first error is the answer, so
+        // the caller keeps the work and tries again.
+        let mut failed = None;
         for ((agent, side), mut mail) in threads {
             mail.sort_by(|a, b| (&a.sent_at, &a.id).cmp(&(&b.sent_at, &b.id)));
-            self.append(st, &agent, side, mail).await?;
+            if let Err(e) = self.append(st, &agent, side, mail).await {
+                failed.get_or_insert(e);
+            }
         }
-        Ok(())
+        failed.map_or(Ok(()), Err)
     }
 
     /// Write the mail that is not yet on this side of the agent's conversation, oldest first.
@@ -113,6 +136,11 @@ impl Bridge {
     /// the side's stored messages back to before the oldest candidate and leaves out every
     /// `msg_id` found there; and the new messages and the thread's new `count` go in one
     /// write, which is all or nothing.
+    ///
+    /// This is the only place that adds messages to a side, and it keeps the order that
+    /// `written_since` needs: mail sent more than `LATE_MS` before the side's `last_at` is
+    /// history older than what the chat holds, and is not mirrored. An empty side has no
+    /// `last_at`, so its first history goes in whole, oldest first.
     async fn append(
         &self,
         st: &mut State,
@@ -120,11 +148,24 @@ impl Bridge {
         side: &'static str,
         mail: Vec<Mail>,
     ) -> Result<(), LastDbError> {
+        let first = self.load_thread(st, agent, side).await?;
+        let horizon = first
+            .0
+            .get("last_at")
+            .and_then(Value::as_str)
+            .and_then(parse_rfc3339_millis)
+            .map_or(0, |last_at| last_at.saturating_sub(LATE_MS));
+        // `place` let in only mail with a time. The mail is sorted, so what stays is too.
+        let (mail, history): (Vec<Mail>, Vec<Mail>) = mail
+            .into_iter()
+            .partition(|m| parse_rfc3339_millis(&m.sent_at).is_some_and(|at| at >= horizon));
+        for m in history {
+            st.remember(m.id);
+        }
         let Some(oldest) = mail.first().and_then(|m| parse_rfc3339_millis(&m.sent_at)) else {
             return Ok(());
         };
         let floor = format_rfc3339_millis(oldest.saturating_sub(LATE_MS));
-        let first = self.load_thread(st, agent, side).await?;
         let written = self.written_since(agent, side, first.2, &floor).await?;
         let (old, fresh): (Vec<Mail>, Vec<Mail>) =
             mail.into_iter().partition(|m| written.contains(&m.id));
@@ -209,8 +250,15 @@ impl Bridge {
         Ok((thread, revision, count))
     }
 
-    /// The `msg_id` of every message of a side from its newest back to the first batch that
-    /// holds one sent before `floor`.
+    /// The `msg_id` of every message of a side from its newest back to the first batch whose
+    /// messages were all sent before `floor`.
+    ///
+    /// That finds every stored message sent at `floor + LATE_MS` or later because of the
+    /// order that `append` keeps: a message is never more than `LATE_MS` older than a message
+    /// stored before it. So everything below a batch that is wholly older than `floor` is
+    /// older than `floor + LATE_MS`. A database written before `append` kept that order can
+    /// hold a single old message among newer ones; it does not fill a batch, so the search
+    /// goes on past it.
     async fn written_since(
         &self,
         agent: &str,
@@ -227,12 +275,13 @@ impl Bridge {
                 .iter()
                 .map(|range| (SCHEMA_CHAT_MESSAGE, agent, Some(range.as_str())))
                 .collect();
-            let mut older = false;
+            let (mut read, mut newer) = (false, false);
             for row in self.db.read_keys(&keys).await?.into_iter().flatten() {
-                older |= text(&row.record, "sent_at").as_str() < floor;
+                read = true;
+                newer |= text(&row.record, "sent_at").as_str() >= floor;
                 ids.insert(text(&row.record, "msg_id"));
             }
-            if older {
+            if read && !newer {
                 break;
             }
             n = from - 1;

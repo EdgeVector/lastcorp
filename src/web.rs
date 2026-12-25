@@ -4,7 +4,7 @@ use crate::company::{self, OWNER};
 use crate::lastdb::LastDbError;
 use crate::shifts::Runtime;
 use axum::extract::{Path, Query, Request, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
@@ -45,15 +45,26 @@ pub fn build_router(rt: Arc<Runtime>, port: u16) -> Router {
 /// The page has no login: whoever reaches it acts as the owner. A browser lets any web page
 /// send requests to a loopback address, so take only a request that names this server as its
 /// host (not a domain that resolves to it) and does not come from another page's origin.
+///
+/// No answer may be shown in a frame of another page, where a click of the owner could be
+/// led onto it.
 async fn own_page_only(State(port): State<u16>, request: Request, next: Next) -> Response {
-    if from_own_page(request.headers(), port) {
-        return next.run(request).await;
-    }
-    fail(company::error(
-        403,
-        "foreign_request",
-        format!("Open the owner's page at http://127.0.0.1:{port}/"),
-    ))
+    let mut response = if from_own_page(request.headers(), port) {
+        next.run(request).await
+    } else {
+        fail(company::error(
+            403,
+            "foreign_request",
+            format!("Open the owner's page at http://127.0.0.1:{port}/"),
+        ))
+    };
+    let headers = response.headers_mut();
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    // A route with a policy of its own keeps it.
+    headers
+        .entry(header::CONTENT_SECURITY_POLICY)
+        .or_insert(HeaderValue::from_static("frame-ancestors 'none'"));
+    response
 }
 
 fn from_own_page(headers: &HeaderMap, port: u16) -> bool {
@@ -176,7 +187,7 @@ pub async fn owner_send(
     subject: &str,
     body: &str,
 ) -> Result<String, LastDbError> {
-    if body.trim().is_empty() || body.len() > 60_000 {
+    if body.trim().is_empty() || body.len() > company::OWNER_MAIL_BYTES {
         return Err(company::error(400, "body_invalid", "Write 1-60000 bytes"));
     }
     let (agent, _) = company::read_agent(&rt.db, id)
@@ -328,6 +339,6 @@ async fn phone_remove(State(rt): App, Path(side): Path<String>) -> Response {
     rt.phones
         .remove(&side)
         .await
-        .map(|removed| ok(json!({"removed": removed})))
+        .map(|()| ok(json!({"removed": 1})))
         .unwrap_or_else(fail)
 }

@@ -193,6 +193,8 @@ impl Runtime {
         tokio::spawn(async move { waker.run().await });
         tokio::spawn(crate::news::run(runtime.clone()));
         tokio::spawn(crate::chat::run(runtime.clone()));
+        let phones = runtime.phones.clone();
+        tokio::spawn(async move { phones.recover().await });
         Ok(runtime)
     }
 

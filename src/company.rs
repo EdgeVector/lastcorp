@@ -12,7 +12,7 @@ use crate::lastdb::{LastDbClient, LastDbError, StoredRecord};
 use crate::schemas::{SCHEMA_AGENT_DOC, SCHEMA_COMM_MESSAGE};
 use crate::time_util::{
     format_rfc3339_millis, format_rfc3339_secs, inv_ts_range_key, now_epoch_ms, now_epoch_secs,
-    now_rfc3339, parse_rfc3339_millis, parse_rfc3339_secs,
+    now_rfc3339, parse_rfc3339_secs,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -20,6 +20,8 @@ use uuid::Uuid;
 
 pub const COMPANY: &str = "company";
 pub const OWNER: &str = "owner";
+/// The most bytes of one message that the owner writes.
+pub const OWNER_MAIL_BYTES: usize = 60_000;
 pub const CEO: &str = "ceo";
 const AGENT_PREFIX: &str = "agent/";
 const NOTE_PREFIX: &str = "note/";
@@ -284,6 +286,13 @@ pub async fn read_agent(
         Some(row) => Ok(Some((agent_from(&row)?, row.revision))),
         None => Ok(None),
     }
+}
+
+/// The node key that created the first agent's record, as the database tells it.
+pub async fn first_writer(db: &LastDbClient) -> Result<Option<String>, LastDbError> {
+    let key = format!("{AGENT_PREFIX}{CEO}");
+    let row = db.read_one(SCHEMA_AGENT_DOC, COMPANY, Some(&key)).await?;
+    Ok(row.and_then(|row| row.created_by))
 }
 
 /// Whether a written AgentDoc key can be an agent's record. A key without both parts may be.
@@ -603,18 +612,18 @@ pub async fn send_with_priority(
 }
 
 /// Put a message that the owner wrote on another device in an agent's inbox, with the id and
-/// the time it already has. The key comes from those two alone, so a second delivery of the
-/// same message is a create conflict and never a second message. False when it was there.
+/// the time it already has. The key comes from `filed_ms` and the id: the caller gives the
+/// same `filed_ms` at every try, so a second delivery of the same message is a create
+/// conflict and never a second message. False when it was there.
 pub async fn deliver_from_owner(
     db: &LastDbClient,
     to: &str,
     id: &str,
     sent_at: &str,
+    filed_ms: u64,
     subject: &str,
     body: &str,
 ) -> Result<bool, LastDbError> {
-    let epoch = parse_rfc3339_millis(sent_at)
-        .ok_or_else(|| error(400, "sent_at_invalid", "The message has no valid time"))?;
     let record = json!({
         "msg_id": id, "thread_id": format!("inbox/{to}"), "inbox_id": to, "sender_id": OWNER,
         "recipient_id": to, "msg_kind": "message", "subject": subject, "body": body,
@@ -624,7 +633,7 @@ pub async fn deliver_from_owner(
     });
     let write = mutation::create(
         SCHEMA_COMM_MESSAGE,
-        mutation::key_range(to, &inv_ts_range_key(epoch, id)),
+        mutation::key_range(to, &inv_ts_range_key(filed_ms, id)),
         mutation::object(record)?,
     );
     match db.write_list(vec![write]).await {
@@ -632,6 +641,20 @@ pub async fn deliver_from_owner(
         Err(e) if e.is_conflict() => Ok(false),
         Err(e) => Err(e),
     }
+}
+
+/// The message `id` is in the inbox `to` under the key of `filed_ms`.
+pub async fn owner_mail_filed(
+    db: &LastDbClient,
+    to: &str,
+    id: &str,
+    filed_ms: u64,
+) -> Result<bool, LastDbError> {
+    let range = inv_ts_range_key(filed_ms, id);
+    Ok(db
+        .read_one(SCHEMA_COMM_MESSAGE, to, Some(&range))
+        .await?
+        .is_some_and(|row| row.record["msg_id"] == id))
 }
 
 /// The newest `limit` messages of an inbox, newest first.

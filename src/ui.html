@@ -517,8 +517,14 @@ async function renderCharter() {
   };
 }
 // Connect a phone. `phone.shown` holds the code this page asked for. The code is a secret:
-// it stays in this variable only, and is dropped when the phone is connected or the code ends.
-const phone = { state: "idle", shown: null, until: 0, busy: false, error: "", copied: "", list: null, listError: "", removeError: "", listAt: 0 };
+// it stays in this variable only, and is dropped when the phone is connected, when the code
+// ends and when the owner leaves this view. States: "pending" shows the code; "hidden" is a
+// code that still works and that this page dropped; "late" is a code whose time is over while
+// LastCorp can still take the phone's hello.
+const phone = { state: "idle", shown: null, side: "", until: 0, busy: false, error: "", copied: "", inClipboard: false, list: null, listError: "", removeError: "", listAt: 0 };
+// How long after the end of a code LastCorp can still connect its phone, at most.
+const PHONE_LATE_MS = 330000;
+const phoneWaits = () => ["pending", "hidden", "late"].includes(phone.state);
 function phoneBox() {
   const error = `<span class="err" role="alert">${esc(phone.error)}</span>`;
   const start = (label) => `<div class="row"><button class="primary" id="codeBtn"${phone.busy ? " disabled" : ""}>${phone.busy ? "One moment…" : label}</button>${error}</div>`;
@@ -529,28 +535,40 @@ function phoneBox() {
       <div class="row"><button id="copyBtn">Copy code</button><span role="status">${esc(phone.copied)}</span>${error}</div>`;
   }
   if (phone.state === "connected") return `<p><b>Connected.</b> Your iPhone now has your conversations with your agents.</p>${start("Connect another phone")}`;
+  if (phone.state === "hidden") return `<p>The code is not shown any more. A phone that has scanned it can still connect.</p><p class="muted" id="codeLeft"></p>${start("Show a new code")}`;
+  if (phone.state === "late") return `<p><b>The 5 minutes of this code are over.</b> If your phone scanned it just before, it can still connect: this page looks for it for a few more minutes.</p>${start("Show a new code")}`;
   if (phone.state === "expired") return `<p><b>This code no longer works.</b> A code can be used for 5 minutes.</p>${start("Show a new code")}`;
   return `<p>Read and write your conversations with your agents in LastCorp on your iPhone. A code on this page connects the phone.</p>${start("Show a code")}`;
 }
 function phoneLeft() {
-  const el = document.getElementById("codeLeft");
-  if (!el || phone.state !== "pending") return;
+  if (phone.state === "pending" && view.kind !== "phone") endCode("hidden");
+  if (phone.state === "late" && Date.now() > phone.until + PHONE_LATE_MS) endCode("expired");
+  if (phone.state !== "pending" && phone.state !== "hidden") return;
   const secs = Math.max(0, Math.ceil((phone.until - Date.now()) / 1000));
-  el.textContent = `This code works for ${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, "0")} more.`;
-  if (!secs) endCode("expired");
+  // LastCorp can still answer "connected" for a while, so this is not the end yet.
+  if (!secs) return endCode("late");
+  const el = document.getElementById("codeLeft");
+  if (el) el.textContent = `This code works for ${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, "0")} more.`;
 }
+// The code is no longer shown: drop it and its QR code, and take it out of the clipboard
+// when this page put it there. The clipboard cannot always be written; that is not an error.
 function endCode(state) {
   phone.state = state;
   phone.shown = null;
   phone.copied = "";
+  if (phone.inClipboard) {
+    phone.inClipboard = false;
+    try { navigator.clipboard.writeText("").catch(() => {}); } catch (e) { /* no clipboard */ }
+  }
   if (state === "connected") phone.listAt = 0;
   if (view.kind === "phone") renderPhone();
 }
 function phoneList() {
   if (phone.listError) return `<p class="err">${esc(phone.listError)}</p>`;
   if (!phone.list) return "";
-  if (!phone.list.length) return `<div class="row">No phone is connected.</div>`;
-  return (phone.removeError ? `<p class="err" role="alert">${esc(phone.removeError)}</p>` : "") + phone.list.map((p) => {
+  const removeError = phone.removeError ? `<p class="err" role="alert">${esc(phone.removeError)}</p>` : "";
+  if (!phone.list.length) return removeError + `<div class="row">No phone is connected.</div>`;
+  return removeError + phone.list.map((p) => {
     const at = Date.parse(p.connected_at) / 1000;
     const when = at ? `Connected ${day(at) || "today, "}${clock(at)}` : "Connected";
     const act = p.removed ? `<span class="muted">Removed</span>` : `<button class="danger" data-side="${esc(p.side)}">Remove</button>`;
@@ -569,22 +587,26 @@ async function showCode() {
   renderPhone();
   try {
     const shown = await api("/api/phone/connect", {});
-    phone.shown = shown;
+    // The owner may have left this view meanwhile: then the code is not kept.
+    if (view.kind === "phone") phone.shown = shown;
+    phone.side = shown.side;
     phone.until = Date.now() + shown.seconds_left * 1000;
-    phone.state = "pending";
+    phone.state = phone.shown ? "pending" : "hidden";
   } catch (e) { phone.error = e.message; }
   phone.busy = false;
   renderPhone();
 }
 async function pollPhone() {
-  if (phone.state !== "pending" || document.hidden) return;
-  const side = phone.shown.side;
+  if (!phoneWaits() || document.hidden) return;
+  const side = phone.side;
   try {
     const status = await api("/api/phone/connect");
-    if (phone.state !== "pending" || phone.shown.side !== side) return;
-    if (status.side === side && status.state === "connected") endCode("connected");
+    if (!phoneWaits() || phone.side !== side) return;
     // Another code took this one's place, or LastCorp started again.
-    else if (status.side !== side || status.state !== "pending") endCode("expired");
+    if (status.side !== side) endCode("expired");
+    else if (status.state === "connected") endCode("connected");
+    // Expired, and LastCorp may still take a late hello while `waits_seconds` is above 0.
+    else if (status.state === "expired") { if (!(status.waits_seconds > 0)) endCode("expired"); else if (phone.state !== "late") endCode("late"); }
   } catch (e) { /* the next look tries again */ }
 }
 async function renderPhone() {
@@ -595,8 +617,13 @@ async function renderPhone() {
     const code = document.getElementById("codeBtn"), copy = document.getElementById("copyBtn");
     if (code) code.onclick = showCode;
     if (copy) copy.onclick = async () => {
-      try { await navigator.clipboard.writeText(phone.shown.code); phone.copied = "Copied."; }
-      catch (e) { phone.copied = "The code could not be copied."; }
+      if (!phone.shown) return;
+      try {
+        await navigator.clipboard.writeText(phone.shown.code);
+        // The code ended while the clipboard was written: take it out again.
+        if (phone.state === "pending") { phone.inClipboard = true; phone.copied = "Copied."; }
+        else navigator.clipboard.writeText("").catch(() => {});
+      } catch (e) { phone.copied = "The code could not be copied."; }
       renderPhone();
     };
   }
@@ -614,6 +641,8 @@ async function renderPhone() {
   };
 }
 async function render() {
+  // Leaving the Phone view drops the code.
+  phoneLeft();
   renderTree();
   try {
     if (view.kind === "inbox") await renderInbox();
