@@ -288,6 +288,13 @@ pub async fn read_agent(
     }
 }
 
+/// The node key that created the first agent's record, as the database tells it.
+pub async fn first_writer(db: &LastDbClient) -> Result<Option<String>, LastDbError> {
+    let key = format!("{AGENT_PREFIX}{CEO}");
+    let row = db.read_one(SCHEMA_AGENT_DOC, COMPANY, Some(&key)).await?;
+    Ok(row.and_then(|row| row.created_by))
+}
+
 /// Whether a written AgentDoc key can be an agent's record. A key without both parts may be.
 pub fn may_be_agent_key(hash: Option<&str>, range: Option<&str>) -> bool {
     hash.is_none_or(|h| h == COMPANY) && range.is_none_or(|r| r.starts_with(AGENT_PREFIX))
