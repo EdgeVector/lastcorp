@@ -13,6 +13,8 @@
 		A20000000000000000000013 /* Chat.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000013 /* Chat.swift */; };
 		A20000000000000000000015 /* ChatViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000015 /* ChatViews.swift */; };
 		A20000000000000000000016 /* Connect.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000016 /* Connect.swift */; };
+		A20000000000000000000018 /* ConversationViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000018 /* ConversationViews.swift */; };
+		A20000000000000000000019 /* Theme.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000019 /* Theme.swift */; };
 		A20000000000000000000017 /* ConnectViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000017 /* ConnectViews.swift */; };
 		A20000000000000000000014 /* lastdb_ffi.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000014 /* lastdb_ffi.swift */; };
 /* End PBXBuildFile section */
@@ -25,6 +27,8 @@
 		A10000000000000000000013 /* Chat.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Chat.swift; sourceTree = "<group>"; };
 		A10000000000000000000015 /* ChatViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatViews.swift; sourceTree = "<group>"; };
 		A10000000000000000000016 /* Connect.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Connect.swift; sourceTree = "<group>"; };
+		A10000000000000000000018 /* ConversationViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConversationViews.swift; sourceTree = "<group>"; };
+		A10000000000000000000019 /* Theme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Theme.swift; sourceTree = "<group>"; };
 		A10000000000000000000017 /* ConnectViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConnectViews.swift; sourceTree = "<group>"; };
 		A10000000000000000000014 /* lastdb_ffi.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = lastdb_ffi.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
@@ -58,6 +62,8 @@
 				A10000000000000000000013 /* Chat.swift */,
 				A10000000000000000000015 /* ChatViews.swift */,
 				A10000000000000000000016 /* Connect.swift */,
+				A10000000000000000000018 /* ConversationViews.swift */,
+				A10000000000000000000019 /* Theme.swift */,
 				A10000000000000000000017 /* ConnectViews.swift */,
 			);
 			path = LastCorp;
@@ -143,6 +149,8 @@
 				A20000000000000000000013 /* Chat.swift in Sources */,
 				A20000000000000000000015 /* ChatViews.swift in Sources */,
 				A20000000000000000000016 /* Connect.swift in Sources */,
+				A20000000000000000000018 /* ConversationViews.swift in Sources */,
+				A20000000000000000000019 /* Theme.swift in Sources */,
 				A20000000000000000000017 /* ConnectViews.swift in Sources */,
 				A20000000000000000000014 /* lastdb_ffi.swift in Sources */,
 			);

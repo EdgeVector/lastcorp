@@ -24,7 +24,9 @@ struct RootView: View {
             }
         }
         .tint(Palette.ink)
-        .preferredColorScheme(.light)
+        // The chats have charcoal under the status bar and no navigation bar to color it, so
+        // the window prefers dark there for light status bar text. ChatsView keeps its views light.
+        .preferredColorScheme(model.stage == .ready ? .dark : .light)
         .task { await model.start() }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
