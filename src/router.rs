@@ -92,7 +92,7 @@ const DEFAULT_PROVIDERS: &[ProviderSeed] = &[
         id: "agy",
         display_name: "Antigravity CLI (Gemini 4 Pool)",
         rank: 3,
-        fast_model: "gemini-3.8-flash-medium",
+        fast_model: "gemini-4-carbon-low",
         normal_model: "gemini-4-carbon-medium",
         hard_model: "gemini-4-neon-high",
         auth_source: "antigravity-session",
@@ -101,9 +101,9 @@ const DEFAULT_PROVIDERS: &[ProviderSeed] = &[
         id: "grok",
         display_name: "Grok Build (xAI Usage Balance)",
         rank: 4,
-        fast_model: "grok-4.7-build-fast",
-        normal_model: "grok-4.6",
-        hard_model: "grok-4.6",
+        fast_model: "grok-4.7",
+        normal_model: "grok-4.7",
+        hard_model: "grok-4.7",
         auth_source: "grok-cli-session",
     },
 ];
@@ -119,6 +119,9 @@ const LEGACY_SEEDED_MODELS: &[(&str, &str)] = &[
     ("codex", "gpt-5.6-luna"),
     ("codex", "gpt-5.6-terra"),
     ("codex", "gpt-5.6-sol"),
+    // Seeded before these programs ran acting turns; the programs no longer offer them.
+    ("agy", "gemini-3.8-flash-medium"),
+    ("grok", "grok-4.7-build-fast"),
 ];
 
 const CODEX_CATALOG_TTL: Duration = Duration::from_secs(600);
@@ -373,6 +376,18 @@ impl OperationalReadiness {
     }
 }
 
+/// At most one new look at every program's sign-in each minute, and only while no
+/// provider is ready.
+fn auth_refresh_due() -> bool {
+    static LAST: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.is_some_and(|at| at.elapsed() < Duration::from_secs(60)) {
+        return false;
+    }
+    *last = Some(Instant::now());
+    true
+}
+
 fn has_health_backoff(status: &str) -> bool {
     matches!(status, "exhausted" | "rate_limited" | "transient_errors")
 }
@@ -511,35 +526,39 @@ impl AgentRouter {
     }
 
     /// Operational sessions do not bootstrap the legacy company. Seed only the
-    /// provider they need, preserving every existing user choice unchanged.
-    async fn ensure_operational_codex(&self) -> Result<(), LastDbError> {
-        if self
-            .db
-            .read_keys(&[(SCHEMA_PROVIDER_CREDIT, "codex", None)])
-            .await?
-            .into_iter()
-            .any(|record| record.is_some())
-        {
+    /// providers that have no record, preserving every existing user choice unchanged.
+    async fn ensure_operational_providers(&self) -> Result<(), LastDbError> {
+        let keys: Vec<_> = DEFAULT_PROVIDERS
+            .iter()
+            .map(|seed| (SCHEMA_PROVIDER_CREDIT, seed.id, None))
+            .collect();
+        let found = self.db.read_keys(&keys).await?;
+        if found.len() != DEFAULT_PROVIDERS.len() {
             return Ok(());
         }
-        let seed = seed_for("codex").expect("Codex provider seed");
-        let binary_path = resolve_binary_path(seed.id).unwrap_or_default();
-        let record = provider_seed_record(seed, &binary_path, &now_rfc3339());
-        match self
-            .db
-            .write_list(vec![mutation::create(
-                SCHEMA_PROVIDER_CREDIT,
-                mutation::key(seed.id),
-                mutation::object(record)?,
-            )])
-            .await
-        {
-            Ok(_) => Ok(()),
-            // Another session won the conditional create. Never replace its model,
-            // enabled flag, or health state with defaults.
-            Err(error) if error.is_conflict() => Ok(()),
-            Err(error) => Err(error),
+        for (seed, record) in DEFAULT_PROVIDERS.iter().zip(found) {
+            if record.is_some() {
+                continue;
+            }
+            let binary_path = resolve_binary_path(seed.id).unwrap_or_default();
+            let record = provider_seed_record(seed, &binary_path, &now_rfc3339());
+            match self
+                .db
+                .write_list(vec![mutation::create(
+                    SCHEMA_PROVIDER_CREDIT,
+                    mutation::key(seed.id),
+                    mutation::object(record)?,
+                )])
+                .await
+            {
+                Ok(_) => {}
+                // Another session won the conditional create. Never replace its model,
+                // enabled flag, or health state with defaults.
+                Err(error) if error.is_conflict() => {}
+                Err(error) => return Err(error),
+            }
         }
+        Ok(())
     }
 
     pub async fn refresh_zero_token_auth(&self) -> Result<(), LastDbError> {
@@ -684,6 +703,51 @@ impl AgentRouter {
         self.sync_from_db().await
     }
 
+    /// Put these providers first, in this order. The others keep their order after them.
+    /// Returns the whole new order.
+    pub async fn set_order(&self, first: &[String]) -> Result<Vec<String>, LastDbError> {
+        let refuse = |message: String| LastDbError {
+            status: 400,
+            code: "provider_order_invalid".into(),
+            message,
+            index: None,
+            reason: None,
+        };
+        let mut order: Vec<String> = Vec::new();
+        for id in first {
+            if !DEFAULT_PROVIDERS.iter().any(|seed| seed.id == id) {
+                let known: Vec<&str> = DEFAULT_PROVIDERS.iter().map(|seed| seed.id).collect();
+                return Err(refuse(format!(
+                    "`{id}` is not an AI program that LastCorp knows; use {}",
+                    known.join(", ")
+                )));
+            }
+            if order.contains(id) {
+                return Err(refuse(format!("`{id}` is named twice")));
+            }
+            order.push(id.clone());
+        }
+        self.ensure_operational_providers().await?;
+        for provider in self.list_providers().await? {
+            let id = provider["provider_id"].as_str().unwrap_or("").to_string();
+            if !id.is_empty() && !order.contains(&id) {
+                order.push(id);
+            }
+        }
+        for (place, id) in order.iter().enumerate() {
+            self.db
+                .upsert_with(SCHEMA_PROVIDER_CREDIT, id, None, |existing| {
+                    let mut record = existing
+                        .map(|found| found.record.clone())
+                        .unwrap_or_else(|| json!({"provider_id": id}));
+                    record["priority_rank"] = json!((place + 1).to_string());
+                    record
+                })
+                .await?;
+        }
+        Ok(order)
+    }
+
     /// `list_providers` plus `<tier>_model_effective` (the model a call would
     /// use now) and `<tier>_model_auto` for each tier. Read-only: these extra
     /// fields are not stored.
@@ -820,21 +884,20 @@ impl AgentRouter {
         self.list_providers().await
     }
 
+    /// The provider that takes the next acting turn: the first one in the owner's order
+    /// that is enabled, signed in and healthy. A turn that has started never moves to
+    /// another provider; this choice is made only before a start.
     async fn operational_provider_admission(
         &self,
     ) -> Result<(Option<Value>, OperationalReadiness), LastDbError> {
-        self.ensure_operational_codex().await?;
-        let provider = self
-            .list_providers()
-            .await?
-            .into_iter()
-            .find(|provider| provider["provider_id"].as_str() == Some("codex"));
-        let mut readiness = provider.as_ref().map_or_else(
-            || OperationalReadiness::Unavailable {
-                reason: "The operational runner requires a configured Codex provider".into(),
-            },
-            |provider| provider_readiness(provider, &now_rfc3339()),
-        );
+        self.ensure_operational_providers().await?;
+        let mut chosen = self.first_ready_provider().await?;
+        // A sign-in made while the server runs shows only in a new look at the programs.
+        if chosen.0.is_none() && auth_refresh_due() {
+            self.refresh_zero_token_auth().await?;
+            chosen = self.first_ready_provider().await?;
+        }
+        let (provider, mut readiness) = chosen;
         if matches!(&readiness, OperationalReadiness::Ready) {
             readiness = match crate::provider_host::readiness().await {
                 Ok(host)
@@ -858,6 +921,60 @@ impl AgentRouter {
             };
         }
         Ok((provider, readiness))
+    }
+
+    /// Without a ready provider, the answer is the soonest cooldown, else why the first
+    /// provider in the order cannot be used.
+    async fn first_ready_provider(
+        &self,
+    ) -> Result<(Option<Value>, OperationalReadiness), LastDbError> {
+        let now = now_rfc3339();
+        let full = crate::provider_host::data_dir(&[])
+            .is_ok_and(|data| crate::access::read(&data) == crate::access::Access::Full);
+        let mut waits: Option<OperationalReadiness> = None;
+        let mut refused: Option<OperationalReadiness> = None;
+        for provider in self.list_providers().await? {
+            let id = provider["provider_id"].as_str().unwrap_or("");
+            if !crate::agent_cli::runs_turns(id) {
+                continue;
+            }
+            let readiness = match crate::agent_cli::refuses(id, full) {
+                Some(why) if provider["enabled"].as_str() != Some("false") => {
+                    OperationalReadiness::Unavailable { reason: why.into() }
+                }
+                _ => provider_readiness(&provider, &now),
+            };
+            match readiness {
+                OperationalReadiness::Ready => {
+                    return Ok((Some(provider), OperationalReadiness::Ready))
+                }
+                OperationalReadiness::Cooldown { wake_at, reason } => {
+                    let sooner = match &waits {
+                        Some(OperationalReadiness::Cooldown { wake_at: known, .. }) => {
+                            wake_at < *known
+                        }
+                        _ => true,
+                    };
+                    if sooner {
+                        waits = Some(OperationalReadiness::Cooldown { wake_at, reason });
+                    }
+                }
+                OperationalReadiness::Unavailable { reason } => {
+                    let name = provider["display_name"].as_str().unwrap_or(id);
+                    refused.get_or_insert(OperationalReadiness::Unavailable {
+                        reason: format!("{}: {reason}", truncate_clean(name, 80)),
+                    });
+                }
+            }
+        }
+        Ok((
+            None,
+            waits
+                .or(refused)
+                .unwrap_or(OperationalReadiness::Unavailable {
+                    reason: "No AI program is set up to run an acting agent".into(),
+                }),
+        ))
     }
 
     /// Inspect admission before claiming a provider turn. Dispatch rechecks the
@@ -905,9 +1022,15 @@ impl AgentRouter {
             }
             .refusal()
         })?;
-        let model = effective_model("codex", tier, &provider).await;
+        let provider_id = provider["provider_id"]
+            .as_str()
+            .unwrap_or("codex")
+            .to_string();
+        let provider_id = provider_id.as_str();
+        let model = effective_model(provider_id, tier, &provider).await;
         let started = Instant::now();
-        let result = invoke_operational_codex(
+        let result = invoke_operational(
+            provider_id,
             execution_role,
             &model,
             prompt,
@@ -962,7 +1085,7 @@ impl AgentRouter {
             .await;
             return Ok(RouteResult {
                 route_id: String::new(),
-                selected_provider: "codex".into(),
+                selected_provider: provider_id.into(),
                 selected_model: model,
                 outcome: "cancelled".into(),
                 reply,
@@ -972,7 +1095,7 @@ impl AgentRouter {
             });
         }
         let attempts = vec![json!({
-            "provider": "codex",
+            "provider": provider_id,
             "model": model,
             "outcome": outcome,
             "failure_kind": failure.as_ref().map(failure_kind_tag),
@@ -984,7 +1107,7 @@ impl AgentRouter {
             .write_route_log(
                 caller_agent,
                 "normal",
-                "codex",
+                provider_id,
                 &model,
                 outcome,
                 elapsed_ms,
@@ -996,7 +1119,7 @@ impl AgentRouter {
             .unwrap_or_default();
         if let Some(failure) = failure {
             let (summary, readiness) = match self
-                .record_provider_failure("codex", elapsed_ms, &failure)
+                .record_provider_failure(provider_id, elapsed_ms, &failure)
                 .await
             {
                 Ok(observation) => observation,
@@ -1023,12 +1146,12 @@ impl AgentRouter {
         }
         if outcome == "ok" {
             let _ = self
-                .record_provider_success("codex", elapsed_ms, "Operational turn completed")
+                .record_provider_success(provider_id, elapsed_ms, "Operational turn completed")
                 .await;
         }
         Ok(RouteResult {
             route_id,
-            selected_provider: "codex".into(),
+            selected_provider: provider_id.into(),
             selected_model: model,
             outcome: outcome.into(),
             reply,
@@ -1221,7 +1344,7 @@ fn failure_kind_tag(f: &CallFailureKind) -> &'static str {
     }
 }
 
-fn standard_path_env() -> String {
+pub(crate) fn standard_path_env() -> String {
     let home = crate::config_env::home_dir();
     let cur = env::var("PATH").unwrap_or_default();
     format!(
@@ -1230,7 +1353,7 @@ fn standard_path_env() -> String {
     )
 }
 
-fn resolve_binary_path(provider_id: &str) -> Option<String> {
+pub(crate) fn resolve_binary_path(provider_id: &str) -> Option<String> {
     let home = crate::config_env::home_dir();
     let mut candidates: Vec<String> = match provider_id {
         "codex" => vec![
@@ -1265,7 +1388,7 @@ fn resolve_binary_path(provider_id: &str) -> Option<String> {
 
 /// Resolve Claude subscription OAuth token from env, topology command, or a discovered secret
 /// provider CLI at point of use. Never logs or persists the token value.
-async fn resolve_claude_oauth_token() -> Option<String> {
+pub(crate) async fn resolve_claude_oauth_token() -> Option<String> {
     if let Ok(tok) = env::var("CLAUDE_CODE_OAUTH_TOKEN") {
         if !tok.trim().is_empty() {
             return Some(tok.trim().to_string());
@@ -1322,7 +1445,11 @@ async fn check_provider_auth_zero_token(provider_id: &str) -> (String, bool, Str
                     String::from_utf8_lossy(&out.stdout),
                     String::from_utf8_lossy(&out.stderr)
                 );
-                if combined.to_ascii_lowercase().contains("logged in") {
+                let said = combined.to_ascii_lowercase();
+                if out.status.success()
+                    && said.contains("logged in")
+                    && !said.contains("not logged in")
+                {
                     return (
                         bin,
                         true,
@@ -1369,16 +1496,48 @@ async fn check_provider_auth_zero_token(provider_id: &str) -> (String, bool, Str
             }
             (bin, tok.is_some(), "Claude CLI installed".to_string())
         }
-        "agy" => (
-            bin,
-            true,
-            "Antigravity CLI ready · click Probe Credits to test live quota".to_string(),
-        ),
-        "grok" => (
-            bin,
-            true,
-            "Grok Build CLI ready · click Probe Credits to test live balance".to_string(),
-        ),
+        "agy" => {
+            let mut cmd = Command::new(&bin);
+            cmd.args(["login", "--status"]);
+            cmd.env("PATH", standard_path_env());
+            cmd.env("AGY_CLI_DISABLE_AUTO_UPDATE", "1");
+            cmd.stdin(Stdio::null());
+            cmd.kill_on_drop(true);
+            match tokio::time::timeout(Duration::from_millis(8000), cmd.output()).await {
+                Ok(Ok(out)) if out.status.success() => {
+                    (bin, true, "Antigravity sign-in found".to_string())
+                }
+                Ok(Ok(_)) => (bin, false, "Not signed in · run `agy login`".to_string()),
+                _ => (
+                    bin,
+                    false,
+                    "Antigravity did not answer its sign-in check".to_string(),
+                ),
+            }
+        }
+        "grok" => {
+            let mut cmd = Command::new(&bin);
+            cmd.args(["whoami", "--format", "json"]);
+            cmd.env("PATH", standard_path_env());
+            cmd.env("GROK_DISABLE_AUTOUPDATER", "1");
+            cmd.kill_on_drop(true);
+            match tokio::time::timeout(Duration::from_millis(8000), cmd.output()).await {
+                Ok(Ok(out)) => {
+                    // The exit code is 0 either way; the answer is in the JSON.
+                    let said = serde_json::from_slice::<Value>(&out.stdout).unwrap_or(Value::Null);
+                    if said["isAuthenticated"] == true {
+                        (bin, true, "Grok Build sign-in found".to_string())
+                    } else {
+                        (bin, false, "Not signed in · run `grok login`".to_string())
+                    }
+                }
+                _ => (
+                    bin,
+                    false,
+                    "Grok Build did not answer its sign-in check".to_string(),
+                ),
+            }
+        }
         _ => (bin, true, "Ready".to_string()),
     }
 }
@@ -1555,17 +1714,32 @@ fn redact_operational_credentials(reply: &str, extra_env: &[(String, String)]) -
     clean
 }
 
-/// Reads the event stream to its end: passes each step on without waiting for a slow reader, and
-/// returns what the provider said about its own failure. Command output is never kept.
+/// What a provider's event stream came to.
+#[derive(Default)]
+struct Events {
+    /// What the provider said about its own failure.
+    failure: String,
+    /// The final reply, for a provider that gives it in the stream.
+    reply: Option<String>,
+    /// The action at which the provider ended the turn because no person could approve it.
+    refused: Option<String>,
+    /// The last thing the agent said while it worked.
+    said: Option<String>,
+}
+
+/// Reads the event stream to its end: passes each step on without waiting for a slow reader.
+/// Command output is never kept.
 async fn read_events(
+    provider: String,
     stdout: tokio::process::ChildStdout,
     steps: tokio::sync::mpsc::Sender<crate::live::Step>,
     extra_env: Vec<(String, String)>,
-) -> String {
+) -> Events {
     const LINE: usize = 4 * 1024 * 1024;
     let mut stdout = stdout;
     let (mut line, mut buf, mut failure) = (Vec::new(), vec![0u8; 64 * 1024], String::new());
-    let mut too_long = false;
+    let mut other = (provider != "codex").then(|| crate::agent_cli::Reader::new(&provider));
+    let (mut too_long, mut said) = (false, None);
     while let Ok(n) = stdout.read(&mut buf).await {
         if n == 0 {
             break;
@@ -1587,17 +1761,38 @@ async fn read_events(
                 continue;
             }
             let Ok(event) = event else { continue };
-            if let Some(said) = crate::live::failure(&event) {
-                failure.extend(said.chars().take(2000));
-                failure.push('\n');
-            }
-            if let Some(mut step) = crate::live::from_event(&event) {
+            let found = match &mut other {
+                Some(reader) => reader.event(&event),
+                None => {
+                    if let Some(said) = crate::live::failure(&event) {
+                        failure.extend(said.chars().take(2000));
+                        failure.push('\n');
+                    }
+                    crate::live::from_event(&event).into_iter().collect()
+                }
+            };
+            for mut step in found {
                 step.text = redact_operational_credentials(&step.text, &extra_env);
+                if step.kind == "says" && step.state == "done" {
+                    said = Some(step.text.clone());
+                }
                 let _ = steps.try_send(step);
             }
         }
     }
-    failure
+    match other {
+        Some(reader) => Events {
+            failure: reader.failure,
+            reply: reader.reply,
+            refused: reader.refused,
+            said,
+        },
+        None => Events {
+            failure,
+            said,
+            ..Events::default()
+        },
+    }
 }
 
 fn disable_codex_connected_authority(command: &mut Command) {
@@ -1609,7 +1804,9 @@ fn disable_codex_connected_authority(command: &mut Command) {
     }
 }
 
-async fn invoke_operational_codex(
+#[allow(clippy::too_many_arguments)]
+async fn invoke_operational(
+    provider_id: &str,
     execution_role: AgentRole,
     model: &str,
     prompt: &str,
@@ -1620,6 +1817,7 @@ async fn invoke_operational_codex(
     report: Option<crate::live::Report>,
 ) -> Result<OperationalReply, OperationalFailure> {
     crate::provider_host::invoke(
+        provider_id,
         execution_role,
         model,
         prompt,
@@ -1632,7 +1830,9 @@ async fn invoke_operational_codex(
     .await
 }
 
-pub(crate) async fn invoke_local_operational_codex(
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn invoke_local_operational(
+    provider: &str,
     execution_role: AgentRole,
     model: &str,
     prompt: &str,
@@ -1643,7 +1843,8 @@ pub(crate) async fn invoke_local_operational_codex(
     outcome: &mut crate::provider_outcome::ProviderOutcome,
     steps: tokio::sync::mpsc::Sender<crate::live::Step>,
 ) -> Result<OperationalReply, OperationalFailure> {
-    let result = invoke_tracked_operational_codex(
+    let result = invoke_tracked_operational(
+        provider,
         execution_role,
         model,
         prompt,
@@ -1674,38 +1875,17 @@ pub(crate) async fn invoke_local_operational_codex(
     result
 }
 
-async fn invoke_tracked_operational_codex(
+/// The Codex launch of one acting turn: its command and where it writes the final reply.
+fn codex_command(
     execution_role: AgentRole,
     model: &str,
-    prompt: &str,
     cwd: &str,
     extra_env: &[(String, String)],
-    mut cancel: tokio::sync::watch::Receiver<bool>,
-    timeout_ms: u64,
-    outcome: &mut crate::provider_outcome::ProviderOutcome,
-    steps: tokio::sync::mpsc::Sender<crate::live::Step>,
-) -> Result<OperationalReply, OperationalFailure> {
-    if *cancel.borrow() {
-        return Ok(OperationalReply::Cancelled);
-    }
-    crate::config_env::refuse_install_tree(Path::new(cwd), "operational agent run")
-        .map_err(|message| OperationalFailure::runtime("operational_turn_failed", message))?;
-    if !Path::new(cwd).is_dir() {
-        return Err(OperationalFailure::runtime(
-            "operational_turn_failed",
-            "Operational workspace is not a directory",
-        ));
-    }
+) -> Result<(Command, OperationalOutput), OperationalFailure> {
     let bin = resolve_binary_path("codex").ok_or_else(|| {
         OperationalFailure::runtime("operational_turn_failed", "Codex CLI binary is missing")
     })?;
     let output = OperationalOutput::create()?;
-    if crate::provider_host::actually_sandboxed().unwrap_or(true) {
-        return Err(OperationalFailure::runtime(
-            "provider_host_required",
-            "The trusted provider launcher must run outside the app sandbox",
-        ));
-    }
     let mut cmd = Command::new(bin);
     cmd.env_clear()
         .current_dir(cwd)
@@ -1949,10 +2129,58 @@ async fn invoke_tracked_operational_codex(
         cmd.arg("-c").arg(configuration);
     }
     cmd.arg("-o").arg(&output.reply).arg("-");
+    Ok((cmd, output))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn invoke_tracked_operational(
+    provider: &str,
+    execution_role: AgentRole,
+    model: &str,
+    prompt: &str,
+    cwd: &str,
+    extra_env: &[(String, String)],
+    mut cancel: tokio::sync::watch::Receiver<bool>,
+    timeout_ms: u64,
+    outcome: &mut crate::provider_outcome::ProviderOutcome,
+    steps: tokio::sync::mpsc::Sender<crate::live::Step>,
+) -> Result<OperationalReply, OperationalFailure> {
+    if *cancel.borrow() {
+        return Ok(OperationalReply::Cancelled);
+    }
+    crate::config_env::refuse_install_tree(Path::new(cwd), "operational agent run")
+        .map_err(|message| OperationalFailure::runtime("operational_turn_failed", message))?;
+    if !Path::new(cwd).is_dir() {
+        return Err(OperationalFailure::runtime(
+            "operational_turn_failed",
+            "Operational workspace is not a directory",
+        ));
+    }
+    if crate::provider_host::actually_sandboxed().unwrap_or(true) {
+        return Err(OperationalFailure::runtime(
+            "provider_host_required",
+            "The trusted provider launcher must run outside the app sandbox",
+        ));
+    }
+    let name = crate::agent_cli::name(provider);
+    let (mut cmd, input, output, _scratch) = if provider == "codex" {
+        let (cmd, output) = codex_command(execution_role, model, cwd, extra_env)?;
+        (cmd, prompt.as_bytes().to_vec(), Some(output), None)
+    } else {
+        let mut launch =
+            crate::agent_cli::launch(provider, execution_role, model, prompt, cwd, extra_env)
+                .await?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            launch.command.as_std_mut().process_group(0);
+        }
+        (launch.command, launch.stdin, None, Some(launch._scratch))
+    };
     let mut child = cmd.spawn().map_err(|_| {
         OperationalFailure::runtime(
             "operational_turn_failed",
-            "Cannot start the operational Codex process",
+            format!("Cannot start the operational {name} process"),
         )
     })?;
     let process_group = child.id();
@@ -1975,7 +2203,6 @@ async fn invoke_tracked_operational_codex(
         })?;
         return Err(OperationalFailure::runtime("operational_turn_failed", "Provider was stopped after its spawn receipt could not be confirmed; progress was preserved"));
     }
-    let input = prompt.as_bytes().to_vec();
     let stdin = child.stdin.take();
     let writer = tokio::spawn(async move {
         if let Some(mut stdin) = stdin {
@@ -2000,10 +2227,14 @@ async fn invoke_tracked_operational_codex(
         }
         captured
     });
-    let events = child
-        .stdout
-        .take()
-        .map(|stdout| tokio::spawn(read_events(stdout, steps, extra_env.to_vec())));
+    let events = child.stdout.take().map(|stdout| {
+        tokio::spawn(read_events(
+            provider.to_string(),
+            stdout,
+            steps,
+            extra_env.to_vec(),
+        ))
+    });
     enum Wait {
         Exited(std::io::Result<std::process::ExitStatus>),
         Cancelled,
@@ -2029,16 +2260,17 @@ async fn invoke_tracked_operational_codex(
             Vec::new()
         }
     };
-    let failure = match events {
+    let events = match events {
         Some(mut events) => match tokio::time::timeout(Duration::from_secs(1), &mut events).await {
-            Ok(Ok(failure)) => failure,
+            Ok(Ok(events)) => events,
             _ => {
                 events.abort();
-                String::new()
+                Events::default()
             }
         },
-        None => String::new(),
+        None => Events::default(),
     };
+    let failure = events.failure;
     stop?;
     cleanup_receipt.map_err(|_| {
         OperationalFailure::runtime(
@@ -2051,59 +2283,82 @@ async fn invoke_tracked_operational_codex(
         Wait::TimedOut => {
             return Err(OperationalFailure::runtime(
                 "operational_turn_timeout",
-                "Operational Codex turn timed out; progress preserved without replay",
+                format!("Operational {name} turn timed out; progress preserved without replay"),
             ));
         }
         Wait::Exited(Ok(status)) => status,
         Wait::Exited(Err(_)) => {
             return Err(OperationalFailure::runtime(
                 "operational_turn_failed",
-                "Cannot read the operational Codex exit status; progress preserved",
+                format!("Cannot read the operational {name} exit status; progress preserved"),
             ));
         }
     };
+    let said = format!("{failure}\n{}", String::from_utf8_lossy(&stderr));
+    // Classify provider health without storing an arbitrary shell transcript.
+    let unhealthy = |otherwise: String| {
+        OperationalFailure::Provider(match classify_cli_failure(&said, false) {
+            Some(CallFailureKind::Exhausted(_)) => {
+                CallFailureKind::Exhausted(format!("Operational {name} reports exhausted usage"))
+            }
+            Some(CallFailureKind::RateLimited(_)) => {
+                CallFailureKind::RateLimited(format!("Operational {name} reports a rate limit"))
+            }
+            Some(CallFailureKind::AuthError(_)) => {
+                CallFailureKind::AuthError(format!("Operational {name} authentication failed"))
+            }
+            _ => CallFailureKind::Transient(otherwise),
+        })
+    };
     if !status.success() {
-        // Classify provider health without storing an arbitrary shell transcript.
-        return Err(OperationalFailure::Provider(
-            match classify_cli_failure(
-                &format!("{failure}\n{}", String::from_utf8_lossy(&stderr)),
-                false,
-            ) {
-                Some(CallFailureKind::Exhausted(_)) => {
-                    CallFailureKind::Exhausted("Operational Codex reports exhausted usage".into())
-                }
-                Some(CallFailureKind::RateLimited(_)) => {
-                    CallFailureKind::RateLimited("Operational Codex reports a rate limit".into())
-                }
-                Some(CallFailureKind::AuthError(_)) => {
-                    CallFailureKind::AuthError("Operational Codex authentication failed".into())
-                }
-                _ => CallFailureKind::Transient(format!(
-                    "Operational Codex exited unsuccessfully ({status}); progress preserved"
-                )),
-            },
-        ));
+        return Err(unhealthy(format!(
+            "Operational {name} exited unsuccessfully ({status}); progress preserved"
+        )));
     }
-    let file = tokio::fs::File::open(&output.reply).await.map_err(|_| {
-        OperationalFailure::runtime(
-            "operational_turn_failed",
-            "Operational Codex did not produce a final reply",
-        )
-    })?;
     let mut reply = String::new();
-    file.take(1024 * 1024 + 1)
-        .read_to_string(&mut reply)
-        .await
-        .map_err(|_| {
+    if let Some(output) = &output {
+        let file = tokio::fs::File::open(&output.reply).await.map_err(|_| {
             OperationalFailure::runtime(
                 "operational_turn_failed",
-                "Cannot read the operational final reply",
+                "Operational Codex did not produce a final reply",
             )
         })?;
-    if reply.len() > 1024 * 1024 || reply.trim().is_empty() {
+        file.take(1024 * 1024 + 1)
+            .read_to_string(&mut reply)
+            .await
+            .map_err(|_| {
+                OperationalFailure::runtime(
+                    "operational_turn_failed",
+                    "Cannot read the operational final reply",
+                )
+            })?;
+    } else if let Some(said) = events.reply {
+        reply = said;
+    } else if let Some(action) = events.refused {
+        // The work so far stays; the same program would stop at the same place again.
         return Err(OperationalFailure::runtime(
             "operational_turn_failed",
-            "Operational Codex returned an empty or oversized final reply",
+            format!(
+                "{name} ended the turn at an action it may not take without a person ({}); progress preserved",
+                redact_operational_credentials(&action, extra_env)
+            ),
+        ));
+    } else {
+        return Err(unhealthy(format!(
+            "Operational {name} ended without a final reply; progress preserved"
+        )));
+    }
+    if reply.trim().is_empty() {
+        // The turn ended well and the agent said nothing at its end, as after a rest. That
+        // is a finished turn: running it again would repeat what it did.
+        reply = events
+            .said
+            .unwrap_or_else(|| "The turn ended without closing words.".into());
+    }
+    if reply.len() > 1024 * 1024 {
+        return Err(OperationalFailure::runtime(
+            "operational_turn_failed",
+            format!("Operational {name} returned an oversized final reply"),
         ));
     }
     Ok(OperationalReply::Completed(redact_operational_credentials(

@@ -125,7 +125,7 @@ impl Live {
     }
 }
 
-fn short(text: &str) -> String {
+pub(crate) fn short(text: &str) -> String {
     let text = text.trim();
     let mut out: String = text.chars().take(TEXT).collect();
     if out.len() < text.len() {
@@ -135,7 +135,7 @@ fn short(text: &str) -> String {
 }
 
 /// The command as the agent wrote it, without the shell around it.
-fn command(raw: &str) -> String {
+pub(crate) fn command(raw: &str) -> String {
     let inner = ["/bin/zsh -lc ", "/bin/bash -lc ", "bash -lc ", "zsh -lc "]
         .iter()
         .find_map(|shell| raw.strip_prefix(shell))
@@ -149,7 +149,7 @@ fn command(raw: &str) -> String {
 }
 
 /// A company tool call in plain words.
-fn company_tool(arguments: &Value) -> String {
+pub(crate) fn company_tool(arguments: &Value) -> String {
     let operation = arguments["operation"].as_str().unwrap_or("a company tool");
     let args = &arguments["arguments"];
     let arg = |name: &str| args[name].as_str().unwrap_or("").to_string();

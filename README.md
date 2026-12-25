@@ -11,8 +11,16 @@ A new company has one agent, the CEO. You tell the CEO your goal in plain words.
 ```bash
 lastdb app install lastcorp
 lastcorp provider-host install   # the native helper that runs model turns, outside the app sandbox
+lastcorp router status           # which AI programs are installed, signed in and ready
 lastcorp serve --port 3000       # the company and the owner's page on http://127.0.0.1:3000
 ```
+
+An agent's turn runs on an AI program that you have installed and signed in to: Codex, Claude
+Code, Antigravity or Grok Build. LastCorp takes the first one in your order that is ready.
+`lastcorp router order claude codex` puts Claude Code first, then Codex, then the others.
+Grok Build takes turns only after `lastcorp access full`, because it cannot keep an agent
+inside limits; an agent on Antigravity is always limited. [VERSIONING.md](VERSIONING.md) has
+the limits of each program under 0.14.0.
 
 On a Mac, `lastcorp open` shows the same page in the LastCorp app, with a menu bar item, a Dock
 badge and notifications for new mail. The first time, it downloads the app, checks that it is
