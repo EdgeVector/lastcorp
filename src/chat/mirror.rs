@@ -79,23 +79,31 @@ impl Bridge {
             .map(|(inbox, _)| inbox.as_str())
             .filter(|inbox| !st.synced.contains(*inbox))
             .collect();
+        // An inbox whose history fails does not hold up the others: its keys wait for the
+        // retry, and the first error is the answer.
+        let mut failed = None;
         for inbox in unsynced {
-            self.mirror_inbox(rt, st, inbox).await?;
+            if let Err(e) = self.mirror_inbox(rt, st, inbox).await {
+                failed.get_or_insert(e);
+            }
         }
         let wanted: Vec<(&str, &str, Option<&str>)> = keys
             .iter()
-            .filter(|(_, range)| {
-                records::id_in_mail_range(range)
-                    .is_none_or(|id| !id.starts_with(PHONE_ID_PREFIX) && !st.done.contains(&id))
+            .filter(|(inbox, range)| {
+                st.synced.contains(inbox)
+                    && records::id_in_mail_range(range)
+                        .is_none_or(|id| !id.starts_with(PHONE_ID_PREFIX) && !st.done.contains(&id))
             })
             .map(|(inbox, range)| (SCHEMA_COMM_MESSAGE, inbox.as_str(), Some(range.as_str())))
             .collect();
-        if wanted.is_empty() {
-            return Ok(());
+        if !wanted.is_empty() {
+            let rows = rt.db.read_keys(&wanted).await?;
+            let mail = rows.into_iter().flatten().map(company::mail_from).collect();
+            if let Err(e) = self.mirror_mail(st, mail).await {
+                failed.get_or_insert(e);
+            }
         }
-        let rows = rt.db.read_keys(&wanted).await?;
-        let mail = rows.into_iter().flatten().map(company::mail_from).collect();
-        self.mirror_mail(st, mail).await
+        failed.map_or(Ok(()), Err)
     }
 
     async fn mirror_mail(&self, st: &mut State, mail: Vec<Mail>) -> Result<(), LastDbError> {
