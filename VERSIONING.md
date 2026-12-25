@@ -169,3 +169,7 @@ The Situations dependency is `situations: >=0.8.0 <0.10.0` (was `^0.8.0`), so La
 ## 0.12.8
 
 `lastcorp access full` lets the agents use the computer the way the owner's terminal does: all files, the owner's sign-ins and local services. The choice is one line in the file `agent-access` in the app data folder, and each turn reads it. The default is `desk`, the limits of the versions before. An agent's secretary keeps those limits. The release changes no schema, key layout, access grant, dependency or stored record.
+
+## 0.12.9
+
+The action ledger and the route log keep 30 days. `lastcorp serve` deletes their older rows when it starts and then once a day. Nothing in LastCorp reads the two logs. A LastDB manifest cannot give a schema an expiry, so the app deletes the rows itself, with the write grant it already has on its own schemas. The first start with this release deletes every row of the two logs that is older than 30 days. The release changes no schema, key layout, access grant or dependency.
