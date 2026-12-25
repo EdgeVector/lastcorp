@@ -316,10 +316,21 @@ private struct ChatRow: View {
                     }
                 }
                 HStack(alignment: .top, spacing: 8) {
-                    Text(verbatim: thread.newest?.lastPreview ?? "")
-                        .font(.subheadline)
-                        .foregroundStyle(Palette.secondary)
-                        .lineLimit(2)
+                    VStack(alignment: .leading, spacing: 2) {
+                        if let preview = thread.newest?.lastPreview, !preview.isEmpty {
+                            Text(verbatim: preview)
+                                .font(.subheadline)
+                                .foregroundStyle(Palette.secondary)
+                                .lineLimit(2)
+                        }
+                        // What the agent is doing, whether or not the owner ever wrote to it.
+                        if !ChatFormat.subtitle(thread).isEmpty {
+                            Text(verbatim: ChatFormat.subtitle(thread))
+                                .font(.footnote)
+                                .foregroundStyle(Palette.secondary)
+                                .lineLimit(2)
+                        }
+                    }
                     Spacer(minLength: 8)
                     if unread > 0 {
                         Text(verbatim: String(unread))
@@ -469,6 +480,9 @@ struct ConversationView: View {
                                 delivered: model.delivered(message, in: thread)
                             )
                         }
+                    }
+                    if !thread.summary.isEmpty {
+                        NowCard(thread: thread)
                     }
                     if thread.isWorking {
                         WorkingBubble()
@@ -622,6 +636,32 @@ private struct MessageBubble: View {
         }
         .frame(maxWidth: .infinity, alignment: mine ? .trailing : .leading)
         .padding(mine ? .leading : .trailing, 44)
+    }
+}
+
+/// What the agent says it is doing now, at the end of the conversation.
+private struct NowCard: View {
+    let thread: AgentThread
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(verbatim: [ChatFormat.state(thread.state), ChatFormat.dateAndTime(thread.updatedAt)]
+                .filter { !$0.isEmpty }
+                .joined(separator: " · "))
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(Palette.secondary)
+            Text(verbatim: thread.summary)
+                .font(.footnote)
+                .foregroundStyle(Palette.ink)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(Palette.hairline, lineWidth: 1)
+        )
+        .padding(.vertical, 4)
+        .accessibilityElement(children: .combine)
     }
 }
 
