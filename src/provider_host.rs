@@ -130,6 +130,9 @@ struct Request {
     // Older requests omit this field; the enum default grants no worker exec.
     #[serde(default)]
     execution_role: AgentRole,
+    // Older requests omit this field; an empty name is Codex, the first provider.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    provider: String,
     #[serde(default)]
     model: String,
     #[serde(default)]
@@ -751,6 +754,9 @@ fn forbidden_directory(path: &Path) -> bool {
         home.join(".ssh"),
         home.join(".aws"),
         home.join(".claude"),
+        home.join(".gemini"),
+        home.join(".antigravity"),
+        home.join(".grok"),
         home.join(".config/gh"),
         crate::config_env::lastdb_apps_root(),
     ];
@@ -773,6 +779,9 @@ fn forbidden_directory(path: &Path) -> bool {
 }
 
 fn validate(request: &Request, own_device: u64, own_inode: u64) -> Result<(), String> {
+    if !request.provider.is_empty() && !crate::agent_cli::runs_turns(&request.provider) {
+        return Err("Provider request names a program that cannot run an acting turn".into());
+    }
     if request.model.is_empty()
         || request.model.len() > 200
         || request.model.contains('\0')
@@ -886,9 +895,13 @@ fn scope_digest(request: &Request, device: u64, inode: u64) -> Result<String, St
         .unwrap_or_else(|| json!([]));
     // Only immutable native scope enters this digest. No prompt, auth value,
     // environment dump, run token, stdout or final reply is retained.
-    let scope = json!({"run_id":run_id(request)?,"coordinator":request.coordinator,
+    let mut scope = json!({"run_id":run_id(request)?,"coordinator":request.coordinator,
         "execution_role":request.execution_role,"model":request.model,"workspace":request.cwd,
         "tool_device":device,"tool_inode":inode,"git_dirs":git_dirs});
+    // A Codex run keeps the digest that earlier versions wrote for it.
+    if !matches!(request.provider.as_str(), "" | "codex") {
+        scope["provider"] = json!(request.provider);
+    }
     Ok(format!(
         "{:x}",
         Sha256::digest(
@@ -1070,7 +1083,9 @@ fn decode(reply: Reply) -> Result<OperationalReply, OperationalFailure> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn invoke(
+    provider: &str,
     execution_role: AgentRole,
     model: &str,
     prompt: &str,
@@ -1122,6 +1137,11 @@ pub async fn invoke(
         auth: state.auth,
         operation: "invoke".into(),
         execution_role,
+        provider: if provider == "codex" {
+            String::new()
+        } else {
+            provider.into()
+        },
         model: model.into(),
         prompt: prompt.into(),
         cwd: cwd.into(),
@@ -1248,6 +1268,7 @@ async fn native_call(operation: &str, payload: Value) -> Result<Value, String> {
         auth: state.auth,
         operation: operation.into(),
         execution_role: AgentRole::Orchestrator,
+        provider: String::new(),
         model: String::new(),
         prompt: String::new(),
         cwd: String::new(),
@@ -1663,7 +1684,12 @@ async fn connection(
     let (mut input, mut output) = stream.into_split();
     let (steps, mut reported) = tokio::sync::mpsc::channel(64);
     let result = {
-        let dispatch = crate::router::invoke_local_operational_codex(
+        let dispatch = crate::router::invoke_local_operational(
+            if request.provider.is_empty() {
+                "codex"
+            } else {
+                &request.provider
+            },
             request.execution_role,
             &request.model,
             &request.prompt,
@@ -1946,6 +1972,7 @@ async fn control(data: &Path, operation: &str) -> Result<Reply, String> {
         auth: state.auth,
         operation: operation.into(),
         execution_role: AgentRole::Orchestrator,
+        provider: String::new(),
         model: String::new(),
         prompt: String::new(),
         cwd: String::new(),
