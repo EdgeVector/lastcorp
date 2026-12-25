@@ -91,6 +91,17 @@ shell_files() {
   { cat "$HOME/.zshrc" "$HOME/.zprofile" "$HOME/.zshenv" "$HOME/.bash_profile" "$HOME/.bashrc" "$HOME/.profile" 2>/dev/null || true; } | shasum -a 256
 }
 shell_before="$(shell_files)"
+shell_names=".zshrc .zprofile .zshenv .bash_profile .bashrc .profile"
+shell_kept="$(mktemp -d "${RUNNER_TEMP:-/tmp}/shell-before.XXXXXX")"
+for name in $shell_names; do cp "$HOME/$name" "$shell_kept/$name" 2>/dev/null || true; done
+# Which startup file changed, and the lines that are new in it.
+shell_changes() {
+  for name in $shell_names; do
+    if ! cmp -s "$HOME/$name" "$shell_kept/$name" 2>/dev/null && { [ -e "$HOME/$name" ] || [ -e "$shell_kept/$name" ]; }; then
+      echo "~/$name: $(diff "$shell_kept/$name" "$HOME/$name" 2>/dev/null | grep '^>' | head -n 6 | tr '\n' ' ')"
+    fi
+  done
+}
 if [ -e "$HOME/Library/LaunchAgents/$helper_label.plist" ]; then
   fail "the helper is already installed on this machine"
 fi
@@ -212,7 +223,7 @@ grep -qi "lastcorp" "$out/page.html" || fail "the page on $url is not the LastCo
 # Bun: the release the app names, in the folder Bun's own installer uses, and no shell file.
 bun_version="$(jq -r '.bun_installed' "$status")"
 [ "$("$HOME/.bun/bin/bun" --version)" = "$bun_version" ] || fail "the app reports Bun $bun_version but ~/.bun/bin/bun is another version or missing"
-[ "$(shell_files)" = "$shell_before" ] || fail "the first run changed a shell file"
+[ "$(shell_files)" = "$shell_before" ] || fail "the first run changed a shell file: $(shell_changes)"
 
 # The helper that runs model turns: a login service that runs the installed LastCorp.
 jq -e '.helper == "running"' "$status" >/dev/null || fail "the app does not report a running helper: $(jq -c '{helper, steps}' "$status")"

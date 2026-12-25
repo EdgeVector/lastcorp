@@ -49,6 +49,11 @@ pub struct Program {
     login: &'static [&'static str],
 }
 
+/// An installer may add lines to the startup file of the shell it finds in SHELL. Each of
+/// these puts the program in `~/.local/bin`, which is on the PATH, so those lines are not
+/// needed; with no shell it knows, it leaves the owner's files alone.
+const NO_SHELL: &[(&str, &str)] = &[("SHELL", "/bin/sh")];
+
 pub const PROGRAMS: &[Program] = &[
     Program {
         id: "codex",
@@ -72,7 +77,7 @@ pub const PROGRAMS: &[Program] = &[
         file: "claude",
         places: &["~/.local/bin", "/opt/homebrew/bin"],
         installer: "https://claude.ai/install.sh",
-        installer_env: &[],
+        installer_env: NO_SHELL,
         team: "Q6L2SF6YDW",
         status: &["auth", "status"],
         signed_in: SignedIn::Json("loggedIn"),
@@ -91,7 +96,7 @@ pub const PROGRAMS: &[Program] = &[
             "~/.antigravity/antigravity/bin",
         ],
         installer: "https://antigravity.google/cli/install.sh",
-        installer_env: &[],
+        installer_env: NO_SHELL,
         team: "EQHXZ8M8AV",
         status: &["login", "--status"],
         signed_in: SignedIn::EndsWell,
@@ -105,10 +110,7 @@ pub const PROGRAMS: &[Program] = &[
         file: "grok",
         places: &["~/.local/bin", "~/.grok/bin", "/opt/homebrew/bin"],
         installer: "https://x.ai/cli/install.sh",
-        // xAI's installer adds lines to the startup file of the shell it finds in SHELL.
-        // It links `grok` in `~/.local/bin`, which is on the PATH, so those lines are not
-        // needed, and with no known shell it leaves the owner's files alone.
-        installer_env: &[("SHELL", "/bin/sh")],
+        installer_env: NO_SHELL,
         team: "5Y6N3AJ54S",
         status: &["whoami", "--format", "json"],
         signed_in: SignedIn::Json("isAuthenticated"),
