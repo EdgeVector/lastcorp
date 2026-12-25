@@ -24,13 +24,9 @@ enum Palette {
         Color(hex: 0x98CDE8), Color(hex: 0xED49C5), Color(hex: 0xE77578),
     ]
 
-    /// The same agent id always gets the same fill.
-    static func avatar(_ id: String) -> Color {
-        var hash: UInt32 = 5381
-        for byte in id.utf8 {
-            hash = hash &* 33 &+ UInt32(byte)
-        }
-        return avatars[Int(hash % UInt32(avatars.count))]
+    /// Agents take the fills in roster order, so the first seven all differ.
+    static func avatar(tint: Int) -> Color {
+        avatars[max(0, tint) % avatars.count]
     }
 
     /// UIKit draws the pull-to-refresh spinner. Give it a color that shows on the list's surface.
@@ -122,44 +118,11 @@ enum ChatFormat {
         )
         return (try? AttributedString(markdown: text, options: options)) ?? AttributedString(text)
     }
-
-    private static func words(_ name: String) -> [Substring] {
-        name.split(whereSeparator: { !$0.isLetter && !$0.isNumber })
-    }
-
-    /// Two letters for an agent. They come from the words of its name that no other name of
-    /// the roster has, so agents whose names start the same way still differ. When every word
-    /// is shared, they come from the first words of the name.
-    static func initials(_ agent: ChatAgent, roster: [String]) -> String {
-        var others = roster
-        if let own = others.firstIndex(of: agent.name) {
-            others.remove(at: own)
-        }
-        var shared = Set<String>()
-        for name in others {
-            for word in words(name) {
-                shared.insert(word.lowercased())
-            }
-        }
-        let all = words(agent.name)
-        let distinct = all.filter { !shared.contains($0.lowercased()) }
-        let chosen = distinct.isEmpty ? all : distinct
-        var letters = ""
-        if chosen.count >= 2 {
-            letters = String(chosen[0].prefix(1)) + String(chosen[1].prefix(1))
-        } else if let word = chosen.first {
-            letters = String(word.prefix(2))
-        } else {
-            letters = String(agent.id.prefix(2))
-        }
-        return letters.uppercased()
-    }
 }
 
 /// An agent's rounded square with its initials. A working agent gets a lime ring and a lime
 /// dot; `surface` is the color behind the avatar, which the dot's border repeats.
 struct Avatar: View {
-    @EnvironmentObject private var model: AppModel
     let agent: ChatAgent
     let size: CGFloat
     var working = false
@@ -172,10 +135,10 @@ struct Avatar: View {
 
     var body: some View {
         RoundedRectangle(cornerRadius: radius, style: .continuous)
-            .fill(Palette.avatar(agent.id))
+            .fill(Palette.avatar(tint: agent.tint))
             .frame(width: size, height: size)
             .overlay(
-                Text(verbatim: ChatFormat.initials(agent, roster: model.chat.threads.map(\.agent.name)))
+                Text(verbatim: agent.initials)
                     .font(.system(size: size * 0.37, weight: .heavy))
                     .foregroundStyle(Palette.ink)
             )
