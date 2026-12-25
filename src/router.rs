@@ -1715,7 +1715,8 @@ async fn invoke_tracked_operational_codex(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     // OpenAI authorization remains in the native Codex process. Its tools get
-    // an OS-enforced profile that cannot read host credentials or app control.
+    // an OS-enforced profile that cannot read host credentials or app control,
+    // unless the owner gave the agents full access (`lastcorp access full`).
     for key in [
         "HOME",
         "USER",
@@ -1746,6 +1747,21 @@ async fn invoke_tracked_operational_codex(
     {
         use std::os::unix::process::CommandExt;
         cmd.as_std_mut().process_group(0);
+    }
+    // The secretary only reads and answers, so the owner's choice is not about it.
+    let secretary = extra_env
+        .iter()
+        .any(|(key, value)| key == "LASTCORP_RUN_TOKEN" && value.starts_with("secretary-"));
+    let full = !secretary
+        && !execution_role.is_orchestrator()
+        && crate::provider_host::private_app_data()
+            .is_some_and(|data| crate::access::read(data) == crate::access::Access::Full);
+    if full {
+        for key in ["SHELL", "SSH_AUTH_SOCK"] {
+            if let Some(value) = std::env::var_os(key) {
+                cmd.env(key, value);
+            }
+        }
     }
     // The root CLI parses -a for interactive sessions. Give exec the
     // noninteractive policy directly. The agent profile below still limits
@@ -1779,7 +1795,12 @@ async fn invoke_tracked_operational_codex(
         "-c",
         r#"shell_environment_policy.exclude=["LASTCORP_*"]"#,
         "-c",
-        r#"shell_environment_policy.set={GIT_CONFIG_GLOBAL="/dev/null",GIT_CONFIG_NOSYSTEM="1",GIT_TERMINAL_PROMPT="0"}"#,
+        // With full access, git signs in and commits the way the owner's terminal does.
+        if full {
+            r#"shell_environment_policy.set={GIT_TERMINAL_PROMPT="0"}"#
+        } else {
+            r#"shell_environment_policy.set={GIT_CONFIG_GLOBAL="/dev/null",GIT_CONFIG_NOSYSTEM="1",GIT_TERMINAL_PROMPT="0"}"#
+        },
         "-c",
         "model_reasoning_effort=\"medium\"",
     ]);
@@ -1805,10 +1826,7 @@ async fn invoke_tracked_operational_codex(
     }
     // Native calls travel over stdio. The shell has neither the turn token
     // nor a socket grant. The secretary has no company authority.
-    if !extra_env
-        .iter()
-        .any(|(key, value)| key == "LASTCORP_RUN_TOKEN" && value.starts_with("secretary-"))
-    {
+    if !secretary {
         cmd.args(["--enable", "code_mode_host"]);
         let tool = crate::provider_host::scoped_mcp_executable(extra_env)
             .map_err(|message| OperationalFailure::runtime("provider_bridge_tool", message))?;
@@ -1912,14 +1930,22 @@ async fn invoke_tracked_operational_codex(
     }
     // A whole inline table preserves literal path keys; dotted CLI overrides
     // would incorrectly retain quote characters in paths on current Codex.
-    for configuration in [
-        "default_permissions=\"lastcorp-agent\"".to_string(),
-        format!("permissions.lastcorp-agent.filesystem={{{}}}", filesystem.join(",")),
-        "permissions.lastcorp-agent.network.enabled=true".to_string(),
-        "features.network_proxy=true".to_string(),
-        "permissions.lastcorp-agent.network.domains={\"*\"=\"allow\",\"localhost\"=\"deny\",\"127.0.0.1\"=\"deny\",\"::1\"=\"deny\",\"*.local\"=\"deny\"}".to_string(),
-        format!("projects={{{}={{trust_level=\"untrusted\"}}}}", quoted(cwd)),
-    ] {
+    let mut configurations = vec![format!(
+        "projects={{{}={{trust_level=\"untrusted\"}}}}",
+        quoted(cwd)
+    )];
+    if full {
+        configurations.push("sandbox_mode=\"danger-full-access\"".to_string());
+    } else {
+        configurations.extend([
+            "default_permissions=\"lastcorp-agent\"".to_string(),
+            format!("permissions.lastcorp-agent.filesystem={{{}}}", filesystem.join(",")),
+            "permissions.lastcorp-agent.network.enabled=true".to_string(),
+            "features.network_proxy=true".to_string(),
+            "permissions.lastcorp-agent.network.domains={\"*\"=\"allow\",\"localhost\"=\"deny\",\"127.0.0.1\"=\"deny\",\"::1\"=\"deny\",\"*.local\"=\"deny\"}".to_string(),
+        ]);
+    }
+    for configuration in configurations {
         cmd.arg("-c").arg(configuration);
     }
     cmd.arg("-o").arg(&output.reply).arg("-");
