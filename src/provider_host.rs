@@ -269,7 +269,7 @@ fn owner() -> Result<(), String> {
     Ok(())
 }
 
-fn data_dir(args: &[String]) -> Result<PathBuf, String> {
+pub(crate) fn data_dir(args: &[String]) -> Result<PathBuf, String> {
     let explicit = args
         .iter()
         .position(|v| v == "--data-dir")

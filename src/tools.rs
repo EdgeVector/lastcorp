@@ -610,7 +610,7 @@ async fn app(rt: &Runtime, args: &Value) -> Result<Value, LastDbError> {
         return Err(error(
             403,
             "secrets",
-            "Agents do not read secrets; the GitHub tools use the token for you",
+            "This tool does not read secrets; the GitHub tools use the token for you",
         ));
     }
     let argv: Vec<String> = args["args"]

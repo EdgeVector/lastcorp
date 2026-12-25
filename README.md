@@ -31,6 +31,7 @@ lastcorp inspect <id>            # one agent: notes, mail, alarms, watches
 lastcorp mail                    # your inbox: what agents write to you
 lastcorp stop <id>               # stop an agent and everyone under it
 lastcorp charter --set file.md   # the rules every agent reads at each turn
+lastcorp access full             # let agents use this computer the way you do (desk goes back)
 ```
 
 `lastcorp <command> --help` describes one command and runs nothing.
@@ -69,7 +70,9 @@ LastCorp keeps an immutable AgentDoc entry for each author, filename and content
 
 Agents call the native `manage` MCP tool with an operation and its JSON arguments. Only the adapter receives the turn token and control socket. The available operations are `spawn`, `assign`, `send`, `ask_owner`, `mail`, `note`, `notes`, `alarm`, `alarm_cancel`, `watch`, `unwatch`, `rest`, `leave`, `stop`, `secretary`, `agents`, `inspect`, `whoami`, `charter`, `app` (an installed dependency app's command line), `work`, `claim`, `release` and the GitHub tools.
 
-An agent's shell has no GitHub credential. `github_clone`, `github_push`, `github_open_pr`, `github_pr`, `github_merge`, `github_comment`, `github_search` and `github_read` run natively with the token from LastSecrets (`github-token`, or the key named in `LASTCORP_GITHUB_SECRET`). A push never goes to the default branch. A merge happens only when GitHub reports the pull request mergeable and its required checks are green; a branch behind its base is updated instead.
+By default an agent's shell reaches its desk, the developer tools of the system and the internet, and nothing else on your computer. `lastcorp access full` gives every agent what your own terminal has: all files, your sign-ins and local services. They work much more like an employee at your desk then, and a mistake, or a text from the internet that misleads an agent, can reach everything you can. `lastcorp access desk` goes back, and `lastcorp access` prints the choice. The next turn of every agent uses it.
+
+Without full access, an agent's shell has no GitHub credential. `github_clone`, `github_push`, `github_open_pr`, `github_pr`, `github_merge`, `github_comment`, `github_search` and `github_read` run natively with the token from LastSecrets (`github-token`, or the key named in `LASTCORP_GITHUB_SECRET`). A push never goes to the default branch. A merge happens only when GitHub reports the pull request mergeable and its required checks are green; a branch behind its base is updated instead.
 
 Agents share the repositories with you and your other agents. `work` shows an agent who else is busy in a repository: your notes in the Situations app, claims, unfinished worktrees on this machine and open pull requests, and whether any of them touches the files it wants to change. Then it uses `claim`, which your other agents see too, and starts. A claim covers everyone under the agent that made it. An open pull request that nobody touched for two days does not hold its files.
 
@@ -86,6 +89,7 @@ LastCorp does not know where your machine keeps claims and worktrees. `LASTCORP_
 | `LASTCORP_TURN_TIMEOUT_SECS` | 1800 | the longest turn |
 | `LASTCORP_WORKTREE_ROOT` | `$XDG_STATE_HOME/lastcorp/worktrees` | the agents' desks are under `desks/` |
 | `LASTCORP_BRAIN_CHECK_SECS` | 600 | seconds between two looks at what is new in Brain |
+| `LASTCORP_WORKSPACE` | unset | your working folder, which agents with full access are told about |
 | `LASTCORP_WORK_COMMAND` | unset | the absolute path of the program that knows the claims and worktrees on this machine; without it, `work` shows situation notes and pull requests |
 | `SITUATIONS_PROJECT` | `default` | the project in the Situations app that is about this company |
 | `LASTCORP_DATABASE` | unset | the name or id of the database that holds the company's records; without it, the one line of `company-database` in the app data folder, and without that, the default database |

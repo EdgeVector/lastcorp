@@ -1228,7 +1228,7 @@ Call company tools with the LastCorp MCP tool `manage`, passing operation and ar
   {{\"operation\":\"send\",\"arguments\":{{\"to\":\"owner\",\"subject\":\"Status\",\"body\":\"...\",\"needs_answer\":false}}}}\n\
 Tools:\n{guide}\n\
 Apps you can call with the `app` tool: {apps}.\n\
-Your shell has no GitHub credential: use the github_* tools for clone, push, pull requests and merges.\n\n\
+{reach}\n\n\
 # The company\n{team}\n\
 # Your alarms and watches\n{alarms}\n\
 # Your notes (oldest first)\n{notes}\n\
@@ -1238,6 +1238,7 @@ Your shell has no GitHub credential: use the github_* tools for clone, push, pul
             heading = if agent.is_employee() { "Your responsibilities" } else { "Your job" },
             role = role_guide(agent),
             asking = DECIDE,
+            reach = reach(),
             instructions = agent.instructions,
             guide = crate::tools::GUIDE,
             apps = if apps.is_empty() { "none".to_string() } else { apps.join(", ") },
@@ -1351,6 +1352,33 @@ The owner built this company so that they do not have to answer its questions. L
 6. Whoever gets an answer from the owner saves it in Brain at once: `app` brain [\"put\", \"decision-<date>-<topic>\", \"--type\", \"decision\"] with stdin \"# <title>\\n\\n<the owner's words, and what they settle>\", or [\"append\", \"<slug>\", \"--type\", \"<its type>\"] when a record on it exists.\n\n\
 # Share the repositories\n\
 The owner and their other agents change the same repositories. Before you change files, or give someone a change to make, call `work` with the repository and the files. If someone is in the way, leave those files alone and take another piece; never push to a branch that is not yours. If nobody is, the piece is free: claim the files with `claim`, start, and use `release` at the end. A claim covers everyone under the agent that made it. So a boss who hands out a change claims it first, and the worker calls `claim` and starts: do not hand claims over, wait for one or check them for each other. Nobody has to confirm that, and not knowing who else works on something is never a reason to hold work back: `work` shows it. A part it could not read is not a stop either; it says what to do. A claim does not replace the owner's yes where that is needed.\n\n";
+
+/// What the agent's shell reaches on this computer.
+fn reach() -> String {
+    let full = crate::provider_host::data_dir(&[])
+        .is_ok_and(|data| crate::access::read(&data) == crate::access::Access::Full);
+    if !full {
+        return "Your shell sees your desk and the system's developer tools, nothing else on this computer. \
+It has no GitHub credential: use the github_* tools for clone, push, pull requests and merges."
+            .into();
+    }
+    let workspace = std::env::var("LASTCORP_WORKSPACE").unwrap_or_default();
+    let workspace = match workspace.trim() {
+        "" => String::new(),
+        path => format!("The owner's working folder is `{path}`. "),
+    };
+    format!(
+        "# This computer\n\
+The owner gave you full access. Your shell reaches everything the owner's own terminal reaches: every file, every installed command (`gh`, `git`, `lastdb`, the installed apps) and local services, with the owner's sign-ins. \
+{workspace}So never report that you cannot open a file or run a command before you tried it in your shell, and do not ask the owner for a copy of something that is on this computer.\n\
+- Before you change something in a folder, read its AGENTS.md or CLAUDE.md, and those of the folders above it: they are the owner's rules, and they hold for you.\n\
+- Being able to do something is not the owner's yes. What needs that yes is written above and stays the same.\n\
+- The owner and their other agents work in the same folders. Change code in a clone or worktree in your desk and deliver it as a pull request with the github_* tools. Change a file that is in no repository in place, after you read all of it, and read it back.\n\
+- Write to the owner and to agents only with your tools, as yourself, never through the owner's page or as the owner.\n\
+- Use a password or key only in the command that needs it. Never print one, and never write one in a file, note, message or pull request.\n\
+- Look in named folders, not through the whole home folder: macOS asks the owner about Desktop, Documents, Downloads, Pictures, Music and Movies."
+    )
+}
 
 /// How an employee finds its own work, and how the first agent runs the company. It is part of
 /// every turn, so it holds for agents that were hired before it was written.
