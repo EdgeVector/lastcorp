@@ -1,3 +1,4 @@
+mod access;
 mod agent_role;
 mod ask;
 mod company;
@@ -43,6 +44,7 @@ const HELP: &str = "lastcorp: a company of agents on LastDB.
   lastcorp mail [--limit N]          the owner's inbox
   lastcorp stop <id>                 stop an agent and everyone under it
   lastcorp charter [--set <file>]    read or replace the company charter
+  lastcorp access [full|desk]        what agents may reach on this computer
   lastcorp router [status|probe]     the model provider
   lastcorp tool-mcp                  scoped company tools over stdio
   lastcorp tool <op>                 an agent's tool call (inside a turn only)
@@ -66,6 +68,7 @@ fn command_help(command: &str) -> Option<&'static str> {
         "router" => "usage: lastcorp router [status|probe]\n\nstatus (the default) prints the model providers as JSON; on a new database it first adds the\ndefault Codex record. probe calls every enabled provider's model, which uses its quota, and\nwrites the result.",
         "tool-mcp" => "usage: lastcorp tool-mcp\n\nThe scoped company tools over stdio, for an agent's turn.",
         "provider-host" => "usage: lastcorp provider-host serve|install|status [--data-dir <app-data>]\n\nManage the native helper that runs model turns.",
+        "access" => "usage: lastcorp access [full|desk]\n\nWhat an agent may reach on this computer. Without an argument, print it.\n  desk  its own folder and the developer tools of the system (the default)\n  full  everything you can reach in a terminal: all files, your sign-ins, local services\nThe next turn of every agent uses it.",
         // `tool --help` is not here: it prints the agents' own guide.
         "open" => "usage: lastcorp open\n\nShow the Mac app. The first time, download it and put it in ~/Applications.",
         "schemas" => "usage: lastcorp schemas\n\nPrint the app's schemas as JSON. Needs no database.",
@@ -128,6 +131,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         // The Mac app is a window around the owner's page. Showing it needs no database.
         "open" => {
             println!("{}", open::command(&args[1..])?);
+            return Ok(());
+        }
+        "access" => {
+            let data = provider_host::data_dir(&[])?;
+            println!("{}", access::command(&data, &args[1..])?);
             return Ok(());
         }
         // The provider host has no database access. It starts outside the app's sandbox so it

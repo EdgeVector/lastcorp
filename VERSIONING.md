@@ -165,3 +165,7 @@ The company's records can live in a database of their own. `LASTCORP_DATABASE`, 
 ## 0.12.7
 
 The Situations dependency is `situations: >=0.8.0 <0.10.0` (was `^0.8.0`), so LastCorp runs with Situations 0.8.x, the version on the stable channel, and with 0.9.x. Situations 0.9.0 only adds to what LastCorp reads: the brief's JSON gains fields and the old ones are unchanged. The earlier range kept an installed Situations at 0.8.x. The release changes no schema, key layout or stored record.
+
+## 0.12.8
+
+`lastcorp access full` lets the agents use the computer the way the owner's terminal does: all files, the owner's sign-ins and local services. The choice is one line in the file `agent-access` in the app data folder, and each turn reads it. The default is `desk`, the limits of the versions before. An agent's secretary keeps those limits. The release changes no schema, key layout, access grant, dependency or stored record.
