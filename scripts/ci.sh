@@ -63,7 +63,7 @@ jq -e --arg version "$want_version" '
   and .app_id == "lastcorp"
   and .version == $version
   and .audience == "public"
-  and (.dependencies == {"brain": "^6.0.0", "lastsecrets": "^5.0.0", "papercuts": "^0.8.0", "shipyard": "^0.5.0", "situations": "^0.9.0"})
+  and (.dependencies == {"brain": "^6.0.0", "lastsecrets": "^5.0.0", "papercuts": "^0.8.0", "shipyard": "^0.5.0", "situations": ">=0.8.0 <0.10.0"})
   and (.schemas | length == 11)
   and (.schemas | all(has("owner_app_id") or has("identity_hash") or has("identity_hash_algo_version") | not))
   and (.schemas | all(.record_keys | has("alternates") | not))

@@ -164,4 +164,4 @@ The company's records can live in a database of their own. `LASTCORP_DATABASE`, 
 
 ## 0.12.7
 
-The Situations dependency is `situations: ^0.9.0` (was `^0.8.0`). Situations 0.9.0 only adds to what LastCorp reads: the brief's JSON gains fields and the old ones are unchanged. The earlier range kept an installed Situations at 0.8.x. The release changes no schema, key layout or stored record.
+The Situations dependency is `situations: >=0.8.0 <0.10.0` (was `^0.8.0`), so LastCorp runs with Situations 0.8.x, the version on the stable channel, and with 0.9.x. Situations 0.9.0 only adds to what LastCorp reads: the brief's JSON gains fields and the old ones are unchanged. The earlier range kept an installed Situations at 0.8.x. The release changes no schema, key layout or stored record.
