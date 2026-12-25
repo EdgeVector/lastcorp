@@ -161,3 +161,7 @@ The owner's page refuses a request whose `Host` is not `127.0.0.1` or `localhost
 ## 0.12.6
 
 The company's records can live in a database of their own. `LASTCORP_DATABASE`, or the one line of the file `company-database` in the app data folder, names it, and every read, write and changes call of LastCorp then names that database. The app still starts on its ordinary socket, so its dependencies keep their own database. With neither set, LastCorp uses the default database as before. A value that is not a database name stops the command. Place the schemas first with `lastdb --db <name> app prepare lastcorp`. LastCorp copies no records between databases. Schemas, keys, access grants, dependencies and stored records are unchanged.
+
+## 0.12.7
+
+The Situations dependency is `situations: >=0.8.0 <0.10.0` (was `^0.8.0`), so LastCorp runs with Situations 0.8.x, the version on the stable channel, and with 0.9.x. Situations 0.9.0 only adds to what LastCorp reads: the brief's JSON gains fields and the old ones are unchanged. The earlier range kept an installed Situations at 0.8.x. The release changes no schema, key layout or stored record.
