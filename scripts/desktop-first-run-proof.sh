@@ -455,8 +455,9 @@ pkill -f 'lastcorp serve --port 3111' 2>/dev/null || true
 
 updated="not exercised: an ad-hoc build has no older build with the same signature"
 choices="$updated"
+self_restart="$updated"
 if [ "$signing" != "ad hoc" ]; then
-  echo "== an older build finds the bundle under test and installs it when it quits =="
+  echo "== an older build finds the bundle under test, keeps it ready while its window is in front and installs it when it quits =="
   [ -f "$previous_zip" ] || fail "the older build for the update proof is missing"
   [ -f "$feed/LastCorp.app.zip" ] && [ -f "$feed/latest.json" ] || fail "the update proof needs the zip and its latest.json"
   for _ in $(seq 1 20); do
@@ -492,10 +493,20 @@ if [ "$signing" != "ad hoc" ]; then
   }
   leftovers() { find "$place" -maxdepth 1 -name '.LastCorp.app.*' | wc -l | tr -d ' '; }
 
+  bring_forward() {
+    osascript -e 'tell application id "com.edgevector.lastcorp.desktop" to activate' >/dev/null 2>&1 || fail "could not bring the app forward"
+  }
   place_older
   status3="$out/status-update.json"
   open -n "$installed" --env "LASTCORP_DESKTOP_STATUS_FILE=$status3" --env "LASTCORP_DESKTOP_UPDATE_URL=$updates"
+  bring_forward
   wait_ready "$status3"
+  # The owner is at the window, so the build that is ready waits: longer than the updater's
+  # look at the window, the same process still runs the older build.
+  waiting_pid="$(pgrep -x lastcorp-desktop | head -1 || true)"
+  sleep 40
+  [ -n "$waiting_pid" ] && [ "$(pgrep -x lastcorp-desktop | head -1 || true)" = "$waiting_pid" ] ||
+    fail "the app restarted while its window was in front: $(jq -c '.update' "$status3" 2>/dev/null)"
   jq -e --argjson build "$new_build" '.update.build == 1 and .update.ready_build == $build' "$status3" >/dev/null ||
     fail "the older build reports the wrong builds: $(jq -c '.update' "$status3")"
   # What's new shows the notes inside the checked bundle: every version above the older build's.
@@ -518,6 +529,68 @@ if [ "$signing" != "ad hoc" ]; then
   [ "$(leftovers)" = "0" ] || fail "the update left files beside the app: $(ls -A "$place")"
   sleep 3
   pgrep -x lastcorp-desktop >/dev/null && fail "the app started again after a plain quit"
+
+  echo "== the window is behind another app, then put away: the older build restarts itself as the newer one =="
+  # Wait until another process than $1 runs the bundle under test from the installed place.
+  wait_restarted() {
+    local before="$1" now_pid
+    for _ in $(seq 1 240); do
+      now_pid="$(pgrep -x lastcorp-desktop | head -1 || true)"
+      if [ -n "$now_pid" ] && [ "$now_pid" != "$before" ] && [ "$(cdhash "$installed" 2>/dev/null || true)" = "$new_hash" ]; then
+        echo "$now_pid"
+        return 0
+      fi
+      sleep 0.5
+    done
+    return 1
+  }
+  front_app() { lsappinfo info -only bundleid "$(lsappinfo front)" 2>/dev/null | sed -n 's/.*="\([^"]*\)".*/\1/p'; }
+  quit_app() {
+    osascript -e 'tell application id "com.edgevector.lastcorp.desktop" to quit' >/dev/null 2>&1 || pkill -x lastcorp-desktop || true
+    for _ in $(seq 1 30); do
+      pgrep -x lastcorp-desktop >/dev/null || return 0
+      sleep 1
+    done
+    fail "the app did not quit"
+  }
+  place_older
+  status7="$out/status-self-restart.json"
+  open -n "$installed" --env "LASTCORP_DESKTOP_STATUS_FILE=$status7" --env "LASTCORP_DESKTOP_UPDATE_URL=$updates"
+  bring_forward
+  wait_ready "$status7"
+  behind_pid="$(pgrep -x lastcorp-desktop | head -1 || true)"
+  osascript -e 'tell application "Finder" to activate' >/dev/null 2>&1 || fail "could not bring Finder forward"
+  wait_restarted "$behind_pid" >/dev/null ||
+    fail "the older build did not restart itself behind another app: $(jq -c '.update' "$status7" 2>/dev/null) $(cat "$HOME/Library/Logs/com.edgevector.lastcorp.desktop/update.log" 2>/dev/null)"
+  sleep 5
+  [ "$(front_app)" != "com.edgevector.lastcorp.desktop" ] || fail "the app that restarted itself came in front of the other app"
+  [ "$(ui 'count windows')" = "1" ] || fail "the app that restarted itself behind another app shows no window: $(ui 'count windows')"
+  [ "$(leftovers)" = "0" ] || fail "the app's own restart left files beside the app: $(ls -A "$place")"
+  quit_app
+
+  place_older
+  status8="$out/status-self-restart-away.json"
+  open -n "$installed" --env "LASTCORP_DESKTOP_STATUS_FILE=$status8" --env "LASTCORP_DESKTOP_UPDATE_URL=$updates"
+  bring_forward
+  wait_ready "$status8"
+  away_pid="$(pgrep -x lastcorp-desktop | head -1 || true)"
+  clicked="$(ui 'click (first button of window 1 whose subrole is "AXCloseButton")')" ||
+    fail "could not click the window's close button: $clicked"
+  wait_restarted "$away_pid" >/dev/null ||
+    fail "the older build did not restart itself with its window put away: $(jq -c '.update' "$status8" 2>/dev/null)"
+  # The app that starts again gets the same environment, so it reports to the same file. It
+  # reports its window only once its page is up, so the window is counted from outside.
+  for _ in $(seq 1 45); do
+    jq -e --argjson build "$new_build" '.update.build == $build' "$status8" >/dev/null 2>&1 && break
+    sleep 2
+  done
+  jq -e --argjson build "$new_build" '.update.build == $build' "$status8" >/dev/null ||
+    fail "the newer build does not report itself: $(jq -c '.update' "$status8" 2>/dev/null)"
+  jq -e '.native.window_closed != true or .native.connected == true' "$status8" >/dev/null ||
+    fail "the newer build reports a closed window before its page: $(jq -c '.native' "$status8")"
+  [ "$(ui 'count windows')" = "0" ] || fail "the app that restarted itself showed its window again: $(ui 'count windows')"
+  quit_app
+  self_restart="with a build ready and its window in front, build 1 kept running for 40 s; behind Finder it restarted itself as build $new_build, behind Finder and with its window; with its window put away it restarted itself and showed no window"
 
   echo "== Restart to update, with a newer build published after the download: one restart ends on the newest =="
   # The address offers a middle build first (build 2) and the bundle under test from the
@@ -688,6 +761,7 @@ collect
   echo "| That server restarted | $reconnect |"
   echo "| Looking for a newer build | $current |"
   echo "| An older build updates itself | $updated |"
+  echo "| An older build restarts itself | $self_restart |"
   echo "| Updates turned off, and a skipped build | $choices |"
   echo "| Notification for new mail | not exercised: a new company has no mail to the owner |"
   echo "| Time from launch to the page | ${took}s |"

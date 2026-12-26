@@ -2,10 +2,13 @@
 //!
 //! Every build of main is published at one address, with a small file that names the build
 //! (`latest.json`). This module reads that file, and when it names a newer build it downloads
-//! the bundle, checks it and keeps it ready. The ready build replaces this one when the app
-//! quits, or at once when the owner picks **Restart to update** in the menu bar. That command
-//! reads `latest.json` once more first, so one restart ends on the newest build even when a
-//! newer one was published after the download. A plain quit never waits for the network.
+//! the bundle, checks it and keeps it ready. The app then restarts itself with the ready build
+//! as soon as its window is not in front: put away, or behind another app. The new build
+//! starts behind the other apps, and a window that was put away stays put away. While the
+//! owner is at the window nothing happens to it; the build waits, and the owner can pick
+//! **Restart to update** in the menu bar. Both restarts read `latest.json` once more first,
+//! so one restart ends on the newest build even when a newer one was published after the
+//! download. A plain quit installs the ready build too, and never waits for the network.
 //!
 //! What makes a download acceptable is the signature, not the address it came from:
 //!
@@ -59,6 +62,17 @@ const CHECK_EVERY: Duration = Duration::from_secs(60 * 60);
 /// After a check that did not finish: no network yet, or the published files were being
 /// replaced at that moment.
 const RETRY_AFTER: Duration = Duration::from_secs(10 * 60);
+/// While a build is ready and the owner is at the window: how often the updater looks
+/// whether the window is still in front.
+const LOOK_AGAIN: Duration = Duration::from_secs(15);
+/// Tells the app that a restart starts how its window was: `away` means put away.
+pub const WINDOW_ENV: &str = "LASTCORP_DESKTOP_WINDOW";
+pub const WINDOW_AWAY: &str = "away";
+const WINDOW_SHOWN: &str = "shown";
+/// Tells the app that a restart starts which build could not be installed (`0`: none). The
+/// app does not restart by itself for that build again, so a swap that keeps failing cannot
+/// start the app over and over.
+const HELD_ENV: &str = "LASTCORP_DESKTOP_UPDATE_HELD";
 const MAX_INDEX_BYTES: u64 = 4096;
 const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
 /// The notes inside a bundle. The signature covers them, so the app shows only notes of a
@@ -79,7 +93,8 @@ pub enum State {
     Off,
     /// No newer build is published.
     Current,
-    /// A newer build is downloaded and checked. It is installed when the app quits.
+    /// A newer build is downloaded and checked. The app restarts with it once its window is
+    /// not in front, and a quit installs it too.
     Ready,
     /// The newest published build is the one the owner skipped.
     Skipped,
@@ -165,8 +180,13 @@ struct Notes {
 
 struct Staged {
     plan: Mutex<Option<Plan>>,
-    /// The owner asked for the new build now: start the app again after the swap.
+    /// Start the app again after the swap: the owner asked for the new build now, or the app
+    /// restarts by itself.
     restart: AtomicBool,
+    /// The restart is the app's own. The new build starts behind the other apps.
+    quiet: AtomicBool,
+    /// The window was put away when the app's own restart began. It stays put away.
+    away: AtomicBool,
     /// **Restart to update** was chosen. The updater looks for a newer build once more and
     /// then quits.
     wanted: AtomicBool,
@@ -617,6 +637,11 @@ fn watch(app: &AppHandle, wake: &Receiver<()>) {
         update.ready_notes = None;
         *locked(&staged.notes) = mine.clone();
     };
+    // The build that the restart before this start could not install.
+    let held = std::env::var(HELD_ENV)
+        .ok()
+        .and_then(|build| build.parse::<u64>().ok())
+        .filter(|build| *build > 0);
     let mut wait = if chosen.automatic {
         FIRST_CHECK
     } else {
@@ -640,9 +665,18 @@ fn watch(app: &AppHandle, wake: &Receiver<()>) {
         if update.ready_build.is_some() && update.ready_build == chosen.skipped {
             forget(&mut update);
         }
-        // The owner chose Restart to update. The build that is ready was the newest when it
-        // was downloaded. Look once more, so that one restart ends on the newest build.
-        let leaving = staged.wanted.swap(false, Ordering::Relaxed) && update.ready_build.is_some();
+        let ready = update.ready_build.is_some();
+        let asked = staged.wanted.swap(false, Ordering::Relaxed) && ready;
+        // A build that is ready takes over by itself, but not under the owner's hands: the
+        // updater waits until the window is put away or behind another app.
+        let own_accord = ready && !asked && update.ready_build != held;
+        if own_accord && native::in_front(app) {
+            wait = LOOK_AGAIN;
+            continue;
+        }
+        // The build that is ready was the newest when it was downloaded. Look once more, so
+        // that one restart ends on the newest build.
+        let leaving = asked || own_accord;
         if leaving {
             show(app, &update, true);
         }
@@ -656,8 +690,7 @@ fn watch(app: &AppHandle, wake: &Receiver<()>) {
                 update.ready_build = Some(plan.build);
                 update.ready_version = Some(plan.version.clone());
                 update.ready_notes = Some(text.clone());
-                update.message =
-                    "A newer LastCorp is ready. It is installed when LastCorp quits".into();
+                update.message = "A newer LastCorp is ready. LastCorp restarts with it when its window is not in front, and a quit installs it too".into();
                 *locked(&staged.notes) = Some(Notes {
                     title: format!("LastCorp {} is ready", plan.version),
                     text,
@@ -666,17 +699,19 @@ fn watch(app: &AppHandle, wake: &Receiver<()>) {
                 if let Some(earlier) = earlier {
                     let _ = fs::remove_dir_all(&earlier.folder);
                 }
+                // The next round restarts the app, or waits for the owner to leave the window.
+                wait = Duration::ZERO;
                 if flow::autorun() {
                     // What the click on Restart to update does.
                     staged.wanted.store(true, Ordering::Relaxed);
-                    wait = Duration::ZERO;
-                } else if first && !leaving {
+                } else if first && !leaving && native::in_front(app) {
                     // One notification for an update, also when a newer build takes its place.
+                    // An app that restarts at once says nothing.
                     let _ = app
                         .notification()
                         .builder()
                         .title("A LastCorp update is ready")
-                        .body("It installs when you quit LastCorp. To use it now, choose Restart to update in the menu bar.")
+                        .body("LastCorp restarts with it when you leave this window. To use it now, choose Restart to update in the menu bar.")
                         .show();
                 }
             }
@@ -702,6 +737,10 @@ fn watch(app: &AppHandle, wake: &Receiver<()>) {
         show(app, &update, leaving);
         if leaving {
             // With the newest build when the read found one, else with the one that was ready.
+            staged.quiet.store(!asked, Ordering::Relaxed);
+            staged
+                .away
+                .store(!asked && native::put_away(app), Ordering::Relaxed);
             staged.restart.store(true, Ordering::Relaxed);
             app.exit(0);
             return;
@@ -715,6 +754,8 @@ pub fn begin(app: &AppHandle) {
     app.manage(Staged {
         plan: Mutex::new(None),
         restart: AtomicBool::new(false),
+        quiet: AtomicBool::new(false),
+        away: AtomicBool::new(false),
         wanted: AtomicBool::new(false),
         settings: Mutex::new(saved_settings(app)),
         notes: Mutex::new(None),
@@ -810,14 +851,21 @@ fn install(plan: &Plan) -> Result<(), String> {
     Ok(())
 }
 
-/// Start the app again once this process has ended.
-fn start_again(bundle: &Path) {
+/// Start the app again once this process has ended. `quiet` starts it behind the other apps,
+/// and `away` tells it to keep its window put away. `held` is the build that could not be
+/// installed. All of it is always passed, so that the new app does not go by what an earlier
+/// restart left in the environment.
+fn start_again(bundle: &Path, quiet: bool, away: bool, held: Option<u64>) {
+    let window = if away { WINDOW_AWAY } else { WINDOW_SHOWN };
     let _ = Command::new("/bin/sh")
         .arg("-c")
-        .arg("while /bin/kill -0 \"$1\" 2>/dev/null; do /bin/sleep 0.2; done; exec /usr/bin/open \"$2\"")
+        .arg("while /bin/kill -0 \"$1\" 2>/dev/null; do /bin/sleep 0.2; done; exec /usr/bin/open $3 --env \"$4\" --env \"$5\" \"$2\"")
         .arg("sh")
         .arg(std::process::id().to_string())
         .arg(bundle)
+        .arg(if quiet { "-g" } else { "" })
+        .arg(format!("{WINDOW_ENV}={window}"))
+        .arg(format!("{HELD_ENV}={}", held.unwrap_or(0)))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -843,6 +891,11 @@ pub fn finish(app: &AppHandle) {
         let _ = fs::write(logs.join("update.log"), format!("{why}\n"));
     }
     if staged.restart.load(Ordering::Relaxed) {
-        start_again(&plan.bundle);
+        start_again(
+            &plan.bundle,
+            staged.quiet.load(Ordering::Relaxed),
+            staged.away.load(Ordering::Relaxed),
+            outcome.is_err().then_some(plan.build),
+        );
     }
 }

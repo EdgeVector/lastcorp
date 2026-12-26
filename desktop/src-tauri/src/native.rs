@@ -138,6 +138,10 @@ pub fn begin(app: &AppHandle) -> tauri::Result<()> {
         automatic,
     });
     app.manage(Closed::default());
+    // The app restarted itself for an update while its window was put away.
+    if std::env::var_os(update::WINDOW_ENV).is_some_and(|v| v == update::WINDOW_AWAY) {
+        close_window(app);
+    }
     if let Some(home) = app.get_webview_window(WINDOW).and_then(|w| w.url().ok()) {
         app.manage(Home(home));
     }
@@ -157,6 +161,22 @@ pub fn close_window(app: &AppHandle) {
             closed.0.store(true, Ordering::Relaxed);
         }
     }
+}
+
+/// The owner put the window away with the close button.
+pub fn put_away(app: &AppHandle) -> bool {
+    app.try_state::<Closed>()
+        .is_some_and(|closed| closed.0.load(Ordering::Relaxed))
+}
+
+/// The owner is at the window: it is on screen and takes the keys.
+pub fn in_front(app: &AppHandle) -> bool {
+    !put_away(app)
+        && app.get_webview_window(WINDOW).is_some_and(|window| {
+            window.is_visible().unwrap_or(false)
+                && !window.is_minimized().unwrap_or(false)
+                && window.is_focused().unwrap_or(false)
+        })
 }
 
 /// The app's one window.
