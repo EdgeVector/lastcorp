@@ -28,11 +28,12 @@ struct ConversationView: View {
     /// True while the newest message is in view. The conversation then stays there when the
     /// phone is folded or turned, the keyboard opens or a message arrives.
     @State private var atEnd = true
+    @State private var place = Place()
 
     /// Where the messages are in the scroll view.
     private struct Place: Equatable {
-        var content: CGSize
-        var visible: CGRect
+        var content = CGSize.zero
+        var visible = CGRect.zero
 
         var isEnd: Bool { visible.maxY >= content.height - 40 }
     }
@@ -101,7 +102,9 @@ struct ConversationView: View {
                 .padding(.vertical, 14)
                 .onGeometryChange(for: Place.self) { geometry in
                     Place(content: geometry.size, visible: geometry.bounds(of: .scrollView) ?? .zero)
-                } action: { old, new in
+                } action: { new in
+                    let old = place
+                    place = new
                     if old.content == new.content, old.visible.size == new.visible.size {
                         // Only the position moved: the owner scrolled.
                         atEnd = new.isEnd
