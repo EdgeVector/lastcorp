@@ -19,7 +19,9 @@ struct ConversationView: View {
     @EnvironmentObject private var model: AppModel
     let thread: AgentThread
     @Binding var draft: String
-    /// Set where the conversation covers the list.
+    /// The corner the clock takes, when the header sits beside it. Zero when it sits below.
+    let clock: CGSize
+    /// Set while the list is not in view.
     let onBack: (() -> Void)?
     @State private var showingAbout = false
     /// A file a message names, while it is open.
@@ -195,9 +197,9 @@ struct ConversationView: View {
             .accessibilityLabel(Text(verbatim: "About " + thread.agent.name))
         }
         .padding(.leading, onBack == nil ? 20 : 6)
-        .padding(.trailing, 10)
-        .padding(.top, 14)
-        .padding(.bottom, 14)
+        .padding(.trailing, 10 + clock.width)
+        .padding(.top, clock.height > 0 ? 26 : 14)
+        .padding(.bottom, clock.height > 0 ? 12 : 14)
         .background(HeaderBackground())
     }
 
