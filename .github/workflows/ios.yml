@@ -33,7 +33,9 @@ env:
 jobs:
   simulator:
     name: Simulator build and launch
-    runs-on: macos-latest
+    # Xcode 27.1 or later: only an app built with that SDK fills the open screen of an
+    # iPhone Duo. macos-latest still carries Xcode 26.
+    runs-on: xcode-27
     # A run with cached FFI outputs takes a few minutes. A cold run builds every
     # LastDB crate once; give it room to finish.
     timeout-minutes: 45

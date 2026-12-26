@@ -8,25 +8,33 @@ enum ChatFilter: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-/// The chat list. On a wide screen it is a charcoal sidebar with the open conversation
-/// beside it; on a narrow one it pushes the conversation.
+/// The chat list and the open conversation. The system's split view shows both side by side
+/// where there is room, and one of them where there is not. It also keeps the columns clear
+/// of the fold of a phone that opens. One split view serves every size, so a conversation,
+/// a sheet or a file that is open stays open when the phone is folded or opened.
 struct ChatsView: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.horizontalSizeClass) private var sizeClass
+    @Environment(\.verticalSizeClass) private var heightClass
     @State private var selection: String?
+    /// The conversation opened last. A narrow screen keeps it drawn while it slides away.
+    @State private var lastOpen: String?
     @State private var filter = ChatFilter.all
     @State private var composing = false
     @State private var showingFiles = false
     @State private var askingToConnectAgain = false
 
     var body: some View {
-        Group {
-            if sizeClass == .regular {
-                wide
-            } else {
-                compact
-            }
+        NavigationSplitView(columnVisibility: .constant(.all), preferredCompactColumn: narrowColumn) {
+            sidebar
+                .toolbar(.hidden, for: .navigationBar)
+                .toolbar(removing: .sidebarToggle)
+                .navigationSplitViewColumnWidth(min: 280, ideal: 360, max: 520)
+        } detail: {
+            detail
+                .toolbar(.hidden, for: .navigationBar)
         }
+        .navigationSplitViewStyle(.balanced)
         // The window prefers dark for a light status bar; the views themselves stay light.
         .environment(\.colorScheme, .light)
         .sheet(isPresented: $composing) {
@@ -40,6 +48,7 @@ struct ChatsView: View {
         .onChange(of: selection) { old, new in
             if let old { model.closeConversation(old) }
             if let new {
+                lastOpen = new
                 Task { await model.openConversation(new) }
             }
         }
@@ -54,6 +63,21 @@ struct ChatsView: View {
                 await model.refresh()
             }
         }
+    }
+
+    private var isWide: Bool { sizeClass == .regular }
+
+    /// Little height, such as a phone on its side: the header gives its room to the list.
+    private var isShort: Bool { heightClass == .compact }
+
+    /// The column a narrow screen shows. Going back to the list closes the conversation.
+    private var narrowColumn: Binding<NavigationSplitViewColumn> {
+        Binding(
+            get: { selection == nil ? .sidebar : .detail },
+            set: { column in
+                if column != .detail, !isWide { selection = nil }
+            }
+        )
     }
 
     private var threads: [AgentThread] { model.chat.threads }
@@ -143,87 +167,82 @@ struct ChatsView: View {
         )
     }
 
-    private var compact: some View {
-        NavigationStack(path: Binding(
-            get: { selection.map { [$0] } ?? [] },
-            set: { selection = $0.last }
-        )) {
-            VStack(spacing: 0) {
-                VStack(alignment: .leading, spacing: 14) {
-                    ChatsHeader(
-                        working: workingCount,
-                        total: threads.count,
-                        lastActivity: model.chat.lastActivity,
-                        files: { showingFiles = true }
-                    ) {
-                        composing = true
-                    }
-                    if let pinned {
-                        WorkingCard(thread: pinned) {
-                            selection = pinned.id
-                        }
-                    }
-                }
-                .padding(.horizontal, 20)
-                .padding(.top, 8)
-                .padding(.bottom, 18)
-                VStack(spacing: 0) {
-                    filterBar(onCharcoal: false, inset: 20)
-                        .padding(.top, 10)
-                    ChatList(
-                        rows: rows,
-                        selection: nil,
-                        onCharcoal: false,
-                        emptyText: emptyText,
-                        today: todayLines
-                    ) { agentID in
-                        selection = agentID
-                    }
-                }
-                .background(
-                    UnevenRoundedRectangle(topLeadingRadius: 28, topTrailingRadius: 28, style: .continuous)
-                        .fill(Palette.paper)
-                        .ignoresSafeArea(edges: .bottom)
-                )
-            }
-            .background(Palette.charcoal.ignoresSafeArea())
-            .toolbar(.hidden, for: .navigationBar)
-            .navigationDestination(for: String.self) { agentID in
-                pushed(agentID)
-            }
+    @ViewBuilder
+    private var sidebar: some View {
+        if isWide {
+            besideDetail
+        } else {
+            alone
         }
     }
 
-    private var wide: some View {
-        HStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 0) {
-                ChatsHeader(
-                    working: workingCount,
-                    total: threads.count,
-                    lastActivity: model.chat.lastActivity,
-                    files: { showingFiles = true }
-                ) {
-                    composing = true
+    private var header: some View {
+        ChatsHeader(
+            working: workingCount,
+            total: threads.count,
+            lastActivity: model.chat.lastActivity,
+            short: isShort,
+            files: { showingFiles = true }
+        ) {
+            composing = true
+        }
+    }
+
+    /// The list with the whole screen to itself.
+    private var alone: some View {
+        VStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 14) {
+                header
+                if let pinned, !isShort {
+                    WorkingCard(thread: pinned) {
+                        selection = pinned.id
+                    }
                 }
-                .padding(.horizontal, 20)
-                .padding(.top, 8)
-                .padding(.bottom, 10)
-                filterBar(onCharcoal: true, inset: 20)
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, isShort ? 8 : 14)
+            .padding(.bottom, isShort ? 10 : 18)
+            VStack(spacing: 0) {
+                filterBar(onCharcoal: false, inset: 20)
+                    .padding(.top, isShort ? 4 : 10)
                 ChatList(
                     rows: rows,
-                    selection: selection,
-                    onCharcoal: true,
+                    selection: nil,
+                    onCharcoal: false,
                     emptyText: emptyText,
                     today: todayLines
                 ) { agentID in
                     selection = agentID
                 }
             }
-            .frame(maxWidth: 378)
-            .background(Palette.charcoal.ignoresSafeArea())
-            detail
-                .frame(maxWidth: .infinity)
+            .background(
+                UnevenRoundedRectangle(topLeadingRadius: 28, topTrailingRadius: 28, style: .continuous)
+                    .fill(Palette.paper)
+                    .ignoresSafeArea(edges: .bottom)
+            )
         }
+        .background(Palette.charcoal.ignoresSafeArea())
+    }
+
+    /// The list as a sidebar next to the open conversation.
+    private var besideDetail: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            header
+                .padding(.horizontal, 20)
+                .padding(.top, 14)
+                .padding(.bottom, 10)
+            filterBar(onCharcoal: true, inset: 20)
+            ChatList(
+                rows: rows,
+                selection: selection,
+                onCharcoal: true,
+                emptyText: emptyText,
+                today: todayLines
+            ) { agentID in
+                selection = agentID
+            }
+        }
+        .background(Palette.charcoal.ignoresSafeArea())
     }
 
     private func filterBar(onCharcoal: Bool, inset: CGFloat) -> some View {
@@ -270,35 +289,34 @@ struct ChatsView: View {
     }
 
     @ViewBuilder
-    private func pushed(_ agentID: String) -> some View {
-        if let thread = model.chat.thread(agentID) {
-            ConversationView(thread: thread, draft: draft(agentID)) {
-                selection = nil
+    private var detail: some View {
+        if let agentID = selection ?? (isWide ? nil : lastOpen) {
+            if let thread = model.chat.thread(agentID) {
+                ConversationView(
+                    thread: thread,
+                    draft: draft(agentID),
+                    onBack: isWide ? nil : { selection = nil }
+                )
+                .id(thread.id)
+            } else {
+                // The agent left the roster: go back to the list.
+                noConversation
+                    .onAppear { selection = nil }
             }
         } else {
-            // The agent left the roster: go back to the list.
-            Palette.paper
-                .ignoresSafeArea()
-                .toolbar(.hidden, for: .navigationBar)
-                .onAppear { selection = nil }
+            noConversation
         }
     }
 
-    @ViewBuilder
-    private var detail: some View {
-        if let selection, let thread = model.chat.thread(selection) {
-            ConversationView(thread: thread, draft: draft(selection), onBack: nil)
-                .id(thread.id)
-        } else {
-            VStack(spacing: 0) {
-                StatusBarBand()
-                Text("Select a conversation")
-                    .font(.callout)
-                    .foregroundStyle(Palette.secondary)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-            .background(Palette.paper.ignoresSafeArea())
+    private var noConversation: some View {
+        VStack(spacing: 0) {
+            StatusBarBand()
+            Text("Select a conversation")
+                .font(.callout)
+                .foregroundStyle(Palette.secondary)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+        .background(PaperBackground())
     }
 }
 
@@ -307,6 +325,8 @@ private struct ChatsHeader: View {
     let working: Int
     let total: Int
     let lastActivity: Date?
+    /// Little height: a small title and no pulse.
+    let short: Bool
     let files: () -> Void
     let compose: () -> Void
 
@@ -328,14 +348,16 @@ private struct ChatsHeader: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .bottom) {
+            HStack(alignment: short ? .center : .bottom) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("LASTCORP")
-                        .font(.caption.weight(.bold))
-                        .tracking(1.4)
-                        .foregroundStyle(Palette.lime)
+                    if !short {
+                        Text("LASTCORP")
+                            .font(.caption.weight(.bold))
+                            .tracking(1.4)
+                            .foregroundStyle(Palette.lime)
+                    }
                     Text("Chats")
-                        .font(.system(size: 38, weight: .heavy))
+                        .font(.system(size: short ? 26 : 38, weight: .heavy))
                         .tracking(-1.2)
                         .foregroundStyle(Palette.paper)
                         .accessibilityAddTraits(.isHeader)
@@ -360,7 +382,9 @@ private struct ChatsHeader: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel("New message")
             }
-            if total > 0 && working == 0 {
+            if short {
+                EmptyView()
+            } else if total > 0 && working == 0 {
                 Text(verbatim: restingLine)
                     .font(.footnote)
                     .foregroundStyle(Palette.dim)

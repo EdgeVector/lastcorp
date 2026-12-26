@@ -19,11 +19,24 @@ struct ConversationView: View {
     @EnvironmentObject private var model: AppModel
     let thread: AgentThread
     @Binding var draft: String
-    /// Set where the conversation was pushed over the list.
+    /// Set where the conversation covers the list.
     let onBack: (() -> Void)?
     @State private var showingAbout = false
     /// A file a message names, while it is open.
     @State private var openedFile: ChatFileEntry?
+
+    /// True while the newest message is in view. The conversation then stays there when the
+    /// phone is folded or turned, the keyboard opens or a message arrives.
+    @State private var atEnd = true
+    @State private var place = Place()
+
+    /// Where the messages are in the scroll view.
+    private struct Place: Equatable {
+        var content = CGSize.zero
+        var visible = CGRect.zero
+
+        var isEnd: Bool { visible.maxY >= content.height - 40 }
+    }
 
     private static let bottomID = "conversation-bottom"
 
@@ -87,6 +100,18 @@ struct ConversationView: View {
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 14)
+                .onGeometryChange(for: Place.self) { geometry in
+                    Place(content: geometry.size, visible: geometry.bounds(of: .scrollView) ?? .zero)
+                } action: { new in
+                    let old = place
+                    place = new
+                    if old.content == new.content, old.visible.size == new.visible.size {
+                        // Only the position moved: the owner scrolled.
+                        atEnd = new.isEnd
+                    } else if atEnd {
+                        proxy.scrollTo(Self.bottomID, anchor: .bottom)
+                    }
+                }
             }
             .defaultScrollAnchor(.bottom)
             .webLinkGate()
@@ -104,14 +129,13 @@ struct ConversationView: View {
                 }
             }
         }
-        .background(Palette.paper.ignoresSafeArea())
+        .background(PaperBackground())
         .safeAreaInset(edge: .top, spacing: 0) {
             header
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             composer
         }
-        .toolbar(.hidden, for: .navigationBar)
         .sheet(isPresented: $showingAbout) {
             AboutAgentView(thread: thread)
         }
@@ -172,13 +196,9 @@ struct ConversationView: View {
         }
         .padding(.leading, onBack == nil ? 20 : 6)
         .padding(.trailing, 10)
-        .padding(.top, 8)
+        .padding(.top, 14)
         .padding(.bottom, 14)
-        .background(
-            UnevenRoundedRectangle(bottomLeadingRadius: 24, bottomTrailingRadius: 24, style: .continuous)
-                .fill(Palette.charcoal)
-                .ignoresSafeArea(edges: .top)
-        )
+        .background(HeaderBackground())
     }
 
     private var composer: some View {
@@ -227,7 +247,7 @@ struct ConversationView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
-        .background(Palette.paper)
+        .background(Palette.paper, ignoresSafeAreaEdges: .bottom)
     }
 
     private func send() {
@@ -284,8 +304,10 @@ private struct MessageBubble: View {
                 .foregroundStyle(Palette.secondary)
                 .padding(.horizontal, 6)
         }
-        .frame(maxWidth: .infinity, alignment: mine ? .trailing : .leading)
+        // A line stays easy to read on a wide screen.
+        .frame(maxWidth: 560, alignment: mine ? .trailing : .leading)
         .padding(mine ? .leading : .trailing, 52)
+        .frame(maxWidth: .infinity, alignment: mine ? .trailing : .leading)
     }
 }
 

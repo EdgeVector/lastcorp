@@ -173,3 +173,30 @@ struct StatusBarBand: View {
             .frame(height: 0)
     }
 }
+
+/// Paper for the content and charcoal beside it. A phone that opens shows its status bar at
+/// the side, on the charcoal.
+struct PaperBackground: View {
+    var body: some View {
+        ZStack {
+            Palette.charcoal.ignoresSafeArea()
+            Palette.paper.ignoresSafeArea(edges: .vertical)
+        }
+    }
+}
+
+/// The charcoal behind a header at the top of the screen. A corner is round at the edge of
+/// the screen and square where more charcoal follows beside it.
+struct HeaderBackground: View {
+    var body: some View {
+        GeometryReader { geometry in
+            UnevenRoundedRectangle(
+                bottomLeadingRadius: geometry.safeAreaInsets.leading > 0 ? 0 : 24,
+                bottomTrailingRadius: geometry.safeAreaInsets.trailing > 0 ? 0 : 24,
+                style: .continuous
+            )
+            .fill(Palette.charcoal)
+            .ignoresSafeArea(edges: .top)
+        }
+    }
+}
