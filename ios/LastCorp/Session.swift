@@ -75,6 +75,18 @@ final class PhoneSession: @unchecked Sendable {
         environment("LASTCORP_ENV") == "dev"
     }
 
+    /// The bytes the node keeps on this phone.
+    static func storedBytes() -> Int64 {
+        guard let home = try? homeLocation(),
+              let files = FileManager.default.enumerator(at: home, includingPropertiesForKeys: [.fileSizeKey])
+        else { return 0 }
+        var total: Int64 = 0
+        while let file = files.nextObject() as? URL {
+            total += Int64((try? file.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0)
+        }
+        return total
+    }
+
     private static func homeLocation() throws -> URL {
         try FileManager.default.url(
             for: .applicationSupportDirectory,
