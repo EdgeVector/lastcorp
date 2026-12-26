@@ -66,7 +66,33 @@ fn invalid() -> LastDbError {
     )
 }
 
-fn metadata(row: &StoredRecord) -> Result<Document> {
+/// The start of the range of a file's directory entry, under the company's hash.
+const ENTRY: &str = "file/";
+
+/// A written `AgentDoc` key that may be a file's directory entry. A part of the change that
+/// is not named counts as a match.
+pub fn is_entry_key(hash: Option<&str>, range: Option<&str>) -> bool {
+    hash.is_none_or(|h| h == COMPANY) && range.is_none_or(|r| r.starts_with(ENTRY))
+}
+
+/// Every directory entry, in key order. No file part is read.
+pub async fn list(db: &LastDbClient) -> Result<Vec<StoredRecord>> {
+    let mut cursor = None;
+    let mut entries = Vec::new();
+    loop {
+        let page = db
+            .read_range_page(DOC, COMPANY, Some(ENTRY), None, cursor.as_deref(), 200)
+            .await?;
+        entries.extend(page.records);
+        let Some(next) = page.next_cursor else {
+            return Ok(entries);
+        };
+        cursor = Some(next);
+    }
+}
+
+/// The file that a directory entry describes.
+pub fn metadata(row: &StoredRecord) -> Result<Document> {
     let doc: Document =
         serde_json::from_str(row.record["body_markdown"].as_str().ok_or_else(invalid)?)
             .map_err(|_| invalid())?;
@@ -168,7 +194,8 @@ fn decode(row: StoredRecord) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-async fn contents(db: &LastDbClient, doc: &Document) -> Result<Vec<u8>> {
+/// The bytes of a file, read from its parts and checked against its digest.
+pub async fn contents(db: &LastDbClient, doc: &Document) -> Result<Vec<u8>> {
     let mut bytes = Vec::with_capacity(doc.size);
     for start in (0..doc.count()).step_by(BATCH) {
         for row in parts(db, doc, start).await? {

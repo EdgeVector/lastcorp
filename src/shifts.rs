@@ -399,11 +399,12 @@ impl Runtime {
                     }
                 }
             } else if change.schema == SCHEMA_AGENT_DOC {
+                let (hash, range) = (change.key.hash.as_deref(), change.key.range.as_deref());
+                if !change.deleted && crate::files::is_entry_key(hash, range) {
+                    self.chat.note_files();
+                }
                 // Notes, files and the charter live in the same schema and are not agents.
-                agents_changed |= company::may_be_agent_key(
-                    change.key.hash.as_deref(),
-                    change.key.range.as_deref(),
-                );
+                agents_changed |= company::may_be_agent_key(hash, range);
             }
         }
         *cursor = Some(reply.through);

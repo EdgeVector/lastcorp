@@ -1,4 +1,4 @@
-use super::{load, metadata, LastDbClient, Result, COMPANY, DOC};
+use super::{list, load, metadata, LastDbClient, Result};
 use crate::web::fail;
 use axum::extract::{Path, State};
 use axum::http::{header, HeaderValue};
@@ -25,21 +25,11 @@ pub async fn serve(db: LastDbClient, port: u16) -> std::io::Result<()> {
 
 async fn index(State(db): State<LastDbClient>) -> Response {
     let result: Result<_> = async {
-        let mut cursor = None;
         let mut files = Vec::new();
-        loop {
-            let page = db
-                .read_range_page(DOC, COMPANY, Some("file/"), None, cursor.as_deref(), 200)
-                .await?;
-            for row in page.records {
-                let doc = metadata(&row)?;
-                files.push(json!({"id":doc.id(), "name":doc.name, "agent":doc.agent,
-                    "size":doc.size, "created":row.record["updated_at"]}));
-            }
-            let Some(next) = page.next_cursor else {
-                break;
-            };
-            cursor = Some(next);
+        for row in list(&db).await? {
+            let doc = metadata(&row)?;
+            files.push(json!({"id":doc.id(), "name":doc.name, "agent":doc.agent,
+                "size":doc.size, "created":row.record["updated_at"]}));
         }
         Ok(json!({"files":files}))
     }

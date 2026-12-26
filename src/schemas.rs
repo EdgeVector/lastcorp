@@ -11,6 +11,7 @@ pub const SCHEMA_ROUTE_LOG: &str = "lastcorp/RouteDecisionLog";
 pub const SCHEMA_CHAT_ROSTER: &str = "lastcorp/ChatRoster";
 pub const SCHEMA_CHAT_THREAD: &str = "lastcorp/ChatThread";
 pub const SCHEMA_CHAT_MESSAGE: &str = "lastcorp/ChatMessage";
+pub const SCHEMA_CHAT_FILE: &str = "lastcorp/ChatFile";
 
 fn manifest() -> &'static Value {
     static MANIFEST: OnceLock<Value> = OnceLock::new();
