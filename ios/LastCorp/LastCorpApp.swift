@@ -110,7 +110,7 @@ final class AppModel: ObservableObject {
         guard !started else { return }
         started = true
         do {
-            guard let seed = try SeedStore.load() else {
+            guard let seed = try PhoneSeedStore().load() else {
                 await welcomeOrEnvironmentCode()
                 return
             }
@@ -200,7 +200,7 @@ final class AppModel: ObservableObject {
             let decoded = try ConnectCode.decode(code)
             try await session.closeAndDeleteHome()
             forget()
-            try SeedStore.save(decoded.seed)
+            try PhoneSeedStore().save(decoded.seed)
             try await session.open(seed: decoded.seed)
             try await identify()
             database = try await session.join(link: decoded.link)
@@ -276,7 +276,7 @@ final class AppModel: ObservableObject {
 
     private func discard() async {
         try? await session.closeAndDeleteHome()
-        SeedStore.delete()
+        PhoneSeedStore().delete()
         forget()
         firstConnect = false
         lastError = ""

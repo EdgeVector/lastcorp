@@ -1,4 +1,5 @@
 import Foundation
+import LastDB
 
 /// The owner's conversations, as the chat record contract defines them. Three schemas, every
 /// key computable, every record with one writer. The phone reads the Mac's records and
@@ -243,7 +244,7 @@ enum ChatStore {
     /// The message records of this phone's side above `count`, left by a write that stopped
     /// before the thread record. Returns the new count and the newest of them, or nil.
     private static func orphans(
-        _ node: Node, database: String, agentID: String, phoneSide: String, above count: Int
+        _ node: LastDB, database: String, agentID: String, phoneSide: String, above count: Int
     ) throws -> (count: Int, newest: Fields)? {
         var count = count
         var newest: Fields?
