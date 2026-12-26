@@ -110,10 +110,14 @@
   #topName { font-weight:700; font-size:16px; letter-spacing:-.01em; }
   #topLine { font-size:12px; color:var(--muted); }
   #topLine.on { color:var(--ink); font-weight:600; }
-  #talk { flex:1; min-height:0; overflow:auto; padding:22px max(34px, calc((100% - 860px) / 2)); display:flex; flex-direction:column; gap:12px; }
+  #talkWrap { flex:1; min-height:0; position:relative; }
+  #talk { height:100%; overflow:auto; padding:22px max(34px, calc((100% - 860px) / 2)); display:flex; flex-direction:column; gap:12px; }
   #talk:focus-visible { outline:2px solid var(--teal); outline-offset:-2px; }
   #talk > * { flex:none; }
   #talk > :first-child { margin-top:auto; }
+  #newest { position:absolute; left:50%; bottom:8px; z-index:1; min-height:44px; padding:8px 18px; transform:translateX(-50%); border:0; background:var(--lime); color:var(--ink); font-weight:700; box-shadow:0 6px 20px #181b1933; white-space:nowrap; }
+  #newest:hover { background:#c6f251; color:var(--ink); }
+  #newest:focus-visible { outline:2px solid var(--teal); outline-offset:2px; }
   .daySep { align-self:center; font-size:12px; font-weight:600; color:var(--muted); padding:4px 0; }
   /* Round corners, except the one that points at the writer. */
   .say { max-width:min(80%, 660px); align-self:flex-start; background:var(--card); border-radius:18px 18px 18px 6px; padding:10px 14px; }
@@ -489,7 +493,17 @@ function renderTalk() {
   for (const el of known.values()) el.remove();
   if (atEnd || page.fresh) box.scrollTop = box.scrollHeight;
   page.fresh = false;
+  updateNewest(box);
   markSeen(box);
+}
+function updateNewest(box) {
+  const button = document.getElementById("newest");
+  if (!button || !page.d) return;
+  const unread = (page.d.talk || []).filter((m) => m.from !== "owner" && m.unread).length;
+  const away = box.scrollTop + box.clientHeight < box.scrollHeight - 40;
+  button.hidden = !away;
+  button.textContent = unread ? `\u2193 ${unread} new ${unread === 1 ? "message" : "messages"}` : "\u2193 Newest message";
+  button.setAttribute("aria-label", unread ? `Jump to newest message, ${unread} unread` : "Jump to newest message");
 }
 // What the owner sees at the end of the open conversation is read; it leaves the inbox count.
 async function markSeen(box) {
@@ -515,9 +529,11 @@ function buildAgent(id) {
   document.getElementById("detail").innerHTML = `<div id="chat">
     <div id="top" data-tauri-drag-region><span id="topAv"></span><div><div id="topName"></div><div id="topLine"></div></div><button id="topBoard" type="button" hidden></button>
       <details id="menu"><summary aria-label="About this agent" title="About this agent"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="8"/><path d="M10 9.2v4.6M10 6.3v.2"/></svg></summary><div class="card"><div id="job"></div><button class="danger" id="stopBtn"></button></div></details></div>
-    <div id="talk" tabindex="0" role="log"></div>
+    <div id="talkWrap"><div id="talk" tabindex="0" role="log"></div>
+      <button id="newest" type="button" title="Move to the end of this conversation" hidden></button></div>
     <form id="write"><textarea id="msg" rows="1"></textarea><button id="send" type="submit" aria-label="Send" title="Send"><svg viewBox="0 0 18 18" aria-hidden="true"><path d="M9 15V3.5M4 8.2l5-5 5 5"/></svg></button><span class="err" role="alert"></span></form></div>`;
   const box = document.getElementById("msg"), form = document.getElementById("write"), key = "msg:" + id;
+  const talk = document.getElementById("talk"), newest = document.getElementById("newest");
   const grow = () => { box.style.height = "auto"; box.style.height = Math.min(box.scrollHeight + 2, 220) + "px"; };
   box.value = drafts[key] ?? "";
   box.oninput = () => { drafts[key] = box.value; grow(); };
@@ -540,6 +556,13 @@ function buildAgent(id) {
     const k = e.target.dataset?.key;
     if (k) { if (e.target.open) opened.add(k); else opened.delete(k); }
   }, true);
+  talk.addEventListener("scroll", () => { updateNewest(talk); markSeen(talk); }, { passive: true });
+  newest.onmousedown = (e) => e.preventDefault();
+  newest.onclick = () => {
+    const keyboard = document.activeElement === newest;
+    talk.scrollTo({ top: talk.scrollHeight, behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
+    if (keyboard) talk.focus({ preventScroll: true });
+  };
   document.getElementById("topBoard").onclick = () => { view = { kind: "boards", id }; render(); };
   document.getElementById("stopBtn").onclick = async () => {
     if (!confirm(`Stop ${page.d.agent.name} and every agent under it?`)) return;
