@@ -578,16 +578,19 @@ if [ "$signing" != "ad hoc" ]; then
     fail "could not click the window's close button: $clicked"
   wait_restarted "$away_pid" >/dev/null ||
     fail "the older build did not restart itself with its window put away: $(jq -c '.update' "$status8" 2>/dev/null)"
-  # The app that starts again gets the same environment, so it reports to the same file.
+  # The app that starts again gets the same environment, so it reports to the same file. It
+  # reports its window only once its page is up, so the window is counted from outside.
   for _ in $(seq 1 45); do
-    jq -e --argjson build "$new_build" '.update.build == $build and .native.window_closed == true' "$status8" >/dev/null 2>&1 && break
+    jq -e --argjson build "$new_build" '.update.build == $build' "$status8" >/dev/null 2>&1 && break
     sleep 2
   done
-  jq -e --argjson build "$new_build" '.update.build == $build and .native.window_closed == true' "$status8" >/dev/null ||
-    fail "the newer build does not report a window that is put away: $(jq -c '{update, native}' "$status8" 2>/dev/null)"
+  jq -e --argjson build "$new_build" '.update.build == $build' "$status8" >/dev/null ||
+    fail "the newer build does not report itself: $(jq -c '.update' "$status8" 2>/dev/null)"
+  jq -e '.native.window_closed != true or .native.connected == true' "$status8" >/dev/null ||
+    fail "the newer build reports a closed window before its page: $(jq -c '.native' "$status8")"
   [ "$(ui 'count windows')" = "0" ] || fail "the app that restarted itself showed its window again: $(ui 'count windows')"
   quit_app
-  self_restart="with a build ready and its window in front, build 1 kept running for 40 s; behind Finder it restarted itself as build $new_build, behind Finder and with its window; with its window put away it restarted itself and kept the window put away"
+  self_restart="with a build ready and its window in front, build 1 kept running for 40 s; behind Finder it restarted itself as build $new_build, behind Finder and with its window; with its window put away it restarted itself and showed no window"
 
   echo "== Restart to update, with a newer build published after the download: one restart ends on the newest =="
   # The address offers a middle build first (build 2) and the bundle under test from the

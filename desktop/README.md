@@ -219,7 +219,7 @@ checks that it reports the notes of the bundle under test, that it keeps running
 seconds while its window is in front, and that a quit installs that bundle. It starts the older
 build twice more for the app's own restart: with Finder brought in front the app must restart
 as the bundle under test, stay behind Finder and show its window; with its window closed it
-must restart and report the window as still put away. For **Restart to update** the signing script writes a second older build (build
+must restart and show no window. For **Restart to update** the signing script writes a second older build (build
 number 2, notarized, never published). The proof's address offers that middle build first and
 the bundle under test from the second read on: the older build downloads the middle one, and
 the restart must install the bundle under test without the middle build ever being
