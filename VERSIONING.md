@@ -257,3 +257,5 @@ Incompatible for agents: an employee that starts a worker with `spawn` names a `
 The agent record gains an optional `card`. An older version ignores it and the card records; an agent record that an older version rewrites loses its `card`.
 
 The manifest no longer declares `lastcorp/WorkItem`, which nothing has read or written since 0.7.0, and the app no longer asks for access to it. Dependencies and the other schemas are unchanged.
+
+An upgrade of the app places the new schema in the default database. A company database of its own (`LASTCORP_DATABASE` or `company-database`) needs `lastdb --db <name> app prepare lastcorp` right after the upgrade. Until then a turn says that its board cannot be read, and an employee cannot start a worker; everything else goes on.
