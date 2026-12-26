@@ -100,7 +100,7 @@ final class PhoneSession: @unchecked Sendable {
             relayURL: relayURL,
             seedStore: PhoneSeedStore(),
             seed: seed,
-            persistInjectedSeed: true,
+            persistInjectedSeed: false,
             allowNewHomeWithoutSeed: false
         )
     }
@@ -214,16 +214,16 @@ final class PhoneSession: @unchecked Sendable {
 
     /// Run several reads and writes in one visit to the core thread. Nothing else reaches
     /// the node between them, so a count read here is still true when the write follows.
-    func run<T>(_ work: @escaping (Node) throws -> T) async throws -> T {
+    func run<T>(_ work: @escaping (LastDB) throws -> T) async throws -> T {
         try await core.run { [self] in
             let db = try opened()
-            return try Self.redacted { try work(db.node) }
+            return try Self.redacted { try work(db) }
         }
     }
 
     /// One record by exact key, or nil when there is none.
     static func fetch(
-        _ node: Node, database: String, schema: String, hash: String, range: String?
+        _ node: LastDB, database: String, schema: String, hash: String, range: String?
     ) throws -> PhoneRecord? {
         let found = try node.getRecord(database: database, schema: schema, hash: hash, range: range)
         return found.map { PhoneRecord(hash: $0.hash, range: $0.range, json: $0.recordJson) }
@@ -231,9 +231,9 @@ final class PhoneSession: @unchecked Sendable {
 
     /// Create or replace one record.
     static func store(
-        _ node: Node, database: String, schema: String, hash: String, range: String?, json: String
+        _ node: LastDB, database: String, schema: String, hash: String, range: String?, json: String
     ) throws {
-        _ = try node.putRecord(write: RecordWrite(
+        _ = try node.putRecord(RecordWrite(
             database: database,
             schema: schema,
             hash: hash,

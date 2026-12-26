@@ -10,11 +10,13 @@ on:
     paths:
       - "ios/**"
       - ".github/workflows/ios.yml"
+      - ".github/workflows/testflight.yml"
   push:
     branches: [main]
     paths:
       - "ios/**"
       - ".github/workflows/ios.yml"
+      - ".github/workflows/testflight.yml"
   workflow_dispatch:
 
 permissions:
@@ -27,7 +29,9 @@ concurrency:
 jobs:
   simulator:
     name: Simulator build and launch
-    runs-on: macos-latest
+    # Xcode 27.1 or later: only an app built with that SDK fills the open screen of an
+    # iPhone Duo. macos-latest still carries Xcode 26.
+    runs-on: xcode-27
     # SPM resolves the LastDB binary; a cold run still needs room for Xcode.
     timeout-minutes: 30
     steps:
@@ -123,3 +127,24 @@ jobs:
           set -euo pipefail
           xcrun simctl shutdown "$UDID" || true
           xcrun simctl delete "$UDID"
+
+  device:
+    name: Unsigned device archive
+    # Xcode 27.1 or later: only an app built with that SDK fills the open screen of an
+    # iPhone Duo. macos-latest still carries Xcode 26.
+    runs-on: xcode-27
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Resolve the LastDB Swift package
+        run: |
+          set -euo pipefail
+          xcodebuild -resolvePackageDependencies \
+            -project ios/LastCorp.xcodeproj \
+            -scheme LastCorp
+      - name: Archive the app for a device
+        env:
+          LASTCORP_UNSIGNED: "1"
+        run: ios/scripts/testflight.sh

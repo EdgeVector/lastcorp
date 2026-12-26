@@ -244,7 +244,7 @@ enum ChatStore {
     /// The message records of this phone's side above `count`, left by a write that stopped
     /// before the thread record. Returns the new count and the newest of them, or nil.
     private static func orphans(
-        _ node: Node, database: String, agentID: String, phoneSide: String, above count: Int
+        _ node: LastDB, database: String, agentID: String, phoneSide: String, above count: Int
     ) throws -> (count: Int, newest: Fields)? {
         var count = count
         var newest: Fields?

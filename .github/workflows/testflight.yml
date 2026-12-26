@@ -50,7 +50,9 @@ jobs:
        github.event.workflow_run.event == 'push' &&
        github.event.workflow_run.head_repository.full_name == github.repository &&
        github.event.workflow_run.head_branch == 'main')
-    runs-on: macos-latest
+    # Xcode 27.1 or later: only an app built with that SDK fills the open screen of an
+    # iPhone Duo. macos-latest still carries Xcode 26.
+    runs-on: xcode-27
     # No cache: this job holds the signing key, so it neither restores nor saves
     # a cache. SPM downloads the published LastDB binary.
     timeout-minutes: 30
