@@ -247,7 +247,7 @@ struct ConversationView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
-        .background(Palette.paper)
+        .background(Palette.paper, ignoresSafeAreaEdges: .bottom)
     }
 
     private func send() {
