@@ -235,10 +235,16 @@ pub async fn ask(db: &LastDbClient, from: &str, mut card: Card) -> Result<Card, 
         ));
     }
     card.asked_by = from.into();
-    let mut body = format!(
+    // The owner's request is also a message in their conversation: their words, and the card.
+    let owner = from == OWNER;
+    let mut body = if owner {
+        format!("{}\n\n(card {} on your board)", card.title, card.card_id)
+    } else {
+        format!(
         "{}\n\nIt is card {} in Next on your board. Plan it with your other work, or use card_drop with the reason if you will not do it.",
         card.title, card.card_id
-    );
+    )
+    };
     for (name, text) in [
         ("Serves", &card.serves),
         ("Done when", &card.done_when),
@@ -248,7 +254,11 @@ pub async fn ask(db: &LastDbClient, from: &str, mut card: Card) -> Result<Card, 
             body.push_str(&format!("\n\n{name}: {text}"));
         }
     }
-    let subject = format!("New card: {}", card.title);
+    let subject = if owner {
+        card.title.clone()
+    } else {
+        format!("New card: {}", card.title)
+    };
     let mail = company::mail_write(from, &to.id, "message", &subject, &body, "")?.1;
     db.write_list(vec![card.create()?, mail]).await?;
     Ok(card)
