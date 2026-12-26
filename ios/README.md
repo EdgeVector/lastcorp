@@ -69,6 +69,28 @@ To send, the phone writes the message at its side's `count + 1`, then its thread
 
 CI builds LastDB and the app (`.github/workflows/ios.yml`) and keeps the simulator app as the artifact `lastcorp-ios-simulator`. Do not build LastDB on a developer machine.
 
+## TestFlight
+
+`.github/workflows/testflight.yml` builds LastDB for the device (`aarch64-apple-ios`, release), archives the app, signs it through an App Store Connect API key and uploads it for internal testers. It runs after a green `iOS simulator` run of a push to main, and by hand. The build number is the workflow run number; the version is `MARKETING_VERSION` in the project.
+
+### Set up once
+
+1. In the Apple Developer account, register the explicit bundle id `com.edgevector.lastcorp` under Identifiers, and accept any pending agreements.
+2. In App Store Connect, create the app record (iOS) for that bundle id.
+3. In App Store Connect, under Users and Access, Integrations, create a team API key with the App Manager role. Download the `.p8` file (Apple offers it once) and note the key id and the issuer id. If the export step fails with a cloud signing permission error, replace the key with one that has the Admin role.
+4. Add three GitHub Actions secrets to the repository or the organization: `ASC_KEY_ID`, `ASC_ISSUER_ID` and `ASC_PRIVATE_KEY` (the whole text of the `.p8` file). Set the variable `APPLE_TEAM_ID` only if the team differs from the workflow's default.
+5. In the app record, under TestFlight, create an internal testing group and add the testers.
+
+Until the secrets exist, the workflow ends green with a "TestFlight skipped" notice.
+
+### Run a release
+
+- A merge to main that changes `ios/` releases by itself.
+- By hand: Actions, TestFlight, Run workflow, on `main`.
+- To check the device build without a key, run it with `upload` off: it archives unsigned and uploads nothing.
+
+App Store Connect asks the export compliance question for each new build; answer it there before testers can install the build.
+
 ## Launch variables
 
 | Variable | Meaning |
