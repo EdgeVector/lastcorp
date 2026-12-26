@@ -816,10 +816,13 @@ async function render() {
 }
 let refreshRequest = 0;
 let lastRefresh = 0;
+// Requests for the company that have not answered yet. The timer starts no new one meanwhile.
+let refreshing = 0;
 async function refresh() {
   const request = ++refreshRequest;
   try {
-    const data = await api("/api/company");
+    refreshing++;
+    const data = await api("/api/company").finally(() => { refreshing--; });
     if (request < lastRefresh) return;
     lastRefresh = request;
     company = data;
@@ -854,7 +857,7 @@ document.getElementById("inboxBtn").onclick = () => { view = { kind: "inbox" }; 
 document.getElementById("charterBtn").onclick = () => { view = { kind: "charter" }; render(); };
 document.getElementById("phoneBtn").onclick = () => { view = { kind: "phone" }; render(); };
 refresh();
-setInterval(refresh, 3000);
+setInterval(() => { if (!refreshing) refresh(); }, 3000);
 setInterval(pollLive, 1000);
 setInterval(pollPhone, 2000);
 setInterval(phoneLeft, 1000);
