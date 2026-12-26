@@ -89,7 +89,7 @@ Until the secrets exist, the workflow ends green with a "TestFlight skipped" not
 - By hand: Actions, TestFlight, Run workflow, on `main`.
 - To check the device build without a key, run it with `upload` off: it archives unsigned and uploads nothing.
 
-App Store Connect asks the export compliance question for each new build; answer it there before testers can install the build.
+The project sets `ITSAppUsesNonExemptEncryption` to `NO`, so App Store Connect does not ask the export compliance question for each build. In Apple's terms this says the app needs no encryption documents, not that it has no encryption: the embedded LastDB uses standard algorithms only. The owner's answers in App Store Connect on 2026-12-26 were standard algorithms and no distribution in France. Answer the question again, and change this value if documents are needed, before the app is offered in France or uses an algorithm that is not a published standard.
 
 ## Launch variables
 
