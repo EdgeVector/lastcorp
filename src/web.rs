@@ -107,7 +107,13 @@ async fn company_view(State(rt): App) -> Response {
         let held = rt.held().await;
         let waiting = rt.waiting().await;
         let failures = rt.failures().await;
-        let owner_unread = company::unread_mail(&rt.db, OWNER, usize::MAX).await?.len();
+        let unread = company::unread_mail(&rt.db, OWNER, usize::MAX).await?;
+        let owner_unread = unread.len();
+        // The unread mail of each sender, for the mark on its row.
+        let mut unread_from: std::collections::HashMap<&str, usize> = Default::default();
+        for mail in &unread {
+            *unread_from.entry(mail.from.as_str()).or_default() += 1;
+        }
         let readiness = rt.router.operational_readiness().await.ok();
         let list: Vec<Value> = agents
             .iter()
@@ -118,6 +124,7 @@ async fn company_view(State(rt): App) -> Response {
                 v["held"] = json!(held.get(&a.id).copied().unwrap_or(0));
                 v["doing"] = json!(rt.live.headline(&a.id));
                 v["failure"] = json!(failures.get(&a.id));
+                v["unread"] = json!(unread_from.get(a.id.as_str()).copied().unwrap_or(0));
                 v
             })
             .collect();
