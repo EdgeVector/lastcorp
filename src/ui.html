@@ -91,6 +91,8 @@
   #fileReaderClose { flex:none; }
   #fileReaderStatus { margin:0; padding:18px; }
   #fileReaderStatus:empty { display:none; }
+  #fileReaderNative { margin:0; padding:0 18px 18px; }
+  #fileReaderNative[hidden] { display:none; }
   #fileReaderText { min-height:0; overflow:auto; margin:0; padding:22px; font:14px/1.55 ui-monospace, Menlo, monospace; white-space:pre-wrap; overflow-wrap:anywhere; }
   #fileReaderPanel:focus { outline:none; }
   #fileReaderPanel:focus-visible { outline:2px solid var(--teal); outline-offset:2px; }
@@ -235,6 +237,7 @@
       <button id="fileReaderClose" type="button">Close</button>
     </header>
     <p id="fileReaderStatus" role="status"></p>
+    <p id="fileReaderNative" hidden><a id="fileReaderNativeLink" target="_blank" rel="noopener">Open in the native viewer</a></p>
     <pre id="fileReaderText" tabindex="0" hidden></pre>
   </section>
 </div>
@@ -280,6 +283,8 @@ const fileReader = document.getElementById("fileReader");
 const fileReaderPanel = document.getElementById("fileReaderPanel");
 const fileReaderTitle = document.getElementById("fileReaderTitle");
 const fileReaderStatus = document.getElementById("fileReaderStatus");
+const fileReaderNative = document.getElementById("fileReaderNative");
+const fileReaderNativeLink = document.getElementById("fileReaderNativeLink");
 const fileReaderText = document.getElementById("fileReaderText");
 let fileReaderReturnFocus = null;
 let fileReaderRequest = null;
@@ -288,6 +293,8 @@ function closeFileReader() {
   fileReaderRequest?.abort();
   fileReaderRequest = null;
   fileReader.hidden = true;
+  fileReaderNative.hidden = true;
+  fileReaderNativeLink.removeAttribute("href");
   fileReaderText.textContent = "";
   const target = fileReaderReturnFocus;
   fileReaderReturnFocus = null;
@@ -304,6 +311,8 @@ async function openFileReader(link) {
   fileReaderStatus.className = "";
   fileReaderStatus.setAttribute("role", "status");
   fileReaderStatus.textContent = "Loading…";
+  fileReaderNative.hidden = true;
+  fileReaderNativeLink.removeAttribute("href");
   fileReaderText.hidden = true;
   fileReaderText.textContent = "";
   fileReader.hidden = false;
@@ -311,6 +320,16 @@ async function openFileReader(link) {
   try {
     const response = await fetch(url.pathname, { credentials: "same-origin", signal: request.signal });
     if (!response.ok) throw new Error(response.statusText || `HTTP ${response.status}`);
+    const mediaType = response.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase();
+    if (!mediaType?.startsWith("text/")) {
+      await response.body?.cancel();
+      if (fileReaderRequest !== request) return;
+      fileReaderStatus.textContent = "This saved file uses its native viewer.";
+      fileReaderNativeLink.href = url.href;
+      fileReaderNative.hidden = false;
+      fileReaderNativeLink.focus();
+      return;
+    }
     const text = await response.text();
     if (fileReaderRequest !== request) return;
     fileReaderText.textContent = text;
@@ -1142,7 +1161,7 @@ fileReader.addEventListener("keydown", (e) => {
   else if (e.key === "Tab") {
     e.preventDefault();
     const close = document.getElementById("fileReaderClose");
-    const stops = fileReaderText.hidden ? [close] : [close, fileReaderText];
+    const stops = fileReaderNative.hidden ? (fileReaderText.hidden ? [close] : [close, fileReaderText]) : [close, fileReaderNativeLink];
     const at = stops.indexOf(document.activeElement);
     stops[(at + (e.shiftKey ? stops.length - 1 : 1)) % stops.length].focus();
   }
