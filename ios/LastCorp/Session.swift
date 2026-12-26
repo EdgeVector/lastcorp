@@ -208,14 +208,6 @@ final class PhoneSession: @unchecked Sendable {
         }
     }
 
-    /// True while a record this phone wrote has not reached the relay.
-    func uploadPending() async throws -> Bool {
-        try await core.run { [self] in
-            let db = try opened()
-            return try Self.redacted { try db.spoolPending() }
-        }
-    }
-
     /// `read`, `submit`, `write`, or nil while this node holds no grant.
     func role(database: String) async throws -> String? {
         try await core.run { [self] in

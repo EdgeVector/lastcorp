@@ -378,7 +378,7 @@
 			repositoryURL = "https://github.com/EdgeVector/lastdb";
 			requirement = {
 				kind = revision;
-				revision = "swift-v0.1.1";
+				revision = "swift-v0.1.3";
 			};
 		};
 /* End XCRemoteSwiftPackageReference section */

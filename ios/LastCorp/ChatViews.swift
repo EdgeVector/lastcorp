@@ -21,11 +21,17 @@ struct ChatsView: View {
     @State private var lastOpen: String?
     @State private var filter = ChatFilter.all
     @State private var composing = false
+    /// Whether the list is shown where it opens and closes.
+    @State private var listShown = true
+    /// The window is taller than it is wide, so there is little room for a list beside a conversation.
+    @State private var isTall = false
+    /// The corner the clock takes, where the rest of the top is free. Zero anywhere else.
+    @State private var clock = CGSize.zero
     @State private var showingFiles = false
     @State private var askingToConnectAgain = false
 
     var body: some View {
-        NavigationSplitView(columnVisibility: .constant(.all), preferredCompactColumn: narrowColumn) {
+        NavigationSplitView(columnVisibility: columns, preferredCompactColumn: narrowColumn) {
             sidebar
                 .toolbar(.hidden, for: .navigationBar)
                 .toolbar(removing: .sidebarToggle)
@@ -35,6 +41,8 @@ struct ChatsView: View {
                 .toolbar(.hidden, for: .navigationBar)
         }
         .navigationSplitViewStyle(.balanced)
+        .onGeometryChange(for: Bool.self) { $0.size.height > $0.size.width } action: { isTall = $0 }
+        .onGeometryChange(for: CGSize.self) { ClockCorner.size(in: $0) } action: { clock = $0 }
         // The window prefers dark for a light status bar; the views themselves stay light.
         .environment(\.colorScheme, .light)
         .sheet(isPresented: $composing) {
@@ -49,6 +57,7 @@ struct ChatsView: View {
             if let old { model.closeConversation(old) }
             if let new {
                 lastOpen = new
+                listShown = false
                 Task { await model.openConversation(new) }
             }
         }
@@ -66,6 +75,23 @@ struct ChatsView: View {
     }
 
     private var isWide: Bool { sizeClass == .regular }
+
+    /// An open phone held upright: the list opens and closes.
+    private var listCloses: Bool { isWide && isTall }
+
+    /// The list stays beside the conversation, except where there is little room for both.
+    private var columns: Binding<NavigationSplitViewVisibility> {
+        Binding(
+            get: { listCloses && !listShown ? .detailOnly : .all },
+            set: { listShown = $0 != .detailOnly }
+        )
+    }
+
+    /// Leads back to the list. Nil while the list is in view.
+    private var showList: (() -> Void)? {
+        if !isWide { return { selection = nil } }
+        return listCloses && !listShown ? { withAnimation { listShown = true } } : nil
+    }
 
     /// Little height, such as a phone on its side: the header gives its room to the list.
     private var isShort: Bool { heightClass == .compact }
@@ -86,8 +112,9 @@ struct ChatsView: View {
 
     private var needsYouCount: Int { threads.filter { model.unread($0) > 0 }.count }
 
+    /// In the roster's order, as on the Mac: the CEO first, then the others as they were hired.
     private var rows: [AgentThread] {
-        let kept = threads.filter { thread in
+        threads.filter { thread in
             switch filter {
             case .all:
                 return true
@@ -96,20 +123,6 @@ struct ChatsView: View {
             case .working:
                 return thread.isWorking
             }
-        }
-        return kept.sorted { left, right in
-            // The time a row shows is the time it sorts by.
-            switch (left.newestDate ?? left.activeDate, right.newestDate ?? right.activeDate) {
-            case let (leftDate?, rightDate?):
-                if leftDate != rightDate { return leftDate > rightDate }
-            case (_?, nil):
-                return true
-            case (nil, _?):
-                return false
-            default:
-                break
-            }
-            return left.agent.name.localizedCaseInsensitiveCompare(right.agent.name) == .orderedAscending
         }
     }
 
@@ -229,7 +242,7 @@ struct ChatsView: View {
         VStack(alignment: .leading, spacing: 0) {
             header
                 .padding(.horizontal, 20)
-                .padding(.top, 14)
+                .padding(.top, clock.height > 0 ? 28 : 14)
                 .padding(.bottom, 10)
             filterBar(onCharcoal: true, inset: 20)
             ChatList(
@@ -240,8 +253,10 @@ struct ChatsView: View {
                 today: todayLines
             ) { agentID in
                 selection = agentID
+                listShown = false
             }
         }
+        .ignoresSafeArea(edges: clock.height > 0 ? .top : [])
         .background(Palette.charcoal.ignoresSafeArea())
     }
 
@@ -295,8 +310,10 @@ struct ChatsView: View {
                 ConversationView(
                     thread: thread,
                     draft: draft(agentID),
-                    onBack: isWide ? nil : { selection = nil }
+                    clock: clock,
+                    onBack: showList
                 )
+                .ignoresSafeArea(edges: clock.height > 0 ? .top : [])
                 .id(thread.id)
             } else {
                 // The agent left the roster: go back to the list.
@@ -311,10 +328,21 @@ struct ChatsView: View {
     private var noConversation: some View {
         VStack(spacing: 0) {
             StatusBarBand()
-            Text("Select a conversation")
-                .font(.callout)
-                .foregroundStyle(Palette.secondary)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            VStack(spacing: 8) {
+                Text("Select a conversation")
+                    .font(.callout)
+                    .foregroundStyle(Palette.secondary)
+                if isWide, let showList {
+                    Button("Show chats", action: showList)
+                        .buttonStyle(.plain)
+                        .font(.callout.weight(.semibold))
+                        .underline()
+                        .foregroundStyle(Palette.ink)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .background(PaperBackground())
     }
@@ -657,9 +685,7 @@ private struct AgentPicker: View {
     let pick: (String) -> Void
 
     private var agents: [ChatAgent] {
-        model.chat.threads.map(\.agent).sorted {
-            $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
-        }
+        model.chat.threads.map(\.agent)
     }
 
     var body: some View {

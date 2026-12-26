@@ -418,8 +418,10 @@ final class AppModel: ObservableObject {
             }
         }
         if firstConnect {
-            // Upload the hello record and wait a short time for the roster.
-            for _ in 0..<Self.downloadTurns {
+            // The conversations came with the grant, so the chats open as soon as the roster
+            // is here. The hello record uploads behind them.
+            await reload()
+            for _ in 0..<Self.downloadTurns where !chat.rosterFound {
                 do {
                     _ = try await session.syncTick()
                     lastError = ""
@@ -427,16 +429,19 @@ final class AppModel: ObservableObject {
                     lastError = error.localizedDescription
                 }
                 await reload()
-                let pending = (try? await session.uploadPending()) ?? false
-                if chat.rosterFound, !pending { break }
+                if chat.rosterFound { break }
                 try? await Task.sleep(nanoseconds: 500_000_000)
             }
         } else {
             await reload()
         }
         stage = .ready
+        let first = firstConnect
         firstConnect = false
         noteAccess()
+        if first {
+            Task { await self.refresh(force: true) }
+        }
         await writeProofIfReady()
     }
 
