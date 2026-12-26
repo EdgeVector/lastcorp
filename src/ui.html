@@ -671,8 +671,12 @@ const COLUMNS = [["next", "Next"], ["doing", "Doing"], ["waiting", "Waiting"], [
 const openCards = new Set();
 const cardErrors = {};
 const nameOf = (id) => { const a = company.agents.find((x) => x.id === id); return id === "owner" ? "you" : a ? face(a).label : id; };
-// A pull request opens; every other link stays text, as in the conversations.
-const factText = (name, x) => name === "Link" && /^https:\/\/github\.com\/[^\s"'<>]+$/.test(x) ? `<a href="${esc(x)}" target="_blank" rel="noopener">${esc(x)}</a>` : prose(x);
+// A pull request and a saved file open; every other link stays text, as in the conversations.
+function factText(name, x) {
+  if (name === "Link" && /^https:\/\/github\.com\/[^\s"'<>]+$/.test(x)) return `<a href="${esc(x)}" target="_blank" rel="noopener">${esc(x)}</a>`;
+  if (name === "Link" && /^\/files\/[a-f0-9]{64}$/.test(x)) return prose(`[Open the file](${x})`);
+  return prose(x);
+}
 function workCard(c) {
   const at = stamp(c.moved_at);
   const subs = [];
