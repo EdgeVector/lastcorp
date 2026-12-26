@@ -174,6 +174,21 @@ struct StatusBarBand: View {
     }
 }
 
+/// An open iPhone Duo held upright shows its clock in the top trailing corner alone and
+/// keeps the whole top edge free for it.
+enum ClockCorner {
+    /// The size of that corner, or zero where the clock takes the whole top or none of it.
+    static func size(in window: GeometryProxy) -> CGSize {
+        guard #available(iOS 26.0, *) else { return .zero }
+        let top = window.safeAreaInsets.top
+        let corners = window.containerCornerInsets
+        guard top > 0, corners.topTrailing.height >= top, corners.topLeading.height < top,
+              corners.topTrailing.width < window.size.width / 2
+        else { return .zero }
+        return corners.topTrailing
+    }
+}
+
 /// Paper for the content and charcoal beside it. A phone that opens shows its status bar at
 /// the side, on the charcoal.
 struct PaperBackground: View {

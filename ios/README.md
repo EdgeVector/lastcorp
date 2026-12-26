@@ -2,7 +2,7 @@
 
 A chat client for the owner: read and write the owner's conversations with the company's agents. The company itself (the agents, their turns and their desks) runs on the Mac.
 
-The phone holds its own LastDB node, embedded through the [LastDB Swift SDK](https://github.com/EdgeVector/lastdb) (`swift-v0.1.1` via Swift Package Manager). It is a separate node from the Mac, with its own node key, and it fetches one database: the chat database, which it names `lastcorp-chat`.
+The phone holds its own LastDB node, embedded through the [LastDB Swift SDK](https://github.com/EdgeVector/lastdb) (`swift-v0.1.3` via Swift Package Manager). It is a separate node from the Mac, with its own node key, and it fetches one database: the chat database, which it names `lastcorp-chat`.
 
 ## Connect
 
@@ -29,7 +29,7 @@ Removed: the recovery phrase screen and the screen that showed the phone's key a
 ## Screens
 
 - **Welcome**, **Scan**, **Paste a code** and **Connecting**: the first run, described above.
-- **Chats**: one row per agent of the roster, with the newest message, its time and an unread count. Filters: All, Needs you (unread), Working. The system's split view shows the list beside the open conversation where there is room, such as the open screen of an iPhone Duo, and one of them where there is not. What is open stays open when the phone is folded or opened. Build with Xcode 27.1 or later: an app built with an older SDK does not fill the open screen.
+- **Chats**: one row per agent of the roster, in the roster's order (the CEO first, then the others as they were hired), with the newest message, its time and an unread count. Filters: All, Needs you (unread), Working. The system's split view shows the list beside the open conversation where there is room, such as the open screen of an iPhone Duo, and one of them where there is not. On an open iPhone Duo held upright the list closes when a conversation opens and an arrow brings it back, and the headers sit beside the clock. What is open stays open when the phone is folded or opened. Build with Xcode 27.1 or later: an app built with an older SDK does not fill the open screen.
 - **Conversation**: the messages of every side, a "Working" bubble while the agent works, and a composer.
 - **About the agent**: its state, when that was updated, what it is doing now, and a button to its files.
 - **Files**: the files the agents created, newest first, with a search by name. Opened from the folder button in Chats, or for one agent from About. A message that names a listed file (`lastcorp-file:<id>`, or the bare id) shows it as an attachment under the bubble.
@@ -67,7 +67,7 @@ To send, the phone writes the message at its side's `count + 1`, then its thread
 
 ## Build
 
-CI resolves the LastDB Swift package and builds the app (`.github/workflows/ios.yml`), then keeps the simulator app as the artifact `lastcorp-ios-simulator`. No Rust toolchain is required locally or in CI: the SDK ships a prebuilt `LastDBFFI.xcframework`. The Xcode project pins `https://github.com/EdgeVector/lastdb` at revision `swift-v0.1.1`; bump that pin deliberately when adopting a newer Swift SDK release.
+CI resolves the LastDB Swift package and builds the app (`.github/workflows/ios.yml`), then keeps the simulator app as the artifact `lastcorp-ios-simulator`. No Rust toolchain is required locally or in CI: the SDK ships a prebuilt `LastDBFFI.xcframework`. The Xcode project pins `https://github.com/EdgeVector/lastdb` at revision `swift-v0.1.3`; bump that pin deliberately when adopting a newer Swift SDK release.
 
 ## TestFlight
 
