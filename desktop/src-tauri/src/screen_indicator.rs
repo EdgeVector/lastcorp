@@ -1,0 +1,1049 @@
+//! The native, non-interactive acknowledgement that Screen Control is active.
+//!
+//! The broker is the sole authority for admission and lease lifetime. This module only presents
+//! that state: `show` does not acknowledge until WindowServer reports every halo on screen, and
+//! `clear` does not acknowledge until every halo is synchronously ordered out. No page, provider
+//! turn, terminal activity, or captured screen content participates in this signal.
+
+use std::sync::Arc;
+
+use tauri::AppHandle;
+
+use crate::screen_control::{LeaseLoss, LeaseLossReason, LeaseNotice, LeaseObserver};
+
+/// Construct the broker's screen-use presenter.
+pub fn observer(app: &AppHandle) -> Result<Arc<dyn LeaseObserver>, String> {
+    platform::observer(app)
+}
+
+#[cfg(not(target_os = "macos"))]
+mod platform {
+    use super::*;
+
+    pub(super) fn observer(_app: &AppHandle) -> Result<Arc<dyn LeaseObserver>, String> {
+        Err("the screen-use indicator requires macOS".to_owned())
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod platform {
+    use std::ffi::{c_char, c_void};
+    use std::sync::{mpsc, Arc, Mutex, OnceLock, Weak};
+
+    use super::*;
+
+    const MESSAGE: &[u8] = b"LastCorp is using your screen\0";
+    const REFRESH_IVAR: &[u8] = b"_lastCorpContext\0";
+    const SCREEN_PARAMETERS_CHANGED: &[u8] =
+        b"NSApplicationDidChangeScreenParametersNotification\0";
+    const ACTIVE_SPACE_CHANGED: &[u8] = b"NSWorkspaceActiveSpaceDidChangeNotification\0";
+
+    // NSWindowCollectionBehaviorCanJoinAllSpaces | Stationary | IgnoresCycle |
+    // FullScreenAuxiliary. The panel remains present without becoming part of the owner's work.
+    const COLLECTION_BEHAVIOR: usize = (1 << 0) | (1 << 4) | (1 << 6) | (1 << 8);
+    const NONACTIVATING_PANEL_MASK: usize = 1 << 7;
+    const BACKING_STORE_BUFFERED: usize = 2;
+    const ANIMATION_BEHAVIOR_NONE: isize = 2;
+    const SCREEN_SAVER_WINDOW_LEVEL_KEY: i32 = 13;
+
+    // kCGWindowListOptionOnScreenOnly | IncludingWindow | ExcludeDesktopElements.
+    const WINDOW_LIST_OPTIONS: u32 = (1 << 0) | (1 << 3) | (1 << 4);
+
+    #[repr(C)]
+    struct Object {
+        _private: [u8; 0],
+    }
+
+    #[repr(C)]
+    struct Class {
+        _private: [u8; 0],
+    }
+
+    type Id = *mut Object;
+    type Sel = *const c_void;
+    type Imp = unsafe extern "C" fn();
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    #[repr(C)]
+    struct Point {
+        x: f64,
+        y: f64,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    #[repr(C)]
+    struct Size {
+        width: f64,
+        height: f64,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    #[repr(C)]
+    struct Rect {
+        origin: Point,
+        size: Size,
+    }
+
+    impl Rect {
+        fn new(x: f64, y: f64, width: f64, height: f64) -> Self {
+            Self {
+                origin: Point { x, y },
+                size: Size { width, height },
+            }
+        }
+    }
+
+    #[link(name = "AppKit", kind = "framework")]
+    unsafe extern "C" {}
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGWindowLevelForKey(key: i32) -> i32;
+        fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32) -> *const c_void;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFArrayGetCount(array: *const c_void) -> isize;
+        fn CFRelease(value: *const c_void);
+    }
+
+    #[link(name = "objc")]
+    unsafe extern "C" {
+        fn objc_getClass(name: *const c_char) -> *mut Class;
+        fn objc_allocateClassPair(
+            superclass: *const Class,
+            name: *const c_char,
+            extra_bytes: usize,
+        ) -> *mut Class;
+        fn objc_registerClassPair(class: *mut Class);
+        fn class_addIvar(
+            class: *mut Class,
+            name: *const c_char,
+            size: usize,
+            alignment: u8,
+            types: *const c_char,
+        ) -> bool;
+        fn class_addMethod(
+            class: *mut Class,
+            name: Sel,
+            implementation: Imp,
+            types: *const c_char,
+        ) -> bool;
+        fn object_setInstanceVariable(
+            object: Id,
+            name: *const c_char,
+            value: *mut c_void,
+        ) -> *mut c_void;
+        fn object_getInstanceVariable(
+            object: Id,
+            name: *const c_char,
+            value: *mut *mut c_void,
+        ) -> *mut c_void;
+        fn sel_registerName(name: *const c_char) -> Sel;
+        fn objc_msgSend();
+    }
+
+    struct ScreenIndicator {
+        app: AppHandle,
+        state: Arc<Mutex<State>>,
+    }
+
+    #[derive(Default)]
+    struct State {
+        active: Option<Active>,
+        loss_handler: Option<LeaseLoss>,
+    }
+
+    struct Active {
+        lease_id: String,
+        generation: u64,
+        panels: Vec<Panel>,
+        refresh: Option<RefreshRegistration>,
+        loss_notified: bool,
+    }
+
+    #[derive(Clone, Copy)]
+    struct Panel {
+        object: usize,
+        frame: Rect,
+    }
+
+    struct RefreshRegistration {
+        observer: usize,
+        default_center: usize,
+        workspace_center: usize,
+        context: usize,
+    }
+
+    struct RefreshContext {
+        state: Weak<Mutex<State>>,
+    }
+
+    struct PresentationFailure {
+        error: String,
+        retained_panels: Vec<Panel>,
+        cleanup_uncertain: bool,
+    }
+
+    struct PanelCleanupFailure {
+        error: String,
+        retained_panels: Vec<Panel>,
+    }
+
+    pub(super) fn observer(app: &AppHandle) -> Result<Arc<dyn LeaseObserver>, String> {
+        // Fail at construction if the process cannot reach AppKit. Acquisition must never discover
+        // an unavailable presenter only after it has started to admit actions.
+        run_on_main(app, || unsafe {
+            required_class(b"NSPanel\0")?;
+            required_class(b"NSScreen\0")?;
+            required_class(b"NSTextField\0")?;
+            refresh_observer_class()?;
+            Ok(())
+        })?;
+
+        Ok(Arc::new(ScreenIndicator {
+            app: app.clone(),
+            state: Arc::new(Mutex::new(State::default())),
+        }))
+    }
+
+    impl LeaseObserver for ScreenIndicator {
+        fn on_loss(&self, handler: LeaseLoss) -> Result<(), String> {
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| "screen-use indicator state is poisoned".to_owned())?;
+            if state.loss_handler.is_some() {
+                return Err(
+                    "the screen-use indicator loss handler is already registered".to_owned(),
+                );
+            }
+            if state.active.is_some() {
+                return Err(
+                    "the screen-use indicator loss handler must be registered before use"
+                        .to_owned(),
+                );
+            }
+            state.loss_handler = Some(handler);
+            Ok(())
+        }
+
+        fn show(&self, lease: &LeaseNotice) -> Result<(), String> {
+            let lease_id = lease.lease_id.clone();
+            let generation = lease.generation;
+            // Expiry and every other loss path are broker-owned. Mirroring a timer here could hide
+            // the acknowledgement while the broker still has admission disabled but is clearing.
+            let _ = lease.expires_at_unix_ms;
+            let state = Arc::clone(&self.state);
+            let weak_state = Arc::downgrade(&state);
+            run_on_main(&self.app, move || unsafe {
+                let loss = 'prepare: {
+                    let mut state = state
+                        .lock()
+                        .map_err(|_| "screen-use indicator state is poisoned".to_owned())?;
+                    let handler = state.loss_handler.clone().ok_or_else(|| {
+                        "the screen-use indicator loss handler is not registered".to_owned()
+                    })?;
+                    if let Some(active) = state.active.as_ref() {
+                        if active.lease_id != lease_id || active.generation != generation {
+                            return Err(
+                                "another screen-control lease is already presented".to_owned()
+                            );
+                        }
+                        if active.loss_notified {
+                            return Err(
+                                "the screen-use indicator has reported lease loss".to_owned()
+                            );
+                        }
+                        confirm_panels_visible(&active.panels)?;
+                        return Ok(());
+                    }
+
+                    let frames = screen_frames()?;
+                    if frames.is_empty() {
+                        return Err(
+                            "no display is available for the screen-use indicator".to_owned()
+                        );
+                    }
+                    let panels = match make_visible_panels(&frames) {
+                        Ok(panels) => panels,
+                        Err(failure) if !failure.cleanup_uncertain => {
+                            return Err(failure.error);
+                        }
+                        Err(failure) => {
+                            state.active = Some(Active {
+                                lease_id: lease_id.clone(),
+                                generation,
+                                panels: failure.retained_panels,
+                                refresh: None,
+                                loss_notified: true,
+                            });
+                            break 'prepare Some((
+                                handler,
+                                lease_id.clone(),
+                                generation,
+                                failure.error,
+                            ));
+                        }
+                    };
+                    let refresh = match register_refresh_observer(weak_state) {
+                        Ok(refresh) => refresh,
+                        Err(error) => match remove_panels(panels) {
+                            Ok(()) => return Err(error),
+                            Err(cleanup) => {
+                                state.active = Some(Active {
+                                    lease_id: lease_id.clone(),
+                                    generation,
+                                    panels: cleanup.retained_panels,
+                                    refresh: None,
+                                    loss_notified: true,
+                                });
+                                break 'prepare Some((
+                                    handler,
+                                    lease_id.clone(),
+                                    generation,
+                                    format!("{error}; {}", cleanup.error),
+                                ));
+                            }
+                        },
+                    };
+                    state.active = Some(Active {
+                        lease_id,
+                        generation,
+                        panels,
+                        refresh: Some(refresh),
+                        loss_notified: false,
+                    });
+                    None
+                };
+                match loss {
+                    Some((handler, lease_id, generation, error)) => {
+                        let loss =
+                            handler(&lease_id, generation, LeaseLossReason::CleanupUncertain);
+                        Err(match loss {
+                            Ok(()) => error,
+                            Err(loss) => format!("{error}; {loss}"),
+                        })
+                    }
+                    None => Ok(()),
+                }
+            })
+        }
+
+        fn clear(&self, lease_id: &str) -> Result<(), String> {
+            let lease_id = lease_id.to_owned();
+            let state = Arc::clone(&self.state);
+            run_on_main(&self.app, move || unsafe {
+                let mut state = state
+                    .lock()
+                    .map_err(|_| "screen-use indicator state is poisoned".to_owned())?;
+                let Some(active) = state.active.as_ref() else {
+                    return Ok(());
+                };
+                if active.lease_id != lease_id {
+                    return Err("refusing to clear a different screen-control lease".to_owned());
+                }
+                let mut active = state.active.take().expect("active lease was just checked");
+                if let Some(refresh) = active.refresh.take() {
+                    unregister_refresh_observer(refresh);
+                }
+                match remove_panels(active.panels) {
+                    Ok(()) => Ok(()),
+                    Err(cleanup) => {
+                        active.panels = cleanup.retained_panels;
+                        active.loss_notified = true;
+                        state.active = Some(active);
+                        Err(cleanup.error)
+                    }
+                }
+            })
+        }
+    }
+
+    fn run_on_main<T, F>(app: &AppHandle, operation: F) -> Result<T, String>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> Result<T, String> + Send + 'static,
+    {
+        if unsafe { is_main_thread() } {
+            return operation();
+        }
+        let (sender, receiver) = mpsc::sync_channel(1);
+        app.run_on_main_thread(move || {
+            let _ = sender.send(operation());
+        })
+        .map_err(|error| format!("could not dispatch the screen-use indicator: {error}"))?;
+        receiver.recv().map_err(|_| {
+            "the screen-use indicator main-thread acknowledgement was lost".to_owned()
+        })?
+    }
+
+    unsafe fn is_main_thread() -> bool {
+        let thread = msg_id0(class(b"NSThread\0"), b"currentThread\0");
+        msg_bool0(thread, b"isMainThread\0")
+    }
+
+    unsafe fn screen_frames() -> Result<Vec<Rect>, String> {
+        let screens = msg_id0(required_class(b"NSScreen\0")?, b"screens\0");
+        if screens.is_null() {
+            return Err("AppKit did not return the current displays".to_owned());
+        }
+        let count = msg_usize0(screens, b"count\0");
+        let mut frames = Vec::with_capacity(count);
+        for index in 0..count {
+            let screen = msg_id_usize(screens, b"objectAtIndex:\0", index);
+            if screen.is_null() {
+                return Err("AppKit returned an invalid display".to_owned());
+            }
+            frames.push(msg_rect0(screen, b"frame\0"));
+        }
+        Ok(frames)
+    }
+
+    unsafe fn make_visible_panels(frames: &[Rect]) -> Result<Vec<Panel>, PresentationFailure> {
+        let mut panels = Vec::with_capacity(frames.len());
+        for frame in frames {
+            match make_panel(*frame) {
+                Ok(panel) => panels.push(panel),
+                Err(mut failure) => {
+                    if let Err(mut cleanup) = remove_panels(panels) {
+                        failure.error = format!("{}; {}", failure.error, cleanup.error);
+                        failure.retained_panels.append(&mut cleanup.retained_panels);
+                        failure.cleanup_uncertain = true;
+                    }
+                    return Err(failure);
+                }
+            }
+        }
+        if let Err(error) = confirm_panels_visible(&panels) {
+            return Err(cleanup_after_presentation_failure(error, panels));
+        }
+        Ok(panels)
+    }
+
+    unsafe fn make_panel(frame: Rect) -> Result<Panel, PresentationFailure> {
+        let panel_class = required_class(b"NSPanel\0").map_err(|error| PresentationFailure {
+            error,
+            retained_panels: Vec::new(),
+            cleanup_uncertain: false,
+        })?;
+        let panel = msg_id0(panel_class, b"alloc\0");
+        let panel = msg_id_rect_usize_usize_bool(
+            panel,
+            b"initWithContentRect:styleMask:backing:defer:\0",
+            frame,
+            NONACTIVATING_PANEL_MASK,
+            BACKING_STORE_BUFFERED,
+            false,
+        );
+        if panel.is_null() {
+            return Err(PresentationFailure {
+                error: "AppKit could not create a screen-use panel".to_owned(),
+                retained_panels: Vec::new(),
+                cleanup_uncertain: false,
+            });
+        }
+
+        // Retain ownership across every fallible configuration and cleanup operation.
+        msg_void_bool(panel, b"setReleasedWhenClosed:\0", false);
+        let owned = Panel {
+            object: panel as usize,
+            frame,
+        };
+        let result = configure_panel(panel, frame);
+        if let Err(error) = result {
+            return Err(cleanup_after_presentation_failure(error, vec![owned]));
+        }
+        Ok(owned)
+    }
+
+    unsafe fn cleanup_after_presentation_failure(
+        error: String,
+        panels: Vec<Panel>,
+    ) -> PresentationFailure {
+        match remove_panels(panels) {
+            Ok(()) => PresentationFailure {
+                error,
+                retained_panels: Vec::new(),
+                cleanup_uncertain: false,
+            },
+            Err(cleanup) => PresentationFailure {
+                error: format!("{error}; {}", cleanup.error),
+                retained_panels: cleanup.retained_panels,
+                cleanup_uncertain: true,
+            },
+        }
+    }
+
+    unsafe fn configure_panel(panel: Id, frame: Rect) -> Result<(), String> {
+        let clear = msg_id0(required_class(b"NSColor\0")?, b"clearColor\0");
+        msg_void_bool(panel, b"setOpaque:\0", false);
+        msg_void_id(panel, b"setBackgroundColor:\0", clear);
+        msg_void_bool(panel, b"setHasShadow:\0", false);
+        msg_void_bool(panel, b"setIgnoresMouseEvents:\0", true);
+        msg_void_bool(panel, b"setHidesOnDeactivate:\0", false);
+        msg_void_bool(panel, b"setCanHide:\0", false);
+        msg_void_bool(panel, b"setExcludedFromWindowsMenu:\0", true);
+        msg_void_bool(panel, b"setFloatingPanel:\0", true);
+        msg_void_bool(panel, b"setBecomesKeyOnlyIfNeeded:\0", false);
+        msg_void_isize(panel, b"setAnimationBehavior:\0", ANIMATION_BEHAVIOR_NONE);
+        msg_void_usize(panel, b"setCollectionBehavior:\0", COLLECTION_BEHAVIOR);
+        msg_void_isize(
+            panel,
+            b"setLevel:\0",
+            CGWindowLevelForKey(SCREEN_SAVER_WINDOW_LEVEL_KEY) as isize,
+        );
+
+        let local = Rect::new(0.0, 0.0, frame.size.width, frame.size.height);
+        let root = msg_id0(required_class(b"NSView\0")?, b"alloc\0");
+        let root = msg_id_rect(root, b"initWithFrame:\0", local);
+        if root.is_null() {
+            return Err("AppKit could not create the screen-use panel content".to_owned());
+        }
+        // Give the panel ownership immediately so every later error is cleaned up by closing it.
+        msg_void_id(panel, b"setContentView:\0", root);
+        msg_void0(root, b"release\0");
+        msg_void_bool(root, b"setAccessibilityElement:\0", false);
+
+        let black = msg_id0(required_class(b"NSColor\0")?, b"blackColor\0");
+        let yellow = msg_id4_f64(
+            required_class(b"NSColor\0")?,
+            b"colorWithSRGBRed:green:blue:alpha:\0",
+            1.0,
+            0.82,
+            0.0,
+            1.0,
+        );
+        add_border(root, local.size, 8.0, 0.0, black)?;
+        add_border(root, local.size, 4.0, 4.0, yellow)?;
+        add_label(root, local.size, yellow, black)?;
+
+        msg_void0(panel, b"displayIfNeeded\0");
+        msg_void0(panel, b"orderFrontRegardless\0");
+        msg_void0(panel, b"displayIfNeeded\0");
+        msg_void0(panel, b"flushWindow\0");
+        Ok(())
+    }
+
+    unsafe fn add_border(
+        root: Id,
+        size: Size,
+        thickness: f64,
+        inset: f64,
+        color: Id,
+    ) -> Result<(), String> {
+        let width = (size.width - inset * 2.0).max(0.0);
+        let height = (size.height - inset * 2.0).max(0.0);
+        let strips = [
+            Rect::new(inset, inset, width, thickness.min(height)),
+            Rect::new(
+                inset,
+                (size.height - inset - thickness).max(inset),
+                width,
+                thickness.min(height),
+            ),
+            Rect::new(inset, inset, thickness.min(width), height),
+            Rect::new(
+                (size.width - inset - thickness).max(inset),
+                inset,
+                thickness.min(width),
+                height,
+            ),
+        ];
+        for strip in strips {
+            add_colored_view(root, strip, color)?;
+        }
+        Ok(())
+    }
+
+    unsafe fn add_colored_view(root: Id, frame: Rect, color: Id) -> Result<(), String> {
+        let view = msg_id0(required_class(b"NSView\0")?, b"alloc\0");
+        let view = msg_id_rect(view, b"initWithFrame:\0", frame);
+        if view.is_null() {
+            return Err("AppKit could not create the screen-use halo".to_owned());
+        }
+        msg_void_bool(view, b"setWantsLayer:\0", true);
+        let layer = msg_id0(view, b"layer\0");
+        if layer.is_null() {
+            msg_void0(view, b"release\0");
+            return Err("AppKit could not create the screen-use halo layer".to_owned());
+        }
+        let cg_color = msg_id0(color, b"CGColor\0");
+        msg_void_id(layer, b"setBackgroundColor:\0", cg_color);
+        msg_void_id(root, b"addSubview:\0", view);
+        msg_void0(view, b"release\0");
+        Ok(())
+    }
+
+    unsafe fn add_label(
+        root: Id,
+        size: Size,
+        background: Id,
+        foreground: Id,
+    ) -> Result<(), String> {
+        let text = ns_string(MESSAGE)?;
+        let label = msg_id_id(
+            required_class(b"NSTextField\0")?,
+            b"labelWithString:\0",
+            text,
+        );
+        if label.is_null() {
+            return Err("AppKit could not create the screen-use label".to_owned());
+        }
+        let label_width = 270.0_f64.min((size.width - 24.0).max(0.0));
+        let label_height = 32.0_f64.min((size.height - 16.0).max(0.0));
+        let label_frame = Rect::new(
+            ((size.width - label_width) / 2.0).max(0.0),
+            (size.height - label_height - 8.0).max(0.0),
+            label_width,
+            label_height,
+        );
+        msg_void_rect(label, b"setFrame:\0", label_frame);
+        msg_void_bool(label, b"setDrawsBackground:\0", true);
+        msg_void_id(label, b"setBackgroundColor:\0", background);
+        msg_void_id(label, b"setTextColor:\0", foreground);
+        msg_void_bool(label, b"setBezeled:\0", false);
+        msg_void_bool(label, b"setEditable:\0", false);
+        msg_void_bool(label, b"setSelectable:\0", false);
+        msg_void_isize(label, b"setAlignment:\0", 1); // NSTextAlignmentCenter
+        let font = msg_id_f64(
+            required_class(b"NSFont\0")?,
+            b"boldSystemFontOfSize:\0",
+            16.0,
+        );
+        msg_void_id(label, b"setFont:\0", font);
+
+        // The label is exposed as static text, but neither it nor its panel can become key or
+        // first responder. Assistive technology can announce the use without moving focus.
+        let role = ns_string(b"AXStaticText\0")?;
+        msg_void_bool(label, b"setAccessibilityElement:\0", true);
+        msg_void_id(label, b"setAccessibilityRole:\0", role);
+        msg_void_id(label, b"setAccessibilityLabel:\0", text);
+        msg_void_id(label, b"setAccessibilityValue:\0", text);
+        msg_void_id(root, b"addSubview:\0", label);
+        Ok(())
+    }
+
+    unsafe fn confirm_panels_visible(panels: &[Panel]) -> Result<(), String> {
+        if panels.is_empty() {
+            return Err("no display is available for the screen-use indicator".to_owned());
+        }
+        for panel in panels {
+            let object = panel.object as Id;
+            msg_void0(object, b"displayIfNeeded\0");
+            msg_void0(object, b"flushWindow\0");
+            if !msg_bool0(object, b"isVisible\0") {
+                return Err("a screen-use halo is not visible".to_owned());
+            }
+            let number = msg_isize0(object, b"windowNumber\0");
+            if number <= 0 || window_server_reports_on_screen(number as u32) != Some(true) {
+                return Err("WindowServer did not composite a screen-use halo".to_owned());
+            }
+        }
+        Ok(())
+    }
+
+    unsafe fn window_server_reports_on_screen(window: u32) -> Option<bool> {
+        let list = CGWindowListCopyWindowInfo(WINDOW_LIST_OPTIONS, window);
+        if list.is_null() {
+            return None;
+        }
+        let present = CFArrayGetCount(list) > 0;
+        CFRelease(list);
+        Some(present)
+    }
+
+    unsafe fn remove_panels(panels: Vec<Panel>) -> Result<(), PanelCleanupFailure> {
+        let mut retained_panels = Vec::new();
+        for panel in panels {
+            let object = panel.object as Id;
+            let number = msg_isize0(object, b"windowNumber\0");
+            msg_void_id(object, b"orderOut:\0", std::ptr::null_mut());
+            msg_void0(object, b"close\0");
+            if msg_bool0(object, b"isVisible\0")
+                || (number > 0 && window_server_reports_on_screen(number as u32) != Some(false))
+            {
+                retained_panels.push(panel);
+            } else {
+                msg_void0(object, b"release\0");
+            }
+        }
+        if retained_panels.is_empty() {
+            Ok(())
+        } else {
+            Err(PanelCleanupFailure {
+                error: "WindowServer did not remove a screen-use halo".to_owned(),
+                retained_panels,
+            })
+        }
+    }
+
+    unsafe fn register_refresh_observer(
+        state: Weak<Mutex<State>>,
+    ) -> Result<RefreshRegistration, String> {
+        let observer_class = refresh_observer_class()?;
+        let default_center = msg_id0(
+            required_class(b"NSNotificationCenter\0")?,
+            b"defaultCenter\0",
+        );
+        let workspace = msg_id0(required_class(b"NSWorkspace\0")?, b"sharedWorkspace\0");
+        let workspace_center = msg_id0(workspace, b"notificationCenter\0");
+        if default_center.is_null() || workspace_center.is_null() {
+            return Err("AppKit did not provide display-change notifications".to_owned());
+        }
+        let screen_name = ns_string(SCREEN_PARAMETERS_CHANGED)?;
+        let space_name = ns_string(ACTIVE_SPACE_CHANGED)?;
+
+        let observer = msg_id0(observer_class, b"alloc\0");
+        let observer = msg_id0(observer, b"init\0");
+        if observer.is_null() {
+            return Err("AppKit could not create the display-change observer".to_owned());
+        }
+        let context = Box::into_raw(Box::new(RefreshContext { state }));
+        object_setInstanceVariable(
+            observer,
+            REFRESH_IVAR.as_ptr().cast(),
+            context.cast::<c_void>(),
+        );
+
+        let selector = selector(b"refresh:\0");
+        msg_void_id_id_id_id(
+            default_center,
+            b"addObserver:selector:name:object:\0",
+            observer,
+            selector as Id,
+            screen_name,
+            std::ptr::null_mut(),
+        );
+        msg_void_id_id_id_id(
+            workspace_center,
+            b"addObserver:selector:name:object:\0",
+            observer,
+            selector as Id,
+            space_name,
+            std::ptr::null_mut(),
+        );
+        Ok(RefreshRegistration {
+            observer: observer as usize,
+            default_center: default_center as usize,
+            workspace_center: workspace_center as usize,
+            context: context as usize,
+        })
+    }
+
+    unsafe fn unregister_refresh_observer(refresh: RefreshRegistration) {
+        let observer = refresh.observer as Id;
+        msg_void_id(refresh.default_center as Id, b"removeObserver:\0", observer);
+        msg_void_id(
+            refresh.workspace_center as Id,
+            b"removeObserver:\0",
+            observer,
+        );
+        object_setInstanceVariable(observer, REFRESH_IVAR.as_ptr().cast(), std::ptr::null_mut());
+        drop(Box::from_raw(refresh.context as *mut RefreshContext));
+        msg_void0(observer, b"release\0");
+    }
+
+    unsafe extern "C" fn refresh_callback(observer: Id, _command: Sel, _notification: Id) {
+        let mut context = std::ptr::null_mut();
+        object_getInstanceVariable(observer, REFRESH_IVAR.as_ptr().cast(), &mut context);
+        let Some(context) = (context as *const RefreshContext).as_ref() else {
+            return;
+        };
+        let Some(state) = context.state.upgrade() else {
+            return;
+        };
+        let loss = {
+            let Ok(mut state) = state.lock() else {
+                return;
+            };
+            let handler = state.loss_handler.clone();
+            let Some(active) = state.active.as_mut() else {
+                return;
+            };
+            if active.loss_notified {
+                return;
+            }
+
+            let refresh_result: Result<(), LeaseLossReason> = (|| {
+                let frames = screen_frames().map_err(|_| LeaseLossReason::PresentationLost)?;
+                if frames.is_empty() {
+                    return Err(LeaseLossReason::PresentationLost);
+                }
+
+                if active
+                    .panels
+                    .iter()
+                    .map(|panel| panel.frame)
+                    .eq(frames.iter().copied())
+                {
+                    for panel in &active.panels {
+                        let object = panel.object as Id;
+                        msg_void0(object, b"orderFrontRegardless\0");
+                        msg_void0(object, b"displayIfNeeded\0");
+                        msg_void0(object, b"flushWindow\0");
+                    }
+                    return confirm_panels_visible(&active.panels)
+                        .map_err(|_| LeaseLossReason::PresentationLost);
+                }
+
+                // Construct and confirm the replacement before disturbing the current panels.
+                let replacement = match make_visible_panels(&frames) {
+                    Ok(replacement) => replacement,
+                    Err(mut failure) => {
+                        let reason = if failure.cleanup_uncertain {
+                            active.panels.append(&mut failure.retained_panels);
+                            LeaseLossReason::CleanupUncertain
+                        } else {
+                            LeaseLossReason::PresentationLost
+                        };
+                        return Err(reason);
+                    }
+                };
+                let old = std::mem::replace(&mut active.panels, replacement);
+                match remove_panels(old) {
+                    Ok(()) => Ok(()),
+                    Err(mut cleanup) => {
+                        active.panels.append(&mut cleanup.retained_panels);
+                        Err(LeaseLossReason::CleanupUncertain)
+                    }
+                }
+            })();
+
+            let Err(reason) = refresh_result else {
+                return;
+            };
+            active.loss_notified = true;
+            handler.map(|handler| (handler, active.lease_id.clone(), active.generation, reason))
+        };
+
+        if let Some((handler, lease_id, generation, reason)) = loss {
+            let _ = handler(&lease_id, generation, reason);
+        }
+    }
+
+    unsafe fn refresh_observer_class() -> Result<Id, String> {
+        static OBSERVER_CLASS: OnceLock<usize> = OnceLock::new();
+        let class = *OBSERVER_CLASS.get_or_init(|| {
+            let name = b"LastCorpScreenIndicatorRefreshObserver\0";
+            let existing = class(name);
+            if !existing.is_null() {
+                return existing as usize;
+            }
+            let superclass = class(b"NSObject\0");
+            if superclass.is_null() {
+                return 0;
+            }
+            let new_class = objc_allocateClassPair(superclass.cast(), name.as_ptr().cast(), 0);
+            if new_class.is_null() {
+                return 0;
+            }
+            let alignment = std::mem::align_of::<*mut c_void>().trailing_zeros() as u8;
+            if !class_addIvar(
+                new_class,
+                REFRESH_IVAR.as_ptr().cast(),
+                std::mem::size_of::<*mut c_void>(),
+                alignment,
+                b"^v\0".as_ptr().cast(),
+            ) {
+                return 0;
+            }
+            let implementation: Imp =
+                std::mem::transmute::<unsafe extern "C" fn(Id, Sel, Id), Imp>(refresh_callback);
+            if !class_addMethod(
+                new_class,
+                selector(b"refresh:\0"),
+                implementation,
+                b"v@:@\0".as_ptr().cast(),
+            ) {
+                return 0;
+            }
+            objc_registerClassPair(new_class);
+            new_class as usize
+        });
+        if class == 0 {
+            Err("the AppKit display-change observer could not be registered".to_owned())
+        } else {
+            Ok(class as Id)
+        }
+    }
+
+    unsafe fn required_class(name: &'static [u8]) -> Result<Id, String> {
+        let class = class(name);
+        if class.is_null() {
+            let readable = std::str::from_utf8(&name[..name.len().saturating_sub(1)])
+                .unwrap_or("AppKit class");
+            Err(format!("{readable} is unavailable"))
+        } else {
+            Ok(class)
+        }
+    }
+
+    unsafe fn class(name: &'static [u8]) -> Id {
+        objc_getClass(name.as_ptr().cast()).cast()
+    }
+
+    unsafe fn selector(name: &'static [u8]) -> Sel {
+        sel_registerName(name.as_ptr().cast())
+    }
+
+    unsafe fn ns_string(bytes: &'static [u8]) -> Result<Id, String> {
+        let string = msg_id_ptr(
+            required_class(b"NSString\0")?,
+            b"stringWithUTF8String:\0",
+            bytes.as_ptr().cast(),
+        );
+        if string.is_null() {
+            Err("AppKit could not encode the screen-use text".to_owned())
+        } else {
+            Ok(string)
+        }
+    }
+
+    macro_rules! message_function {
+        ($type:ty) => {
+            std::mem::transmute::<*const (), $type>(objc_msgSend as *const ())
+        };
+    }
+
+    unsafe fn msg_id0(receiver: Id, name: &'static [u8]) -> Id {
+        message_function!(unsafe extern "C" fn(Id, Sel) -> Id)(receiver, selector(name))
+    }
+
+    unsafe fn msg_bool0(receiver: Id, name: &'static [u8]) -> bool {
+        message_function!(unsafe extern "C" fn(Id, Sel) -> bool)(receiver, selector(name))
+    }
+
+    unsafe fn msg_isize0(receiver: Id, name: &'static [u8]) -> isize {
+        message_function!(unsafe extern "C" fn(Id, Sel) -> isize)(receiver, selector(name))
+    }
+
+    unsafe fn msg_usize0(receiver: Id, name: &'static [u8]) -> usize {
+        message_function!(unsafe extern "C" fn(Id, Sel) -> usize)(receiver, selector(name))
+    }
+
+    unsafe fn msg_id_id(receiver: Id, name: &'static [u8], value: Id) -> Id {
+        message_function!(unsafe extern "C" fn(Id, Sel, Id) -> Id)(receiver, selector(name), value)
+    }
+
+    unsafe fn msg_id_ptr(receiver: Id, name: &'static [u8], value: *const c_char) -> Id {
+        message_function!(unsafe extern "C" fn(Id, Sel, *const c_char) -> Id)(
+            receiver,
+            selector(name),
+            value,
+        )
+    }
+
+    unsafe fn msg_id_usize(receiver: Id, name: &'static [u8], value: usize) -> Id {
+        message_function!(unsafe extern "C" fn(Id, Sel, usize) -> Id)(
+            receiver,
+            selector(name),
+            value,
+        )
+    }
+
+    unsafe fn msg_id_f64(receiver: Id, name: &'static [u8], value: f64) -> Id {
+        message_function!(unsafe extern "C" fn(Id, Sel, f64) -> Id)(receiver, selector(name), value)
+    }
+
+    unsafe fn msg_id4_f64(
+        receiver: Id,
+        name: &'static [u8],
+        first: f64,
+        second: f64,
+        third: f64,
+        fourth: f64,
+    ) -> Id {
+        message_function!(unsafe extern "C" fn(Id, Sel, f64, f64, f64, f64) -> Id)(
+            receiver,
+            selector(name),
+            first,
+            second,
+            third,
+            fourth,
+        )
+    }
+
+    unsafe fn msg_id_rect(receiver: Id, name: &'static [u8], rect: Rect) -> Id {
+        message_function!(unsafe extern "C" fn(Id, Sel, Rect) -> Id)(receiver, selector(name), rect)
+    }
+
+    unsafe fn msg_id_rect_usize_usize_bool(
+        receiver: Id,
+        name: &'static [u8],
+        rect: Rect,
+        first: usize,
+        second: usize,
+        third: bool,
+    ) -> Id {
+        message_function!(unsafe extern "C" fn(Id, Sel, Rect, usize, usize, bool) -> Id)(
+            receiver,
+            selector(name),
+            rect,
+            first,
+            second,
+            third,
+        )
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    unsafe fn msg_rect0(receiver: Id, name: &'static [u8]) -> Rect {
+        unsafe extern "C" {
+            fn objc_msgSend_stret();
+        }
+        let mut result = Rect::new(0.0, 0.0, 0.0, 0.0);
+        let function = std::mem::transmute::<*const (), unsafe extern "C" fn(*mut Rect, Id, Sel)>(
+            objc_msgSend_stret as *const (),
+        );
+        function(&mut result, receiver, selector(name));
+        result
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    unsafe fn msg_rect0(receiver: Id, name: &'static [u8]) -> Rect {
+        message_function!(unsafe extern "C" fn(Id, Sel) -> Rect)(receiver, selector(name))
+    }
+
+    unsafe fn msg_void0(receiver: Id, name: &'static [u8]) {
+        message_function!(unsafe extern "C" fn(Id, Sel))(receiver, selector(name));
+    }
+
+    unsafe fn msg_void_id(receiver: Id, name: &'static [u8], value: Id) {
+        message_function!(unsafe extern "C" fn(Id, Sel, Id))(receiver, selector(name), value);
+    }
+
+    unsafe fn msg_void_bool(receiver: Id, name: &'static [u8], value: bool) {
+        message_function!(unsafe extern "C" fn(Id, Sel, bool))(receiver, selector(name), value);
+    }
+
+    unsafe fn msg_void_isize(receiver: Id, name: &'static [u8], value: isize) {
+        message_function!(unsafe extern "C" fn(Id, Sel, isize))(receiver, selector(name), value);
+    }
+
+    unsafe fn msg_void_usize(receiver: Id, name: &'static [u8], value: usize) {
+        message_function!(unsafe extern "C" fn(Id, Sel, usize))(receiver, selector(name), value);
+    }
+
+    unsafe fn msg_void_rect(receiver: Id, name: &'static [u8], value: Rect) {
+        message_function!(unsafe extern "C" fn(Id, Sel, Rect))(receiver, selector(name), value);
+    }
+
+    unsafe fn msg_void_id_id_id_id(
+        receiver: Id,
+        name: &'static [u8],
+        first: Id,
+        second: Id,
+        third: Id,
+        fourth: Id,
+    ) {
+        message_function!(unsafe extern "C" fn(Id, Sel, Id, Id, Id, Id))(
+            receiver,
+            selector(name),
+            first,
+            second,
+            third,
+            fourth,
+        );
+    }
+}

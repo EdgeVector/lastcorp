@@ -44,6 +44,7 @@ pub const GUIDE: &str = "\
 - stop {id} : stop an agent under you, and everyone under it. The open cards and projects of an employee go to its boss, also a project that waits for review.
 - charter {} : read the company charter.
 - app {app, args, stdin?} : run an installed app's command line, for example {\"app\":\"brain\",\"args\":[\"ask\",\"...\"]}.
+- screen_control {kind, ...} : perform one visible, bounded macOS screen action during this authenticated turn. Fixed kinds are move_pointer, left_click, key_press and scroll.
 - work {repo, paths?} : who else is working on a repository right now: the owner's current situation notes, claims, unfinished work in worktrees on this machine, and open pull requests. With paths (files or directories you want to change) it says whether anyone is in the way.
 - claim {repo, topic, paths} : tell every other agent on this machine that you, or the agents under you, are changing these files. A claim covers everyone under the agent that made it. topic is a short lowercase name for the change. It lasts two hours; repeat it to renew it or add paths. release {repo, topic} : end it when the change is merged or given up.
 - github_clone {repo} : clone owner/name into your desk (or fetch it again).
@@ -921,6 +922,9 @@ pub async fn handle(
         }
         "charter" => Ok(json!({"charter": company::read_charter(db).await?.map(|(t, _)| t)})),
         "app" => app(rt, args).await,
+        "screen_control" => crate::provider_host::screen_control(args.clone())
+            .await
+            .map_err(|message| error(503, "screen_control", message)),
         "work" => crate::work::look(db, me, args).await,
         "claim" => crate::work::claim(db, me, args).await,
         "release" => crate::work::release(me, args).await,

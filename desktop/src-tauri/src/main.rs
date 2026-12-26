@@ -12,6 +12,8 @@ mod flow;
 mod installer;
 mod lastdb;
 mod native;
+mod screen_control;
+mod screen_indicator;
 mod status;
 mod tools;
 mod update;
@@ -42,6 +44,10 @@ fn main() {
         .setup(|app| {
             flow::begin(app.handle().clone());
             native::begin(app.handle())?;
+            let observer =
+                screen_indicator::observer(app.handle()).map_err(std::io::Error::other)?;
+            let screen_control = screen_control::begin(observer).map_err(std::io::Error::other)?;
+            app.manage(screen_control);
             update::begin(app.handle());
             Ok(())
         })
@@ -49,6 +55,9 @@ fn main() {
         .expect("the LastCorp window could not start");
     app.run(|handle, event| match event {
         RunEvent::Exit => {
+            if let Some(screen_control) = handle.try_state::<screen_control::ScreenControl>() {
+                screen_control.stop();
+            }
             flow::stop_company(handle);
             // A newer build that is downloaded and checked takes this one's place now.
             update::finish(handle);

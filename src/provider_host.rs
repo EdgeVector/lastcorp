@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+#[cfg(target_os = "macos")]
+use std::ffi::{c_void, CString};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write as _};
 use std::os::fd::AsRawFd;
@@ -17,7 +19,7 @@ use std::sync::{
     atomic::{AtomicI32, AtomicUsize, Ordering},
     Arc, Mutex, OnceLock,
 };
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{watch, Semaphore};
@@ -38,6 +40,9 @@ const LABEL: &str = "com.lastdb.lastcorp.provider-host";
 const MAX_COORDINATORS: usize = 256;
 /// The kind of a frame that carries one step of a turn that is still running.
 const PROGRESS: &str = "progress";
+const SCREEN_PROTOCOL: u32 = 1;
+const SCREEN_LEASE_MS: u64 = 5_000;
+const SCREEN_WIRE_LIMIT: usize = 4 * 1024;
 static PRIVATE_APP_DATA: OnceLock<PathBuf> = OnceLock::new();
 static PROCESS_IDENTITY: OnceLock<ProcessIdentity> = OnceLock::new();
 static OUTCOME_BARRIER: Mutex<()> = Mutex::new(());
@@ -152,6 +157,51 @@ struct Request {
     coordinator: Option<Coordinator>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     native: Option<Value>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum ScreenAction {
+    MovePointer { x: i32, y: i32 },
+    LeftClick { x: i32, y: i32 },
+    KeyPress { key_code: u16, modifiers: u8 },
+    Scroll { delta_y: i32 },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScreenState {
+    protocol: u32,
+    pid: u32,
+    socket: String,
+    auth: String,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum ScreenRequest<'a> {
+    Acquire {
+        auth: &'a str,
+        lease_id: &'a str,
+        expires_at_unix_ms: u64,
+    },
+    Action {
+        auth: &'a str,
+        lease_id: &'a str,
+        action: &'a ScreenAction,
+    },
+    Release {
+        auth: &'a str,
+        lease_id: &'a str,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScreenReply {
+    ok: bool,
+    #[serde(default)]
+    error: String,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -855,6 +905,115 @@ fn peer(stream: &UnixStream) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+fn peer_pid(stream: &UnixStream) -> Result<libc::pid_t, String> {
+    let mut pid = 0 as libc::pid_t;
+    let mut length = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+    let result = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_LOCAL,
+            libc::LOCAL_PEERPID,
+            (&mut pid as *mut libc::pid_t).cast(),
+            &mut length,
+        )
+    };
+    if result != 0 || length as usize != std::mem::size_of::<libc::pid_t>() || pid <= 0 {
+        return Err("Cannot identify screen-control peer process".into());
+    }
+    Ok(pid)
+}
+
+#[cfg(target_os = "macos")]
+fn signed_process(pid: libc::pid_t, identifier: &str) -> Result<(), String> {
+    type Cf = *const c_void;
+    type MutableCf = *mut c_void;
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFStringCreateWithCString(allocator: Cf, text: *const libc::c_char, encoding: u32)
+            -> Cf;
+        fn CFNumberCreate(allocator: Cf, number_type: i32, value: *const c_void) -> Cf;
+        fn CFDictionaryCreate(
+            allocator: Cf,
+            keys: *const Cf,
+            values: *const Cf,
+            count: libc::c_long,
+            key_callbacks: Cf,
+            value_callbacks: Cf,
+        ) -> Cf;
+        fn CFRelease(value: Cf);
+    }
+    #[link(name = "Security", kind = "framework")]
+    unsafe extern "C" {
+        static kSecGuestAttributePid: Cf;
+        fn SecCodeCopyGuestWithAttributes(
+            host: Cf,
+            attributes: Cf,
+            flags: u32,
+            guest: *mut MutableCf,
+        ) -> i32;
+        fn SecRequirementCreateWithString(text: Cf, flags: u32, requirement: *mut MutableCf)
+            -> i32;
+        fn SecCodeCheckValidity(code: Cf, flags: u32, requirement: Cf) -> i32;
+    }
+
+    let requirement = format!(
+        "identifier \"{identifier}\" and anchor apple generic and certificate leaf[subject.OU] = \"AMF33YZX7Z\""
+    );
+    let requirement = CString::new(requirement).map_err(|_| "Invalid code requirement")?;
+    const UTF8: u32 = 0x0800_0100;
+    const SINT32: i32 = 3;
+    unsafe {
+        let number = CFNumberCreate(
+            std::ptr::null(),
+            SINT32,
+            (&pid as *const libc::pid_t).cast(),
+        );
+        let text = CFStringCreateWithCString(std::ptr::null(), requirement.as_ptr(), UTF8);
+        if number.is_null() || text.is_null() {
+            if !number.is_null() {
+                CFRelease(number);
+            }
+            if !text.is_null() {
+                CFRelease(text);
+            }
+            return Err("Cannot construct screen-control identity requirement".into());
+        }
+        let key = kSecGuestAttributePid;
+        let attributes = CFDictionaryCreate(
+            std::ptr::null(),
+            &key,
+            &number,
+            1,
+            std::ptr::null(),
+            std::ptr::null(),
+        );
+        let mut code: MutableCf = std::ptr::null_mut();
+        let mut rule: MutableCf = std::ptr::null_mut();
+        let copied = !attributes.is_null()
+            && SecCodeCopyGuestWithAttributes(std::ptr::null(), attributes, 0, &mut code) == 0;
+        let parsed = SecRequirementCreateWithString(text, 0, &mut rule) == 0;
+        let valid =
+            copied && parsed && SecCodeCheckValidity(code.cast_const(), 0, rule.cast_const()) == 0;
+        if !attributes.is_null() {
+            CFRelease(attributes);
+        }
+        if !code.is_null() {
+            CFRelease(code.cast_const());
+        }
+        if !rule.is_null() {
+            CFRelease(rule.cast_const());
+        }
+        CFRelease(number);
+        CFRelease(text);
+        if valid {
+            Ok(())
+        } else {
+            Err("Screen control refused an unsigned or unexpected peer identity".into())
+        }
+    }
+}
+
 fn forbidden_directory(path: &Path) -> bool {
     let Ok(home) = PathBuf::from(crate::config_env::home_dir()).canonicalize() else {
         return true;
@@ -1371,6 +1530,183 @@ impl Drop for Active {
     }
 }
 
+fn screen_state_path(data: &Path) -> PathBuf {
+    data.join("screen-control.json")
+}
+
+fn read_screen_state(data: &Path) -> Result<ScreenState, String> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(screen_state_path(data))
+        .map_err(|_| "LastCorp screen control is unavailable")?;
+    let metadata = file
+        .metadata()
+        .map_err(|_| "Cannot inspect LastCorp screen-control state")?;
+    if !metadata.is_file()
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.mode() & 0o077 != 0
+        || metadata.len() == 0
+        || metadata.len() > SCREEN_WIRE_LIMIT as u64
+    {
+        return Err("LastCorp screen-control state is not private".into());
+    }
+    let mut bytes = Vec::new();
+    file.take(SCREEN_WIRE_LIMIT as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "Cannot read LastCorp screen-control state")?;
+    let state: ScreenState =
+        serde_json::from_slice(&bytes).map_err(|_| "LastCorp screen-control state is invalid")?;
+    if state.protocol != SCREEN_PROTOCOL
+        || state.pid == 0
+        || state.pid > i32::MAX as u32
+        || state.auth.len() != 64
+        || !state.auth.bytes().all(|byte| byte.is_ascii_hexdigit())
+        || !Path::new(&state.socket).is_absolute()
+    {
+        return Err("LastCorp screen-control state is incompatible".into());
+    }
+    Ok(state)
+}
+
+async fn write_screen_frame<T: Serialize>(
+    stream: &mut UnixStream,
+    value: &T,
+) -> Result<(), String> {
+    let bytes = serde_json::to_vec(value).map_err(|_| "Cannot encode screen-control request")?;
+    if bytes.is_empty() || bytes.len() > SCREEN_WIRE_LIMIT {
+        return Err("Screen-control request exceeds its bound".into());
+    }
+    tokio::time::timeout(Duration::from_secs(2), async {
+        stream.write_u32(bytes.len() as u32).await?;
+        stream.write_all(&bytes).await
+    })
+    .await
+    .map_err(|_| "LastCorp screen control did not accept its request")?
+    .map_err(|_| "LastCorp screen-control connection ended".into())
+}
+
+async fn read_screen_frame(stream: &mut UnixStream) -> Result<ScreenReply, String> {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let length = stream
+            .read_u32()
+            .await
+            .map_err(|_| "LastCorp screen-control connection ended")? as usize;
+        if length == 0 || length > SCREEN_WIRE_LIMIT {
+            return Err("LastCorp screen-control reply exceeds its bound".into());
+        }
+        let mut bytes = vec![0; length];
+        stream
+            .read_exact(&mut bytes)
+            .await
+            .map_err(|_| "LastCorp screen-control connection ended")?;
+        serde_json::from_slice(&bytes)
+            .map_err(|_| "LastCorp screen-control reply is invalid".into())
+    })
+    .await
+    .map_err(|_| "LastCorp screen control did not answer")?
+}
+
+fn screen_reply(reply: ScreenReply, stage: &str) -> Result<(), String> {
+    if reply.ok {
+        Ok(())
+    } else if reply.error.is_empty() {
+        Err(format!("LastCorp screen control refused {stage}"))
+    } else {
+        Err(reply.error)
+    }
+}
+
+fn validate_screen_action(action: &ScreenAction) -> Result<(), String> {
+    let coordinate = |value: i32| (-32_768..=32_768).contains(&value);
+    match action {
+        ScreenAction::MovePointer { x, y } | ScreenAction::LeftClick { x, y }
+            if coordinate(*x) && coordinate(*y) =>
+        {
+            Ok(())
+        }
+        ScreenAction::KeyPress {
+            key_code,
+            modifiers,
+        } if *key_code <= 127 && *modifiers & !0x0f == 0 => Ok(()),
+        ScreenAction::Scroll { delta_y } if (1..=10).contains(&delta_y.abs()) => Ok(()),
+        _ => Err("Screen-control action is outside its fixed bounds".into()),
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn relay_screen_action(action: &ScreenAction) -> Result<Value, String> {
+    validate_screen_action(action)?;
+    let data = private_app_data().ok_or("Native host has no app state binding")?;
+    let state = read_screen_state(data)?;
+    let mut stream =
+        tokio::time::timeout(Duration::from_secs(2), UnixStream::connect(&state.socket))
+            .await
+            .map_err(|_| "LastCorp screen control is unavailable")?
+            .map_err(|_| "LastCorp screen control is unavailable")?;
+    peer(&stream)?;
+    let pid = peer_pid(&stream)?;
+    if pid as u32 != state.pid {
+        return Err("LastCorp screen-control process identity changed".into());
+    }
+    signed_process(pid, "com.edgevector.lastcorp.desktop")?;
+
+    let lease_id = Uuid::new_v4().to_string();
+    let expires_at_unix_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| "Cannot establish screen-control lease time")?
+        .as_millis()
+        .try_into()
+        .map_err(|_| "Cannot establish screen-control lease time")?;
+    let expires_at_unix_ms = expires_at_unix_ms + SCREEN_LEASE_MS;
+    write_screen_frame(
+        &mut stream,
+        &ScreenRequest::Acquire {
+            auth: &state.auth,
+            lease_id: &lease_id,
+            expires_at_unix_ms,
+        },
+    )
+    .await?;
+    screen_reply(read_screen_frame(&mut stream).await?, "the visible lease")?;
+    write_screen_frame(
+        &mut stream,
+        &ScreenRequest::Action {
+            auth: &state.auth,
+            lease_id: &lease_id,
+            action,
+        },
+    )
+    .await?;
+    screen_reply(read_screen_frame(&mut stream).await?, "the bounded action")?;
+    write_screen_frame(
+        &mut stream,
+        &ScreenRequest::Release {
+            auth: &state.auth,
+            lease_id: &lease_id,
+        },
+    )
+    .await?;
+    screen_reply(read_screen_frame(&mut stream).await?, "lease release")?;
+    Ok(json!({"screen_control":"completed"}))
+}
+
+#[cfg(not(target_os = "macos"))]
+async fn relay_screen_action(_action: &ScreenAction) -> Result<Value, String> {
+    Err("Screen control is available only in signed LastCorp for macOS".into())
+}
+
+pub async fn screen_control(payload: Value) -> Result<Value, String> {
+    let action: ScreenAction =
+        serde_json::from_value(payload).map_err(|_| "Screen-control action is invalid")?;
+    validate_screen_action(&action)?;
+    native_call(
+        "screen_control",
+        serde_json::to_value(action).map_err(|_| "Cannot encode screen-control action")?,
+    )
+    .await
+}
+
 async fn native_call(operation: &str, payload: Value) -> Result<Value, String> {
     let data = data_dir(&[])?;
     let state = read_state(&data)?;
@@ -1545,7 +1881,7 @@ async fn connection(
     }
     if matches!(
         request.operation.as_str(),
-        "app_delivery" | "start_coordinator"
+        "app_delivery" | "start_coordinator" | "screen_control"
     ) {
         refresh_provider_outcomes(&lifecycle, &owned_receipts)?;
         let coordinator = request
@@ -1565,6 +1901,12 @@ async fn connection(
                 != Some(coordinator.start_marker.as_str())
         {
             return Err("Native effect client identity changed".into());
+        }
+        if request.operation == "screen_control" {
+            #[cfg(target_os = "macos")]
+            signed_process(coordinator.pid as libc::pid_t, "com.edgevector.lastcorp")?;
+            #[cfg(not(target_os = "macos"))]
+            return Err("Screen control requires the signed LastCorp macOS runtime".into());
         }
         let payload = request
             .native
@@ -1614,6 +1956,10 @@ async fn connection(
                 &payload["request"],
             )
             .await
+        } else if request.operation == "screen_control" {
+            let action: ScreenAction = serde_json::from_value(payload.clone())
+                .map_err(|_| "Screen-control action is invalid")?;
+            relay_screen_action(&action).await
         } else {
             let result = native_app_host::start_coordinator(data, payload).await;
             // A failed response can follow a successful spawn. Reload the

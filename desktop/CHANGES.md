@@ -7,6 +7,7 @@ company, one line for each thing they can see. The top section is the version in
 
 ## 0.8.0
 
+- LastCorp can now perform an explicitly visible, short screen-control action itself, so macOS attributes Accessibility access to the signed LastCorp app and its icon.
 - LastCorp restarts itself when an update is ready. It waits until you are not at its window, starts again behind your other apps, and leaves a window that you closed closed.
 - While you are at the window, the update waits. Restart to update in the menu bar item still installs it at once.
 
