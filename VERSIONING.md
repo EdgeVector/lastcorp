@@ -247,3 +247,13 @@ macOS no longer asks again about Photos, iCloud Drive or the media library after
 CI signs the darwin-arm64 release binary with the Developer ID (identifier `com.edgevector.lastcorp`, secure timestamp) before the checksum is taken. A run that cannot read the signing secrets, such as a pull request from a fork, leaves the linker's signature and says so in its summary. A source build is not signed.
 
 An agent with full access is told to stay out of iCloud Drive, the Photos library and the media library as well as the folders named before, and not to run `find`, `mdfind` or `mdls` over the home folder. Commands other than the new `provider-host launch`, schemas, keys, access grants, dependencies and stored records are unchanged.
+
+## 0.19.0
+
+Every employee has a board: cards in Next, Doing, Waiting and Done, in the new schema `lastcorp/Card`. A card is one record with its own id; `board` (the employee's id) and `state` are alternate keys. New agent tools `board`, `card`, `card_update` and `card_drop`; new commands `lastcorp board` and `lastcorp card`; new page **Boards**.
+
+Incompatible for agents: an employee that starts a worker with `spawn` names a `card` on its board, and a call without one is refused with the list of its open cards. The new worker, its first mail and the card's move to Doing are one write. Hiring an employee and a worker's own helpers need none. `ask_owner` takes an optional `card` and moves it to Waiting with the question. `assign` with wake `off` answers with the open cards. When an employee is stopped or leaves, its open cards go to the nearest boss who is here.
+
+The agent record gains an optional `card`. An older version ignores it and the card records; an agent record that an older version rewrites loses its `card`.
+
+The manifest no longer declares `lastcorp/WorkItem`, which nothing has read or written since 0.7.0, and the app no longer asks for access to it. Dependencies and the other schemas are unchanged.

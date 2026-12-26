@@ -71,9 +71,10 @@ jq -e --arg version "$want_version" '
   and ([.schemas[] | select(marks != {}) | {(.name): marks}] | add == {
         "ActionLedger": {"actor_id": {"alternate_key": true}},
         "CommMessage": {"thread_id": {"alternate_key": {"order_by": [{"field": "sent_at", "order": "largest_first"}]}}},
-        "WorkItem": {"finished": {"alternate_key": {"order_by": ["owner_agent"]}}, "finished_at": {"sorted": "largest_first"}}})
+        "Card": {"board": {"alternate_key": {"order_by": ["state", {"field": "moved_at", "order": "largest_first"}]}},
+                 "state": {"alternate_key": {"order_by": [{"field": "moved_at", "order": "largest_first"}]}}}})
   and ([.schemas[] | select(.name == "CommMessage") | .fields.sent_at.type] == ["date_time"])
-  and ([.schemas[] | select(.name == "WorkItem") | .fields | [.finished.type, .finished_at.type]] == [["boolean", {"one_of": ["date_time", "null"]}]])
+  and ([.schemas[] | select(.name == "Card") | .fields.moved_at.type] == ["date_time"])
   and (.install.links == [{"source": "dist/lastcorp", "command": "lastcorp"}])
   and ([.install.prepare[], .install.probe[], .install.post_install[]] | all((.timeout_ms | type == "number" and . == floor and . >= 1000 and . <= 600000)))
   and (.install.probe | map(.argv) == [["./dist/lastcorp", "--version"]])

@@ -56,6 +56,12 @@ jq -e '.agent.last_error != null and (.agent.alarms | map(.id) | index("retry") 
 curl -fsS "http://127.0.0.1:$port/" >"$evidence/page.html"
 curl -fsS "http://127.0.0.1:$port/api/agents/ceo" >"$evidence/api-agent-ceo.json"
 capture owner-mail "$bin" mail
+# A card that the owner asks for: on the board, on the page's list, and as mail to the employee.
+"$bin" card ceo "CI check: write the plan" >"$evidence/card.json"
+card=$(jq -er '.card | select(.state == "next" and .asked_by == "owner") | .card_id' "$evidence/card.json")
+"$bin" board ceo --json | jq -e --arg id "$card" '[.cards[] | select(.card_id == $id)] | length == 1' >/dev/null
+curl -fsS "http://127.0.0.1:$port/api/boards" | jq -e --arg id "$card" '.cards | map(.card_id) | index($id) != null' >/dev/null
+"$bin" inspect ceo | jq -e --arg id "$card" '[.mail[] | select(.body | contains($id))] | length == 1' >/dev/null
 # A second, read-only process sees the same files through LastDB even though it
 # has no access to an original pathname. Include a multi-batch binary and a retry.
 base="http://127.0.0.1:$port"
