@@ -5,6 +5,11 @@ an update that is ready, else the notes of the version that runs. Write for the 
 company, one line for each thing they can see. The top section is the version in
 `src-tauri/tauri.conf.json`; the desktop workflow checks that.
 
+## 0.7.0
+
+- The page takes the look of LastCorp for iPhone (with LastCorp 0.18.0 or newer): a dark sidebar that runs to the top of the window, an avatar and a status line for each employee, and a bar that shows how many are working.
+- Move the window by the top of the sidebar or by the top of a conversation.
+
 ## 0.6.0
 
 - Sign in with Claude, Google (Antigravity) or Grok as well as ChatGPT, on the first start. The page offers them when your LastCorp can work with them (0.14.0 or newer). Grok works only after you give your employees full access to this Mac.

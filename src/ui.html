@@ -5,13 +5,13 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>LastCorp</title>
 <style>
-  /* EdgeVector website tokens (edgevector-website src/marketing/interior.css). */
-  :root { --paper:#f1f2ef; --ink:#181b19; --muted:#626960; --line:#181b1930; --card:#f8f9f6; --lime:#d3ff68; --pink:#ed49c5; --teal:#28dfc5; --hover:#354335; }
+  /* The colors of LastCorp for iPhone (ios/LastCorp/Theme.swift). Charcoal is the dark
+     surface and ink is the text on light surfaces. Lime is a fill with ink on top, or an
+     accent on charcoal; it is never text on paper or white. */
+  :root { --paper:#f1f2ef; --ink:#181b19; --muted:#586253; --line:#cfd2cc; --card:#fff; --lime:#d3ff68; --pink:#ed49c5; --teal:#28dfc5; --hover:#354335; --wash:#e4e6e1;
+    --charcoal:#2f3432; --charcoal2:#3d4340; --charcoal3:#535a56; --dim:#b9bfb6; }
   * { box-sizing: border-box; }
-  body { margin:0; font:15px/1.5 Arial, Helvetica, sans-serif; color:var(--ink); background:var(--paper); font-synthesis:none; }
-  header { display:flex; align-items:center; gap:18px; padding:14px 24px; border-bottom:1px solid var(--line); background:var(--paper); position:sticky; top:0; z-index:2; }
-  header h1 { font-size:22px; font-weight:600; letter-spacing:-.05em; margin:0; }
-  header nav { margin-left:auto; display:flex; gap:8px; }
+  body { margin:0; font:15px/1.5 -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif; color:var(--ink); background:var(--paper); font-synthesis:none; }
   button { font:inherit; font-size:14px; border:1px solid var(--ink); background:transparent; color:var(--ink); padding:7px 18px; border-radius:30px; cursor:pointer; transition:background .2s, color .2s, transform .2s; }
   button:hover { background:var(--ink); color:var(--paper); }
   button.primary { background:var(--ink); color:var(--paper); }
@@ -19,34 +19,71 @@
   button.danger { border-color:var(--pink); color:#b0168f; }
   button.danger:hover { background:var(--pink); color:var(--ink); }
   body { height:100vh; display:flex; flex-direction:column; }
-  main { flex:1; min-height:0; display:grid; grid-template-columns:240px minmax(0,1fr); }
-  #tree { border-right:1px solid var(--line); padding:16px 10px; overflow:auto; }
-  .node { width:100%; text-align:left; border:0; padding:6px 10px; border-radius:20px; cursor:pointer; display:flex; gap:9px; align-items:center; }
-  .node:hover { background:#e4e6e1; color:var(--ink); }
-  .node.sel { background:var(--ink); color:var(--paper); }
-  .node .name { font-weight:600; letter-spacing:-.01em; }
-  .dot { width:9px; height:9px; border-radius:50%; display:inline-block; flex:none; background:#b7bcb4; }
-  .dot.working { background:var(--lime); box-shadow:0 0 0 1px var(--ink); }
-  .dot.turn { background:var(--teal); box-shadow:0 0 0 3px #28dfc540; }
-  .dot.left { background:transparent; box-shadow:inset 0 0 0 1px #b7bcb4; }
-  #detail { padding:26px 34px; overflow:auto; }
-  h2 { font-size:clamp(30px,3.2vw,44px); font-weight:600; letter-spacing:-.06em; line-height:1.05; margin:0 0 8px; }
-  h3 { display:flex; align-items:center; gap:10px; font:12px/1.5 monospace; letter-spacing:1px; text-transform:uppercase; color:var(--ink); margin:28px 0 10px; }
-  h3:before { content:''; width:20px; height:1px; background:currentColor; }
+  main { flex:1; min-height:0; display:grid; grid-template-columns:292px minmax(0,1fr); }
+
+  /* The company: who is here, who works, and what each one says it is doing. */
+  #side { --surface:var(--charcoal); background:var(--charcoal); color:var(--paper); display:flex; flex-direction:column; min-height:0; }
+  #sideHead { padding:18px 18px 12px; user-select:none; -webkit-user-select:none; cursor:default; }
+  /* In LastCorp's Mac app the sidebar runs to the top of the window, under the window buttons. */
+  .windowed #sideHead { padding-top:44px; }
+  .brand { font-size:11px; font-weight:700; letter-spacing:1.4px; color:var(--lime); }
+  #side h1 { font-size:30px; font-weight:800; letter-spacing:-1px; line-height:1.1; margin:2px 0 12px; }
+  .segs { display:flex; gap:4px; margin-bottom:8px; }
+  .segs:empty { display:none; }
+  .segs.many { gap:1px; }
+  .segs i { flex:1; height:6px; border-radius:3px; background:var(--charcoal3); }
+  .segs i.on { background:var(--lime); }
+  .count { font-size:12px; font-weight:600; color:var(--dim); min-height:18px; }
+  .count b { color:var(--lime); font-weight:600; }
+  #tree { flex:1; min-height:0; overflow:auto; padding:4px 10px 10px; }
+  .node { --size:36px; width:100%; display:flex; gap:12px; align-items:center; text-align:left; border:0; border-radius:14px; padding:8px; background:transparent; color:var(--paper); font-size:14px; transition:none; }
+  .node:hover { --surface:#383e3b; background:#383e3b; color:var(--paper); }
+  .node.sel { --surface:var(--charcoal2); background:var(--charcoal2); }
+  .node.under { --size:28px; margin-left:22px; width:calc(100% - 22px); }
+  .who { min-width:0; flex:1; display:block; }
+  .name, .line { display:block; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .first { display:flex; gap:8px; align-items:baseline; }
+  .name { font-weight:600; letter-spacing:-.01em; flex:1; min-width:0; }
+  .time { font-size:11px; color:var(--dim); flex:none; }
+  .line { font-size:12px; color:var(--dim); }
+  .line b { color:var(--lime); font-weight:600; }
+  .line b.err { color:var(--pink); }
+  .badge { background:var(--lime); color:var(--ink); font-size:11px; font-weight:800; border-radius:10px; padding:1px 7px; flex:none; }
+  #tree .row { color:var(--dim); }
+  .ghost { height:52px; border-radius:14px; background:var(--charcoal2); opacity:.45; margin:4px 0; }
+  /* An agent's rounded square with its initials. A working agent gets a lime ring and a
+     lime dot; --surface is the color behind the avatar, which the ring's gap repeats. */
+  .av { width:var(--size, 36px); height:var(--size, 36px); border-radius:calc(var(--size, 36px) * .32); display:grid; place-items:center; font-size:calc(var(--size, 36px) * .37); font-weight:800; color:var(--ink); flex:none; position:relative; letter-spacing:0; }
+  .av.working { box-shadow:0 0 0 2.5px var(--surface), 0 0 0 5px var(--lime); }
+  .av.working::after, .av.failed::after { content:""; position:absolute; right:-6px; bottom:-6px; width:9px; height:9px; border-radius:50%; background:var(--lime); border:3px solid var(--surface); box-sizing:content-box; }
+  .av.failed::after { background:var(--pink); }
+  .av.turn::after { animation:beat 1.6s ease-in-out infinite; }
+  @keyframes beat { 50% { transform:scale(.72); } }
+  #tools { display:grid; grid-template-columns:1fr 1fr; gap:2px; padding:8px 10px 12px; border-top:1px solid var(--charcoal3); }
+  #tools button, #tools a { display:flex; align-items:center; gap:9px; border:0; border-radius:10px; padding:8px 10px; background:transparent; color:var(--dim); font-size:13px; text-decoration:none; text-align:left; transition:none; }
+  #tools button:hover, #tools a:hover, #tools .sel { background:var(--charcoal2); color:var(--paper); }
+  #tools svg { width:16px; height:16px; flex:none; fill:none; stroke:currentColor; stroke-width:1.6; stroke-linecap:round; stroke-linejoin:round; }
+  #tools .badge { margin-left:auto; }
+  #side :focus-visible { outline:2px solid var(--lime); outline-offset:1px; }
+
+  #pane { display:flex; flex-direction:column; min-width:0; min-height:0; }
+  #detail { flex:1; min-height:0; padding:26px 34px; overflow:auto; }
+  h2 { font-size:30px; font-weight:800; letter-spacing:-1px; line-height:1.1; margin:0 0 10px; }
+  h3 { font-size:11px; font-weight:700; letter-spacing:1.4px; text-transform:uppercase; color:var(--muted); margin:28px 0 10px; }
   .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; color:var(--muted); font-size:13px; }
-  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:12px 14px; margin-bottom:10px; }
-  .card .head { font:11px/1.5 monospace; letter-spacing:.3px; color:var(--muted); margin-bottom:6px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:12px 14px; margin-bottom:10px; }
+  .card .head { --size:22px; --surface:var(--card); font-size:12px; color:var(--muted); margin-bottom:6px; }
+  .card .head .av { display:inline-grid; vertical-align:middle; margin-right:7px; }
+  .card .head b { color:var(--ink); }
   .card.unread { border-left:4px solid var(--pink); }
   article.unread { cursor:pointer; }
   article.unread .reply { cursor:auto; }
   .readMail { font:inherit; border:none; border-radius:4px; padding:0 3px; }
   a { color:inherit; text-underline-offset:3px; }
   .fileLink { font-weight:600; overflow-wrap:anywhere; }
-  .fileSave { font:13px Arial,sans-serif; color:var(--muted); }
+  .fileSave { font-size:13px; color:var(--muted); }
   .fileLink:hover, .fileSave:hover { background:var(--lime); }
-  nav a { border:1px solid; border-radius:30px; text-decoration:none; padding:7px 18px; font-size:14px; }
-  nav a:hover { background:var(--ink); color:var(--paper); }
-  .readMail:hover { background:#e4e6e1; color:inherit; }
+  .readMail:hover { background:var(--wash); color:inherit; }
   .reply { margin-top:10px; }
   .replyBtn { padding:3px 13px; font-size:13px; }
   .reply textarea { display:block; margin:8px 0; }
@@ -54,70 +91,106 @@
   .reply select { max-width:100%; font:inherit; padding:4px; }
   .card .head, .card .body { display:block; }
   .card .body { white-space:pre-wrap; overflow-wrap:anywhere; }
-  code { font:13px/1.4 monospace; background:#e4e6e1; padding:1px 4px; border-radius:4px; }
+  code { font:13px/1.4 ui-monospace, Menlo, monospace; background:var(--wash); padding:1px 4px; border-radius:4px; }
   pre { white-space:pre-wrap; word-wrap:break-word; margin:0; font:inherit; }
-  textarea, input { width:100%; font:inherit; padding:10px 12px; border:1px solid var(--line); border-radius:10px; background:var(--card); color:var(--ink); }
+  textarea, input { width:100%; font:inherit; padding:10px 12px; border:1px solid var(--line); border-radius:12px; background:var(--card); color:var(--ink); }
   textarea:focus, input:focus { outline:2px solid var(--teal); outline-offset:1px; }
   textarea { min-height:96px; }
   .err { color:#b0168f; }
   .muted { color:var(--muted); }
-  .pulse { animation:pulse 1.6s ease-in-out infinite; }
-  @keyframes pulse { 50% { box-shadow:0 0 0 7px #28dfc518; } }
-  @media (prefers-reduced-motion: reduce) { .pulse { animation:none; } }
+  .dot { width:9px; height:9px; border-radius:50%; display:inline-block; flex:none; background:#b7bcb4; }
+  .dot.turn { background:var(--lime); box-shadow:0 0 0 1px var(--ink); }
+  .pulse { animation:beat 1.6s ease-in-out infinite; }
+  @media (prefers-reduced-motion: reduce) { .pulse, .av.turn::after { animation:none; } }
+
+  /* One agent: who it is and what it does now, the conversation, and the message box. */
   #detail:has(#chat) { padding:0; overflow:hidden; }
-  #chat { position:relative; height:100%; display:flex; flex-direction:column; }
-  #talk { flex:1; min-height:0; overflow:auto; padding:26px max(34px, calc((100% - 860px) / 2)); display:flex; flex-direction:column; gap:12px; }
+  #chat { height:100%; display:flex; flex-direction:column; }
+  #top { --surface:var(--paper); --size:40px; position:relative; display:flex; align-items:center; gap:14px; padding:12px 22px; border-bottom:1px solid var(--line); }
+  #topName { font-weight:700; font-size:16px; letter-spacing:-.01em; }
+  #topLine { font-size:12px; color:var(--muted); }
+  #topLine.on { color:var(--ink); font-weight:600; }
+  #talk { flex:1; min-height:0; overflow:auto; padding:22px max(34px, calc((100% - 860px) / 2)); display:flex; flex-direction:column; gap:12px; }
   #talk:focus-visible { outline:2px solid var(--teal); outline-offset:-2px; }
+  #talk > * { flex:none; }
   #talk > :first-child { margin-top:auto; }
-  .say { max-width:80%; align-self:flex-start; }
-  .say.mine { background:var(--ink); color:var(--paper); align-self:flex-end; border-radius:16px; padding:9px 14px; }
+  .daySep { align-self:center; font-size:12px; font-weight:600; color:var(--muted); padding:4px 0; }
+  /* Round corners, except the one that points at the writer. */
+  .say { max-width:min(80%, 660px); align-self:flex-start; background:var(--card); border-radius:18px 18px 18px 6px; padding:10px 14px; }
+  .say.mine { background:var(--charcoal); color:var(--paper); align-self:flex-end; border-radius:18px 18px 6px 18px; }
   .say b { display:block; }
   .say .body b { display:inline; }
   .say .body { white-space:pre-wrap; overflow-wrap:anywhere; }
-  .say.mine code { background:#354335; }
-  .did, .now { font-size:14px; color:var(--muted); }
+  .say .at { display:block; font-size:11px; color:var(--muted); margin-top:4px; }
+  .say.mine .at { color:var(--dim); text-align:right; }
+  .say.mine code { background:var(--charcoal3); }
+  .did { font-size:13px; color:var(--muted); }
   .did.err { color:#b0168f; }
-  .now { font-size:15px; }
+  .did details > summary { list-style:none; display:inline-flex; gap:7px; align-items:center; padding:3px 12px 3px 10px; border-radius:14px; background:var(--wash); }
+  .did details > summary::-webkit-details-marker { display:none; }
+  .did details > summary::before { content:"›"; font-weight:700; transition:transform .15s; }
+  .did details[open] > summary::before { transform:rotate(90deg); }
+  /* What the agent is doing now: a card with a lime edge, as on the phone. */
+  .now { position:relative; overflow:hidden; align-self:flex-start; max-width:min(80%, 660px); background:var(--card); border-radius:14px; padding:10px 14px 10px 19px; font-size:14px; }
+  .now::before { content:""; position:absolute; left:0; top:0; bottom:0; width:5px; background:var(--lime); }
   .now .dot { margin-right:10px; }
   .now summary { list-style:none; }
   .now summary::-webkit-details-marker { display:none; }
   #talk summary { cursor:pointer; overflow-wrap:anywhere; }
-  .step { padding:3px 0 0 19px; overflow-wrap:anywhere; font-size:14px; }
+  .step { padding:3px 0 0 19px; overflow-wrap:anywhere; font-size:13px; color:var(--muted); }
   .step code { white-space:pre-wrap; }
-  #write { display:flex; flex-wrap:wrap; gap:8px; align-items:flex-end; padding:12px max(34px, calc((100% - 860px) / 2)) 20px; }
-  #write textarea { flex:1; min-width:0; min-height:0; resize:none; }
+  #write { display:flex; flex-wrap:wrap; gap:10px; align-items:flex-end; padding:10px max(34px, calc((100% - 860px) / 2)) 18px; }
+  #write textarea { flex:1; min-width:0; min-height:0; resize:none; border-radius:22px; padding:10px 16px; }
   #write .err { flex-basis:100%; }
   #write .err:empty { display:none; }
-  #menu { position:absolute; top:10px; right:14px; z-index:1; text-align:right; }
-  #menu > summary { list-style:none; cursor:pointer; display:inline-block; padding:0 10px 6px; font-size:22px; line-height:1; border-radius:20px; background:var(--paper); }
+  #send { width:44px; height:44px; padding:0; border:0; border-radius:50%; background:var(--lime); color:var(--ink); display:grid; place-items:center; flex:none; }
+  #send:hover { background:#c6f251; color:var(--ink); transform:translateY(-1px); }
+  #send svg { width:18px; height:18px; fill:none; stroke:currentColor; stroke-width:2.4; stroke-linecap:round; stroke-linejoin:round; }
+  #menu { margin-left:auto; }
+  #menu > summary { list-style:none; cursor:pointer; display:grid; place-items:center; width:34px; height:34px; border-radius:50%; color:var(--muted); }
   #menu > summary::-webkit-details-marker { display:none; }
-  #menu > summary:hover { background:#e4e6e1; }
-  #menu .card { width:min(480px, 80vw); max-height:70vh; overflow:auto; text-align:left; }
+  #menu > summary:hover, #menu[open] > summary { background:var(--wash); color:var(--ink); }
+  #menu > summary svg { width:20px; height:20px; fill:none; stroke:currentColor; stroke-width:1.7; stroke-linecap:round; }
+  #menu .card { box-shadow:0 12px 32px #181b1926; position:absolute; top:calc(100% - 4px); right:18px; z-index:2; width:min(480px, 80vw); max-height:70vh; overflow:auto; text-align:left; }
   #menu .card button { margin-top:12px; }
   #trouble { margin:0; padding:10px 24px; background:var(--pink); color:var(--ink); font-weight:600; }
-  .node.under { margin-left:18px; width:calc(100% - 18px); }
-  #qr svg { display:block; width:min(340px, 100%); height:auto; border:1px solid var(--line); border-radius:10px; margin:14px 0; }
+  #qr svg { display:block; width:min(340px, 100%); height:auto; border:1px solid var(--line); border-radius:14px; margin:14px 0; }
   #phoneBox p { max-width:560px; margin:0 0 10px; }
-  @media (max-width: 900px) { header { flex-wrap:wrap; gap:8px; padding:10px; } nav a, nav button { padding:5px 10px; } main { grid-template-columns:minmax(0,1fr); grid-template-rows:auto minmax(0,1fr); } #tree { border-right:0; border-bottom:1px solid var(--line); } #tree { max-height:26vh; } #detail { padding:20px; } #talk, #write { padding-left:16px; padding-right:16px; } }
+  @media (max-width: 900px) { main { grid-template-columns:minmax(0,1fr); grid-template-rows:auto minmax(0,1fr); } #side { max-height:44vh; } #sideHead { padding:12px 14px 8px; } #side h1 { font-size:22px; margin-bottom:8px; } #tools { grid-template-columns:repeat(4, 1fr); padding:6px 8px; } #detail { padding:20px; } #talk, #write { padding-left:16px; padding-right:16px; } }
 </style>
 </head>
 <body>
-<header>
-  <h1>LastCorp</h1>
-  <nav>
-    <button id="inboxBtn">Inbox</button>
-    <a href="/files" target="_blank" rel="noopener">Files</a>
-    <button id="charterBtn">Charter</button>
-    <button id="phoneBtn">Phone</button>
-  </nav>
-</header>
-<p id="trouble" role="alert" hidden></p>
 <main>
-  <div id="tree"></div>
-  <div id="detail"></div>
+  <div id="side">
+    <header id="sideHead" data-tauri-drag-region="deep">
+      <div class="brand">LASTCORP</div>
+      <h1>Company</h1>
+      <div id="pulse"><div class="count">Opening your company…</div></div>
+    </header>
+    <div id="tree"><div class="ghost"></div><div class="ghost"></div><div class="ghost"></div><div class="ghost"></div></div>
+    <nav id="tools" aria-label="The company's pages">
+      <button id="inboxBtn" type="button"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="3" width="13" height="10" rx="2"/><path d="m2 4.5 6 4.5 6-4.5"/></svg><span>Inbox</span><span class="badge" id="inboxCount" hidden></span></button>
+      <a href="/files" target="_blank" rel="noopener"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 4.5a1 1 0 0 1 1-1h3l1.5 1.7h6.5a1 1 0 0 1 1 1v6.3a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1z"/></svg><span>Files</span></a>
+      <button id="charterBtn" type="button"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 1.5h5.5L12.5 4.5v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-11a1 1 0 0 1 1-1z"/><path d="M5.5 7.5h5M5.5 10.5h5"/></svg><span>Charter</span></button>
+      <button id="phoneBtn" type="button"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="4" y="1.5" width="8" height="13" rx="2"/><path d="M7.2 12.2h1.6"/></svg><span>Phone</span></button>
+    </nav>
+  </div>
+  <div id="pane">
+    <p id="trouble" role="alert" hidden></p>
+    <div id="detail"></div>
+  </div>
 </main>
 <script>
 "use strict";
+// LastCorp's Mac app lets this page draw the top of its window: the sidebar then runs under the
+// window buttons, and the window moves by the sidebar's head and by the head of a conversation
+// (the two marked data-tauri-drag-region). A browser, and an app that does not allow it, keep
+// their own top.
+const shell = window.__TAURI_INTERNALS__;
+if (shell?.invoke) {
+  shell.invoke("plugin:window|set_title_bar_style", { value: "overlay" })
+    .then(() => document.documentElement.classList.add("windowed"), () => {});
+}
 let company = { agents: [] };
 let view = { kind: "agent", id: "ceo" };
 // Unsent text survives the 3-second refresh, keyed by box.
@@ -152,10 +225,51 @@ async function api(path, body) {
   if (!res.ok) throw new Error(data.error || res.statusText);
   return data;
 }
-function dotClass(a) {
-  if (a.failure) return "";
-  if (a.in_turn) return "turn";
-  return a.state;
+// The avatar colors of LastCorp for iPhone, by the agent's place among the agents that are here.
+const FILLS = ["#d3ff68", "#28dfc5", "#e8b96b", "#b58bf0", "#98cde8", "#ed49c5", "#e77578"];
+// What the lists call each agent and its color. Two agents never show the same short name:
+// the later one goes by its full name, as on the phone.
+let faces = new Map();
+function setFaces() {
+  faces = new Map();
+  const taken = new Set();
+  let place = 0;
+  for (const a of company.agents) {
+    const here = a.state !== "left";
+    const short = String(a.short_name || "");
+    const free = here && short && !taken.has(short.toLowerCase());
+    if (free) taken.add(short.toLowerCase());
+    faces.set(a.id, { label: free ? short : a.name, fill: here ? FILLS[place++ % FILLS.length] : "#b9bfb6" });
+  }
+}
+const face = (a) => faces.get(a.id) || { label: a.name, fill: "#b9bfb6" };
+// The first letters of the first two words, or the first two letters of the only word.
+function initials(label, id) {
+  const words = String(label).split(/[\s\-\/_]+/).map((w) => w.replace(/[^\p{L}]/gu, "")).filter(Boolean);
+  return (words.length >= 2 ? words[0][0] + words[1][0] : (words[0] || id).slice(0, 2)).toUpperCase();
+}
+const working = (a) => !a.failure && (a.in_turn || a.state === "working");
+function avatar(a) {
+  const f = face(a);
+  const mark = a.failure ? " failed" : working(a) ? " working" + (a.in_turn ? " turn" : "") : "";
+  return `<span class="av${mark}" style="background:${f.fill}" aria-hidden="true">${esc(initials(f.label, a.id))}</span>`;
+}
+const firstLine = (s) => String(s || "").split("\n").find((x) => x.trim()) || "";
+const stamp = (text) => Date.parse(text) / 1000 || 0;
+// One line under the name: the state, then what the agent says it is doing.
+function statusLine(a) {
+  const said = firstLine(a.in_turn ? a.doing || a.headline || a.summary : a.headline || a.summary);
+  const tail = said ? " · " + esc(said) : "";
+  if (a.failure) return `<b class="err">Cannot work</b> · ${esc(a.failure.why || "it tries again")}`;
+  if (a.waiting) return "Waits for a place · the others use them all";
+  if (working(a)) return "<b>Working</b>" + tail;
+  if (a.state === "left") return "Finished" + tail;
+  return "Resting" + tail;
+}
+function when(secs) {
+  if (!secs) return "";
+  const d = new Date(secs * 1000);
+  return d.toDateString() === new Date().toDateString() ? clock(secs) : d.toLocaleDateString([], { month: "short", day: "numeric" });
 }
 // The workers an employee is responsible for: agents it started that are not employees,
 // and the workers those started in turn.
@@ -169,36 +283,49 @@ function workersOf(id) {
   walk(id);
   return out;
 }
+let includeLeft = false;
 function renderTree() {
   // One flat list of employees, whoever hired them, oldest first so the CEO leads.
   // Workers (agents started for one job) appear under their employee.
-  const showLeft = document.getElementById("showLeft");
-  const includeLeft = showLeft ? showLeft.checked : false;
-  function list() {
-    return company.agents
-      .filter((a) => a.employee && (includeLeft || a.state !== "left"))
-      .slice()
-      .sort((x, y) => String(x.created_at).localeCompare(String(y.created_at)))
-      .map((a) => {
-        const node = (x, cls) => `<button type="button" class="node${cls}${view.kind === "agent" && view.id === x.id ? " sel" : ""}" data-id="${esc(x.id)}"><span class="dot ${dotClass(x)}"></span><span class="name">${esc(x.name)}</span></button>`;
-        return node(a, "") + workersOf(a.id).filter((w) => w.state !== "left" || includeLeft).map((w) => node(w, " under")).join("");
-      }).join("");
-  }
+  const node = (x, cls) => {
+    const sel = view.kind === "agent" && view.id === x.id;
+    return `<button type="button" class="node${cls}${sel ? " sel" : ""}" data-id="${esc(x.id)}" title="${esc(x.name)}"${sel ? ' aria-current="true"' : ""}>${avatar(x)}<span class="who"><span class="first"><span class="name">${esc(face(x).label)}</span><span class="time">${esc(when(stamp(x.updated_at)))}</span></span><span class="line">${statusLine(x)}</span></span>${x.unread ? `<span class="badge" aria-label="${x.unread} unread">${x.unread}</span>` : ""}</button>`;
+  };
+  const shown = [];
+  const rows = company.agents
+    .filter((a) => a.employee && (includeLeft || a.state !== "left"))
+    .slice()
+    .sort((x, y) => String(x.created_at).localeCompare(String(y.created_at)))
+    .map((a) => {
+      const under = workersOf(a.id).filter((w) => w.state !== "left" || includeLeft);
+      shown.push(a, ...under);
+      return node(a, "") + under.map((w) => node(w, " under")).join("");
+    }).join("");
   const left = company.agents.filter((a) => a.employee && a.state === "left").length;
-  document.getElementById("tree").innerHTML = list() +
-    (left ? `<label class="row" style="margin:12px 8px"><input type="checkbox" id="showLeft" style="width:auto" ${includeLeft ? "checked" : ""}> show ${left} that left</label>` : "");
-  for (const n of document.querySelectorAll(".node")) n.onclick = () => { view = { kind: "agent", id: n.dataset.id }; render(); };
-  const cb = document.getElementById("showLeft");
-  if (cb) cb.onchange = renderTree;
+  setHtml(document.getElementById("tree"), rows +
+    (left ? `<label class="row" style="margin:12px 8px"><input type="checkbox" id="showLeft" style="width:auto" ${includeLeft ? "checked" : ""}> show ${left} that left</label>` : ""));
+  renderPulse(shown.filter((a) => a.state !== "left"));
+  for (const b of document.querySelectorAll("#tools button")) b.classList.toggle("sel", b.id === view.kind + "Btn");
+}
+// One piece for each agent that is here, lime for the ones that work.
+function renderPulse(here) {
+  const on = here.filter(working).length, off = here.length - on;
+  const last = Math.max(0, ...here.map((a) => stamp(a.updated_at)));
+  const text = !here.length ? "Nobody is here yet"
+    : on ? `<b>${on} working</b> · ${off} resting`
+    : `Everyone is resting${last ? " · last activity " + when(last) : ""}`;
+  setHtml(document.getElementById("pulse"),
+    `<div class="segs${here.length > 40 ? " many" : ""}" aria-hidden="true">${"<i class='on'></i>".repeat(on)}${"<i></i>".repeat(off)}</div><div class="count">${text}</div>`);
 }
 function mailCards(mail, owner = false) {
   if (!mail.length) return `<div class="row">No mail.</div>`;
   return mail.map((m) => {
-    const sender = owner && m.kind === "notice" && m.from !== "runtime"
-      ? `runtime notice for <b>${esc(m.from)}</b>`
-      : `from <b>${esc(m.from)}</b> · ${esc(m.kind)}`;
+    const writer = company.agents.find((a) => a.id === m.from);
+    const who = writer ? `${avatar({ ...writer, state: "", in_turn: false, failure: null })}<b>${esc(face(writer).label)}</b>` : `<b>${esc(m.from)}</b>`;
+    const sender = owner && m.kind === "notice" && m.from !== "runtime" ? `runtime notice for ${who}` : `${who} · ${esc(m.kind)}`;
     const flag = owner ? '<button class="readMail" type="button" title="Mark as read">unread</button>' : "unread";
-    const content = `<span class="head">${esc(m.sent_at)} · ${sender}${m.priority ? " · " + esc(m.priority) : ""}${m.unread ? " " + flag : ""}</span><b>${esc(m.subject)}</b><span class="body">${prose(m.body)}</span>`;
+    const at = stamp(m.sent_at);
+    const content = `<span class="head">${sender} · ${at ? esc(day(at) + clock(at)) : esc(m.sent_at)}${m.priority ? " · " + esc(m.priority) : ""}${m.unread ? " " + flag : ""}</span><b>${esc(m.subject)}</b><span class="body">${prose(m.body)}</span>`;
     if (owner) {
       return `<article class="card${m.unread ? " unread" : ""}" data-id="${esc(m.id)}">${content}<div class="reply"></div></article>`;
     }
@@ -213,6 +340,13 @@ function span(secs) {
 }
 const clock = (secs) => new Date(secs * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
 const day = (secs) => { const d = new Date(secs * 1000); return d.toDateString() === new Date().toDateString() ? "" : d.toLocaleDateString([], { month: "short", day: "numeric" }) + ", "; };
+// The line between two days of a conversation.
+function dayName(secs) {
+  const d = new Date(secs * 1000), now = new Date();
+  if (d.toDateString() === now.toDateString()) return "Today";
+  if (d.toDateString() === new Date(now - 86400000).toDateString()) return "Yesterday";
+  return d.toLocaleDateString([], { weekday: "short", month: "short", day: "numeric", year: d.getFullYear() === now.getFullYear() ? undefined : "numeric" });
+}
 function setHtml(el, html) {
   if (!el || el.dataset.html === html) return false;
   el.innerHTML = el.dataset.html = html;
@@ -238,14 +372,21 @@ function conversation() {
     .concat(turns.filter((t) => t.ended).map((t) => ({ at: t.started + 0.999, t })))
     .sort((x, y) => x.at - y.at);
   const items = [];
-  let work = null;
+  let work = null, shownDay = "";
+  const newDay = (at) => {
+    const name = at ? dayName(at) : "";
+    if (!name || name === shownDay) return;
+    shownDay = name;
+    items.push({ key: "day-" + new Date(at * 1000).toDateString(), cls: "daySep", html: esc(name) });
+  };
   const close = () => {
     if (!work) return;
     const last = work.turns.at(-1).ended;
-    items.push(fold("work-" + work.turns[0].started, "did", `Worked for ${span(work.secs)}, until ${day(last)}${clock(last)}`, work.turns.flatMap((t) => t.steps)));
+    newDay(work.turns[0].started);
+    items.push(fold("work-" + work.turns[0].started, "did", `Worked for ${span(work.secs)}, until ${dayName(last) === shownDay ? "" : day(last)}${clock(last)}`, work.turns.flatMap((t) => t.steps)));
     work = null;
   };
-  for (const { m, t } of events) {
+  for (const { at, m, t } of events) {
     if (t) {
       work ||= { secs: 0, turns: [] };
       work.secs += t.ended - t.started;
@@ -256,7 +397,8 @@ function conversation() {
     const mine = m.from === "owner";
     // The first words are the subject when the owner writes here: do not show them twice.
     const subject = m.subject && !m.body.startsWith(m.subject) ? `<b>${esc(m.subject)}</b>` : "";
-    items.push({ key: m.id, cls: mine ? "say mine" : "say", html: `${subject}<span class="body">${prose(m.body)}</span>` });
+    newDay(at);
+    items.push({ key: m.id, cls: mine ? "say mine" : "say", html: `${subject}<span class="body">${prose(m.body)}</span>${at ? `<span class="at">${clock(at)}</span>` : ""}` });
   }
   close();
   if (d.talk_error) items.push({ key: "talk-error", cls: "did err", html: `<b>The conversation cannot be read.</b> Reason: ${esc(d.talk_error)}` });
@@ -268,7 +410,7 @@ function conversation() {
     const said = current.steps.findLast((s) => s.kind === "says") || current.steps.at(-1);
     items.push(fold("now", "now", `<span class="dot turn pulse"></span><span>${esc(said?.text || "Starting")}</span>`, current.steps));
   } else if (l.in_turn || (waits && a.state !== "left")) {
-    items.push({ key: "now", cls: "now", html: `<span class="dot"></span><span>${l.waiting ? "Waits: the other agents use all places" : "Starting"}</span>` });
+    items.push({ key: "now", cls: "now", html: `<div><span class="dot"></span><span>${l.waiting ? "Waits: the other agents use all places" : "Starting"}</span></div>` });
   } else if (a.last_error) {
     items.push({ key: "now", cls: "did err", html: `<b>${esc(a.name)} stopped because of a problem.</b> A message starts it again. Reason: ${esc(a.last_error)}` });
   } else if (a.state === "left") {
@@ -278,9 +420,27 @@ function conversation() {
   }
   return items;
 }
+function topLine() {
+  const { d, live: l } = page, a = d.agent, turns = l.turns || [];
+  const current = turns.at(-1), done = turns.findLast((t) => t.ended);
+  if (l.failure) return { text: "Cannot work right now" };
+  if (l.in_turn && current && !current.ended) return { on: true, text: `Working · ${span(l.now - current.started)}` };
+  if (l.in_turn) return { on: true, text: l.waiting ? "Waits for a place" : "Starting" };
+  const state = a.state === "left" ? "Finished its job" : a.state === "working" ? "Working" : "Resting";
+  return { on: a.state === "working", text: done ? `${state} · last worked ${span(done.ended - done.started)}, until ${day(done.ended)}${clock(done.ended)}` : state };
+}
+function renderTop() {
+  const a = page.d.agent, listed = company.agents.find((x) => x.id === a.id) || a;
+  const line = topLine(), el = document.getElementById("topLine");
+  setHtml(document.getElementById("topAv"), avatar({ ...listed, failure: page.live.failure, in_turn: page.live.in_turn }));
+  setHtml(document.getElementById("topName"), esc(a.name));
+  el.className = line.on ? "on" : "";
+  setHtml(el, esc(line.text));
+}
 function renderTalk() {
   const box = document.getElementById("talk");
   if (!box || !page.d || !page.live) return;
+  renderTop();
   const atEnd = box.scrollTop + box.clientHeight > box.scrollHeight - 40;
   const known = new Map(Array.from(box.children, (el) => [el.dataset.key, el]));
   // Only what changed is replaced, so a selection or an open list stays.
@@ -320,9 +480,10 @@ async function pollLive() {
 }
 function buildAgent(id) {
   document.getElementById("detail").innerHTML = `<div id="chat">
-    <details id="menu"><summary aria-label="More about this agent" title="More">…</summary><div class="card"><div id="job"></div><button class="danger" id="stopBtn"></button></div></details>
+    <div id="top" data-tauri-drag-region><span id="topAv"></span><div><div id="topName"></div><div id="topLine"></div></div>
+      <details id="menu"><summary aria-label="About this agent" title="About this agent"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="8"/><path d="M10 9.2v4.6M10 6.3v.2"/></svg></summary><div class="card"><div id="job"></div><button class="danger" id="stopBtn"></button></div></details></div>
     <div id="talk" tabindex="0" role="log"></div>
-    <form id="write"><textarea id="msg" rows="1"></textarea><button class="primary" type="submit">Send</button><span class="err" role="alert"></span></form></div>`;
+    <form id="write"><textarea id="msg" rows="1"></textarea><button id="send" type="submit" aria-label="Send" title="Send"><svg viewBox="0 0 18 18" aria-hidden="true"><path d="M9 15V3.5M4 8.2l5-5 5 5"/></svg></button><span class="err" role="alert"></span></form></div>`;
   const box = document.getElementById("msg"), form = document.getElementById("write"), key = "msg:" + id;
   const grow = () => { box.style.height = "auto"; box.style.height = Math.min(box.scrollHeight + 2, 220) + "px"; };
   box.value = drafts[key] ?? "";
@@ -662,11 +823,15 @@ async function refresh() {
     if (request < lastRefresh) return;
     lastRefresh = request;
     company = data;
+    setFaces();
     const failing = company.agents.filter((a) => a.failure && a.failure.times > 1);
     const trouble = document.getElementById("trouble");
     trouble.hidden = !failing.length;
     trouble.textContent = failing.length ? `${failing.length === 1 ? failing[0].name : failing.length + " agents"} cannot work right now, since ${clock(Math.min(...failing.map((a) => a.failure.since)))}. Messages wait until this is over.` : "";
-    document.getElementById("inboxBtn").textContent = company.owner_unread ? `Inbox (${company.owner_unread})` : "Inbox";
+    const count = document.getElementById("inboxCount");
+    count.hidden = !company.owner_unread;
+    count.textContent = company.owner_unread || "";
+    count.setAttribute("aria-label", `${company.owner_unread} unread`);
   } catch (e) {
     if (request < lastRefresh) return;
     const trouble = document.getElementById("trouble");
@@ -678,6 +843,13 @@ async function refresh() {
   // An agent's page keeps its text box, so it stays live while the owner types.
   if (view.kind === "agent" || (!typing && view.kind !== "charter")) await render(); else renderTree();
 }
+document.getElementById("tree").onclick = (e) => {
+  const n = e.target.closest(".node");
+  if (n) { view = { kind: "agent", id: n.dataset.id }; render(); }
+};
+document.getElementById("tree").onchange = (e) => { if (e.target.id === "showLeft") { includeLeft = e.target.checked; renderTree(); } };
+// A click outside the card about an agent closes it.
+document.addEventListener("click", (e) => { const m = document.getElementById("menu"); if (m?.open && !m.contains(e.target)) m.open = false; });
 document.getElementById("inboxBtn").onclick = () => { view = { kind: "inbox" }; render(); };
 document.getElementById("charterBtn").onclick = () => { view = { kind: "charter" }; render(); };
 document.getElementById("phoneBtn").onclick = () => { view = { kind: "phone" }; render(); };

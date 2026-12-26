@@ -5,6 +5,8 @@ body {
   background: Canvas;
   color: CanvasText;
 }
+/* The owner's page may have taken the top of the window. This strip then moves the window. */
+#top { position: fixed; top: 0; left: 0; right: 0; height: 30px; }
 main { max-width: 620px; margin: 12vh auto 0; padding: 0 28px; }
 h1 { font-size: 22px; font-weight: 600; margin: 0 0 28px; }
 .lead { font-size: 17px; margin: 0 0 12px; }
