@@ -1385,26 +1385,36 @@ Apps you can call with the `app` tool: {apps}.\n\
 }
 
 /// The order in which agents get a free place: employees first, then the workers of whoever has
-/// the fewest running, so that one employee with many workers does not hold up the others.
+/// the fewest running, so that one employee with many workers does not hold up the others. A
+/// helper of a worker counts for the employee above them.
 fn take_turns(agents: &mut [Agent], running: impl Fn(&str) -> bool) {
     let mut ahead: HashMap<String, usize> = HashMap::new();
-    for a in agents.iter().filter(|a| running(&a.id)) {
-        *ahead
-            .entry(a.parent.clone().unwrap_or_default())
-            .or_default() += 1;
-    }
     let mut place: HashMap<String, usize> = HashMap::new();
-    for a in agents
-        .iter()
-        .filter(|a| a.state == WORKING && !running(&a.id))
-    {
-        let n = ahead
-            .entry(a.parent.clone().unwrap_or_default())
-            .or_default();
-        *n += 1;
-        place.insert(a.id.clone(), *n);
+    for waits in [false, true] {
+        for a in agents.iter().filter(|a| !a.is_employee()) {
+            if running(&a.id) == waits || waits && a.state != WORKING {
+                continue;
+            }
+            let n = ahead.entry(employee_of(agents, a)).or_default();
+            *n += 1;
+            if waits {
+                place.insert(a.id.clone(), *n);
+            }
+        }
     }
     agents.sort_by_key(|a| (!a.is_employee(), place.get(&a.id).copied().unwrap_or(0)));
+}
+
+/// The nearest employee above a worker.
+fn employee_of(agents: &[Agent], worker: &Agent) -> String {
+    let mut above = worker.parent.as_deref();
+    while let Some(a) = above.and_then(|id| agents.iter().find(|a| a.id == id)) {
+        if a.is_employee() {
+            return a.id.clone();
+        }
+        above = a.parent.as_deref();
+    }
+    String::new()
 }
 
 /// Every agent, worker or employee, looks up what the owner already decided before it asks.

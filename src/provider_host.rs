@@ -30,7 +30,9 @@ mod native_app_host;
 // Keep the encoded transport bound separate from the smaller payload limits.
 /// Model calls at the same time: every agent turn (`shifts::MAX_ACTIVE`), one more for the
 /// owner, and room for the secretaries' short calls.
-pub const JOBS: usize = crate::shifts::MAX_ACTIVE + 6;
+const JOBS: usize = crate::shifts::MAX_ACTIVE + 6;
+
+const CONNECTIONS: usize = 2 * JOBS;
 const WIRE_LIMIT: usize = 12 * 1024 * 1024;
 const LABEL: &str = "com.lastdb.lastcorp.provider-host";
 const MAX_COORDINATORS: usize = 256;
@@ -2032,7 +2034,7 @@ async fn serve(data: PathBuf) -> Result<Value, String> {
     let jobs = Arc::new(Semaphore::new(JOBS));
     let native_jobs = Arc::new(Semaphore::new(2));
     let owned_receipts = Arc::new(AtomicUsize::new(0));
-    let connections = Arc::new(Semaphore::new(2 * JOBS));
+    let connections = Arc::new(Semaphore::new(CONNECTIONS));
     let (shutdown, signal) = watch::channel(false);
     let mut tasks = tokio::task::JoinSet::new();
     let termination = async {
@@ -2067,7 +2069,7 @@ async fn serve(data: PathBuf) -> Result<Value, String> {
                 if value.upgrade_pending && !value.upgrade_identity_unknown && value.coordinators.is_empty()
                     && value.native_launch_unknown == 0
                     && value.unfinished_provider_outcomes == 0
-                    && active.load(Ordering::SeqCst) == 0 && connections.available_permits() == 16 {
+                    && active.load(Ordering::SeqCst) == 0 && connections.available_permits() == CONNECTIONS {
                     *admission = false;
                     break Ok(());
                 }

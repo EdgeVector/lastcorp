@@ -222,8 +222,7 @@ pub struct Change {
     pub link: Option<String>,
 }
 
-/// The driver or its supervisor changes an active project. What proves it done belongs to
-/// whoever set it: a driver changes it only on a project that it started itself.
+/// The supervisor changes an active project, and the driver one that it started itself.
 pub async fn edit(
     db: &LastDbClient,
     me: &str,
@@ -239,11 +238,11 @@ pub async fn edit(
         if p.state != ACTIVE {
             return Err(wrong_state(p, "Only an active project changes"));
         }
-        if change.done_when.is_some() && me != boss && p.created_by != me {
+        if me != boss && p.created_by != me {
             return Err(error(
                 403,
-                "supervisor_sets_done_when",
-                "Someone else gave you this project, so only the supervisor changes `done_when`; ask them",
+                "given_project",
+                "Someone else gave you this project, so only your supervisor changes it; ask them",
             ));
         }
         for (field, new) in [

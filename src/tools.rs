@@ -17,13 +17,13 @@ pub const GUIDE: &str = "\
 - inspect {id} : one agent, with its notes and latest mail.
 - spawn {name, short_name, instructions, card?, desk?, employee?, wake?} : start a new agent under you; it starts working at once. short_name is what the owner's phone lists it as: 1 to 18 characters, plain words for its role, different from every other agent's. employee: true hires a permanent employee: instructions are its responsibilities, and it wakes up regularly (wake, default \"every 4h\") to ask what it can do next. Default false starts a worker for one job, which leaves when the job is done. An employee names the card on its board that the worker is for, and the card moves to Doing; several workers may share one card, and helpers of a worker are on the same card. desk: \"own\" (default, a new empty directory) or \"mine\" (share your desk).
 - assign {id, responsibilities?, wake?, short_name?} : change an employee under you, or the short_name of any agent under you. responsibilities replaces the whole text and is mailed to it. wake is how often it wakes up by itself (\"every 2h\", \"every day 9am\"), or \"off\" to give it a break: it then works only when mail arrives. New responsibilities or a new wake end a break. The first agent also assigns its own.
-- board {id?, state?, project?, limit?} : look at a board: how many cards are in each column, the open cards with the workers on them, and the newest finished ones. Default your own; id is any employee, or \"all\" for the whole company. state (next, doing, waiting or done) and project show only those cards; limit is how many finished ones (default 20, at most 200).
+- board {id?, state?, project?, limit?} : look at a board: how many cards are in each column (done counts the newest 200), the open cards with the workers on them, and the newest finished ones. Default your own; id is any employee, or \"all\" for the whole company. state (next, doing, waiting or done) and project show only those cards; limit is how many finished ones (default 20, at most 200).
 - card {title, serves, done_when, detail?, project?, to?} : put a card in Next on your board: one piece of work, whole enough to be finished and checked, never a step or a checkpoint. serves is the responsibility it serves, done_when what will prove it is done, project the project of that board it is part of. to asks another employee: the card goes on their board and they get mail; they decide.
 - card_update {id, state?, waiting_on?, result?, link?, title?, serves?, done_when?, detail?, project?} : change or move a card on your board. state is next, doing, waiting or done. waiting needs waiting_on: owner, an agent id, or plain words with a date. done needs result: what was achieved and how you checked it. link is a pull request or a saved file.
 - card_drop {id, why} : take a card off your board that will not be done. Whoever asked for it gets the reason.
 - projects {id?} : the projects an employee drives, open and finished, and what waits for its review. Default your own.
 - project {title, done_when, detail?, to?} : start a project: an outcome that can be reached, which takes several cards and which you drive to the end. done_when is what will prove it. to gives it to an employee whose supervisor you are.
-- project_update {id, title?, done_when?, detail?, link?} : change an active project. When someone else started it, only the supervisor changes done_when.
+- project_update {id, title?, done_when?, detail?, link?} : change an active project that you started, or that an employee under you drives. Ask your supervisor to change one that you were given; the link goes with project_submit.
 - project_submit {id, result, link?} : you think your project is done: result is what was achieved and how you checked it against done_when. Your supervisor gets it and decides. Its cards must be finished first.
 - project_review {id, decision, why} : for a supervisor. complete: you checked the real result against done_when yourself. back: it is not done, and why says what is missing. drop: it will not be done; this also ends an active project. You may drop an active project that you started for yourself; your supervisor gets the reason.
 - save_file {name, text} : create a text deliverable directly in LastDB. Return the resulting link verbatim in mail, notes or reports.
@@ -386,25 +386,23 @@ pub async fn handle(
             let project = optional(args, "project", 64)?;
             let agents = company::list_agents(db).await?;
             let done = limit(args, board::DONE_SHOWN, board::DONE_ALL);
-            let cards = if id == "all" {
-                board::all(db, done).await?
+            let mut cards = if id == "all" {
+                board::all(db, board::DONE_ALL).await?
             } else if agents.iter().any(|a| a.id == id && a.is_employee()) {
-                board::one(db, &id, done).await?
+                board::one(db, &id, board::DONE_ALL).await?
             } else {
                 return Err(error(404, "no_board", format!("No employee {id}")));
             };
-            let cards: Vec<_> = cards
-                .into_iter()
-                .filter(|c| project.as_ref().is_none_or(|p| c.project == *p))
-                .collect();
+            cards.retain(|c| project.as_ref().is_none_or(|p| c.project == *p));
             let count = |state: &str| cards.iter().filter(|c| c.state == state).count();
             let mut reply = json!({"board": id, "count": {"next": count(board::NEXT),
-                "doing": count(board::DOING), "waiting": count(board::WAITING)}});
+                "doing": count(board::DOING), "waiting": count(board::WAITING), "done": count(board::DONE)}});
             let shown = |open: bool| -> Vec<Value> {
                 cards
                     .iter()
                     .filter(|c| c.is_open() == open)
                     .filter(|c| state.as_ref().is_none_or(|s| c.state == *s))
+                    .take(if open { usize::MAX } else { done })
                     .map(|c| board::view(c, &agents))
                     .collect()
             };
