@@ -137,9 +137,18 @@ pub async fn handle(
                 .iter()
                 .map(|a| {
                     let summary: String = a.summary.chars().take(300).collect();
+                    let result_truncated = a
+                        .result
+                        .as_ref()
+                        .is_some_and(|result| result.chars().count() > 300);
+                    let result = a
+                        .result
+                        .as_ref()
+                        .map(|result| result.chars().take(300).collect::<String>());
                     json!({"id": a.id, "name": a.name, "short_name": a.short_name,
                         "parent": a.parent, "state": a.state,
-                        "in_turn": active.contains(&a.id), "summary": summary, "result": a.result,
+                        "in_turn": active.contains(&a.id), "summary": summary, "result": result,
+                        "result_truncated": result_truncated,
                         "employee": a.is_employee(), "on_break": a.on_break,
                         "wake": a.wake().map(|w| w.when.as_str())})
                 })
