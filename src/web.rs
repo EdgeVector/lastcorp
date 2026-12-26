@@ -158,10 +158,12 @@ async fn agent_view(State(rt): App, Path(id): Path<String>) -> Response {
         v["secretary_log"] = json!(rt.decisions(&id).await);
         let mut view = json!({"agent": v, "notes": notes, "mail": mail});
         if agent.is_employee() {
-            // For the line above the conversation that opens the board.
-            let open = board::open_cards(&rt.db, &id).await?;
-            let waits = open.iter().filter(|c| c.waiting_on == OWNER).count();
-            view["board"] = json!({"open": open.len(), "waits_for_owner": waits});
+            // For the line above the conversation that opens the board. The conversation does not
+            // depend on it: the page of the boards says why they cannot be read.
+            if let Ok(open) = board::open_cards(&rt.db, &id).await {
+                let waits = open.iter().filter(|c| c.waiting_on == OWNER).count();
+                view["board"] = json!({"open": open.len(), "waits_for_owner": waits});
+            }
         }
         // The rest of the page does not depend on the chat database.
         match talk {
