@@ -29,14 +29,14 @@ final class AppModel: ObservableObject {
     /// The lines of the connecting screen, in order.
     enum ConnectStep: Int, CaseIterable {
         case found
-        case access
         case download
+        case finish
 
         var title: String {
             switch self {
             case .found: return "Found your company"
-            case .access: return "Getting access"
             case .download: return "Downloading your conversations"
+            case .finish: return "Telling your Mac"
             }
         }
     }
@@ -46,6 +46,8 @@ final class AppModel: ObservableObject {
     @Published var connectStep = ConnectStep.found
     /// Why connecting stopped, or empty while it runs.
     @Published var connectError = ""
+    /// What the step in progress is doing, or empty while there is nothing to add.
+    @Published private(set) var connectNote = ""
     @Published var nodeKey = ""
     @Published var lastError = ""
     @Published var role = ""
@@ -194,6 +196,7 @@ final class AppModel: ObservableObject {
         stage = .connecting
         connectStep = .found
         connectError = ""
+        connectNote = ""
         lastError = ""
         firstConnect = true
         do {
@@ -203,6 +206,10 @@ final class AppModel: ObservableObject {
             try PhoneSeedStore().save(decoded.seed)
             try await session.open(seed: decoded.seed)
             try await identify()
+            // Joining downloads the conversations when the Mac's grant is there already.
+            connectStep = .download
+            let progress = noteProgress()
+            defer { progress.cancel() }
             database = try await session.join(link: decoded.link)
         } catch {
             stopConnecting(error.localizedDescription)
@@ -326,6 +333,38 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// Say once a second how much of the conversations is on this phone, and after a while why
+    /// it may take longer. The caller cancels it when the step ends.
+    private func noteProgress() -> Task<Void, Never> {
+        let started = Date()
+        return Task { [weak self] in
+            while !Task.isCancelled {
+                let bytes = await Task.detached { PhoneSession.storedBytes() }.value
+                guard let self, !Task.isCancelled else { return }
+                self.connectNote = Self.note(
+                    bytes: bytes, seconds: Date().timeIntervalSince(started), error: self.lastError
+                )
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+            }
+        }
+    }
+
+    private static func note(bytes: Int64, seconds: TimeInterval, error: String) -> String {
+        var lines: [String] = []
+        // A new node with nothing downloaded holds less than this.
+        if bytes > 100_000 {
+            lines.append("\(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)) on this phone")
+        }
+        if !error.isEmpty {
+            lines.append("Trying again: \(error)")
+        } else if seconds > 20 {
+            lines.append(bytes > 100_000
+                ? "This takes longer on a slow connection. Keep LastCorp open."
+                : "Waiting for your Mac to give this phone access. Check that your Mac is awake and online.")
+        }
+        return lines.joined(separator: "\n")
+    }
+
     /// Sync until the Mac's grant shows, write the hello record, then read the conversations.
     /// A scan needs `write`. A phone that is already connected goes on with any role. The
     /// roster may arrive later: the chat list shows an empty state until it does.
@@ -335,8 +374,10 @@ final class AppModel: ObservableObject {
             return
         }
         stage = .connecting
-        connectStep = .access
+        connectStep = .download
         connectError = ""
+        let progress = noteProgress()
+        defer { progress.cancel() }
         var held: String?
         var granted = false
         for _ in 1...Self.syncTurnsPerWait {
@@ -363,7 +404,9 @@ final class AppModel: ObservableObject {
             return
         }
         ConnectedState.mark(database)
-        connectStep = .download
+        progress.cancel()
+        connectNote = ""
+        connectStep = .finish
 
         if held == "write" {
             do {

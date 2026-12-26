@@ -513,7 +513,11 @@ struct ConnectingView: View {
                         .accessibilityAddTraits(.isHeader)
                     VStack(alignment: .leading, spacing: 16) {
                         ForEach(AppModel.ConnectStep.allCases, id: \.rawValue) { step in
-                            ConnectStepRow(title: step.title, state: state(of: step))
+                            ConnectStepRow(
+                                title: step.title,
+                                state: state(of: step),
+                                note: step == model.connectStep && model.connectError.isEmpty ? model.connectNote : ""
+                            )
                         }
                     }
                     .padding(.top, 8)
@@ -551,6 +555,12 @@ struct ConnectingView: View {
         .connectAgainQuestion(isPresented: $askingToConnectAgain) {
             Task { await model.connectAgain() }
         }
+        // iOS suspends the app when the screen locks, and the download stops with it.
+        // A screen that says why connecting stopped may lock.
+        .onChange(of: model.connectError.isEmpty, initial: true) { _, running in
+            UIApplication.shared.isIdleTimerDisabled = running
+        }
+        .onDisappear { UIApplication.shared.isIdleTimerDisabled = false }
     }
 
     private func state(of step: AppModel.ConnectStep) -> ConnectStepRow.State {
@@ -570,9 +580,10 @@ private struct ConnectStepRow: View {
 
     let title: String
     let state: State
+    let note: String
 
     var body: some View {
-        HStack(spacing: 14) {
+        HStack(alignment: .top, spacing: 14) {
             Group {
                 switch state {
                 case .pending:
@@ -587,12 +598,20 @@ private struct ConnectStepRow: View {
             }
             .font(.title3)
             .frame(width: 28, height: 28)
-            Text(title)
-                .font(.body.weight(state == .pending ? .regular : .medium))
-                .foregroundStyle(state == .pending ? Palette.dim : Palette.paper)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title)
+                    .font(.body.weight(state == .pending ? .regular : .medium))
+                    .foregroundStyle(state == .pending ? Palette.dim : Palette.paper)
+                if !note.isEmpty {
+                    Text(verbatim: note)
+                        .font(.footnote.monospacedDigit())
+                        .foregroundStyle(Palette.dim)
+                }
+            }
+            .padding(.top, 3)
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(title)
-        .accessibilityValue(state.rawValue)
+        .accessibilityValue(note.isEmpty ? state.rawValue : "\(state.rawValue). \(note)")
     }
 }
