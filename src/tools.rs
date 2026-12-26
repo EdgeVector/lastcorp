@@ -816,7 +816,7 @@ pub async fn handle(
             )
             .await?;
             // An employee that leaves gives its unfinished cards to its boss.
-            board::hand_over(db, &[me.to_string()]).await?;
+            board::hand_over(db, &[me.to_string()], me).await?;
             rt.nudge(Some(&to));
             Ok(json!({"state": LEFT, "next": "End your turn now."}))
         }

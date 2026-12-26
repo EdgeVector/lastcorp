@@ -312,10 +312,16 @@ pub async fn all(db: &LastDbClient) -> Result<Vec<Card>, LastDbError> {
 }
 
 /// The unfinished cards of agents that left go to the nearest boss who is here and has a board.
-/// They keep their column and their age. Returns the boss and the ids of the moved cards.
-pub async fn hand_over(db: &LastDbClient, left: &[String]) -> Result<Option<Value>, LastDbError> {
+/// They keep their column and their age. A boss who did not stop the agent (`by`) gets mail in
+/// the same write: on a break, nothing else would wake it. Returns the boss and the moved cards.
+pub async fn hand_over(
+    db: &LastDbClient,
+    left: &[String],
+    by: &str,
+) -> Result<Option<Value>, LastDbError> {
     let agents = company::list_agents(db).await?;
-    let mut moved: Option<(String, Vec<String>)> = None;
+    let mut to = None;
+    let mut moved = Vec::new();
     for id in left {
         let Some(agent) = agents.iter().find(|a| a.id == *id && a.is_employee()) else {
             continue;
@@ -323,25 +329,77 @@ pub async fn hand_over(db: &LastDbClient, left: &[String]) -> Result<Option<Valu
         let Some(boss) = present_boss(&agents, agent) else {
             continue;
         };
-        for card in open_cards(db, id).await? {
-            let mut here = true;
-            update(db, &card.card_id, |c| {
-                here = c.board == *id && c.is_open();
-                if here {
-                    c.board = boss.into();
-                }
-                Ok(Vec::new())
-            })
-            .await?;
-            if here {
-                moved
-                    .get_or_insert_with(|| (boss.to_string(), Vec::new()))
-                    .1
-                    .push(card.card_id);
-            }
+        let cards = move_open_cards(db, agent, boss, boss != by).await?;
+        if !cards.is_empty() {
+            to = Some(boss);
+            moved.extend(cards);
         }
     }
-    Ok(moved.map(|(to, cards)| json!({"to": to, "cards": cards})))
+    Ok(to.map(|to| json!({"to": to, "cards": moved})))
+}
+
+/// All open cards of one agent to another board, in one write, again when one changed meanwhile.
+async fn move_open_cards(
+    db: &LastDbClient,
+    from: &Agent,
+    to: &str,
+    tell: bool,
+) -> Result<Vec<String>, LastDbError> {
+    for _ in 0..6 {
+        let ids: Vec<String> = open_cards(db, &from.id)
+            .await?
+            .into_iter()
+            .map(|c| c.card_id)
+            .collect();
+        let keys: Vec<_> = ids
+            .iter()
+            .map(|id| (SCHEMA_CARD, id.as_str(), None))
+            .collect();
+        let mut writes = Vec::new();
+        let mut moved = Vec::new();
+        let mut list = String::new();
+        for row in db.read_keys(&keys).await?.into_iter().flatten() {
+            let mut card = card_from(&row)?;
+            if card.board != from.id || !card.is_open() {
+                continue;
+            }
+            card.board = to.into();
+            writes.push(mutation::replace(
+                SCHEMA_CARD,
+                mutation::key(&card.card_id),
+                card.record()?,
+                &row.revision,
+            ));
+            list.push_str(&format!(
+                "\n- {} [{}] {}",
+                card.card_id, card.state, card.title
+            ));
+            moved.push(card.card_id);
+        }
+        if writes.is_empty() {
+            return Ok(moved);
+        }
+        if tell {
+            let subject = format!("The open cards of {} are now yours", from.name);
+            let body = format!(
+                "{} left. These cards are on your board now:{list}",
+                from.name
+            );
+            writes.push(company::mail_write(&from.id, to, "message", &subject, &body, "")?.1);
+        }
+        match db.write_list(writes).await {
+            Ok(_) => return Ok(moved),
+            Err(e) if e.is_conflict() => {
+                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(error(
+        409,
+        "card_busy",
+        format!("The cards of {} kept changing; try again", from.id),
+    ))
 }
 
 fn present_boss<'a>(agents: &'a [Agent], agent: &Agent) -> Option<&'a str> {

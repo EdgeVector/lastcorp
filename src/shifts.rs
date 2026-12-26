@@ -1357,7 +1357,7 @@ Apps you can call with the `app` tool: {apps}.\n\
             }
         }
         drop(turns);
-        let cards = crate::board::hand_over(&self.db, &stopped).await?;
+        let cards = crate::board::hand_over(&self.db, &stopped, by).await?;
         Ok(json!({"stopped": stopped, "cards_moved": cards}))
     }
 }

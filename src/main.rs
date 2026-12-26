@@ -330,7 +330,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         "stop" => {
             let id = args.get(1).ok_or("usage: lastcorp stop <id>")?;
             let stopped = company::stop_tree(&db, id, company::OWNER).await?;
-            let cards = board::hand_over(&db, &stopped).await?;
+            let cards = board::hand_over(&db, &stopped, company::OWNER).await?;
             print_json(json!({"stopped": stopped, "cards_moved": cards}))
         }
         "charter" => {
