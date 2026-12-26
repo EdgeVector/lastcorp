@@ -28,6 +28,9 @@ mod native_app_host;
 
 // JSON escaping can expand the bounded 1.5 MiB prompt by up to six times.
 // Keep the encoded transport bound separate from the smaller payload limits.
+/// Model calls at the same time: every agent turn (`shifts::MAX_ACTIVE`), one more for the
+/// owner, and room for the secretaries' short calls.
+pub const JOBS: usize = crate::shifts::MAX_ACTIVE + 6;
 const WIRE_LIMIT: usize = 12 * 1024 * 1024;
 const LABEL: &str = "com.lastdb.lastcorp.provider-host";
 const MAX_COORDINATORS: usize = 256;
@@ -2026,11 +2029,10 @@ async fn serve(data: PathBuf) -> Result<Value, String> {
     let accepting = Arc::new(Mutex::new(true));
     let lifecycle = Arc::new(Mutex::new(Lifecycle::load(&directory)?));
     let active = Arc::new(AtomicUsize::new(0));
-    // Four agent turns plus room for their secretaries' short calls.
-    let jobs = Arc::new(Semaphore::new(6));
+    let jobs = Arc::new(Semaphore::new(JOBS));
     let native_jobs = Arc::new(Semaphore::new(2));
     let owned_receipts = Arc::new(AtomicUsize::new(0));
-    let connections = Arc::new(Semaphore::new(16));
+    let connections = Arc::new(Semaphore::new(2 * JOBS));
     let (shutdown, signal) = watch::channel(false);
     let mut tasks = tokio::task::JoinSet::new();
     let termination = async {

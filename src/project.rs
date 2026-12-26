@@ -4,8 +4,9 @@
 //!
 //! The driver works on it and submits it with the result. Then its supervisor, the nearest boss
 //! who is here, or the owner for the first agent, says that it is complete or sends it back.
-//! A driver never completes its own project. Only the supervisor drops one. Every such step is
-//! one write together with the mail that wakes the other side.
+//! A driver never completes its own project. It may change and drop the ones it started itself;
+//! what someone else gave it, only the supervisor changes or drops. Every such step is one write
+//! together with the mail that wakes the other side.
 use crate::board::{self, first_line, present_boss, DETAIL, LINE, RESULT};
 use crate::company::{self, error, Agent, LEFT, OWNER};
 use crate::lastdb::{mutation, LastDbClient, LastDbError, StoredRecord};
@@ -40,6 +41,9 @@ pub struct Project {
     pub reviewed_by: String,
     pub review_note: String,
     pub created_by: String,
+    /// When an open card was last tied to it. Every such card writes the project too, so that
+    /// a submission which did not see the card is refused.
+    pub cards_at: String,
     pub created_at: String,
     pub moved_at: String,
 }
@@ -60,6 +64,7 @@ impl Project {
             reviewed_by: String::new(),
             review_note: String::new(),
             created_by: by.into(),
+            cards_at: now.clone(),
             created_at: now.clone(),
             moved_at: now,
         }
@@ -97,8 +102,32 @@ async fn read(db: &LastDbClient, id: &str) -> Result<(Project, String), LastDbEr
     Ok((project_from(&row)?, row.revision))
 }
 
-pub async fn get(db: &LastDbClient, id: &str) -> Result<Project, LastDbError> {
-    Ok(read(db, id).await?.0)
+/// The write that goes with a card of `board` that becomes an open card of project `id`. It
+/// holds only while the project is active and `board` drives it.
+pub async fn tie_card(db: &LastDbClient, id: &str, board: &str) -> Result<WriteItem, LastDbError> {
+    let (mut p, revision) = read(db, id).await?;
+    if p.driver != board || p.state != ACTIVE {
+        return Err(error(
+            409,
+            "not_on_that_project",
+            format!("{id} is not an active project of {board}"),
+        ));
+    }
+    p.cards_at = format_rfc3339_millis(now_epoch_ms());
+    Ok(mutation::replace(
+        SCHEMA_PROJECT,
+        mutation::key(id),
+        p.record()?,
+        &revision,
+    ))
+}
+
+fn busy(id: &str) -> LastDbError {
+    error(
+        409,
+        "project_busy",
+        format!("Project {id} kept changing; try again"),
+    )
 }
 
 /// Read, change and write one project, again when it changed meanwhile. `change` returns the
@@ -124,11 +153,7 @@ where
             Err(e) => return Err(e),
         }
     }
-    Err(error(
-        409,
-        "project_busy",
-        format!("Project {id} kept changing; try again"),
-    ))
+    Err(busy(id))
 }
 
 /// Who reviews the projects of `driver`: the nearest boss who is here, else the owner.
@@ -197,8 +222,8 @@ pub struct Change {
     pub link: Option<String>,
 }
 
-/// The driver or its supervisor changes an active project. Only the supervisor changes what
-/// proves it done: the driver would otherwise set the bar for its own review.
+/// The driver or its supervisor changes an active project. What proves it done belongs to
+/// whoever set it: a driver changes it only on a project that it started itself.
 pub async fn edit(
     db: &LastDbClient,
     me: &str,
@@ -214,11 +239,11 @@ pub async fn edit(
         if p.state != ACTIVE {
             return Err(wrong_state(p, "Only an active project changes"));
         }
-        if change.done_when.is_some() && me != boss {
+        if change.done_when.is_some() && me != boss && p.created_by != me {
             return Err(error(
                 403,
                 "supervisor_sets_done_when",
-                "Only the supervisor changes `done_when`; ask them",
+                "Someone else gave you this project, so only the supervisor changes `done_when`; ask them",
             ));
         }
         for (field, new) in [
@@ -263,29 +288,29 @@ pub async fn submit(
     result: &str,
     link: Option<&str>,
 ) -> Result<Project, LastDbError> {
-    let open: Vec<String> = board::open_cards(db, me)
-        .await?
-        .into_iter()
-        .filter(|c| c.project == id)
-        .map(|c| c.card_id)
-        .collect();
     let agents = company::list_agents(db).await?;
     let reviewer = supervisor(&agents, me);
-    update(db, id, |p| {
+    for _ in 0..6 {
+        // The project first, then its cards: a card that is tied after this read changes the
+        // project, and the write below is refused.
+        let (mut p, revision) = read(db, id).await?;
         if p.driver != me {
-            return Err(not_yours(p));
+            return Err(not_yours(&p));
         }
         if p.state != ACTIVE {
-            return Err(wrong_state(p, "Only an active project can be submitted"));
+            return Err(wrong_state(&p, "Only an active project can be submitted"));
         }
+        let open: Vec<String> = board::open_cards(db, me)
+            .await?
+            .into_iter()
+            .filter(|c| c.project == id)
+            .map(|c| c.card_id)
+            .collect();
         if !open.is_empty() {
             return Err(error(
                 409,
                 "open_cards",
-                format!(
-                    "Finish or drop its open cards first: {}",
-                    open.join(", ")
-                ),
+                format!("Finish or drop its open cards first: {}", open.join(", ")),
             ));
         }
         p.result = result.into();
@@ -303,9 +328,19 @@ pub async fn submit(
             format!("\n\nCheck it against \"done when\" yourself, then use project_review on {id}: complete, or back with what is missing.")
         });
         let subject = format!("For your review: {}", p.title);
-        Ok(vec![mail(me, reviewer, &subject, &body)?])
-    })
-    .await
+        let writes = vec![
+            mail(me, reviewer, &subject, &body)?,
+            mutation::replace(SCHEMA_PROJECT, mutation::key(id), p.record()?, &revision),
+        ];
+        match db.write_list(writes).await {
+            Ok(_) => return Ok(p),
+            Err(e) if e.is_conflict() => {
+                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(busy(id))
 }
 
 /// What a supervisor decides.
@@ -332,8 +367,7 @@ impl Decision {
 }
 
 /// The supervisor decides on a submitted project, or drops an open one. The driver gets mail.
-/// The owner is above every supervisor. A project that is sent back after its driver left goes
-/// to whoever sent it back.
+/// A driver drops an active project that it started itself, and the supervisor gets mail.
 pub async fn review(
     db: &LastDbClient,
     by: &str,
@@ -349,7 +383,16 @@ pub async fn review(
         } else {
             supervisor(&agents, &p.driver).to_string()
         };
-        if by != decides && by != OWNER {
+        let own = by == p.driver && p.created_by == by;
+        if own && p.state == ACTIVE && decision == Decision::Drop && by != decides {
+            p.move_to(DROPPED, "");
+            p.reviewed_by = by.into();
+            p.review_note = why.into();
+            let subject = format!("Dropped: {}", p.title);
+            let body = format!("{why}\n\n(project {id}, which I started myself)");
+            return Ok(vec![mail(by, &decides, &subject, &body)?]);
+        }
+        if by != decides {
             return Err(error(
                 403,
                 "not_the_supervisor",
@@ -377,22 +420,13 @@ pub async fn review(
         p.move_to(state, "");
         p.reviewed_by = by.into();
         p.review_note = why.into();
-        if here(&driver) {
-            let subject = format!("{subject}: {}", p.title);
-            let body = format!("{why}\n\n(project {id})");
-            return Ok(vec![mail(by, &driver, &subject, &body)?]);
+        // A boss that took over a submitted project from an employee who left is both.
+        if !here(&driver) || driver == by {
+            return Ok(Vec::new());
         }
-        if state == ACTIVE {
-            if by == OWNER {
-                return Err(error(
-                    409,
-                    "driver_left",
-                    format!("{driver} left; drop it, or ask the CEO to start it again"),
-                ));
-            }
-            p.driver = by.into();
-        }
-        Ok(Vec::new())
+        let subject = format!("{subject}: {}", p.title);
+        let body = format!("{why}\n\n(project {id})");
+        Ok(vec![mail(by, &driver, &subject, &body)?])
     })
     .await
 }
@@ -435,8 +469,8 @@ pub async fn to_review(db: &LastDbClient, whom: &str) -> Result<Vec<Project>, La
     projects(db, "reviewer", &[(whom, None, None)]).await
 }
 
-/// `agent` left. Its active projects go to `boss`, and so do the reviews that waited for it.
-/// What it had submitted keeps its driver: its supervisor still says whether it is complete.
+/// `agent` left. Its open projects go to `boss`, and so do the reviews that waited for it. A
+/// submitted project stays in review with the same reviewer: the work was the other agent's.
 /// A `boss` who did not stop the agent gets mail in the same write as each project.
 pub async fn hand_over(
     db: &LastDbClient,
@@ -451,9 +485,16 @@ pub async fn hand_over(
         let mut touched = false;
         update(db, &p.project_id, |p| {
             touched = true;
-            let what = if p.state == ACTIVE && p.driver == agent.id {
+            let what = if p.is_open() && p.driver == agent.id {
                 p.driver = boss.into();
-                "You drive it now"
+                if p.created_by == agent.id {
+                    p.created_by = boss.into();
+                }
+                if p.state == REVIEW && p.reviewer == boss {
+                    "It was submitted to you: decide with project_review. If it is not complete, you drive it"
+                } else {
+                    "You drive it now"
+                }
             } else if p.state == REVIEW && p.reviewer == agent.id {
                 p.reviewer = boss.into();
                 "You review it now: project_review"
@@ -517,9 +558,10 @@ pub async fn prompt(db: &LastDbClient, agent: &Agent) -> String {
         Ok::<_, LastDbError>((
             one(db, &agent.id, 0).await?,
             to_review(db, &agent.id).await?,
+            board::open_cards(db, &agent.id).await?,
         ))
     };
-    let (mine, review) = match read.await {
+    let (mine, review, cards) = match read.await {
         Ok(found) => found,
         Err(e) => {
             return format!(
@@ -533,7 +575,14 @@ pub async fn prompt(db: &LastDbClient, agent: &Agent) -> String {
         out.push_str("(none; when your work aims at an outcome that takes several cards, start one with `project`)\n");
     }
     for p in mine.iter().take(LINES) {
-        out.push_str(&format!("- {}\n", line(p)));
+        out.push_str(&format!("- {}", line(p)));
+        if p.state == ACTIVE {
+            match cards.iter().filter(|c| c.project == p.project_id).count() {
+                0 => out.push_str("; NO OPEN CARD: add what is missing, or submit it"),
+                n => out.push_str(&format!("; open cards: {n}")),
+            }
+        }
+        out.push('\n');
     }
     if mine.len() > LINES {
         out.push_str(&format!(

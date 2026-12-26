@@ -583,6 +583,11 @@
           "description": "owner or the agent id that started the project.",
           "version": 1
         },
+        "cards_at": {
+          "type": "date_time",
+          "description": "UTC instant an open card was last tied to the project, RFC 3339 with three fraction digits (milliseconds) and a Z.",
+          "version": 1
+        },
         "created_at": {
           "type": "date_time",
           "description": "UTC instant the project was started, RFC 3339 with three fraction digits (milliseconds) and a Z.",

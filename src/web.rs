@@ -33,6 +33,7 @@ pub fn build_router(rt: Arc<Runtime>, port: u16) -> Router {
         .route("/api/agents/{id}/stop", post(stop))
         .route("/api/boards", get(boards))
         .route("/api/boards/{id}", get(board_view).post(add_card))
+        .route("/api/projects", post(add_project))
         .route("/api/projects/{id}/review", post(review_project))
         .route("/api/owner/mail", get(owner_mail))
         .route("/api/owner/mail/read", post(owner_read))
@@ -252,7 +253,7 @@ async fn boards(State(rt): App) -> Response {
             cards.iter().map(|c| board::view(c, &agents)).collect()
         };
         Ok::<_, LastDbError>(json!({
-            "cards": views(board::all(&rt.db).await?),
+            "cards": views(board::all(&rt.db, board::DONE_ALL).await?),
             "waiting_for_owner": views(board::waiting_for(&rt.db, OWNER).await?),
             "projects": project::views(&project::all(&rt.db).await?),
             "owner_reviews": project::views(&project::to_review(&rt.db, OWNER).await?),
@@ -270,6 +271,26 @@ async fn board_view(State(rt): App, Path(id): Path<String>) -> Response {
         let cards: Vec<Value> = cards.iter().map(|c| board::view(c, &agents)).collect();
         let projects = project::one(&rt.db, &id, project::DONE_SHOWN).await?;
         Ok::<_, LastDbError>(json!({"cards": cards, "projects": project::views(&projects)}))
+    }
+    .await;
+    result.map(ok).unwrap_or_else(fail)
+}
+
+#[derive(Deserialize)]
+struct NewProject {
+    driver: String,
+    title: String,
+    done_when: String,
+}
+
+/// The owner starts a project for an employee whose supervisor they are.
+async fn add_project(State(rt): App, Json(new): Json<NewProject>) -> Response {
+    let result = async {
+        let p = project::checked(&new.driver, OWNER, &new.title, new.done_when.trim(), "")?;
+        let p = project::add(&rt.db, OWNER, p).await?;
+        rt.nudge(Some(&p.driver));
+        rt.chat.mirror(&rt, &p.driver).await;
+        Ok::<_, LastDbError>(json!({"project": p}))
     }
     .await;
     result.map(ok).unwrap_or_else(fail)

@@ -97,6 +97,8 @@ pub struct Runtime {
     continues: Mutex<HashMap<String, u32>>,
     wake: Notify,
     slots: Arc<Semaphore>,
+    /// How many of `slots` workers may take; the others are for employees.
+    for_workers: usize,
     /// One more slot, only for an agent with new mail from the owner when the others are taken.
     owner_slot: Arc<Semaphore>,
     /// Agents that would start a turn now but found every slot taken.
@@ -127,6 +129,12 @@ pub struct Runtime {
     decisions: Mutex<HashMap<String, std::collections::VecDeque<crate::secretary::Decision>>>,
 }
 
+/// Agents that work at the same time. `LASTCORP_MAX_ACTIVE` lowers it.
+pub const MAX_ACTIVE: usize = 12;
+
+/// Places that workers leave free, so that employees can always run their boards.
+const FOR_EMPLOYEES: usize = 3;
+
 pub fn env_number(name: &str, default: u64) -> u64 {
     std::env::var(name)
         .ok()
@@ -156,6 +164,8 @@ impl Runtime {
             .map_err(|e| error(500, "runtime_binary", e))?
             .display()
             .to_string();
+        let places =
+            (env_number("LASTCORP_MAX_ACTIVE", MAX_ACTIVE as u64) as usize).min(MAX_ACTIVE);
         let runtime = Arc::new(Self {
             chat: crate::chat::Bridge::new(db.chat()),
             phones: crate::phone::Phones::new(db.chat(), &db),
@@ -168,7 +178,8 @@ impl Runtime {
             all_dirty: Mutex::new(true),
             continues: Mutex::new(HashMap::new()),
             wake: Notify::new(),
-            slots: Arc::new(Semaphore::new(env_number("LASTCORP_MAX_ACTIVE", 4) as usize)),
+            slots: Arc::new(Semaphore::new(places)),
+            for_workers: places.saturating_sub(FOR_EMPLOYEES).max(1),
             owner_slot: Arc::new(Semaphore::new(1)),
             waiting: Mutex::new(HashSet::new()),
             own_cursor: Mutex::new(None),
@@ -439,6 +450,12 @@ impl Runtime {
         let dirty: HashSet<String> = std::mem::take(&mut *self.dirty.lock().await);
         let mut retry = HashSet::new();
         let mut waiting = HashSet::new();
+        let active = self.active().await;
+        take_turns(&mut agents, |id| active.contains(id));
+        let mut workers = agents
+            .iter()
+            .filter(|a| !a.is_employee() && active.contains(&a.id))
+            .count();
         for agent in agents {
             let check = everyone || dirty.contains(&agent.id);
             let mut turns = self.turns.lock().await;
@@ -563,7 +580,9 @@ impl Runtime {
             if !wants {
                 continue;
             }
-            let mut permit = self.slots.clone().try_acquire_owned().ok();
+            let mut permit = (agent.is_employee() || workers < self.for_workers)
+                .then(|| self.slots.clone().try_acquire_owned().ok())
+                .flatten();
             // The owner never waits for the company's own work.
             if permit.is_none() && self.owner_slot.available_permits() > 0 {
                 let unread = company::unread_mail(&self.db, &agent.id, 50)
@@ -575,6 +594,7 @@ impl Runtime {
             }
             match permit {
                 Some(permit) => {
+                    workers += usize::from(!agent.is_employee());
                     let runtime = self.clone();
                     let id = agent.id.clone();
                     // Register before the turn starts so the next tick never starts a second one.
@@ -1364,6 +1384,29 @@ Apps you can call with the `app` tool: {apps}.\n\
     }
 }
 
+/// The order in which agents get a free place: employees first, then the workers of whoever has
+/// the fewest running, so that one employee with many workers does not hold up the others.
+fn take_turns(agents: &mut [Agent], running: impl Fn(&str) -> bool) {
+    let mut ahead: HashMap<String, usize> = HashMap::new();
+    for a in agents.iter().filter(|a| running(&a.id)) {
+        *ahead
+            .entry(a.parent.clone().unwrap_or_default())
+            .or_default() += 1;
+    }
+    let mut place: HashMap<String, usize> = HashMap::new();
+    for a in agents
+        .iter()
+        .filter(|a| a.state == WORKING && !running(&a.id))
+    {
+        let n = ahead
+            .entry(a.parent.clone().unwrap_or_default())
+            .or_default();
+        *n += 1;
+        place.insert(a.id.clone(), *n);
+    }
+    agents.sort_by_key(|a| (!a.is_employee(), place.get(&a.id).copied().unwrap_or(0)));
+}
+
 /// Every agent, worker or employee, looks up what the owner already decided before it asks.
 /// Every agent decides what it can. The `ask_owner` tool enforces the look-up.
 const DECIDE: &str = "\
@@ -1433,10 +1476,10 @@ fn role_guide(agent: &Agent) -> String {
     }
     out.push_str(&format!(
         "Nobody hands you tasks. This replaces anything above that tells you to wait for an assignment. Each time you wake up or finish something, ask: based on my responsibilities, what can I do next?\n\
-1. Go through Doing and Waiting on your board first. Check each result that is in, and see whether what you wait for has happened. Finish what you started: merged, checked or handed over. When someone under you submitted a project, review it before you start anything new: check the real result against what was to prove it, then `project_review`. It is yours to decide; do not pass it up.\n\
-2. Otherwise pick the one thing that helps your responsibilities most and make it a card with `card`: which responsibility it serves and what will prove it is done. A card says what the work is and whether it is done; your notes say how far you got. Only you move your cards. When one that somebody asked for is done, tell them. An outcome that takes several cards is a project: start it with `project`, name it on its cards, and when you think what was to prove it is there, `project_submit` it to {boss}. Whether it is complete is their decision, never yours.\n\
+1. Your board is how you run your area, and only you move your cards. Go through Doing and Waiting first. Check each result that is in, and see whether what you wait for has happened. Finish what you started: merged, checked or handed over. When someone under you submitted a project, review it before you start anything new: check the real result against what was to prove it, then `project_review`. It is yours to decide; do not pass it up.\n\
+2. Then go through each project you drive and ask what is still missing between today and what will prove it is done. Put every missing piece of work on your board with `card`, naming the project. If nothing is missing, `project_submit` it to {boss}: whether it is complete is their decision, never yours. Then ask the same about your responsibilities: an outcome that takes several cards is a new `project`, and a single piece of work is a card. A card says what the work is, which responsibility it serves and what will prove it is done; your notes say how far you got. When a card that somebody asked for is done, tell them.\n\
 3. Look up what is already decided and built, as described below; do not reopen a settled decision. Check with `agents` and `work` that nobody already covers it.\n\
-4. Give hands-on work to a worker. Then check the real result yourself, or have someone check it who did not do the work.\n\
+4. Give hands-on work to workers, and work on everything that can go now at the same time: in this turn, start a worker for every card in Next that does not wait for another card, and several on one card when its parts are independent. Cards wait for each other only when one needs the result of the other or both change the same files; then say so in the card. Give each worker its own files. Do not start more than you can check. A worker's result comes back as mail: check the real result yourself, or have someone check it who did not do the work, and then start what it made possible.\n\
 5. Record a decision that others must follow where they will find it, marked as yours and not the owner's. Then ask the question again.\n\
 When nothing useful is left and you have no open cards or projects, tell {boss} that your responsibilities are met, with the evidence, and rest. That is a good result: do not invent work, write reports nobody asked for or polish the company's own process. Do not repeat the message while nothing has changed.\n\
 You wake up {wake}{who}.\n\n",

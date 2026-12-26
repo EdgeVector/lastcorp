@@ -710,7 +710,7 @@ function boardRow(a, cards, one, projects) {
     const shown = state === "done" && !one ? all.slice(0, 3) : all;
     return `<section class="col"><h4>${label}${state !== "done" && all.length ? " " + all.length : ""}</h4>${shown.map(workCard).join("")}</section>`;
   }).join("");
-  return `<section class="board"><div class="boardHead">${avatar(a)}<button type="button" data-board="${esc(a.id)}">${esc(face(a).label)}</button></div>${listed.length ? `<div class="projects">${listed.map((p) => projectRow(p, cards)).join("")}</div>` : ""}<div class="cols">${cols}</div>${a.state === "left" ? "" : `<form class="add" data-to="${esc(a.id)}"><input maxlength="120" aria-label="Ask ${esc(face(a).label)} for work" placeholder="Ask ${esc(face(a).label)} for a piece of work"><button type="submit">Add</button></form><span class="err" role="alert">${esc(cardErrors[a.id])}</span>`}</section>`;
+  return `<section class="board"><div class="boardHead">${avatar(a)}<button type="button" data-board="${esc(a.id)}">${esc(face(a).label)}</button></div>${listed.length ? `<div class="projects">${listed.map((p) => projectRow(p, cards)).join("")}</div>` : ""}<div class="cols">${cols}</div>${a.state === "left" || a.parent ? "" : `<form class="add project" data-driver="${esc(a.id)}"><input maxlength="120" aria-label="A project for ${esc(face(a).label)}" placeholder="Give ${esc(face(a).label)} a project"><input maxlength="500" aria-label="What will prove it is done" placeholder="What will prove it is done"><button type="submit">Start</button></form><span class="err" role="alert">${esc(cardErrors["start:" + a.id])}</span>`}${a.state === "left" ? "" : `<form class="add" data-to="${esc(a.id)}"><input maxlength="120" aria-label="Ask ${esc(face(a).label)} for work" placeholder="Ask ${esc(face(a).label)} for a piece of work"><button type="submit">Add</button></form><span class="err" role="alert">${esc(cardErrors[a.id])}</span>`}</section>`;
 }
 async function renderBoards() {
   const id = view.id;
@@ -757,7 +757,30 @@ async function renderBoards() {
       refresh();
     };
   }
-  for (const f of box.querySelectorAll("form.add")) {
+  for (const f of box.querySelectorAll("form.add.project")) {
+    const [name, proof] = f.querySelectorAll("input"), driver = f.dataset.driver, key = "start:" + driver;
+    keepDraft(name, key);
+    keepDraft(proof, key + ":proof");
+    f.onsubmit = async (e) => {
+      e.preventDefault();
+      const title = name.value.trim(), done_when = proof.value.trim();
+      if (!title || f.dataset.busy) return;
+      if (!done_when) { proof.focus(); return; }
+      f.dataset.busy = "1";
+      try {
+        await api("/api/projects", { driver, title, done_when });
+        delete drafts[key];
+        delete drafts[key + ":proof"];
+        delete cardErrors[key];
+        name.value = proof.value = "";
+      } catch (err) { cardErrors[key] = "Not started: " + err.message; }
+      delete f.dataset.busy;
+      name.blur();
+      proof.blur();
+      refresh();
+    };
+  }
+  for (const f of box.querySelectorAll("form.add:not(.project)")) {
     const input = f.querySelector("input"), to = f.dataset.to, key = "card:" + to;
     keepDraft(input, key);
     f.onsubmit = async (e) => {

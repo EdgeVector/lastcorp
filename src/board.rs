@@ -25,7 +25,7 @@ const OPEN: [&str; 3] = [DOING, WAITING, NEXT];
 /// Finished cards that a board shows.
 pub const DONE_SHOWN: usize = 20;
 /// Finished cards of the whole company that the page of all boards reads.
-const DONE_ALL: usize = 200;
+pub const DONE_ALL: usize = 200;
 
 /// The most characters of a title, and the most bytes of the other texts.
 pub const TITLE: usize = 120;
@@ -154,6 +154,33 @@ pub fn check_mine(card: &Card, me: &str) -> Result<(), LastDbError> {
     ))
 }
 
+/// Put a new card on its board, with the mail that belongs to it.
+pub async fn add(
+    db: &LastDbClient,
+    card: &Card,
+    mail: Option<WriteItem>,
+) -> Result<(), LastDbError> {
+    for _ in 0..6 {
+        let mut writes = vec![card.create()?];
+        writes.extend(mail.clone());
+        if !card.project.is_empty() {
+            writes.push(crate::project::tie_card(db, &card.project, &card.board).await?);
+        }
+        match db.write_list(writes).await {
+            Ok(_) => return Ok(()),
+            Err(e) if e.is_conflict() && !card.project.is_empty() => {
+                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(error(
+        409,
+        "project_busy",
+        format!("Project {} kept changing; try again", card.project),
+    ))
+}
+
 /// Read, change and write one card, again when it changed meanwhile. `change` returns the other
 /// records that belong to the change: LastDB takes all of them or none.
 pub async fn update<F>(db: &LastDbClient, id: &str, mut change: F) -> Result<Card, LastDbError>
@@ -162,7 +189,11 @@ where
 {
     for _ in 0..6 {
         let (mut card, revision) = read(db, id).await?;
+        let before = (card.is_open(), card.project.clone());
         let mut writes = change(&mut card)?;
+        if card.is_open() && !card.project.is_empty() && before != (true, card.project.clone()) {
+            writes.push(crate::project::tie_card(db, &card.project, &card.board).await?);
+        }
         writes.push(mutation::replace(
             SCHEMA_CARD,
             mutation::key(id),
@@ -264,7 +295,7 @@ pub async fn ask(db: &LastDbClient, from: &str, mut card: Card) -> Result<Card, 
         format!("New card: {}", card.title)
     };
     let mail = company::mail_write(from, &to.id, "message", &subject, &body, "")?.1;
-    db.write_list(vec![card.create()?, mail]).await?;
+    add(db, &card, Some(mail)).await?;
     Ok(card)
 }
 
@@ -293,10 +324,21 @@ pub async fn one(db: &LastDbClient, board: &str, done: usize) -> Result<Vec<Card
     cards(db, "board", &reads).await
 }
 
-/// Every unfinished card of the company, then the newest finished ones.
-pub async fn all(db: &LastDbClient) -> Result<Vec<Card>, LastDbError> {
+pub fn check_state(state: &str) -> Result<(), LastDbError> {
+    if [NEXT, DOING, WAITING, DONE].contains(&state) {
+        return Ok(());
+    }
+    Err(error(
+        400,
+        "invalid_arguments",
+        "`state` is next, doing, waiting or done",
+    ))
+}
+
+/// Every unfinished card of the company, then its newest `done` finished ones.
+pub async fn all(db: &LastDbClient, done: usize) -> Result<Vec<Card>, LastDbError> {
     let mut reads = OPEN.map(|s| (s, None, None)).to_vec();
-    reads.push((DONE, None, Some(DONE_ALL)));
+    reads.push((DONE, None, Some(done)));
     cards(db, "state", &reads).await
 }
 
@@ -560,6 +602,15 @@ pub async fn prompt(db: &LastDbClient, agent: &Agent, agents: &[Agent]) -> Strin
         out.push_str(
             "(no open cards; if your notes show unfinished work, put it here with `card`)\n",
         );
+    }
+    if !open.is_empty() {
+        let count = |state: &str| open.iter().filter(|c| c.state == state).count();
+        out.push_str(&format!(
+            "{} next, {} doing, {} waiting.\n",
+            count(NEXT),
+            count(DOING),
+            count(WAITING)
+        ));
     }
     for card in open.iter().take(LINES) {
         out.push_str(&format!("- {}\n", line(card, agents)));
