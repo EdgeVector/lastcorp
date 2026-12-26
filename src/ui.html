@@ -173,6 +173,13 @@
   .work dl { margin:0; padding:0 10px 10px; }
   .work dt { font-size:11px; font-weight:600; color:var(--muted); margin-top:6px; }
   .work dd { margin:0; white-space:pre-wrap; overflow-wrap:anywhere; }
+  .projects { margin:0 0 10px; }
+  .projects .work { border:1px solid var(--line); }
+  .work .state { float:right; margin-left:10px; font-size:12px; font-weight:600; color:var(--muted); }
+  .work .state.review { color:#b0168f; }
+  form.review { display:flex; flex-wrap:wrap; gap:8px; margin-top:8px; }
+  form.review input { flex:1 1 220px; padding:6px 12px; font-size:13px; }
+  .waits form.review button { border:1px solid var(--line); border-radius:999px; padding:4px 14px; font-size:13px; }
   .add { display:flex; gap:8px; margin-top:8px; }
   .add input { padding:6px 12px; font-size:13px; }
   .waits { border-left:5px solid var(--pink); }
@@ -554,8 +561,12 @@ async function renderAgent(id) {
   document.getElementById("msg").setAttribute("aria-label", "Message " + a.name);
   setHtml(document.getElementById("job"), `<b>${a.employee ? "Responsibilities" : "Job"}</b><pre>${prose(a.instructions)}</pre>${wake ? `<div class="row">Wakes up ${esc(wake.when)}</div>` : ""}`);
   const count = document.getElementById("topBoard");
-  count.hidden = !d.board?.open;
-  count.textContent = d.board?.open ? `${d.board.open} open${d.board.waits_for_owner ? `, ${d.board.waits_for_owner} waiting for you` : ""}` : "";
+  const b = d.board || {}, parts = [];
+  if (b.projects) parts.push(`${b.projects} ${b.projects === 1 ? "project" : "projects"}`);
+  if (b.open) parts.push(`${b.open} open ${b.open === 1 ? "card" : "cards"}`);
+  if (b.waits_for_owner) parts.push(`${b.waits_for_owner} waiting for you`);
+  count.hidden = !parts.length;
+  count.textContent = parts.join(", ");
   count.title = "Open the board";
   const stop = document.getElementById("stopBtn");
   stop.hidden = a.state === "left";
@@ -660,6 +671,8 @@ const COLUMNS = [["next", "Next"], ["doing", "Doing"], ["waiting", "Waiting"], [
 const openCards = new Set();
 const cardErrors = {};
 const nameOf = (id) => { const a = company.agents.find((x) => x.id === id); return id === "owner" ? "you" : a ? face(a).label : id; };
+// A pull request opens; every other link stays text, as in the conversations.
+const factText = (name, x) => name === "Link" && /^https:\/\/github\.com\/[^\s"'<>]+$/.test(x) ? `<a href="${esc(x)}" target="_blank" rel="noopener">${esc(x)}</a>` : prose(x);
 function workCard(c) {
   const at = stamp(c.moved_at);
   const subs = [];
@@ -671,18 +684,33 @@ function workCard(c) {
   if (c.state !== "done" && at && age >= 60) subs.push(["", `${age < 172800 ? span(age - age % 60) : Math.floor(age / 86400) + " days"} in this column`]);
   if (c.state === "done" && at) subs.push(["", when(at)]);
   const facts = [["Done when", c.done_when], ["Result", c.result], ["Worker's result", c.result_in?.says], ["Link", c.link], ["Asked by", c.asked_by && nameOf(c.asked_by)], ["Serves", c.serves], ["Detail", c.detail]];
-  // A pull request opens; every other link stays text, as in the conversations.
-  const text = (name, x) => name === "Link" && /^https:\/\/github\.com\/[^\s"'<>]+$/.test(x) ? `<a href="${esc(x)}" target="_blank" rel="noopener">${esc(x)}</a>` : prose(x);
-  return `<details class="work" data-card="${esc(c.card_id)}"${openCards.has(c.card_id) ? " open" : ""}><summary><span>${esc(c.title)}</span>${subs.map(([cls, t]) => `<span class="sub ${cls}">${esc(t)}</span>`).join("")}</summary><dl>${facts.filter(([, x]) => x).map(([n, x]) => `<dt>${n}</dt><dd>${text(n, x)}</dd>`).join("")}</dl></details>`;
+  return `<details class="work" data-card="${esc(c.card_id)}"${openCards.has(c.card_id) ? " open" : ""}><summary><span>${esc(c.title)}</span>${subs.map(([cls, t]) => `<span class="sub ${cls}">${esc(t)}</span>`).join("")}</summary><dl>${facts.filter(([, x]) => x).map(([n, x]) => `<dt>${n}</dt><dd>${factText(n, x)}</dd>`).join("")}</dl></details>`;
 }
-function boardRow(a, cards, one) {
+const PROJECT_STATES = { active: "Active", review: "In review", complete: "Complete", dropped: "Dropped" };
+function projectRow(p, cards) {
+  const subs = [];
+  const open = cards.filter((c) => c.project === p.project_id && c.state !== "done").length;
+  if (p.state === "review") subs.push(p.reviewer === "owner" ? "You review it" : `${nameOf(p.reviewer)} reviews it`);
+  if (p.state === "active" && p.review_note) subs.push(`Sent back by ${nameOf(p.reviewed_by)}: ${p.review_note}`);
+  if (open) subs.push(`${open} open ${open === 1 ? "card" : "cards"}`);
+  const facts = [["Done when", p.done_when], ["Result", p.result], ["Link", p.link], [`Decided by ${nameOf(p.reviewed_by)}`, p.review_note], ["Started by", nameOf(p.created_by)], ["Detail", p.detail]];
+  return `<details class="work" data-card="${esc(p.project_id)}"${openCards.has(p.project_id) ? " open" : ""}><summary><span class="state ${esc(p.state)}">${PROJECT_STATES[p.state] || esc(p.state)}</span><span>${esc(p.title)}</span>${subs.map((t) => `<span class="sub">${esc(t)}</span>`).join("")}</summary><dl>${facts.filter(([, x]) => x).map(([n, x]) => `<dt>${esc(n)}</dt><dd>${factText(n, x)}</dd>`).join("")}</dl></details>`;
+}
+// A submitted project that the owner reviews: accept it, or say what is missing.
+function reviewCard(p) {
+  const key = "project:" + p.project_id;
+  return `<div class="card waits"><button type="button" data-talk="${esc(p.driver)}">${esc(p.title)}</button><div class="row">${esc(nameOf(p.driver))} thinks this project is done</div><div class="work"><dl><dt>Done when</dt><dd>${prose(p.done_when)}</dd><dt>Result</dt><dd>${prose(p.result)}</dd>${p.link ? `<dt>Link</dt><dd>${factText("Link", p.link)}</dd>` : ""}</dl></div><form class="review" data-project="${esc(p.project_id)}"><input maxlength="2000" aria-label="What is missing, or a note" placeholder="What is missing, or a note"><button type="button" value="complete">Complete</button><button type="button" value="back">Send back</button></form><span class="err" role="alert">${esc(cardErrors[key])}</span></div>`;
+}
+function boardRow(a, cards, one, projects) {
+  const finished = (p) => p.state === "complete" || p.state === "dropped";
+  const listed = [...projects.filter((p) => !finished(p)), ...projects.filter(finished).slice(0, one ? 20 : 3)];
   const cols = COLUMNS.map(([state, label]) => {
     const all = cards.filter((c) => c.state === state);
     // All boards on one page show only the last three finished cards of each.
     const shown = state === "done" && !one ? all.slice(0, 3) : all;
     return `<section class="col"><h4>${label}${state !== "done" && all.length ? " " + all.length : ""}</h4>${shown.map(workCard).join("")}</section>`;
   }).join("");
-  return `<section class="board"><div class="boardHead">${avatar(a)}<button type="button" data-board="${esc(a.id)}">${esc(face(a).label)}</button></div><div class="cols">${cols}</div>${a.state === "left" ? "" : `<form class="add" data-to="${esc(a.id)}"><input maxlength="120" aria-label="Ask ${esc(face(a).label)} for work" placeholder="Ask ${esc(face(a).label)} for a piece of work"><button type="submit">Add</button></form><span class="err" role="alert">${esc(cardErrors[a.id])}</span>`}</section>`;
+  return `<section class="board"><div class="boardHead">${avatar(a)}<button type="button" data-board="${esc(a.id)}">${esc(face(a).label)}</button></div>${listed.length ? `<div class="projects">${listed.map((p) => projectRow(p, cards)).join("")}</div>` : ""}<div class="cols">${cols}</div>${a.state === "left" ? "" : `<form class="add" data-to="${esc(a.id)}"><input maxlength="120" aria-label="Ask ${esc(face(a).label)} for work" placeholder="Ask ${esc(face(a).label)} for a piece of work"><button type="submit">Add</button></form><span class="err" role="alert">${esc(cardErrors[a.id])}</span>`}</section>`;
 }
 async function renderBoards() {
   const id = view.id;
@@ -691,12 +719,14 @@ async function renderBoards() {
   const staff = company.agents.filter((a) => a.employee && (id ? a.id === id : a.state !== "left"))
     .sort((x, y) => String(x.created_at).localeCompare(String(y.created_at)));
   const cardsOf = (a) => d.cards.filter((c) => c.board === a.id);
-  const quiet = id ? [] : staff.filter((a) => a.on_break && !cardsOf(a).some((c) => c.state !== "done"));
+  const projectsOf = (a) => d.projects.filter((p) => p.driver === a.id);
+  const quiet = id ? [] : staff.filter((a) => a.on_break && !cardsOf(a).some((c) => c.state !== "done") && !projectsOf(a).some((p) => p.state === "active" || p.state === "review"));
+  const reviews = id ? d.projects.filter((p) => p.reviewer === "owner") : d.owner_reviews;
   const waits = id ? d.cards.filter((c) => c.state === "waiting" && c.waiting_on === "owner") : d.waiting_for_owner;
   const html = `<h2>${id ? esc(nameOf(id)) + "’s board" : "Boards"}</h2>` +
     (id ? `<div class="row"><button type="button" data-all>All boards</button><button type="button" data-talk="${esc(id)}">Conversation</button></div><br>` : "") +
-    (waits.length ? `<h3>Waiting for you</h3>${waits.map((c) => `<div class="card waits"><button type="button" data-talk="${esc(c.board)}">${esc(c.title)}</button><div class="row">${esc(nameOf(c.board))}</div></div>`).join("")}<br>` : "") +
-    staff.filter((a) => !quiet.includes(a)).map((a) => boardRow(a, cardsOf(a), !!id)).join("") +
+    (waits.length || reviews.length ? `<h3>Waiting for you</h3>${reviews.map(reviewCard).join("")}${waits.map((c) => `<div class="card waits"><button type="button" data-talk="${esc(c.board)}">${esc(c.title)}</button><div class="row">${esc(nameOf(c.board))}</div></div>`).join("")}<br>` : "") +
+    staff.filter((a) => !quiet.includes(a)).map((a) => boardRow(a, cardsOf(a), !!id, projectsOf(a))).join("") +
     (quiet.length ? `<p class="muted">On a break, nothing open: ${quiet.map((a) => esc(face(a).label)).join(", ")}</p>` : "");
   const detail = document.getElementById("detail");
   // Another view may have replaced the content since: then the kept text says nothing.
@@ -707,6 +737,26 @@ async function renderBoards() {
   for (const b of box.querySelectorAll("[data-talk]")) b.onclick = () => { view = { kind: "agent", id: b.dataset.talk }; render(); };
   for (const b of box.querySelectorAll("[data-board]")) b.onclick = () => { view = { kind: "boards", id: b.dataset.board }; render(); };
   for (const b of box.querySelectorAll("[data-all]")) b.onclick = () => { view = { kind: "boards" }; render(); };
+  for (const f of box.querySelectorAll("form.review")) {
+    const input = f.querySelector("input"), project = f.dataset.project, key = "project:" + project;
+    keepDraft(input, key);
+    // Enter decides nothing: only a button does.
+    f.onsubmit = (e) => e.preventDefault();
+    for (const button of f.querySelectorAll("button")) button.onclick = async () => {
+      const decision = button.value, note = input.value.trim();
+      if (f.dataset.busy) return;
+      if (decision === "back" && !note) { cardErrors[key] = "Say what is missing first."; input.blur(); refresh(); return; }
+      f.dataset.busy = "1";
+      try {
+        await api(`/api/projects/${encodeURIComponent(project)}/review`, { decision, why: note || "Accepted." });
+        delete drafts[key];
+        delete cardErrors[key];
+      } catch (err) { cardErrors[key] = "Not saved: " + err.message; }
+      delete f.dataset.busy;
+      input.blur();
+      refresh();
+    };
+  }
   for (const f of box.querySelectorAll("form.add")) {
     const input = f.querySelector("input"), to = f.dataset.to, key = "card:" + to;
     keepDraft(input, key);

@@ -1234,6 +1234,7 @@ Your desk, where you work, is the current directory.\n\n\
 # Company charter (from the owner)\n{charter}\n\n\
 # {heading}\n{instructions}\n\n\
 {role}\
+{projects}\
 {board}\
 # How you work\n\
 You live in turns. A turn starts when you have new mail (from the owner, an agent, your alarm or data you watch) or when you are still working. \
@@ -1256,6 +1257,7 @@ Apps you can call with the `app` tool: {apps}.\n\
             id = agent.id,
             heading = if agent.is_employee() { "Your responsibilities" } else { "Your job" },
             role = role_guide(agent),
+            projects = crate::project::prompt(&self.db, agent).await,
             board = crate::board::prompt(&self.db, agent, &agents).await,
             asking = DECIDE,
             reach = reach(),
@@ -1346,7 +1348,7 @@ Apps you can call with the `app` tool: {apps}.\n\
     }
 
     /// Stop an agent and everyone under it: they leave, and a running turn stops.
-    /// The unfinished cards of the employees among them go to their boss.
+    /// The unfinished cards and projects of the employees among them go to their boss.
     pub async fn stop(&self, id: &str, by: &str) -> Result<Value, LastDbError> {
         let stopped = company::stop_tree(&self.db, id, by).await?;
         let mut turns = self.turns.lock().await;
@@ -1431,12 +1433,12 @@ fn role_guide(agent: &Agent) -> String {
     }
     out.push_str(&format!(
         "Nobody hands you tasks. This replaces anything above that tells you to wait for an assignment. Each time you wake up or finish something, ask: based on my responsibilities, what can I do next?\n\
-1. Go through Doing and Waiting on your board first. Check each result that is in, and see whether what you wait for has happened. Finish what you started: merged, checked or handed over.\n\
-2. Otherwise pick the one thing that helps your responsibilities most and make it a card with `card`: which responsibility it serves and what will prove it is done. A card says what the work is and whether it is done; your notes say how far you got. Only you move your cards. When one that somebody asked for is done, tell them.\n\
+1. Go through Doing and Waiting on your board first. Check each result that is in, and see whether what you wait for has happened. Finish what you started: merged, checked or handed over. When someone under you submitted a project, review it before you start anything new: check the real result against what was to prove it, then `project_review`. It is yours to decide; do not pass it up.\n\
+2. Otherwise pick the one thing that helps your responsibilities most and make it a card with `card`: which responsibility it serves and what will prove it is done. A card says what the work is and whether it is done; your notes say how far you got. Only you move your cards. When one that somebody asked for is done, tell them. An outcome that takes several cards is a project: start it with `project`, name it on its cards, and when you think what was to prove it is there, `project_submit` it to {boss}. Whether it is complete is their decision, never yours.\n\
 3. Look up what is already decided and built, as described below; do not reopen a settled decision. Check with `agents` and `work` that nobody already covers it.\n\
 4. Give hands-on work to a worker. Then check the real result yourself, or have someone check it who did not do the work.\n\
 5. Record a decision that others must follow where they will find it, marked as yours and not the owner's. Then ask the question again.\n\
-When nothing useful is left and your board has no open cards, tell {boss} that your responsibilities are met, with the evidence, and rest. That is a good result: do not invent work, write reports nobody asked for or polish the company's own process. Do not repeat the message while nothing has changed.\n\
+When nothing useful is left and you have no open cards or projects, tell {boss} that your responsibilities are met, with the evidence, and rest. That is a good result: do not invent work, write reports nobody asked for or polish the company's own process. Do not repeat the message while nothing has changed.\n\
 You wake up {wake}{who}.\n\n",
         wake = agent.wake().map(|w| w.when.as_str()).unwrap_or("when mail arrives"),
         who = if first { "; change it with `assign` on yourself" } else { "; if urgent work needs you more often, or you only wait for something, tell your boss, who sets it" },

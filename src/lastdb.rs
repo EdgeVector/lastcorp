@@ -609,6 +609,34 @@ impl LastDbClient {
             .collect()
     }
 
+    /// `read_ranges_via` to the end: every record behind each (value, prefix), or the newest
+    /// `limit` of them, in the order of the reads.
+    pub async fn read_all_via(
+        &self,
+        schema: &str,
+        via: &str,
+        reads: &[(&str, Option<&str>, Option<usize>)],
+    ) -> Result<Vec<StoredRecord>, LastDbError> {
+        let mut out = Vec::new();
+        for ((hash, prefix, limit), page) in reads
+            .iter()
+            .zip(self.read_ranges_via(schema, via, reads).await?)
+        {
+            let mut page = page;
+            loop {
+                out.extend(page.records);
+                // A read with a limit wants the newest only; the others want every record.
+                let Some(next) = page.next_cursor.filter(|_| limit.is_none()) else {
+                    break;
+                };
+                page = self
+                    .read_range_page(schema, hash, *prefix, Some(via), Some(&next), 500)
+                    .await?;
+            }
+        }
+        Ok(out)
+    }
+
     /// One page of the records under `hash` whose range is from `start` (included) up to
     /// `end` (not included), in range order.
     pub async fn read_range_bounds(

@@ -267,3 +267,9 @@ An upgrade of the app places the new schema in the default database. A company d
 ## 0.19.1
 
 `lastcorp serve` places the app's schemas in the company's database when it starts, if that database is not the default one. An upgrade places them in the default database only, so 0.19.0 needed `lastdb --db <name> app prepare lastcorp` before boards worked; that step is no longer needed. It uses the `databases` extension that the app already declares. If a schema cannot be placed, the company works on and the step is tried again every 30 seconds. A separate chat database is unchanged. Commands, schemas, keys, access grants, dependencies and stored records are unchanged.
+
+## 0.20.0
+
+Every employee has a list of projects that it drives, in the new schema `lastcorp/Project`: `driver`, `state` and `reviewer` are alternate keys. The states are active, review, complete and dropped. The driver submits a project with its result once the project's cards are finished; the nearest boss who is here, or the owner for the first agent, completes it or sends it back, and only the boss changes what proves it done or drops it. New agent tools `projects`, `project`, `project_update`, `project_submit` and `project_review`; new commands `lastcorp projects` and `lastcorp project-review`; the **Boards** page lists the projects and lets the owner decide.
+
+`lastcorp/Card` gains the optional field `project`, and the tools `card` and `card_update` take it. An older version ignores projects; a card that an older version rewrites loses its `project`. When an employee is stopped or leaves, its active projects and the reviews that waited for it go to the nearest boss, together with its cards. Dependencies and the other schemas are unchanged. `lastcorp serve` places the schemas in a company database of its own, as since 0.19.1.

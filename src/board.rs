@@ -50,6 +50,9 @@ pub struct Card {
     pub link: String,
     /// Who asked for it, when that was not the employee itself.
     pub asked_by: String,
+    /// The project of the same employee that it is part of.
+    #[serde(default)]
+    pub project: String,
     pub created_at: String,
     pub moved_at: String,
 }
@@ -69,6 +72,7 @@ impl Card {
             result: String::new(),
             link: String::new(),
             asked_by: String::new(),
+            project: String::new(),
             created_at: now.clone(),
             moved_at: now,
         }
@@ -270,26 +274,11 @@ async fn cards(
     via: &str,
     reads: &[(&str, Option<&str>, Option<usize>)],
 ) -> Result<Vec<Card>, LastDbError> {
-    let mut out = Vec::new();
-    for ((hash, prefix, limit), page) in reads
+    db.read_all_via(SCHEMA_CARD, via, reads)
+        .await?
         .iter()
-        .zip(db.read_ranges_via(SCHEMA_CARD, via, reads).await?)
-    {
-        let mut page = page;
-        loop {
-            for row in &page.records {
-                out.push(card_from(row)?);
-            }
-            // A read with a limit wants the newest only; the others want every card.
-            let Some(next) = page.next_cursor.filter(|_| limit.is_none()) else {
-                break;
-            };
-            page = db
-                .read_range_page(SCHEMA_CARD, hash, *prefix, Some(via), Some(&next), 500)
-                .await?;
-        }
-    }
-    Ok(out)
+        .map(card_from)
+        .collect()
 }
 
 /// Every unfinished card of one employee: Doing, then Waiting, then Next.
@@ -316,9 +305,9 @@ pub async fn waiting_for(db: &LastDbClient, whom: &str) -> Result<Vec<Card>, Las
     cards(db, "waiting_on", &[(whom, None, None)]).await
 }
 
-/// The unfinished cards of agents that left go to the nearest boss who is here and has a board.
-/// They keep their column and their age. A boss who did not stop the agent (`by`) gets mail in
-/// the same write: on a break, nothing else would wake it. Returns the boss and the moved cards.
+/// The unfinished cards and projects of agents that left go to the nearest boss who is here and
+/// has a board. Cards keep their column and their age. A boss who did not stop the agent (`by`) gets mail in
+/// the same write: on a break, nothing else would wake it. Returns the boss and what moved.
 pub async fn hand_over(
     db: &LastDbClient,
     left: &[String],
@@ -327,6 +316,7 @@ pub async fn hand_over(
     let agents = company::list_agents(db).await?;
     let mut to = None;
     let mut moved = Vec::new();
+    let mut projects = Vec::new();
     for id in left {
         let Some(agent) = agents.iter().find(|a| a.id == *id && a.is_employee()) else {
             continue;
@@ -335,12 +325,14 @@ pub async fn hand_over(
             continue;
         };
         let cards = move_open_cards(db, agent, boss, boss != by).await?;
-        if !cards.is_empty() {
+        let theirs = crate::project::hand_over(db, agent, boss, boss != by).await?;
+        if !cards.is_empty() || !theirs.is_empty() {
             to = Some(boss);
             moved.extend(cards);
+            projects.extend(theirs);
         }
     }
-    Ok(to.map(|to| json!({"to": to, "cards": moved})))
+    Ok(to.map(|to| json!({"to": to, "cards": moved, "projects": projects})))
 }
 
 /// All open cards of one agent to another board, in one write, again when one changed meanwhile.
@@ -407,7 +399,7 @@ async fn move_open_cards(
     ))
 }
 
-fn present_boss<'a>(agents: &'a [Agent], agent: &Agent) -> Option<&'a str> {
+pub fn present_boss<'a>(agents: &'a [Agent], agent: &Agent) -> Option<&'a str> {
     let mut cursor = agent.parent.as_deref();
     for _ in 0..64 {
         let boss = agents.iter().find(|a| Some(a.id.as_str()) == cursor)?;
@@ -468,7 +460,7 @@ pub fn view(card: &Card, agents: &[Agent]) -> Value {
     v
 }
 
-fn first_line(text: &str, max: usize) -> String {
+pub fn first_line(text: &str, max: usize) -> String {
     let line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
     line.trim().chars().take(max).collect()
 }
@@ -510,6 +502,9 @@ pub fn line(card: &Card, agents: &[Agent]) -> String {
     }
     if w.nobody {
         out.push_str("; nobody on it");
+    }
+    if !card.project.is_empty() {
+        out.push_str(&format!("; part of {}", card.project));
     }
     if !card.asked_by.is_empty() {
         out.push_str(&format!("; asked by {}", by_name(&card.asked_by)));

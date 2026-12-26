@@ -12,6 +12,7 @@ LastCorp is a company of AI agents. The owner talks to the CEO (agent `ceo`); th
 - Write to an agent: `lastcorp send <id> "<text>"`. Mail wakes a resting agent and interrupts a working one. Write to `ceo` for anything new.
 - See what every employee works on: `lastcorp board`, or `lastcorp board <id>` for one employee's board (columns next, doing, waiting, done).
 - Ask an employee for a piece of work: `lastcorp card <id> "<title>"`. The card lands in Next on its board and it gets mail. Only the employee moves, finishes or drops its cards.
+- See the projects each employee drives: `lastcorp projects`, or `lastcorp projects <id>` (states review, active, complete, dropped). The boss of the driver decides whether a submitted project is complete. Use `lastcorp project-review <project> complete|back|drop "<why>"` only when the owner asked for that decision.
 - Read what agents wrote to the owner: `lastcorp mail`.
 - Stop an agent and everyone under it: `lastcorp stop <id>`.
 - Read or replace the rules every agent reads: `lastcorp charter`, `lastcorp charter --set <file>`.
@@ -24,15 +25,15 @@ LastCorp is a company of AI agents. The owner talks to the CEO (agent `ceo`); th
 ## Output
 
 - `agents` prints a table, or `{"agents": [...]}` with `--json`.
-- `board` prints one line for each card, or `{"cards": [...]}` with `--json`.
-- `inspect`, `send`, `card`, `mail`, `stop`, `router` and `publish-file` print JSON.
+- `board` prints one line for each card, or `{"cards": [...]}` with `--json`; `projects` does the same with `{"projects": [...]}`.
+- `inspect`, `send`, `card`, `project-review`, `mail`, `stop`, `router` and `publish-file` print JSON.
 - `charter` prints the charter text.
 - Errors are one line on standard error, `lastcorp: <code>: <message>`, with a non-zero exit.
 
 ## Which commands write
 
-- Read only: `agents`, `inspect`, `board`, `mail` (marks nothing read), `charter` without `--set`, `files`, `schemas`.
-- Change the company: `send` (brings back an agent that left), `card`, `stop`, `charter --set`, `publish-file`, `serve`.
+- Read only: `agents`, `inspect`, `board`, `projects`, `mail` (marks nothing read), `charter` without `--set`, `files`, `schemas`.
+- Change the company: `send` (brings back an agent that left), `card`, `project-review`, `stop`, `charter --set`, `publish-file`, `serve`.
 - `router probe` writes provider health and a route log. `router status` adds the default Codex record on a new database and otherwise only reads.
 - `open` writes no database records; it may install the Mac app.
 

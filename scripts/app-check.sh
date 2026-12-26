@@ -62,6 +62,10 @@ card=$(jq -er '.card | select(.state == "next" and .asked_by == "owner") | .card
 "$bin" board ceo --json | jq -e --arg id "$card" '[.cards[] | select(.card_id == $id)] | length == 1' >/dev/null
 curl -fsS "http://127.0.0.1:$port/api/boards" | jq -e --arg id "$card" '.cards | map(.card_id) | index($id) != null' >/dev/null
 "$bin" inspect ceo | jq -e --arg id "$card" '[.mail[] | select(.body | contains($id))] | length == 1' >/dev/null
+# The project list reads through each of its keys, and is empty in a new company.
+"$bin" projects --json | jq -e '.projects == []' >/dev/null
+"$bin" projects ceo --json | jq -e '.projects == []' >/dev/null
+curl -fsS "http://127.0.0.1:$port/api/boards" | jq -e '.projects == [] and .owner_reviews == []' >/dev/null
 # A second, read-only process sees the same files through LastDB even though it
 # has no access to an original pathname. Include a multi-batch binary and a retry.
 base="http://127.0.0.1:$port"
