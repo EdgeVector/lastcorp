@@ -71,8 +71,8 @@ struct ConnectCode {
 
 /// The node seed in the Keychain: this device only, never synced, readable after the
 /// first unlock. It is the only place the seed is kept.
-enum SeedStore {
-    private static var query: [String: Any] {
+struct PhoneSeedStore: SeedStore {
+    private var query: [String: Any] {
         [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: (Bundle.main.bundleIdentifier ?? "LastCorp") + ".node",
@@ -82,7 +82,7 @@ enum SeedStore {
     }
 
     /// The stored seed, or nil when this phone has none.
-    static func load() throws -> Data? {
+    func load() throws -> Data? {
         var find = query
         find[kSecReturnData as String] = true
         find[kSecMatchLimit as String] = kSecMatchLimitOne
@@ -98,7 +98,7 @@ enum SeedStore {
     }
 
     /// Replace the stored seed.
-    static func save(_ seed: Data) throws {
+    func save(_ seed: Data) throws {
         SecItemDelete(query as CFDictionary)
         var item = query
         item[kSecValueData as String] = seed
@@ -109,14 +109,7 @@ enum SeedStore {
         }
     }
 
-    static func delete() {
+    func delete() {
         SecItemDelete(query as CFDictionary)
     }
-}
-
-/// Gives the LastDB SDK access to LastCorp's existing Keychain item.
-struct PhoneSeedStore: LastDB.SeedStore {
-    func load() throws -> Data? { try SeedStore.load() }
-    func save(_ seed: Data) throws { try SeedStore.save(seed) }
-    func delete() throws { SeedStore.delete() }
 }
