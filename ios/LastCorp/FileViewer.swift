@@ -33,7 +33,7 @@ struct FileViewer: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .webLinkGate()
         }
-        .background(Palette.paper.ignoresSafeArea())
+        .background(PaperBackground())
         .environment(\.colorScheme, .light)
         .toolbar(.hidden, for: .navigationBar)
         .task(id: attempt) { await load() }
@@ -72,13 +72,9 @@ struct FileViewer: View {
             }
         }
         .padding(.horizontal, 6)
-        .padding(.top, 8)
+        .padding(.top, 12)
         .padding(.bottom, 12)
-        .background(
-            UnevenRoundedRectangle(bottomLeadingRadius: 24, bottomTrailingRadius: 24, style: .continuous)
-                .fill(Palette.charcoal)
-                .ignoresSafeArea(edges: .top)
-        )
+        .background(HeaderBackground())
     }
 
     @ViewBuilder

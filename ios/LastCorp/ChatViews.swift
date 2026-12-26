@@ -200,7 +200,7 @@ struct ChatsView: View {
                 }
             }
             .padding(.horizontal, 20)
-            .padding(.top, 8)
+            .padding(.top, isShort ? 8 : 14)
             .padding(.bottom, isShort ? 10 : 18)
             VStack(spacing: 0) {
                 filterBar(onCharcoal: false, inset: 20)
@@ -229,7 +229,7 @@ struct ChatsView: View {
         VStack(alignment: .leading, spacing: 0) {
             header
                 .padding(.horizontal, 20)
-                .padding(.top, 8)
+                .padding(.top, 14)
                 .padding(.bottom, 10)
             filterBar(onCharcoal: true, inset: 20)
             ChatList(
@@ -316,7 +316,7 @@ struct ChatsView: View {
                 .foregroundStyle(Palette.secondary)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .background(Palette.paper.ignoresSafeArea())
+        .background(PaperBackground())
     }
 }
 

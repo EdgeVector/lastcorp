@@ -92,7 +92,7 @@ struct FilesView: View {
             .background(Palette.charcoal2, in: Capsule())
         }
         .padding(.horizontal, 20)
-        .padding(.top, 8)
+        .padding(.top, 14)
         .padding(.bottom, 18)
     }
 
