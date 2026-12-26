@@ -83,6 +83,17 @@
   .fileLink { font-weight:600; overflow-wrap:anywhere; }
   .fileSave { font-size:13px; color:var(--muted); }
   .fileLink:hover, .fileSave:hover { background:var(--lime); }
+  #fileReader { position:fixed; inset:0; z-index:10; display:grid; place-items:center; padding:24px; background:#181b1966; }
+  #fileReader[hidden] { display:none; }
+  #fileReaderPanel { width:min(780px, 100%); max-height:min(84vh, 900px); display:flex; flex-direction:column; background:var(--card); border:1px solid var(--line); border-radius:18px; box-shadow:0 18px 60px #181b1955; }
+  #fileReaderHead { display:flex; align-items:center; gap:16px; padding:14px 18px; border-bottom:1px solid var(--line); }
+  #fileReaderTitle { min-width:0; flex:1; margin:0; font-size:18px; letter-spacing:-.01em; overflow-wrap:anywhere; }
+  #fileReaderClose { flex:none; }
+  #fileReaderStatus { margin:0; padding:18px; }
+  #fileReaderStatus:empty { display:none; }
+  #fileReaderText { min-height:0; overflow:auto; margin:0; padding:22px; font:14px/1.55 ui-monospace, Menlo, monospace; white-space:pre-wrap; overflow-wrap:anywhere; }
+  #fileReaderPanel:focus { outline:none; }
+  #fileReaderPanel:focus-visible { outline:2px solid var(--teal); outline-offset:2px; }
   .readMail:hover { background:var(--wash); color:inherit; }
   .reply { margin-top:10px; }
   .replyBtn { padding:3px 13px; font-size:13px; }
@@ -217,6 +228,16 @@
     <div id="detail"></div>
   </div>
 </main>
+<div id="fileReader" hidden>
+  <section id="fileReaderPanel" role="dialog" aria-modal="true" aria-labelledby="fileReaderTitle" tabindex="-1">
+    <header id="fileReaderHead">
+      <h2 id="fileReaderTitle">Saved file</h2>
+      <button id="fileReaderClose" type="button">Close</button>
+    </header>
+    <p id="fileReaderStatus" role="status"></p>
+    <pre id="fileReaderText" tabindex="0" hidden></pre>
+  </section>
+</div>
 <script>
 "use strict";
 // LastCorp's Mac app lets this page draw the top of its window: the sidebar then runs under the
@@ -254,6 +275,55 @@ function plain(s) {
     .replace(/\[([^\]\n]+)\]\(([^)\s]+)\)/g, (m, label, target) => target.endsWith(label) ? target : `${label} (${target})`)
     .replace(/\*\*([^*\n]+)\*\*/g, "<b>$1</b>")
     .replace(/`([^`\n]+)`/g, "<code>$1</code>");
+}
+const fileReader = document.getElementById("fileReader");
+const fileReaderPanel = document.getElementById("fileReaderPanel");
+const fileReaderTitle = document.getElementById("fileReaderTitle");
+const fileReaderStatus = document.getElementById("fileReaderStatus");
+const fileReaderText = document.getElementById("fileReaderText");
+let fileReaderReturnFocus = null;
+let fileReaderRequest = null;
+function closeFileReader() {
+  if (fileReader.hidden) return;
+  fileReaderRequest?.abort();
+  fileReaderRequest = null;
+  fileReader.hidden = true;
+  fileReaderText.textContent = "";
+  const target = fileReaderReturnFocus;
+  fileReaderReturnFocus = null;
+  if (target?.isConnected) target.focus();
+}
+async function openFileReader(link) {
+  const url = new URL(link.href, location.href);
+  if (url.origin !== location.origin || !/^\/files\/[a-f0-9]{64}$/.test(url.pathname)) return;
+  fileReaderRequest?.abort();
+  const request = new AbortController();
+  fileReaderRequest = request;
+  fileReaderReturnFocus = link;
+  fileReaderTitle.textContent = link.textContent.trim() || "Saved file";
+  fileReaderStatus.className = "";
+  fileReaderStatus.setAttribute("role", "status");
+  fileReaderStatus.textContent = "Loading…";
+  fileReaderText.hidden = true;
+  fileReaderText.textContent = "";
+  fileReader.hidden = false;
+  fileReaderPanel.focus();
+  try {
+    const response = await fetch(url.pathname, { credentials: "same-origin", signal: request.signal });
+    if (!response.ok) throw new Error(response.statusText || `HTTP ${response.status}`);
+    const text = await response.text();
+    if (fileReaderRequest !== request) return;
+    fileReaderText.textContent = text;
+    fileReaderStatus.textContent = "";
+    fileReaderText.hidden = false;
+  } catch (error) {
+    if (error.name === "AbortError" || fileReaderRequest !== request) return;
+    fileReaderStatus.className = "err";
+    fileReaderStatus.setAttribute("role", "alert");
+    fileReaderStatus.textContent = "The saved file could not be opened: " + error.message;
+  } finally {
+    if (fileReaderRequest === request) fileReaderRequest = null;
+  }
 }
 async function api(path, body) {
   const init = body === undefined ? {} : { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) };
@@ -1057,6 +1127,26 @@ document.getElementById("tree").onclick = (e) => {
   if (n) { view = { kind: "agent", id: n.dataset.id }; render(); }
 };
 document.getElementById("tree").onchange = (e) => { if (e.target.id === "showLeft") { includeLeft = e.target.checked; renderTree(); } };
+document.addEventListener("click", (e) => {
+  const link = e.target.closest("a.fileLink");
+  if (!link || e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+  const url = new URL(link.href, location.href);
+  if (url.origin !== location.origin || !/^\/files\/[a-f0-9]{64}$/.test(url.pathname)) return;
+  e.preventDefault();
+  openFileReader(link);
+});
+fileReader.onclick = (e) => { if (e.target === fileReader) closeFileReader(); };
+document.getElementById("fileReaderClose").onclick = closeFileReader;
+fileReader.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") { e.preventDefault(); closeFileReader(); }
+  else if (e.key === "Tab") {
+    e.preventDefault();
+    const close = document.getElementById("fileReaderClose");
+    const stops = fileReaderText.hidden ? [close] : [close, fileReaderText];
+    const at = stops.indexOf(document.activeElement);
+    stops[(at + (e.shiftKey ? stops.length - 1 : 1)) % stops.length].focus();
+  }
+});
 // A click outside the card about an agent closes it.
 document.addEventListener("click", (e) => { const m = document.getElementById("menu"); if (m?.open && !m.contains(e.target)) m.open = false; });
 document.getElementById("inboxBtn").onclick = () => { view = { kind: "inbox" }; render(); };
