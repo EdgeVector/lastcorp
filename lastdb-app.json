@@ -1,7 +1,7 @@
 {
   "app_id": "lastcorp",
   "app_api_version": 6,
-  "version": "0.18.2",
+  "version": "0.19.0",
   "skills": {
     "lastcorp-inspect-company": {
       "path": "skills/lastcorp-inspect-company/SKILL.md",
@@ -72,7 +72,7 @@
       "lastcorp/AgentState",
       "lastcorp/AgentDoc",
       "lastcorp/CommMessage",
-      "lastcorp/WorkItem",
+      "lastcorp/Card",
       "lastcorp/ActionLedger",
       "lastcorp/DailyDigest",
       "lastcorp/CompanyConfig",
@@ -89,7 +89,7 @@
       "lastcorp/AgentState",
       "lastcorp/AgentDoc",
       "lastcorp/CommMessage",
-      "lastcorp/WorkItem",
+      "lastcorp/Card",
       "lastcorp/ActionLedger",
       "lastcorp/DailyDigest",
       "lastcorp/CompanyConfig",
@@ -368,103 +368,109 @@
       }
     },
     {
-      "name": "WorkItem",
-      "descriptive_name": "WorkItem",
-      "purpose_statement": "Tracked task, feature delivery, staffing proposal, or bug repair governed by CEO and CTO.",
+      "name": "Card",
+      "descriptive_name": "Card",
+      "purpose_statement": "One piece of work on an employee's board.",
       "record_keys": {
         "primary": {
           "kind": "hash"
         }
       },
       "fields": {
-        "item_id": {
+        "card_id": {
           "type": "string",
-          "description": "Stable work item identifier; primary key.",
+          "description": "Stable card identifier; primary key.",
+          "version": 1
+        },
+        "board": {
+          "type": "string",
+          "key": {
+            "alternate_key": {
+              "order_by": [
+                "state",
+                {
+                  "field": "moved_at",
+                  "order": "largest_first"
+                }
+              ]
+            }
+          },
+          "description": "Agent id of the employee whose board holds the card.",
+          "version": 1
+        },
+        "state": {
+          "type": "string",
+          "key": {
+            "alternate_key": {
+              "order_by": [
+                {
+                  "field": "moved_at",
+                  "order": "largest_first"
+                }
+              ]
+            }
+          },
+          "description": "Column: next, doing, waiting or done.",
+          "version": 1
+        },
+        "waiting_on": {
+          "type": "string",
+          "key": {
+            "alternate_key": {
+              "order_by": [
+                {
+                  "field": "moved_at",
+                  "order": "largest_first"
+                }
+              ]
+            }
+          },
+          "description": "What a waiting card waits for: owner, an agent id, or plain words with a date. Empty in every other column.",
           "version": 1
         },
         "title": {
           "type": "string",
-          "description": "Concise initiative or task title.",
+          "description": "The work in one line of at most 120 characters.",
           "version": 1
         },
-        "work_kind": {
+        "serves": {
           "type": "string",
-          "description": "Work kind: feature, hiring_proposal, papercut_fix, self_improvement, or ops_audit.",
+          "description": "The employee's responsibility that the work serves.",
           "version": 1
         },
-        "owner_agent": {
+        "done_when": {
           "type": "string",
-          "description": "Accountable teammate driving execution.",
+          "description": "What will prove that the work is done.",
           "version": 1
         },
-        "requested_by": {
+        "detail": {
           "type": "string",
-          "description": "FOUNDER or originating teammate identifier.",
+          "description": "Context that whoever does the work needs, else empty.",
           "version": 1
         },
-        "work_status": {
+        "result": {
           "type": "string",
-          "description": "Lifecycle status: proposed, cto_review, active, executing, pr_open, waiting_on_founder, needs_attention, completed, or rejected.",
+          "description": "What was achieved and how it was checked; required in done, else empty.",
           "version": 1
         },
-        "domain": {
+        "link": {
           "type": "string",
-          "description": "Target repository or operational domain.",
+          "description": "A pull request or a saved file, else empty.",
           "version": 1
         },
-        "summary": {
+        "asked_by": {
           "type": "string",
-          "description": "Detailed scope, context, or specification.",
-          "version": 1
-        },
-        "validation_signal": {
-          "type": "string",
-          "description": "Concrete live operational proof required by CTO contract.",
-          "version": 1
-        },
-        "cto_verdict": {
-          "type": "string",
-          "description": "CTO contract review verdict: pending, approved, or rejected.",
-          "version": 1
-        },
-        "cto_notes": {
-          "type": "string",
-          "description": "CTO architectural contract verification rationale.",
+          "description": "owner or the agent id that asked for the work; empty when the employee added it.",
           "version": 1
         },
         "created_at": {
-          "type": "string",
-          "description": "RFC 3339 UTC timestamp when created.",
+          "type": "date_time",
+          "description": "UTC instant the card was added, RFC 3339 with three fraction digits (milliseconds) and a Z.",
           "version": 1
         },
-        "updated_at": {
-          "type": "string",
-          "description": "RFC 3339 UTC timestamp when last updated.",
-          "version": 1
-        },
-        "finished": {
-          "type": "boolean",
-          "key": {
-            "alternate_key": {
-              "order_by": [
-                "owner_agent"
-              ]
-            }
-          },
-          "description": "True when work_status is completed or rejected, else false. Written by the app on every WorkItem write.",
-          "version": 1
-        },
-        "finished_at": {
-          "type": {
-            "one_of": [
-              "date_time",
-              "null"
-            ]
-          },
-          "key": {
-            "sorted": "largest_first"
-          },
-          "description": "The record updated_at (created_at when empty) when finished; null while the item is open.",
+        "moved_at": {
+          "type": "date_time",
+          "description": "UTC instant the card entered its column, RFC 3339 with three fraction digits (milliseconds) and a Z. Orders a column.",
           "version": 1
         }
       }

@@ -14,6 +14,7 @@ use crate::time_util::{
     format_rfc3339_millis, format_rfc3339_secs, inv_ts_range_key, now_epoch_ms, now_epoch_secs,
     now_rfc3339, parse_rfc3339_secs,
 };
+use lastdb_app_client::WriteItem;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -174,6 +175,9 @@ pub struct Agent {
     /// The boss gave this employee a break: it has no wake-up and works only on mail.
     #[serde(default)]
     pub on_break: bool,
+    /// The card on its employee's board that this worker works on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card: Option<String>,
     /// The newest Brain record the first agent was told about.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub brain_seen: Option<String>,
@@ -239,7 +243,7 @@ impl Agent {
             "instructions": self.instructions, "desk": self.desk, "alarms": self.alarms,
             "watches": self.watches, "result": self.result, "usage": self.usage,
             "summary": self.summary, "headline": self.headline, "last_error": self.last_error, "secretary": self.secretary, "employee": self.is_employee(),
-            "on_break": self.on_break,
+            "on_break": self.on_break, "card": self.card,
             "created_at": self.created_at, "updated_at": self.updated_at,
         })
     }
@@ -336,12 +340,8 @@ pub async fn list_agents(db: &LastDbClient) -> Result<Vec<Agent>, LastDbError> {
     Ok(out)
 }
 
-/// Create (no revision) or replace (at `revision`) one agent record.
-pub async fn write_agent(
-    db: &LastDbClient,
-    agent: &Agent,
-    revision: Option<&str>,
-) -> Result<String, LastDbError> {
+/// The write that creates (no revision) or replaces (at `revision`) one agent record.
+pub fn agent_write(agent: &Agent, revision: Option<&str>) -> Result<WriteItem, LastDbError> {
     let key = mutation::key_range(COMPANY, &format!("{AGENT_PREFIX}{}", agent.id));
     let body = serde_json::to_string(agent)
         .map_err(|_| error(500, "agent_encode", "Cannot encode the agent"))?;
@@ -353,12 +353,20 @@ pub async fn write_agent(
         &body,
         &agent.id,
     );
-    let write = match revision {
+    Ok(match revision {
         Some(rev) => mutation::replace(SCHEMA_AGENT_DOC, key, mutation::object(record)?, rev),
         None => mutation::create(SCHEMA_AGENT_DOC, key, mutation::object(record)?),
-    };
+    })
+}
+
+/// Create (no revision) or replace (at `revision`) one agent record.
+pub async fn write_agent(
+    db: &LastDbClient,
+    agent: &Agent,
+    revision: Option<&str>,
+) -> Result<String, LastDbError> {
     Ok(db
-        .write_list(vec![write])
+        .write_list(vec![agent_write(agent, revision)?])
         .await?
         .into_iter()
         .next()
@@ -422,6 +430,7 @@ pub fn new_agent(
         secretary: Secretary::default(),
         employee: parent.is_none(),
         on_break: false,
+        card: None,
         brain_seen: None,
         created_at: now.clone(),
         updated_at: now,
@@ -566,7 +575,7 @@ pub(crate) fn mail_from(row: StoredRecord) -> Mail {
         body: s("body"),
         unread: r["msg_status"] == "unread",
         sent_at: s("sent_at"),
-        // The retired WorkItem link field carries the sender's priority (`priority:urgent`),
+        // The retired work item link field carries the sender's priority (`priority:urgent`),
         // so messages keep their schema.
         priority: s("related_work_id")
             .strip_prefix("priority:")
@@ -600,6 +609,21 @@ pub async fn send_with_priority(
     body: &str,
     priority: &str,
 ) -> Result<String, LastDbError> {
+    let (id, write) = mail_write(from, to, kind, subject, body, priority)?;
+    db.write_list(vec![write]).await?;
+    Ok(id)
+}
+
+/// The write that puts one message in an inbox, for a write list that holds more than the
+/// message, and the message ID.
+pub fn mail_write(
+    from: &str,
+    to: &str,
+    kind: &str,
+    subject: &str,
+    body: &str,
+    priority: &str,
+) -> Result<(String, WriteItem), LastDbError> {
     let epoch = now_epoch_ms();
     let short = Uuid::new_v4().simple().to_string();
     let id = format!("m-{}", &short[..16]);
@@ -612,13 +636,12 @@ pub async fn send_with_priority(
         "created_at": now_rfc3339(),
         "sent_at": format_rfc3339_millis(epoch),
     });
-    db.write_list(vec![mutation::create(
+    let write = mutation::create(
         SCHEMA_COMM_MESSAGE,
         mutation::key_range(to, &range),
         mutation::object(record)?,
-    )])
-    .await?;
-    Ok(id)
+    );
+    Ok((id, write))
 }
 
 /// Put a message that the owner wrote on another device in an agent's inbox, with the id and

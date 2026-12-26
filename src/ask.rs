@@ -1,6 +1,7 @@
 //! Questions to the owner. An agent decides what it can; when only the owner can decide, the
 //! runtime itself first looks in Brain and in the company's repositories and shows the agent
 //! what it found. Only then does the question go out, with what goes on in the meantime.
+use crate::board;
 use crate::company::{self, error};
 use crate::lastdb::LastDbError;
 use crate::shifts::Runtime;
@@ -113,6 +114,10 @@ pub async fn ask_owner(
             ));
         }
         let checked = text(args, "checked", 3000)?;
+        let card = args["card"].as_str().map(str::trim).unwrap_or("");
+        if !card.is_empty() {
+            board::check_mine(&board::get(&rt.db, card).await?, me)?;
+        }
         let lookup = lookups.remove(id).expect("checked above");
         drop(lookups);
         let mut body = format!(
@@ -129,16 +134,26 @@ pub async fn ask_owner(
         }
         let body = crate::files::report(&rt.db, me, desk, &body, None).await?;
         let subject: String = question.chars().take(120).collect();
-        let sent = company::send_with_priority(
-            &rt.db,
-            me,
-            company::OWNER,
-            "message",
-            &format!("Question: {subject}"),
-            &body,
-            "",
-        )
-        .await?;
+        let subject = format!("Question: {subject}");
+        let mut sent = String::new();
+        let mut question = || {
+            let (id, mail) =
+                company::mail_write(me, company::OWNER, "message", &subject, &body, "")?;
+            sent = id;
+            Ok::<_, LastDbError>(vec![mail])
+        };
+        if card.is_empty() {
+            rt.db.write_list(question()?).await?;
+        } else {
+            // The question and the card that waits for its answer: both or neither.
+            board::update(&rt.db, card, |c| {
+                board::check_mine(c, me)?;
+                c.move_to(board::WAITING);
+                c.waiting_on = company::OWNER.into();
+                question()
+            })
+            .await?;
+        }
         rt.wrote_owner(me).await;
         rt.nudge(Some(company::OWNER));
         return Ok(
