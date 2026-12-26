@@ -72,7 +72,8 @@ jq -e --arg version "$want_version" '
         "ActionLedger": {"actor_id": {"alternate_key": true}},
         "CommMessage": {"thread_id": {"alternate_key": {"order_by": [{"field": "sent_at", "order": "largest_first"}]}}},
         "Card": {"board": {"alternate_key": {"order_by": ["state", {"field": "moved_at", "order": "largest_first"}]}},
-                 "state": {"alternate_key": {"order_by": [{"field": "moved_at", "order": "largest_first"}]}}}})
+                 "state": {"alternate_key": {"order_by": [{"field": "moved_at", "order": "largest_first"}]}},
+                 "waiting_on": {"alternate_key": {"order_by": [{"field": "moved_at", "order": "largest_first"}]}}}})
   and ([.schemas[] | select(.name == "CommMessage") | .fields.sent_at.type] == ["date_time"])
   and ([.schemas[] | select(.name == "Card") | .fields.moved_at.type] == ["date_time"])
   and (.install.links == [{"source": "dist/lastcorp", "command": "lastcorp"}])

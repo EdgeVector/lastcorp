@@ -415,6 +415,16 @@
         },
         "waiting_on": {
           "type": "string",
+          "key": {
+            "alternate_key": {
+              "order_by": [
+                {
+                  "field": "moved_at",
+                  "order": "largest_first"
+                }
+              ]
+            }
+          },
           "description": "What a waiting card waits for: owner, an agent id, or plain words with a date. Empty in every other column.",
           "version": 1
         },

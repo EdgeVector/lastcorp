@@ -235,9 +235,19 @@ async fn stop(State(rt): App, Path(id): Path<String>) -> Response {
     rt.stop(&id, OWNER).await.map(ok).unwrap_or_else(fail)
 }
 
-/// Every open card of the company and the newest finished ones.
+/// Every open card of the company, the newest finished ones, and what waits for the owner.
 async fn boards(State(rt): App) -> Response {
-    cards_view(&rt, board::all(&rt.db).await).await
+    let result = async {
+        let cards = board::all(&rt.db).await?;
+        let waits = board::waiting_for(&rt.db, OWNER).await?;
+        let agents = company::list_agents(&rt.db).await?;
+        let views = |cards: &[board::Card]| -> Vec<Value> {
+            cards.iter().map(|c| board::view(c, &agents)).collect()
+        };
+        Ok::<_, LastDbError>(json!({"cards": views(&cards), "waiting_for_owner": views(&waits)}))
+    }
+    .await;
+    result.map(ok).unwrap_or_else(fail)
 }
 
 /// One employee's cards.
