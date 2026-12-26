@@ -1,0 +1,581 @@
+//! The boards. Every employee has one, and the employee's id is the board: nothing is created
+//! or deleted for it. A card is one `lastcorp/Card` record, addressed by its own id, so a move
+//! or a handover keeps every link to it.
+//!
+//! Only the employee moves, finishes and drops its cards. Another employee, or the owner, asks:
+//! the card lands in Next and the mail that wakes the employee goes in the same write. A worker
+//! has no board. It works on one card of its employee, named by `card` in the worker's agent
+//! record; the card itself does not list its workers. What the workers do for a card is worked
+//! out from the agents whenever a board is read, and never stored.
+use crate::company::{self, error, Agent, LEFT, OWNER, RESTING};
+use crate::lastdb::{mutation, LastDbClient, LastDbError, StoredRecord};
+use crate::schemas::SCHEMA_CARD;
+use crate::time_util::{format_rfc3339_millis, now_epoch_ms, parse_rfc3339_millis};
+use lastdb_app_client::WriteItem;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+pub const NEXT: &str = "next";
+pub const DOING: &str = "doing";
+pub const WAITING: &str = "waiting";
+pub const DONE: &str = "done";
+/// The columns with unfinished work, in the order an employee goes through them.
+const OPEN: [&str; 3] = [DOING, WAITING, NEXT];
+
+/// Finished cards that a board shows.
+pub const DONE_SHOWN: usize = 20;
+/// Finished cards of the whole company that the page of all boards reads.
+const DONE_ALL: usize = 200;
+
+/// The most characters of a title, and the most bytes of the other texts.
+pub const TITLE: usize = 120;
+pub const LINE: usize = 500;
+pub const RESULT: usize = 2_000;
+pub const DETAIL: usize = 8_000;
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Card {
+    pub card_id: String,
+    pub board: String,
+    pub state: String,
+    /// What a waiting card waits for: `owner`, an agent id, or plain words with a date.
+    pub waiting_on: String,
+    pub title: String,
+    /// The responsibility it serves.
+    pub serves: String,
+    /// What will prove that it is done.
+    pub done_when: String,
+    pub detail: String,
+    pub result: String,
+    pub link: String,
+    /// Who asked for it, when that was not the employee itself.
+    pub asked_by: String,
+    pub created_at: String,
+    pub moved_at: String,
+}
+
+impl Card {
+    pub fn new(board: &str, title: &str) -> Self {
+        let now = format_rfc3339_millis(now_epoch_ms());
+        Self {
+            card_id: format!("c-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
+            board: board.into(),
+            state: NEXT.into(),
+            waiting_on: String::new(),
+            title: title.into(),
+            serves: String::new(),
+            done_when: String::new(),
+            detail: String::new(),
+            result: String::new(),
+            link: String::new(),
+            asked_by: String::new(),
+            created_at: now.clone(),
+            moved_at: now,
+        }
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.state != DONE
+    }
+
+    /// Put the card in a column. `waiting_on` belongs to Waiting only.
+    pub fn move_to(&mut self, state: &str) {
+        if self.state != state {
+            self.state = state.into();
+            self.moved_at = format_rfc3339_millis(now_epoch_ms());
+        }
+        if state != WAITING {
+            self.waiting_on.clear();
+        }
+    }
+
+    fn record(&self) -> Result<mutation::Fields, LastDbError> {
+        mutation::object(
+            serde_json::to_value(self)
+                .map_err(|_| error(500, "card_encode", "Cannot encode the card"))?,
+        )
+    }
+
+    pub fn create(&self) -> Result<WriteItem, LastDbError> {
+        Ok(mutation::create(
+            SCHEMA_CARD,
+            mutation::key(&self.card_id),
+            self.record()?,
+        ))
+    }
+}
+
+fn card_from(row: &StoredRecord) -> Result<Card, LastDbError> {
+    serde_json::from_value(row.record.clone())
+        .map_err(|_| error(500, "card_invalid", "A card record is invalid"))
+}
+
+/// A title is one line, so that every list can show it whole.
+pub fn title(raw: &str) -> Result<String, LastDbError> {
+    let title = raw.trim();
+    if title.is_empty() || title.chars().count() > TITLE || title.contains(char::is_control) {
+        return Err(error(
+            400,
+            "invalid_arguments",
+            format!("`title` needs 1-{TITLE} characters on one line"),
+        ));
+    }
+    Ok(title.to_string())
+}
+
+async fn read(db: &LastDbClient, id: &str) -> Result<(Card, String), LastDbError> {
+    let row = db
+        .read_one(SCHEMA_CARD, id, None)
+        .await?
+        .ok_or_else(|| error(404, "card_not_found", format!("No card {id}")))?;
+    Ok((card_from(&row)?, row.revision))
+}
+
+pub async fn get(db: &LastDbClient, id: &str) -> Result<Card, LastDbError> {
+    Ok(read(db, id).await?.0)
+}
+
+/// Only the employee whose board it is changes a card.
+pub fn check_mine(card: &Card, me: &str) -> Result<(), LastDbError> {
+    if card.board == me {
+        return Ok(());
+    }
+    Err(error(
+        403,
+        "not_your_card",
+        format!(
+            "{} is on the board of {}; write to them instead",
+            card.card_id, card.board
+        ),
+    ))
+}
+
+/// Read, change and write one card, again when it changed meanwhile. `change` returns the other
+/// records that belong to the change: LastDB takes all of them or none.
+pub async fn update<F>(db: &LastDbClient, id: &str, mut change: F) -> Result<Card, LastDbError>
+where
+    F: FnMut(&mut Card) -> Result<Vec<WriteItem>, LastDbError>,
+{
+    for _ in 0..6 {
+        let (mut card, revision) = read(db, id).await?;
+        let mut writes = change(&mut card)?;
+        writes.push(mutation::replace(
+            SCHEMA_CARD,
+            mutation::key(id),
+            card.record()?,
+            &revision,
+        ));
+        match db.write_list(writes).await {
+            Ok(_) => return Ok(card),
+            Err(e) if e.is_conflict() => {
+                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(error(
+        409,
+        "card_busy",
+        format!("Card {id} kept changing; try again"),
+    ))
+}
+
+/// Remove a card from its employee's board. Whoever asked for it gets the reason as mail in the
+/// same write. Returns the card and who was told.
+pub async fn drop_card(
+    db: &LastDbClient,
+    me: &str,
+    id: &str,
+    why: &str,
+) -> Result<(Card, Option<String>), LastDbError> {
+    for _ in 0..6 {
+        let (card, revision) = read(db, id).await?;
+        check_mine(&card, me)?;
+        if !card.is_open() {
+            return Err(error(409, "card_done", "A finished card stays"));
+        }
+        let mut writes = vec![mutation::delete(SCHEMA_CARD, mutation::key(id), &revision)];
+        let asker = Some(card.asked_by.clone()).filter(|a| !a.is_empty());
+        if let Some(asker) = &asker {
+            let subject = format!("Not taken: {}", card.title);
+            writes.push(company::mail_write(me, asker, "message", &subject, why, "")?.1);
+        }
+        match db.write_list(writes).await {
+            Ok(_) => return Ok((card, asker)),
+            Err(e) if e.is_conflict() => {
+                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(error(
+        409,
+        "card_busy",
+        format!("Card {id} kept changing; try again"),
+    ))
+}
+
+/// Ask an employee for work: the card in its Next column and the mail that wakes it.
+pub async fn ask(db: &LastDbClient, from: &str, mut card: Card) -> Result<Card, LastDbError> {
+    let (to, _) = company::read_agent(db, &card.board)
+        .await?
+        .ok_or_else(|| error(404, "agent_not_found", format!("No agent {}", card.board)))?;
+    if to.state == LEFT {
+        return Err(error(
+            409,
+            "agent_left",
+            format!("{} has left the company", to.id),
+        ));
+    }
+    if !to.is_employee() {
+        return Err(error(
+            409,
+            "not_an_employee",
+            format!("{} is a worker and has no board; ask its employee", to.id),
+        ));
+    }
+    card.asked_by = from.into();
+    // The owner's request is also a message in their conversation: their words, and the card.
+    let owner = from == OWNER;
+    let mut body = if owner {
+        format!("{}\n\n(card {} on your board)", card.title, card.card_id)
+    } else {
+        format!(
+        "{}\n\nIt is card {} in Next on your board. Plan it with your other work, or use card_drop with the reason if you will not do it.",
+        card.title, card.card_id
+    )
+    };
+    for (name, text) in [
+        ("Serves", &card.serves),
+        ("Done when", &card.done_when),
+        ("Detail", &card.detail),
+    ] {
+        if !text.is_empty() {
+            body.push_str(&format!("\n\n{name}: {text}"));
+        }
+    }
+    let subject = if owner {
+        card.title.clone()
+    } else {
+        format!("New card: {}", card.title)
+    };
+    let mail = company::mail_write(from, &to.id, "message", &subject, &body, "")?.1;
+    db.write_list(vec![card.create()?, mail]).await?;
+    Ok(card)
+}
+
+/// The cards behind each (value, column) of a marked field, newest move first.
+async fn cards(
+    db: &LastDbClient,
+    via: &str,
+    reads: &[(&str, Option<&str>, Option<usize>)],
+) -> Result<Vec<Card>, LastDbError> {
+    let mut out = Vec::new();
+    for ((hash, prefix, limit), page) in reads
+        .iter()
+        .zip(db.read_ranges_via(SCHEMA_CARD, via, reads).await?)
+    {
+        let mut page = page;
+        loop {
+            for row in &page.records {
+                out.push(card_from(row)?);
+            }
+            // A read with a limit wants the newest only; the others want every card.
+            let Some(next) = page.next_cursor.filter(|_| limit.is_none()) else {
+                break;
+            };
+            page = db
+                .read_range_page(SCHEMA_CARD, hash, *prefix, Some(via), Some(&next), 500)
+                .await?;
+        }
+    }
+    Ok(out)
+}
+
+/// Every unfinished card of one employee: Doing, then Waiting, then Next.
+pub async fn open_cards(db: &LastDbClient, board: &str) -> Result<Vec<Card>, LastDbError> {
+    cards(db, "board", &OPEN.map(|s| (board, Some(s), None))).await
+}
+
+/// One board: its unfinished cards, then its newest `done` finished ones.
+pub async fn one(db: &LastDbClient, board: &str, done: usize) -> Result<Vec<Card>, LastDbError> {
+    let mut reads = OPEN.map(|s| (board, Some(s), None)).to_vec();
+    reads.push((board, Some(DONE), Some(done)));
+    cards(db, "board", &reads).await
+}
+
+/// Every unfinished card of the company, then the newest finished ones.
+pub async fn all(db: &LastDbClient) -> Result<Vec<Card>, LastDbError> {
+    let mut reads = OPEN.map(|s| (s, None, None)).to_vec();
+    reads.push((DONE, None, Some(DONE_ALL)));
+    cards(db, "state", &reads).await
+}
+
+/// The unfinished cards of agents that left go to the nearest boss who is here and has a board.
+/// They keep their column and their age. A boss who did not stop the agent (`by`) gets mail in
+/// the same write: on a break, nothing else would wake it. Returns the boss and the moved cards.
+pub async fn hand_over(
+    db: &LastDbClient,
+    left: &[String],
+    by: &str,
+) -> Result<Option<Value>, LastDbError> {
+    let agents = company::list_agents(db).await?;
+    let mut to = None;
+    let mut moved = Vec::new();
+    for id in left {
+        let Some(agent) = agents.iter().find(|a| a.id == *id && a.is_employee()) else {
+            continue;
+        };
+        let Some(boss) = present_boss(&agents, agent) else {
+            continue;
+        };
+        let cards = move_open_cards(db, agent, boss, boss != by).await?;
+        if !cards.is_empty() {
+            to = Some(boss);
+            moved.extend(cards);
+        }
+    }
+    Ok(to.map(|to| json!({"to": to, "cards": moved})))
+}
+
+/// All open cards of one agent to another board, in one write, again when one changed meanwhile.
+async fn move_open_cards(
+    db: &LastDbClient,
+    from: &Agent,
+    to: &str,
+    tell: bool,
+) -> Result<Vec<String>, LastDbError> {
+    for _ in 0..6 {
+        let ids: Vec<String> = open_cards(db, &from.id)
+            .await?
+            .into_iter()
+            .map(|c| c.card_id)
+            .collect();
+        let keys: Vec<_> = ids
+            .iter()
+            .map(|id| (SCHEMA_CARD, id.as_str(), None))
+            .collect();
+        let mut writes = Vec::new();
+        let mut moved = Vec::new();
+        let mut list = String::new();
+        for row in db.read_keys(&keys).await?.into_iter().flatten() {
+            let mut card = card_from(&row)?;
+            if card.board != from.id || !card.is_open() {
+                continue;
+            }
+            card.board = to.into();
+            writes.push(mutation::replace(
+                SCHEMA_CARD,
+                mutation::key(&card.card_id),
+                card.record()?,
+                &row.revision,
+            ));
+            list.push_str(&format!(
+                "\n- {} [{}] {}",
+                card.card_id, card.state, card.title
+            ));
+            moved.push(card.card_id);
+        }
+        if writes.is_empty() {
+            return Ok(moved);
+        }
+        if tell {
+            let subject = format!("The open cards of {} are now yours", from.name);
+            let body = format!(
+                "{} left. These cards are on your board now:{list}",
+                from.name
+            );
+            writes.push(company::mail_write(&from.id, to, "message", &subject, &body, "")?.1);
+        }
+        match db.write_list(writes).await {
+            Ok(_) => return Ok(moved),
+            Err(e) if e.is_conflict() => {
+                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(error(
+        409,
+        "card_busy",
+        format!("The cards of {} kept changing; try again", from.id),
+    ))
+}
+
+fn present_boss<'a>(agents: &'a [Agent], agent: &Agent) -> Option<&'a str> {
+    let mut cursor = agent.parent.as_deref();
+    for _ in 0..64 {
+        let boss = agents.iter().find(|a| Some(a.id.as_str()) == cursor)?;
+        if boss.state != LEFT && boss.is_employee() {
+            return Some(&boss.id);
+        }
+        cursor = boss.parent.as_deref();
+    }
+    None
+}
+
+/// What the agents do for a card now.
+struct Work<'a> {
+    here: Vec<&'a Agent>,
+    /// The worker that left last, whose result the employee has to check.
+    result: Option<&'a Agent>,
+    /// In Doing, and neither a worker nor the employee is on it.
+    nobody: bool,
+}
+
+fn work<'a>(card: &Card, agents: &'a [Agent]) -> Work<'a> {
+    let on_it = |a: &&Agent| a.card.as_deref() == Some(card.card_id.as_str());
+    let here: Vec<&Agent> = agents
+        .iter()
+        .filter(on_it)
+        .filter(|a| a.state != LEFT)
+        .collect();
+    let result = agents
+        .iter()
+        .filter(on_it)
+        .filter(|a| a.state == LEFT)
+        .max_by(|a, b| a.updated_at.cmp(&b.updated_at))
+        .filter(|_| here.is_empty() && card.state == DOING);
+    let nobody = card.state == DOING
+        && here.is_empty()
+        && result.is_none()
+        && agents
+            .iter()
+            .any(|a| a.id == card.board && a.state == RESTING);
+    Work {
+        here,
+        result,
+        nobody,
+    }
+}
+
+/// A card with what the agents do for it, for the page, the command and the tools.
+pub fn view(card: &Card, agents: &[Agent]) -> Value {
+    let mut v = serde_json::to_value(card).unwrap_or_default();
+    let w = work(card, agents);
+    let name = |a: &Agent| json!({"id": a.id, "name": a.name});
+    v["workers"] = json!(w.here.iter().map(|a| name(a)).collect::<Vec<_>>());
+    if let Some(a) = w.result {
+        v["result_in"] = name(a);
+        v["result_in"]["says"] = json!(first_line(a.result.as_deref().unwrap_or(""), 300));
+    }
+    v["nobody_on_it"] = json!(w.nobody);
+    v
+}
+
+fn first_line(text: &str, max: usize) -> String {
+    let line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+    line.trim().chars().take(max).collect()
+}
+
+fn age(card: &Card) -> String {
+    let moved = parse_rfc3339_millis(&card.moved_at).unwrap_or_default();
+    let secs = now_epoch_ms().saturating_sub(moved) / 1000;
+    match secs {
+        0..=3599 => format!("{} min", secs / 60),
+        3600..=86_399 => format!("{} h", secs / 3600),
+        _ => format!("{} d", secs / 86_400),
+    }
+}
+
+fn by_name(who: &str) -> &str {
+    match who {
+        OWNER => "the owner",
+        other => other,
+    }
+}
+
+/// A card on one line: for an agent's turn and for the terminal.
+pub fn line(card: &Card, agents: &[Agent]) -> String {
+    let mut out = format!("{} [{}] {}", card.card_id, card.state, card.title);
+    if card.state == WAITING {
+        out.push_str(&format!("; waits for {}", by_name(&card.waiting_on)));
+    }
+    let w = work(card, agents);
+    if !w.here.is_empty() {
+        let ids: Vec<&str> = w.here.iter().map(|a| a.id.as_str()).collect();
+        out.push_str(&format!("; worker on it: {}", ids.join(", ")));
+    }
+    if let Some(a) = w.result {
+        out.push_str(&format!(
+            "; RESULT IN from {}, check it: {}",
+            a.id,
+            first_line(a.result.as_deref().unwrap_or(""), 160)
+        ));
+    }
+    if w.nobody {
+        out.push_str("; nobody on it");
+    }
+    if !card.asked_by.is_empty() {
+        out.push_str(&format!("; asked by {}", by_name(&card.asked_by)));
+    }
+    match card.state.as_str() {
+        DONE => out.push_str(&format!("; result: {}", first_line(&card.result, 160))),
+        _ => out.push_str(&format!("; {} in this column", age(card))),
+    }
+    out
+}
+
+/// The part of an agent's turn about its board, or about the card that a worker is on.
+pub async fn prompt(db: &LastDbClient, agent: &Agent, agents: &[Agent]) -> String {
+    if !agent.is_employee() {
+        let Some(id) = &agent.card else {
+            return String::new();
+        };
+        return match get(db, id).await {
+            Ok(c) => {
+                let mut out = format!(
+                    "# Your card\nYour job is part of card {id} of `{}`: {}\n",
+                    c.board, c.title
+                );
+                for (name, text) in [("Done when", &c.done_when), ("Detail", &c.detail)] {
+                    if !text.is_empty() {
+                        out.push_str(&format!("{name}: {text}\n"));
+                    }
+                }
+                out.push_str("Only they move the card: give them your result with `leave`.\n\n");
+                out
+            }
+            Err(e) if e.status == 404 => String::new(),
+            Err(e) => format!(
+                "# Your card\n(card {id} could not be read: {})\n\n",
+                e.message
+            ),
+        };
+    }
+    const LINES: usize = 30;
+    let cards = match one(db, &agent.id, 5).await {
+        Ok(cards) => cards,
+        // Never an empty board here: the employee would fill it a second time.
+        Err(e) => {
+            return format!(
+                "# Your board\n(it could not be read: {}; call `board` before you add a card)\n\n",
+                e.message
+            )
+        }
+    };
+    let (open, done): (Vec<&Card>, Vec<&Card>) = cards.iter().partition(|c| c.is_open());
+    let mut out = String::from("# Your board\n");
+    if open.is_empty() {
+        out.push_str(
+            "(no open cards; if your notes show unfinished work, put it here with `card`)\n",
+        );
+    }
+    for card in open.iter().take(LINES) {
+        out.push_str(&format!("- {}\n", line(card, agents)));
+    }
+    if open.len() > LINES {
+        out.push_str(&format!(
+            "- and {} more: call `board`\n",
+            open.len() - LINES
+        ));
+    }
+    if !done.is_empty() {
+        out.push_str("Last finished:\n");
+        for card in done {
+            out.push_str(&format!("- {}\n", line(card, agents)));
+        }
+    }
+    out.push('\n');
+    out
+}

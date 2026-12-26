@@ -4,8 +4,7 @@
 //! else. Requests, replies and refusals are the `lastdb_api` contract types; the generated
 //! client sends a retryable refusal of a whole request again and splits a long list. What
 //! stays is lastcorp's own shape: `StoredRecord`/`KeyObj`/`RangePage`, the keyed and range
-//! readers its code is written against, the WorkItem `finished` fields on every write, the
-//! conditional upsert, and the dashboard change counters.
+//! readers its code is written against, the conditional upsert, and the dashboard change counters.
 
 use lastdb_api::limits::READS_PER_REQUEST;
 use lastdb_api::{
@@ -581,6 +580,34 @@ impl LastDbClient {
             .await
     }
 
+    /// Several reads through the marked field `via` in one request: the first page of each
+    /// (value, first `order_by` part, limit), in order.
+    pub async fn read_ranges_via(
+        &self,
+        schema: &str,
+        via: &str,
+        reads: &[(&str, Option<&str>, Option<usize>)],
+    ) -> Result<Vec<RangePage>, LastDbError> {
+        let items = reads
+            .iter()
+            .map(|(hash, prefix, limit)| {
+                range_read(
+                    schema,
+                    Some(hash),
+                    *prefix,
+                    Some(via),
+                    None,
+                    limit.unwrap_or(500),
+                )
+            })
+            .collect();
+        self.read_list(items)
+            .await?
+            .into_iter()
+            .map(|answer| Ok(range_page(records_page(answer)?)))
+            .collect()
+    }
+
     /// One page of the records under `hash` whose range is from `start` (included) up to
     /// `end` (not included), in range order.
     pub async fn read_range_bounds(
@@ -633,10 +660,7 @@ impl LastDbClient {
         })
         .await?;
         Ok(match page {
-            Some(page) => RangePage {
-                records: page.records.into_iter().map(StoredRecord::from).collect(),
-                next_cursor: page.next_cursor.filter(|c| !c.is_empty()),
-            },
+            Some(page) => range_page(page),
             None => RangePage::default(),
         })
     }
@@ -866,6 +890,13 @@ impl LastDbClient {
 /// left out only in a read through a sorted field. With `via`, the `prefix` is the value of the
 /// first ordered part of the marked field, sent as a one-element list; without `via` it is a
 /// text prefix of the primary range.
+fn range_page(page: ReadRecordsPage) -> RangePage {
+    RangePage {
+        records: page.records.into_iter().map(StoredRecord::from).collect(),
+        next_cursor: page.next_cursor.filter(|c| !c.is_empty()),
+    }
+}
+
 fn range_read(
     schema: &str,
     hash: Option<&str>,

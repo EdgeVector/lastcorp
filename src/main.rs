@@ -2,6 +2,7 @@ mod access;
 mod agent_cli;
 mod agent_role;
 mod ask;
+mod board;
 mod chat;
 mod company;
 mod config_env;
@@ -45,6 +46,9 @@ const HELP: &str = "lastcorp: a company of agents on LastDB.
   lastcorp inspect <id>              one agent, with its notes and mail
   lastcorp send <id> <text> [--subject <s>]
                                      write to an agent (the CEO is `ceo`)
+  lastcorp board [<employee>] [--json]
+                                     the open cards of everyone, or one board
+  lastcorp card <employee> <title>   ask an employee for a piece of work
   lastcorp mail [--limit N]          the owner's inbox
   lastcorp stop <id>                 stop an agent and everyone under it
   lastcorp charter [--set <file>]    read or replace the company charter
@@ -66,6 +70,8 @@ fn command_help(command: &str) -> Option<&'static str> {
         "agents" => "usage: lastcorp agents [--active] [--json]\n\nList the company as a table. Reads only.\n  --active  leave out the agents that left\n  --json    print every field as JSON",
         "inspect" => "usage: lastcorp inspect <id>\n\nOne agent with its latest notes and mail, as JSON. Reads only.",
         "send" | "chat" => "usage: lastcorp send <id> <text> [--subject <s>]\n\nWrite to an agent. An agent that left comes back to work. Writes.",
+        "board" => "usage: lastcorp board [<employee>] [--json]\n\nThe cards on an employee's board: Doing, Waiting, Next, and the newest finished ones. Without\nan employee, every board with cards. Reads only.\n  --json  print every field as JSON",
+        "card" => "usage: lastcorp card <employee> \"<title>\"\n\nPut a card in Next on an employee's board and mail it the request. The title is one line of at\nmost 120 characters. The employee plans the work, or answers why it will not do it. Writes.",
         "mail" => "usage: lastcorp mail [--limit N]\n\nThe newest messages in the owner's inbox (20), as JSON. Reads only; marks nothing read.",
         "stop" => "usage: lastcorp stop <id>\n\nStop an agent and everyone under it. Writes.",
         "charter" => "usage: lastcorp charter [--set <file>]\n\nPrint the company charter. With --set, replace it from a file (writes).",
@@ -86,7 +92,7 @@ fn requested_help(args: &[String]) -> Option<&'static str> {
     let command = args.first()?;
     let rest = &args[1..];
     let searched = match command.as_str() {
-        "send" | "chat" | "publish-file" | "provider-host" => &rest[..rest.len().min(1)],
+        "send" | "chat" | "card" | "publish-file" | "provider-host" => &rest[..rest.len().min(1)],
         _ => rest,
     };
     if searched.iter().any(|a| a == "-h" || a == "--help") {
@@ -180,6 +186,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             | "inspect"
             | "send"
             | "chat"
+            | "board"
+            | "card"
             | "mail"
             | "stop"
             | "charter"
@@ -275,6 +283,44 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             let m = company::send(&db, company::OWNER, id, "message", &subject, text).await?;
             print_json(json!({"sent": m, "to": id}))
         }
+        "board" => {
+            let id = args.get(1).filter(|a| !a.starts_with("--"));
+            let agents = company::list_agents(&db).await?;
+            let cards = match id {
+                Some(id) => {
+                    if !agents.iter().any(|a| a.id == *id && a.is_employee()) {
+                        return Err(format!("no employee `{id}`; see `lastcorp agents`").into());
+                    }
+                    board::one(&db, id, board::DONE_SHOWN).await?
+                }
+                None => board::all(&db).await?,
+            };
+            if args.iter().any(|a| a == "--json") {
+                let views: Vec<Value> = cards.iter().map(|c| board::view(c, &agents)).collect();
+                return print_json(json!({"cards": views}));
+            }
+            if cards.is_empty() {
+                println!("No cards.");
+            }
+            for a in agents.iter().filter(|a| a.is_employee()) {
+                let mine: Vec<_> = cards.iter().filter(|c| c.board == a.id).collect();
+                if mine.is_empty() {
+                    continue;
+                }
+                println!("{} ({})", a.name, a.id);
+                for card in mine {
+                    println!("  {}", board::line(card, &agents));
+                }
+            }
+            Ok(())
+        }
+        "card" => {
+            let usage = "usage: lastcorp card <employee> \"<title>\"";
+            let id = args.get(1).ok_or(usage)?;
+            let title = args.get(2).filter(|_| args.len() == 3).ok_or(usage)?;
+            let card = board::Card::new(id, &board::title(title)?);
+            print_json(json!({"card": board::ask(&db, company::OWNER, card).await?}))
+        }
         "mail" => {
             let n = flag(&args, "--limit")
                 .and_then(|v| v.parse().ok())
@@ -283,7 +329,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         "stop" => {
             let id = args.get(1).ok_or("usage: lastcorp stop <id>")?;
-            print_json(json!({"stopped": company::stop_tree(&db, id, company::OWNER).await?}))
+            let stopped = company::stop_tree(&db, id, company::OWNER).await?;
+            let cards = board::hand_over(&db, &stopped, company::OWNER).await?;
+            print_json(json!({"stopped": stopped, "cards_moved": cards}))
         }
         "charter" => {
             if let Some(file) = flag(&args, "--set") {

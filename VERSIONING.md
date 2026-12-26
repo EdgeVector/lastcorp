@@ -251,3 +251,15 @@ An agent with full access is told to stay out of iCloud Drive, the Photos librar
 ## 0.18.3
 
 A provider host that launchd still starts directly now moves behind the launcher of 0.18.2 by itself. `provider-host install` could not move it while a company was registered with the host, and a company is registered for as long as it runs, so on a Mac with a running company the move never happened. When such a host starts (after an update, a login or a restart) and the LaunchAgent does not yet start the launcher, it starts `provider-host install` in a session of its own and leaves before any company registers; `install` writes the LaunchAgent that starts the launcher and loads it. It tries once for each installed binary (`<app data>/provider-host/launcher-move`); if the move fails, launchd starts the host again and it serves as before. Commands, schemas, keys, access grants, dependencies and stored records are unchanged.
+
+## 0.19.0
+
+Every employee has a board: cards in Next, Doing, Waiting and Done, in the new schema `lastcorp/Card`. A card is one record with its own id; `board` (the employee's id) and `state` are alternate keys. New agent tools `board`, `card`, `card_update` and `card_drop`; new commands `lastcorp board` and `lastcorp card`; new page **Boards**.
+
+Incompatible for agents: an employee that starts a worker with `spawn` names a `card` on its board, and a call without one is refused with the list of its open cards. The new worker, its first mail and the card's move to Doing are one write. Hiring an employee and a worker's own helpers need none. `ask_owner` takes an optional `card` and moves it to Waiting with the question. `assign` with wake `off` answers with the open cards. When an employee is stopped or leaves, its open cards go to the nearest boss who is here, who gets mail about them.
+
+The agent record gains an optional `card`. An older version ignores it and the card records; an agent record that an older version rewrites loses its `card`.
+
+The manifest no longer declares `lastcorp/WorkItem`, which nothing has read or written since 0.7.0, and the app no longer asks for access to it. Dependencies and the other schemas are unchanged.
+
+An upgrade of the app places the new schema in the default database. A company database of its own (`LASTCORP_DATABASE` or `company-database`) needs `lastdb --db <name> app prepare lastcorp` right after the upgrade. Until then a turn says that its board cannot be read, and an employee cannot start a worker; everything else goes on.

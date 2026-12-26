@@ -5,6 +5,7 @@ pub const APP_ID: &str = "lastcorp";
 
 pub const SCHEMA_AGENT_DOC: &str = "lastcorp/AgentDoc";
 pub const SCHEMA_COMM_MESSAGE: &str = "lastcorp/CommMessage";
+pub const SCHEMA_CARD: &str = "lastcorp/Card";
 pub const SCHEMA_ACTION_LEDGER: &str = "lastcorp/ActionLedger";
 pub const SCHEMA_PROVIDER_CREDIT: &str = "lastcorp/ProviderCredit";
 pub const SCHEMA_ROUTE_LOG: &str = "lastcorp/RouteDecisionLog";

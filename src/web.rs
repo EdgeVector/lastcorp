@@ -1,5 +1,6 @@
 //! The owner's page: the company as a tree of agents, each with its mail and notes, and the
 //! owner's own inbox. The owner writes to any agent, stops any agent and edits the charter.
+use crate::board;
 use crate::company::{self, OWNER};
 use crate::lastdb::LastDbError;
 use crate::shifts::Runtime;
@@ -29,6 +30,8 @@ pub fn build_router(rt: Arc<Runtime>, port: u16) -> Router {
         .route("/api/agents/{id}/live", get(live_view))
         .route("/api/agents/{id}/send", post(send))
         .route("/api/agents/{id}/stop", post(stop))
+        .route("/api/boards", get(boards))
+        .route("/api/boards/{id}", get(board_view).post(add_card))
         .route("/api/owner/mail", get(owner_mail))
         .route("/api/owner/mail/read", post(owner_read))
         .route("/api/owner/mail/{id}/read", post(owner_read_one))
@@ -154,6 +157,14 @@ async fn agent_view(State(rt): App, Path(id): Path<String>) -> Response {
         v["held"] = json!(rt.held().await.get(&id).copied().unwrap_or(0));
         v["secretary_log"] = json!(rt.decisions(&id).await);
         let mut view = json!({"agent": v, "notes": notes, "mail": mail});
+        if agent.is_employee() {
+            // For the line above the conversation that opens the board. The conversation does not
+            // depend on it: the page of the boards says why they cannot be read.
+            if let Ok(open) = board::open_cards(&rt.db, &id).await {
+                let waits = open.iter().filter(|c| c.waiting_on == OWNER).count();
+                view["board"] = json!({"open": open.len(), "waits_for_owner": waits});
+            }
+        }
         // The rest of the page does not depend on the chat database.
         match talk {
             Ok(talk) => view["talk"] = json!(talk),
@@ -221,10 +232,47 @@ pub async fn owner_send(
 }
 
 async fn stop(State(rt): App, Path(id): Path<String>) -> Response {
-    rt.stop(&id, OWNER)
-        .await
-        .map(|s| ok(json!({"stopped": s})))
-        .unwrap_or_else(fail)
+    rt.stop(&id, OWNER).await.map(ok).unwrap_or_else(fail)
+}
+
+/// Every open card of the company and the newest finished ones.
+async fn boards(State(rt): App) -> Response {
+    cards_view(&rt, board::all(&rt.db).await).await
+}
+
+/// One employee's cards.
+async fn board_view(State(rt): App, Path(id): Path<String>) -> Response {
+    cards_view(&rt, board::one(&rt.db, &id, board::DONE_SHOWN).await).await
+}
+
+async fn cards_view(rt: &Runtime, cards: Result<Vec<board::Card>, LastDbError>) -> Response {
+    let result = async {
+        let cards = cards?;
+        let agents = company::list_agents(&rt.db).await?;
+        let views: Vec<Value> = cards.iter().map(|c| board::view(c, &agents)).collect();
+        Ok::<_, LastDbError>(json!({"cards": views}))
+    }
+    .await;
+    result.map(ok).unwrap_or_else(fail)
+}
+
+#[derive(Deserialize)]
+struct NewCard {
+    title: String,
+}
+
+/// The owner asks an employee for work, from its board.
+async fn add_card(State(rt): App, Path(id): Path<String>, Json(new): Json<NewCard>) -> Response {
+    let result = async {
+        let card = board::Card::new(&id, &board::title(&new.title)?);
+        let card = board::ask(&rt.db, OWNER, card).await?;
+        rt.nudge(Some(&id));
+        // The request is also a message in the owner's conversation with that employee.
+        rt.chat.mirror(&rt, &id).await;
+        Ok::<_, LastDbError>(json!({"card": card}))
+    }
+    .await;
+    result.map(ok).unwrap_or_else(fail)
 }
 
 #[derive(Deserialize)]
