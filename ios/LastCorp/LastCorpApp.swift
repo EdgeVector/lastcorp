@@ -52,6 +52,8 @@ final class AppModel: ObservableObject {
     /// True while a sync turn runs.
     @Published private(set) var busy = false
     @Published var chat = ChatState()
+    /// The files the agents created, as the index lists them.
+    @Published private(set) var files = FileIndex()
     /// Agent id -> the messages of the conversation that is open or was open.
     @Published var conversations: [String: [ChatMessage]] = [:]
     /// Agent id -> the agent-side count this phone last showed.
@@ -87,6 +89,8 @@ final class AppModel: ObservableObject {
     private var accessMissingSince: Date?
     /// Agent id -> a message that was written while its thread record was not.
     private var stranded: [String: (n: Int, text: String)] = [:]
+    /// File id -> the fetch of it that is running.
+    private var fileFetches: [String: Task<URL, Error>] = [:]
 
     private static let proofMode = PhoneSession.environment("LASTCORP_PROOF") == "1"
     private static let syncTurnsPerWait = 240
@@ -224,6 +228,9 @@ final class AppModel: ObservableObject {
         sending = []
         sendErrors = [:]
         stranded = [:]
+        files = FileIndex()
+        fileFetches = [:]
+        FileCache.removeAll()
         openAgent = nil
         helloPresent = false
         reloadOwed = false
@@ -473,9 +480,32 @@ final class AppModel: ObservableObject {
             return
         }
         reloadOwed = false
+        do {
+            let index = try await FileStore.index(session: session, database: database)
+            guard self.database == database else { return }
+            if index != files { files = index }
+        } catch {
+            lastError = error.localizedDescription
+            reloadOwed = true
+        }
         if let openAgent, !(await loadConversation(openAgent)) {
             reloadOwed = true
         }
+    }
+
+    /// The file on this phone: the cached copy, else fetched and checked first. One fetch
+    /// runs per file; a second caller waits for the first.
+    func fileURL(for entry: ChatFileEntry) async throws -> URL {
+        if let cached = FileCache.cached(entry) { return cached }
+        if let running = fileFetches[entry.id] {
+            return try await running.value
+        }
+        guard let database else { throw FileError.notConnected }
+        let session = session
+        let fetch = Task { try await FileStore.fetch(session: session, database: database, entry: entry) }
+        fileFetches[entry.id] = fetch
+        defer { fileFetches[entry.id] = nil }
+        return try await fetch.value
     }
 
     /// Returns false when the messages could not be read.

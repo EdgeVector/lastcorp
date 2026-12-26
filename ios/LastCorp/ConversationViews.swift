@@ -17,16 +17,13 @@ private enum ConversationEntry: Identifiable {
 
 struct ConversationView: View {
     @EnvironmentObject private var model: AppModel
-    /// The system's way to open an address. The messages get a stricter one below.
-    @Environment(\.openURL) private var openURL
     let thread: AgentThread
     @Binding var draft: String
     /// Set where the conversation was pushed over the list.
     let onBack: (() -> Void)?
     @State private var showingAbout = false
-    /// A web link of a message, held until the owner says to open it.
-    @State private var askedLink: URL?
-    @State private var askedHost = ""
+    /// A file a message names, while it is open.
+    @State private var openedFile: ChatFileEntry?
 
     private static let bottomID = "conversation-bottom"
 
@@ -57,19 +54,6 @@ struct ConversationView: View {
         !model.sending.contains(thread.id) && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    /// A link in a message opens nothing by itself. A web link asks first and names its
-    /// host; a link of any other kind does nothing.
-    private var linkGate: OpenURLAction {
-        OpenURLAction { url in
-            let scheme = url.scheme?.lowercased() ?? ""
-            if scheme == "http" || scheme == "https", let host = url.host, !host.isEmpty {
-                askedHost = host
-                askedLink = url
-            }
-            return .handled
-        }
-    }
-
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
@@ -86,7 +70,9 @@ struct ConversationView: View {
                         case .message(let message):
                             MessageBubble(
                                 message: message,
-                                delivered: model.delivered(message, in: thread)
+                                delivered: model.delivered(message, in: thread),
+                                files: model.files.references(in: message.body),
+                                openFile: { openedFile = $0 }
                             )
                         }
                     }
@@ -103,7 +89,7 @@ struct ConversationView: View {
                 .padding(.vertical, 14)
             }
             .defaultScrollAnchor(.bottom)
-            .environment(\.openURL, linkGate)
+            .webLinkGate()
             .onAppear {
                 proxy.scrollTo(Self.bottomID, anchor: .bottom)
             }
@@ -129,18 +115,8 @@ struct ConversationView: View {
         .sheet(isPresented: $showingAbout) {
             AboutAgentView(thread: thread)
         }
-        .alert(
-            Text(verbatim: "Open " + askedHost + "?"),
-            isPresented: Binding(
-                get: { askedLink != nil },
-                set: { if !$0 { askedLink = nil } }
-            ),
-            presenting: askedLink
-        ) { url in
-            Button("Open") { openURL(url) }
-            Button("Cancel", role: .cancel) {}
-        } message: { url in
-            Text(verbatim: String(url.absoluteString.prefix(300)))
+        .fullScreenCover(item: $openedFile) { entry in
+            FileViewer(entry: entry, pushed: false)
         }
     }
 
@@ -263,6 +239,9 @@ struct ConversationView: View {
 private struct MessageBubble: View {
     let message: ChatMessage
     let delivered: Bool
+    /// The files the message names.
+    let files: [ChatFileEntry]
+    let openFile: (ChatFileEntry) -> Void
 
     private var mine: Bool { !message.fromAgent }
 
@@ -297,6 +276,9 @@ private struct MessageBubble: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 11)
             .background(mine ? Palette.charcoal : Palette.card, in: shape)
+            ForEach(files) { entry in
+                FileChip(entry: entry) { openFile(entry) }
+            }
             Text(verbatim: caption)
                 .font(.caption2)
                 .foregroundStyle(Palette.secondary)
@@ -394,6 +376,7 @@ private struct WorkingBubble: View {
 struct AboutAgentView: View {
     @Environment(\.dismiss) private var dismiss
     let thread: AgentThread
+    @State private var showingFiles = false
 
     var body: some View {
         NavigationStack {
@@ -433,6 +416,7 @@ struct AboutAgentView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(Palette.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                     }
+                    filesButton
                 }
                 .padding(.horizontal, 16)
                 .padding(.bottom, 24)
@@ -449,6 +433,35 @@ struct AboutAgentView: View {
         }
         .tint(Palette.ink)
         .preferredColorScheme(.light)
+        .fullScreenCover(isPresented: $showingFiles) {
+            FilesView(agentID: thread.id)
+        }
+    }
+
+    private var filesButton: some View {
+        Button {
+            showingFiles = true
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: "folder")
+                    .accessibilityHidden(true)
+                Text(verbatim: "Files from " + thread.agent.displayName)
+                    .multilineTextAlignment(.leading)
+                Spacer(minLength: 8)
+                Image(systemName: "chevron.right")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(Palette.secondary)
+                    .accessibilityHidden(true)
+            }
+            .font(.callout.weight(.semibold))
+            .foregroundStyle(Palette.ink)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
+            .frame(minHeight: 44)
+            .background(Palette.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     private func row(_ label: String, _ value: String) -> some View {

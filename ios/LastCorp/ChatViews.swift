@@ -16,6 +16,7 @@ struct ChatsView: View {
     @State private var selection: String?
     @State private var filter = ChatFilter.all
     @State private var composing = false
+    @State private var showingFiles = false
     @State private var askingToConnectAgain = false
 
     var body: some View {
@@ -32,6 +33,9 @@ struct ChatsView: View {
             AgentPicker { agentID in
                 selection = agentID
             }
+        }
+        .fullScreenCover(isPresented: $showingFiles) {
+            FilesView()
         }
         .onChange(of: selection) { old, new in
             if let old { model.closeConversation(old) }
@@ -149,7 +153,8 @@ struct ChatsView: View {
                     ChatsHeader(
                         working: workingCount,
                         total: threads.count,
-                        lastActivity: model.chat.lastActivity
+                        lastActivity: model.chat.lastActivity,
+                        files: { showingFiles = true }
                     ) {
                         composing = true
                     }
@@ -195,7 +200,8 @@ struct ChatsView: View {
                 ChatsHeader(
                     working: workingCount,
                     total: threads.count,
-                    lastActivity: model.chat.lastActivity
+                    lastActivity: model.chat.lastActivity,
+                    files: { showingFiles = true }
                 ) {
                     composing = true
                 }
@@ -296,11 +302,12 @@ struct ChatsView: View {
     }
 }
 
-/// The label, the title, the compose button and the company pulse. It sits on charcoal.
+/// The label, the title, the files and compose buttons and the company pulse. It sits on charcoal.
 private struct ChatsHeader: View {
     let working: Int
     let total: Int
     let lastActivity: Date?
+    let files: () -> Void
     let compose: () -> Void
 
     private var pulseLabel: AttributedString {
@@ -334,6 +341,15 @@ private struct ChatsHeader: View {
                         .accessibilityAddTraits(.isHeader)
                 }
                 Spacer(minLength: 12)
+                Button(action: files) {
+                    Image(systemName: "folder")
+                        .font(.system(size: 19, weight: .semibold))
+                        .foregroundStyle(Palette.paper)
+                        .frame(width: 46, height: 46)
+                        .background(Palette.charcoal2, in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Files")
                 Button(action: compose) {
                     Image(systemName: "square.and.pencil")
                         .font(.system(size: 19, weight: .semibold))
@@ -546,18 +562,19 @@ private struct ChatRow: View {
     /// starts with "Working".
     private var line: AttributedString {
         let preview = thread.newest?.lastPreview ?? ""
-        var out = AttributedString()
-        if thread.isWorking {
-            var lead = AttributedString("Working · ")
-            lead.inlinePresentationIntent = .stronglyEmphasized
-            lead.swiftUI.foregroundColor = onCharcoal ? Palette.lime : Palette.ink
-            out += lead
-        }
         let now = ChatFormat.flat(thread.statusLine)
         let status = thread.isWorking
             ? now
             : [ChatFormat.state(thread.state), now].filter { !$0.isEmpty }.joined(separator: " · ")
-        var rest = AttributedString(preview.isEmpty ? status : preview)
+        let text = preview.isEmpty ? status : preview
+        var out = AttributedString()
+        if thread.isWorking {
+            var lead = AttributedString(text.isEmpty ? "Working" : "Working · ")
+            lead.inlinePresentationIntent = .stronglyEmphasized
+            lead.swiftUI.foregroundColor = onCharcoal ? Palette.lime : Palette.ink
+            out += lead
+        }
+        var rest = AttributedString(text)
         rest.swiftUI.foregroundColor = unread > 0 ? primary : quiet
         out += rest
         return out
