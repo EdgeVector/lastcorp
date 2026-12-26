@@ -2,7 +2,7 @@
 
 A chat client for the owner: read and write the owner's conversations with the company's agents. The company itself (the agents, their turns and their desks) runs on the Mac.
 
-The phone holds its own LastDB node, embedded in the app (`lastdb_ffi` from the LastDB commit in `LASTDB_SHA`). It is a separate node from the Mac, with its own node key, and it fetches one database: the chat database, which it names `lastcorp-chat`.
+The phone holds its own LastDB node, embedded through the [LastDB Swift SDK](https://github.com/EdgeVector/lastdb) (`swift-v0.1.0` via Swift Package Manager). It is a separate node from the Mac, with its own node key, and it fetches one database: the chat database, which it names `lastcorp-chat`.
 
 ## Connect
 
@@ -67,11 +67,11 @@ To send, the phone writes the message at its side's `count + 1`, then its thread
 
 ## Build
 
-CI builds LastDB and the app (`.github/workflows/ios.yml`) and keeps the simulator app as the artifact `lastcorp-ios-simulator`. Do not build LastDB on a developer machine.
+CI resolves the LastDB Swift package and builds the app (`.github/workflows/ios.yml`), then keeps the simulator app as the artifact `lastcorp-ios-simulator`. No Rust toolchain is required locally or in CI: the SDK ships a prebuilt `LastDBFFI.xcframework`. The Xcode project pins `https://github.com/EdgeVector/lastdb` at revision `swift-v0.1.0`; bump that pin deliberately when adopting a newer Swift SDK release.
 
 ## TestFlight
 
-`.github/workflows/testflight.yml` builds LastDB for the device (`aarch64-apple-ios`, release), archives the app, signs it through an App Store Connect API key and uploads it for internal testers. It runs after a green `iOS simulator` run of a push to main, and by hand. The build number is the workflow run number; the version is `MARKETING_VERSION` in the project.
+`.github/workflows/testflight.yml` archives the app for a device (linking the same Swift SDK binary), signs it through an App Store Connect API key and uploads it for internal testers. It runs after a green `iOS simulator` run of a push to main, and by hand. The build number is the workflow run number; the version is `MARKETING_VERSION` in the project.
 
 ### Set up once
 

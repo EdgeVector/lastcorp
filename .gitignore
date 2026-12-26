@@ -11,5 +11,5 @@
 *.stdout
 *.stderr
 
-# iOS build output: the pinned LastDB checkout, the FFI library and the app.
+# iOS build output: DerivedData and archives.
 /ios/build/

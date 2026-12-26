@@ -1,7 +1,7 @@
 #!/bin/bash
 # Archive LastCorp for a device, sign it with the team's certificates through the
-# App Store Connect API key, and upload it to TestFlight. Run after
-# build-xcframework.sh with LASTCORP_TARGET=device-release.
+# App Store Connect API key, and upload it to TestFlight. The LastDB Swift SDK
+# is resolved through Swift Package Manager; no Rust XCFramework build is needed.
 #
 # Needs ASC_KEY_ID, ASC_ISSUER_ID, ASC_PRIVATE_KEY (the .p8 text), APPLE_TEAM_ID,
 # and BUILD_NUMBER. The key file lives in a private temporary directory that
@@ -14,10 +14,6 @@ set -euo pipefail
 
 ROOT=$(CDPATH='' cd -- "$(dirname "$0")/../.." && pwd)
 BUILD="$ROOT/ios/build"
-if [[ ! -s "$BUILD/liblastdb_ffi-device.a" ]]; then
-  echo "build the device library before the archive"
-  exit 1
-fi
 ARCHIVE=(
   archive
   -project "$ROOT/ios/LastCorp.xcodeproj"

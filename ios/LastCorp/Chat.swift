@@ -1,4 +1,5 @@
 import Foundation
+import LastDB
 
 /// The owner's conversations, as the chat record contract defines them. Three schemas, every
 /// key computable, every record with one writer. The phone reads the Mac's records and

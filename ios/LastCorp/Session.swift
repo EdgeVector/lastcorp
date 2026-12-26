@@ -1,4 +1,5 @@
 import Foundation
+import LastDB
 
 struct PhoneError: Error, LocalizedError, Sendable {
     var message: String
@@ -8,6 +9,7 @@ struct PhoneError: Error, LocalizedError, Sendable {
 
 /// One thread with a 64 MiB stack that runs every call into the LastDB core, in order.
 /// Opening a node, a grant check and a sync turn need more stack than a Swift task has.
+/// The LastDB SDK's `async` helpers use `Task.detached`, which is not enough here.
 final class CoreThread: @unchecked Sendable {
     private let condition = NSCondition()
     private var jobs: [() -> Void] = []
@@ -56,7 +58,7 @@ final class PhoneSession: @unchecked Sendable {
     static let defaultRelay = "https://api.lastdb.com"
 
     private let core = CoreThread()
-    private var node: Node?
+    private var db: LastDB?
 
     static func environment(_ name: String) -> String? {
         let value = ProcessInfo.processInfo.environment[name]?
@@ -91,18 +93,29 @@ final class PhoneSession: @unchecked Sendable {
         return home
     }
 
-    private func opened() throws -> Node {
-        guard let node else { throw PhoneError("the node is not open") }
-        return node
+    /// Configuration that keeps every existing install's Keychain item and node home.
+    private static func configuration(home: URL, seed: Data) -> Configuration {
+        Configuration(
+            dataDirectory: home,
+            relayURL: relayURL,
+            seedStore: PhoneSeedStore(),
+            seed: seed,
+            persistInjectedSeed: true,
+            allowNewHomeWithoutSeed: false
+        )
+    }
+
+    private func opened() throws -> LastDB {
+        guard let db else { throw PhoneError("the node is not open") }
+        return db
     }
 
     /// Open the node with the stored seed. The core does not write the seed to the home.
     func open(seed: Data) async throws {
         let home = try Self.homeURL()
-        let relay = Self.relayURL
         try await core.run { [self] in
-            node = try Self.redacted {
-                try Node.openWithSeed(dataDir: home.path, relayUrl: relay, seed: seed)
+            db = try Self.redacted {
+                try LastDB.open(Self.configuration(home: home, seed: seed))
             }
         }
     }
@@ -110,10 +123,10 @@ final class PhoneSession: @unchecked Sendable {
     /// Close the node and keep its home, so it can be opened again.
     func close() async {
         try? await core.run { [self] in
-            if let open = node {
+            if let open = db {
                 try? open.close()
             }
-            node = nil
+            db = nil
         }
     }
 
@@ -122,10 +135,10 @@ final class PhoneSession: @unchecked Sendable {
     func closeAndDeleteHome() async throws {
         let home = try Self.homeLocation()
         try await core.run { [self] in
-            if let open = node {
+            if let open = db {
                 try? open.close()
             }
-            node = nil
+            db = nil
             if FileManager.default.fileExists(atPath: home.path) {
                 try FileManager.default.removeItem(at: home)
             }
@@ -136,12 +149,12 @@ final class PhoneSession: @unchecked Sendable {
     func connect() async throws {
         let dev = Self.usesDev
         try await core.run { [self] in
-            let node = try opened()
+            let db = try opened()
             try Self.redacted {
                 if dev {
-                    try node.connectDev()
+                    try db.connectDev()
                 } else {
-                    try node.connectCloud()
+                    try db.connectCloud()
                 }
             }
         }
@@ -149,16 +162,16 @@ final class PhoneSession: @unchecked Sendable {
 
     func nodeKey() async throws -> String {
         try await core.run { [self] in
-            let node = try opened()
-            return try Self.redacted { try node.nodeKey() }
+            let db = try opened()
+            return try Self.redacted { try db.nodeKey() }
         }
     }
 
     /// The id of the chat database on this phone, or nil before the link was accepted.
     func joinedDatabase() async throws -> String? {
         try await core.run { [self] in
-            let node = try opened()
-            let rows = try Self.redacted { try node.listDatabases() }
+            let db = try opened()
+            let rows = try Self.redacted { try db.listDatabases() }
             return rows.first(where: { $0.name == Self.databaseName })?.id
         }
     }
@@ -166,9 +179,9 @@ final class PhoneSession: @unchecked Sendable {
     /// Add the database the share link names. Reading it still needs the Mac's grant.
     func join(link: String) async throws -> String {
         try await core.run { [self] in
-            let node = try opened()
+            let db = try opened()
             let added = try Self.redacted {
-                try node.acceptLink(link: link, name: Self.databaseName)
+                try db.acceptLink(link: link, name: Self.databaseName)
             }
             return added.id
         }
@@ -177,8 +190,8 @@ final class PhoneSession: @unchecked Sendable {
     /// One sync turn. Returns whether any database's turn ran, so its records may have changed.
     func syncTick() async throws -> Bool {
         try await core.run { [self] in
-            let node = try opened()
-            let changed = try Self.redacted { try node.syncChanged() }
+            let db = try opened()
+            let changed = try Self.redacted { try db.syncChanged() }
             return !changed.isEmpty
         }
     }
@@ -186,16 +199,16 @@ final class PhoneSession: @unchecked Sendable {
     /// True while a record this phone wrote has not reached the relay.
     func uploadPending() async throws -> Bool {
         try await core.run { [self] in
-            let node = try opened()
-            return try Self.redacted { try node.spoolPending() }
+            let db = try opened()
+            return try Self.redacted { try db.spoolPending() }
         }
     }
 
     /// `read`, `submit`, `write`, or nil while this node holds no grant.
     func role(database: String) async throws -> String? {
         try await core.run { [self] in
-            let node = try opened()
-            return try Self.redacted { try node.databaseRole(database: database) }
+            let db = try opened()
+            return try Self.redacted { try db.databaseRole(database: database) }
         }
     }
 
@@ -203,8 +216,8 @@ final class PhoneSession: @unchecked Sendable {
     /// the node between them, so a count read here is still true when the write follows.
     func run<T>(_ work: @escaping (Node) throws -> T) async throws -> T {
         try await core.run { [self] in
-            let node = try opened()
-            return try Self.redacted { try work(node) }
+            let db = try opened()
+            return try Self.redacted { try work(db.node) }
         }
     }
 

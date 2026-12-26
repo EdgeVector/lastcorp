@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import LastDB
 import UniformTypeIdentifiers
 
 /// The files the agents create, as the chat files contract defines them. The Mac writes one

@@ -1,4 +1,5 @@
 import Foundation
+import LastDB
 import Security
 
 /// The code the Mac shows: `lastcorp-connect-v1.` and the base64url (no padding) of a JSON
@@ -70,8 +71,12 @@ struct ConnectCode {
 
 /// The node seed in the Keychain: this device only, never synced, readable after the
 /// first unlock. It is the only place the seed is kept.
-enum SeedStore {
-    private static var query: [String: Any] {
+///
+/// Service, account and accessibility match every previous LastCorp install, so existing
+/// phones keep their node key across the LastDB Swift SDK migration. Do not switch to the
+/// SDK's default `KeychainSeedStore` (different service/account and unlock policy).
+struct PhoneSeedStore: LastDB.SeedStore {
+    private var query: [String: Any] {
         [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: (Bundle.main.bundleIdentifier ?? "LastCorp") + ".node",
@@ -81,7 +86,7 @@ enum SeedStore {
     }
 
     /// The stored seed, or nil when this phone has none.
-    static func load() throws -> Data? {
+    func load() throws -> Data? {
         var find = query
         find[kSecReturnData as String] = true
         find[kSecMatchLimit as String] = kSecMatchLimitOne
@@ -97,7 +102,10 @@ enum SeedStore {
     }
 
     /// Replace the stored seed.
-    static func save(_ seed: Data) throws {
+    func save(_ seed: Data) throws {
+        guard seed.count == 32 else {
+            throw PhoneError("The Keychain did not store this phone's key (invalid length).")
+        }
         SecItemDelete(query as CFDictionary)
         var item = query
         item[kSecValueData as String] = seed
@@ -108,7 +116,19 @@ enum SeedStore {
         }
     }
 
-    static func delete() {
-        SecItemDelete(query as CFDictionary)
+    func delete() throws {
+        let status = SecItemDelete(query as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else {
+            throw PhoneError("The Keychain did not remove this phone's key (status \(status)).")
+        }
     }
+}
+
+/// Static helpers kept for call sites that opened and discarded the phone before the SDK.
+enum SeedStore {
+    private static let store = PhoneSeedStore()
+
+    static func load() throws -> Data? { try store.load() }
+    static func save(_ seed: Data) throws { try store.save(seed) }
+    static func delete() { try? store.delete() }
 }

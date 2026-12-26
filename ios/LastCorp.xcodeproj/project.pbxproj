@@ -16,7 +16,6 @@
 		A20000000000000000000018 /* ConversationViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000018 /* ConversationViews.swift */; };
 		A20000000000000000000019 /* Theme.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000019 /* Theme.swift */; };
 		A20000000000000000000017 /* ConnectViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000017 /* ConnectViews.swift */; };
-		A20000000000000000000014 /* lastdb_ffi.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000014 /* lastdb_ffi.swift */; };
 		A20000000000000000000060 /* Files.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000060 /* Files.swift */; };
 		A20000000000000000000061 /* FilesViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000061 /* FilesViews.swift */; };
 		A20000000000000000000062 /* FileViewer.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000062 /* FileViewer.swift */; };
@@ -24,6 +23,7 @@
 		A20000000000000000000064 /* LinkGate.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000064 /* LinkGate.swift */; };
 		A20000000000000000000070 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000070 /* Assets.xcassets */; };
 		A20000000000000000000071 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000071 /* PrivacyInfo.xcprivacy */; };
+		B20000000000000000000001 /* LastDB in Frameworks */ = {isa = PBXBuildFile; productRef = B30000000000000000000002 /* LastDB */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -37,7 +37,6 @@
 		A10000000000000000000018 /* ConversationViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConversationViews.swift; sourceTree = "<group>"; };
 		A10000000000000000000019 /* Theme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Theme.swift; sourceTree = "<group>"; };
 		A10000000000000000000017 /* ConnectViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConnectViews.swift; sourceTree = "<group>"; };
-		A10000000000000000000014 /* lastdb_ffi.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = lastdb_ffi.swift; sourceTree = "<group>"; };
 		A10000000000000000000060 /* Files.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Files.swift; sourceTree = "<group>"; };
 		A10000000000000000000061 /* FilesViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FilesViews.swift; sourceTree = "<group>"; };
 		A10000000000000000000062 /* FileViewer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileViewer.swift; sourceTree = "<group>"; };
@@ -52,6 +51,7 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				B20000000000000000000001 /* LastDB in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -62,7 +62,6 @@
 			isa = PBXGroup;
 			children = (
 				A10000000000000000000021 /* LastCorp */,
-				A10000000000000000000024 /* Generated */,
 				A10000000000000000000023 /* Products */,
 			);
 			sourceTree = "<group>";
@@ -98,15 +97,6 @@
 			name = Products;
 			sourceTree = "<group>";
 		};
-		A10000000000000000000024 /* Generated */ = {
-			isa = PBXGroup;
-			children = (
-				A10000000000000000000014 /* lastdb_ffi.swift */,
-			);
-			name = Generated;
-			path = build/swift;
-			sourceTree = "<group>";
-		};
 /* End PBXGroup section */
 
 /* Begin PBXNativeTarget section */
@@ -123,6 +113,9 @@
 			dependencies = (
 			);
 			name = LastCorp;
+			packageProductDependencies = (
+				B30000000000000000000002 /* LastDB */,
+			);
 			productName = LastCorp;
 			productReference = A10000000000000000000004 /* LastCorp.app */;
 			productType = "com.apple.product-type.application";
@@ -150,6 +143,9 @@
 				Base,
 			);
 			mainGroup = A10000000000000000000020;
+			packageReferences = (
+				B30000000000000000000001 /* XCRemoteSwiftPackageReference "lastdb" */,
+			);
 			productRefGroup = A10000000000000000000023 /* Products */;
 			projectDirPath = "";
 			projectRoot = "";
@@ -165,7 +161,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				A20000000000000000000010 /* LastCorpApp.swift in Sources */,
-				A20000000000000000000011 /* RootView.swift in Sources */,
+				A20000000000000000011 /* RootView.swift in Sources */,
 				A20000000000000000000012 /* Session.swift in Sources */,
 				A20000000000000000000013 /* Chat.swift in Sources */,
 				A20000000000000000000015 /* ChatViews.swift in Sources */,
@@ -178,7 +174,6 @@
 				A20000000000000000000062 /* FileViewer.swift in Sources */,
 				A20000000000000000000063 /* MarkdownReader.swift in Sources */,
 				A20000000000000000000064 /* LinkGate.swift in Sources */,
-				A20000000000000000000014 /* lastdb_ffi.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -258,36 +253,20 @@
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				EXCLUDED_ARCHS = "x86_64 i386";
 				GENERATE_INFOPLIST_FILE = YES;
-				HEADER_SEARCH_PATHS = "$(PROJECT_DIR)/build/swift";
 				INFOPLIST_KEY_CFBundleDisplayName = "LastCorp";
 				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
 				INFOPLIST_KEY_NSCameraUsageDescription = "LastCorp uses the camera to scan the code your Mac shows.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
-				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
-				LASTDB_FFI_LIB = "$(PROJECT_DIR)/build/liblastdb_ffi-sim.a";
-				"LASTDB_FFI_LIB[sdk=iphoneos*]" = "$(PROJECT_DIR)/build/liblastdb_ffi-device.a";
+				INFOPLIST_KEY_UISupportedInterfaceOrientations = UIInterfaceOrientationPortrait;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
 				MARKETING_VERSION = 1.0;
 				OTHER_LDFLAGS = (
-					"-force_load",
-					"$(LASTDB_FFI_LIB)",
 					"-lc++",
 					"-lz",
 					"-liconv",
 					"-lresolv",
-					"-lobjc",
-					"-framework",
-					Security,
-					"-framework",
-					Foundation,
-					"-framework",
-					CoreFoundation,
-					"-framework",
-					SystemConfiguration,
-					"-framework",
-					CoreServices,
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = com.edgevector.lastcorp;
 				PRODUCT_MODULE_NAME = LastCorp;
@@ -298,7 +277,6 @@
 				SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD = NO;
 				SWIFT_EMIT_LOC_STRINGS = NO;
 				SWIFT_ENABLE_EXPLICIT_MODULES = NO;
-				SWIFT_INCLUDE_PATHS = "$(PROJECT_DIR)/build/swift";
 				TARGETED_DEVICE_FAMILY = 1;
 				VALIDATE_PRODUCT = NO;
 			};
@@ -320,36 +298,20 @@
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				EXCLUDED_ARCHS = "x86_64 i386";
 				GENERATE_INFOPLIST_FILE = YES;
-				HEADER_SEARCH_PATHS = "$(PROJECT_DIR)/build/swift";
 				INFOPLIST_KEY_CFBundleDisplayName = "LastCorp";
 				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
 				INFOPLIST_KEY_NSCameraUsageDescription = "LastCorp uses the camera to scan the code your Mac shows.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
-				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
-				LASTDB_FFI_LIB = "$(PROJECT_DIR)/build/liblastdb_ffi-sim.a";
-				"LASTDB_FFI_LIB[sdk=iphoneos*]" = "$(PROJECT_DIR)/build/liblastdb_ffi-device.a";
+				INFOPLIST_KEY_UISupportedInterfaceOrientations = UIInterfaceOrientationPortrait;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
 				MARKETING_VERSION = 1.0;
 				OTHER_LDFLAGS = (
-					"-force_load",
-					"$(LASTDB_FFI_LIB)",
 					"-lc++",
 					"-lz",
 					"-liconv",
 					"-lresolv",
-					"-lobjc",
-					"-framework",
-					Security,
-					"-framework",
-					Foundation,
-					"-framework",
-					CoreFoundation,
-					"-framework",
-					SystemConfiguration,
-					"-framework",
-					CoreServices,
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = com.edgevector.lastcorp;
 				PRODUCT_MODULE_NAME = LastCorp;
@@ -360,7 +322,6 @@
 				SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD = NO;
 				SWIFT_EMIT_LOC_STRINGS = NO;
 				SWIFT_ENABLE_EXPLICIT_MODULES = NO;
-				SWIFT_INCLUDE_PATHS = "$(PROJECT_DIR)/build/swift";
 				TARGETED_DEVICE_FAMILY = 1;
 				VALIDATE_PRODUCT = NO;
 			};
@@ -388,6 +349,25 @@
 			defaultConfigurationName = Release;
 		};
 /* End XCConfigurationList section */
+
+/* Begin XCRemoteSwiftPackageReference section */
+		B30000000000000000000001 /* XCRemoteSwiftPackageReference "lastdb" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/EdgeVector/lastdb";
+			requirement = {
+				kind = revision;
+				revision = "swift-v0.1.0";
+			};
+		};
+/* End XCRemoteSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		B30000000000000000000002 /* LastDB */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = B30000000000000000000001 /* XCRemoteSwiftPackageReference "lastdb" */;
+			productName = LastDB;
+		};
+/* End XCSwiftPackageProductDependency section */
 	};
 	rootObject = A10000000000000000000001 /* Project object */;
 }
