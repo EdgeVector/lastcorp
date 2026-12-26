@@ -31,7 +31,9 @@ Removed: the recovery phrase screen and the screen that showed the phone's key a
 - **Welcome**, **Scan**, **Paste a code** and **Connecting**: the first run, described above.
 - **Chats**: one row per agent of the roster, with the newest message, its time and an unread count. Filters: All, Needs you (unread), Working. On a wide screen the list sits beside the open conversation.
 - **Conversation**: the messages of every side, a "Working" bubble while the agent works, and a composer.
-- **About the agent**: its state, when that was updated, and what it is doing now.
+- **About the agent**: its state, when that was updated, what it is doing now, and a button to its files.
+- **Files**: the files the agents created, newest first, with a search by name. Opened from the folder button in Chats, or for one agent from About. A message that names a listed file (`lastcorp-file:<id>`, or the bare id) shows it as an attachment under the bubble.
+- **A file**: Markdown and text are read by the app; PDF, images, HTML and everything else by QuickLook. The share button saves it or sends it on.
 
 ## Records
 
@@ -45,13 +47,18 @@ A side names one writer of a conversation: `a` is the agent, `m` is the owner at
 | `lastcorp/ChatThread` | hash the agent's id, range the side | that side | `count`, `last_at`, `last_preview`; side `a` also `state`, `summary`, `delivered_json` |
 | `lastcorp/ChatMessage` | hash the agent's id, range `<side>#<n as 8 digits>` | that side | `msg_id`, `subject`, `body`, `sent_at` |
 
+### Files
+
+The Mac writes the agents' files to the same database, in `lastcorp/ChatFile`: an index at hash `company`, range `index` (`files_json`, newest first, at most 200 entries, and `total`), and one record per file at hash `file`, range the file's 64 hex id, with `size`, `sha256` and the bytes as its attached original. The phone only reads. Opening a file fetches the original, checks its size and SHA-256 against the file record, and keeps it in `Caches/files/<id>/`. A file that fails the check is not shown or saved. A download runs on the same worker as every other LastDB call, so syncing and sending wait for it.
+
 The phone reads the roster, then each agent's thread record for side `a` and every owner side, then the newest 40 messages of each side by number, and merges them by `sent_at`. When a side has more than 40, the conversation starts at the latest first-read message of such a side, so the part that is shown has no holes.
 
 To send, the phone writes the message at its side's `count + 1`, then its thread record with the new count. A message that already sits above the count was left by a write that stopped between the two; the phone adds it to the count and does not overwrite it. It does that on every read of the chats, and when the newest such message has the text being sent, the send finishes that message and writes no second one. The Mac puts the message in the agent's inbox and raises `delivered_json` for the phone's side; the app then shows "Delivered".
 
 ## What it does not do
 
-- No attachments, and message text is shown as written (markdown is not rendered).
+- No attaching or editing of files from the phone, and messages show basic inline markdown only.
+- The Markdown reader does not handle footnotes, reference-style links, HTML, math or diagrams; they show as written.
 - Owner and agent only: it does not show mail between agents, the digest, or work items.
 - A conversation shows the newest 40 messages of each side, not the whole history.
 - Read state is local: the unread count is the agent's message count minus the count this phone last showed. What is there when the phone connects counts as shown; an agent that joins later starts with nothing shown.
