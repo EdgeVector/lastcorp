@@ -161,14 +161,21 @@ struct TextContent: Sendable {
     /// Nil when the file is not UTF-8 text. QuickLook shows it then.
     static func read(_ url: URL, kind: FileKind) async -> TextContent? {
         await Task.detached(priority: .userInitiated) { () -> TextContent? in
-            guard let data = try? Data(contentsOf: url), var text = String(data: data, encoding: .utf8) else {
-                return nil
+            // Only the start of a large file is read. The bytes may stop inside a character,
+            // so up to three trailing bytes are dropped until the rest decodes.
+            guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+            defer { try? handle.close() }
+            guard var data = try? handle.read(upToCount: limit + 1) else { return nil }
+            let cut = data.count > limit
+            if cut { data.removeLast() }
+            var decoded = String(data: data, encoding: .utf8)
+            var dropped = 0
+            while decoded == nil, cut, dropped < 3, !data.isEmpty {
+                data.removeLast()
+                dropped += 1
+                decoded = String(data: data, encoding: .utf8)
             }
-            var cut = false
-            if text.utf8.count > limit {
-                text = String(text.prefix(limit))
-                cut = true
-            }
+            guard let text = decoded else { return nil }
             switch kind {
             case .markdown:
                 return TextContent(body: .markdown(MarkdownParser.parse(text)), cut: cut)
