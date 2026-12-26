@@ -1,7 +1,7 @@
 {
   "app_id": "lastcorp",
   "app_api_version": 6,
-  "version": "0.16.0",
+  "version": "0.17.0",
   "skills": {
     "lastcorp-inspect-company": {
       "path": "skills/lastcorp-inspect-company/SKILL.md",
@@ -81,7 +81,8 @@
       "lastcorp/ProjectRun",
       "lastcorp/ChatRoster",
       "lastcorp/ChatThread",
-      "lastcorp/ChatMessage"
+      "lastcorp/ChatMessage",
+      "lastcorp/ChatFile"
     ],
     "write": [
       "lastcorp/AgentRegistry",
@@ -97,7 +98,8 @@
       "lastcorp/ProjectRun",
       "lastcorp/ChatRoster",
       "lastcorp/ChatThread",
-      "lastcorp/ChatMessage"
+      "lastcorp/ChatMessage",
+      "lastcorp/ChatFile"
     ],
     "extensions": [
       "changes",
@@ -994,6 +996,69 @@
         "sent_at": {
           "type": "string",
           "description": "UTC instant the message was sent, RFC 3339 with milliseconds and a Z, for example 2026-12-25T18:55:07.854Z.",
+          "version": 1
+        }
+      }
+    },
+    {
+      "name": "ChatFile",
+      "descriptive_name": "Chat File",
+      "purpose_statement": "The company's newest files for the owner's phone. Hash company, range index lists them; hash file, range the file id holds one file, its bytes attached to the record as its file. Written by the Mac only.",
+      "record_keys": {
+        "primary": {
+          "kind": "hash_range",
+          "range_type": "string"
+        }
+      },
+      "fields": {
+        "files_json": {
+          "type": "string",
+          "description": "Index only: JSON array of at most 200 files, newest first, each with id, name, agent_id, size, created_at and media_type.",
+          "version": 1
+        },
+        "total": {
+          "type": "string",
+          "description": "Index only: the number of files the company holds, as a decimal string.",
+          "version": 1
+        },
+        "updated_at": {
+          "type": "string",
+          "description": "Index only: RFC 3339 UTC time with milliseconds of the last change.",
+          "version": 1
+        },
+        "id": {
+          "type": "string",
+          "description": "File only: the company's file id, 64 hex characters; range key.",
+          "version": 1
+        },
+        "name": {
+          "type": "string",
+          "description": "File only: the file name.",
+          "version": 1
+        },
+        "agent_id": {
+          "type": "string",
+          "description": "File only: the agent that made the file.",
+          "version": 1
+        },
+        "size": {
+          "type": "string",
+          "description": "File only: the number of bytes, as a decimal string.",
+          "version": 1
+        },
+        "sha256": {
+          "type": "string",
+          "description": "File only: lowercase hex SHA-256 of the bytes.",
+          "version": 1
+        },
+        "media_type": {
+          "type": "string",
+          "description": "File only: the media type that the name's extension says.",
+          "version": 1
+        },
+        "created_at": {
+          "type": "string",
+          "description": "File only: RFC 3339 UTC time the company saved the file.",
           "version": 1
         }
       }

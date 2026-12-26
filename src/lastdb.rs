@@ -393,6 +393,11 @@ impl LastDbClient {
         }
     }
 
+    /// This client names a database of its own, not the one `other` uses.
+    pub fn is_separate_from(&self, other: &Self) -> bool {
+        self.database.is_some() && self.database != other.database
+    }
+
     /// Ask the node which app API it serves (`GET /app/v6/version`) and refuse when it is not the
     /// version this binary is built against. Every database command calls this first, so a
     /// node on another app API gets one plain refusal instead of a failure in mid-command.
@@ -735,11 +740,6 @@ impl LastDbClient {
             index: None,
             reason: Some("revision".to_string()),
         })
-    }
-
-    /// The database that this client names, or `None` for the default database of the socket.
-    pub fn database(&self) -> Option<&str> {
-        self.database.as_ref().map(|name| name.0.as_str())
     }
 
     fn selector(&self) -> Option<DatabaseSelector> {

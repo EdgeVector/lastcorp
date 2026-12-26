@@ -10,10 +10,13 @@
 //! - mirror: mail from the owner to an agent becomes a side `m` message, and mail from an
 //!   agent to the owner a side `a` message, once each;
 //! - deliver: a message on a phone's side goes into the agent's inbox as mail from the owner;
-//! - the roster, and each agent's status on its side `a` thread, stay current.
+//! - the roster, and each agent's status on its side `a` thread, stay current;
+//! - the company's newest files are published for a phone, each as one record with the file
+//!   attached, with an index record that lists them.
 //!
 //! The bridge runs beside the runtime. An error here is logged and the work is tried again;
 //! no agent waits for it.
+mod files;
 mod mirror;
 mod phone;
 mod records;
@@ -69,6 +72,8 @@ struct Changed {
     inboxes: HashSet<String>,
     /// Phone threads that may hold undelivered messages: agent and side.
     phones: HashSet<(String, String)>,
+    /// A file may have been saved.
+    files: bool,
 }
 
 #[derive(Default)]
@@ -138,6 +143,12 @@ impl Bridge {
     /// An agent record may have been written.
     pub fn note_agents(&self) {
         self.changed().agents = true;
+        self.wake.notify_one();
+    }
+
+    /// A file's directory entry was written.
+    pub fn note_files(&self) {
+        self.changed().files = true;
         self.wake.notify_one();
     }
 
@@ -239,8 +250,11 @@ impl Bridge {
 /// what a phone wrote.
 pub async fn run(rt: Arc<Runtime>) {
     let bridge = &rt.chat;
+    let mut files = files::Publisher::default();
     loop {
         let mut changed = std::mem::take(&mut *bridge.changed());
+        // Read before the pass, which clears `all`.
+        let saved = changed.all || changed.files;
         let failed = match bridge.pass(&rt, &mut changed).await {
             Ok(()) => {
                 bridge
@@ -262,6 +276,8 @@ pub async fn run(rt: Arc<Runtime>) {
                 true
             }
         };
+        // The last step, with its own retry: its failure does not slow mirroring and delivery.
+        files.step(bridge, &rt, saved).await;
         if failed {
             tokio::time::sleep(RETRY).await;
         } else {

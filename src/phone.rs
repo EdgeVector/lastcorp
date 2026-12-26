@@ -116,7 +116,7 @@ pub struct Shown {
 impl Phones {
     /// `chat` is the chat database, `company` the database of the company's records.
     pub fn new(chat: LastDbClient, company: &LastDbClient) -> Self {
-        let separate = chat.database().is_some() && chat.database() != company.database();
+        let separate = chat.is_separate_from(company);
         Self(Arc::new(Inner {
             db: chat,
             company: company.clone(),
