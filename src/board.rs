@@ -311,6 +311,11 @@ pub async fn all(db: &LastDbClient) -> Result<Vec<Card>, LastDbError> {
     cards(db, "state", &reads).await
 }
 
+/// The cards that wait for `whom`. A card has a value here only while it is in Waiting.
+pub async fn waiting_for(db: &LastDbClient, whom: &str) -> Result<Vec<Card>, LastDbError> {
+    cards(db, "waiting_on", &[(whom, None, None)]).await
+}
+
 /// The unfinished cards of agents that left go to the nearest boss who is here and has a board.
 /// They keep their column and their age. A boss who did not stop the agent (`by`) gets mail in
 /// the same write: on a break, nothing else would wake it. Returns the boss and the moved cards.

@@ -1,12 +1,12 @@
 # LastCorp compatibility contract
 
-LastCorp remains experimental at 0.x. Its agent orchestration, schedules, web workspace and work-item interfaces are still evolving and do not yet form a reviewed 1.0 compatibility commitment. Promotion requires the contract and preservation evidence in the [common LastDB app versioning policy](https://github.com/EdgeVector/lastdb/blob/main/docs/app-versioning.md).
+LastCorp remains experimental at 0.x. Its agent orchestration, schedules, web workspace and board interfaces are still evolving and do not yet form a reviewed 1.0 compatibility commitment. Promotion requires the contract and preservation evidence in the [common LastDB app versioning policy](https://github.com/EdgeVector/lastdb/blob/main/docs/app-versioning.md).
 
 A `stable` registry channel is a distribution lane. It does not change the app's declared stability or compatibility promise.
 
 ## Supported public surface
 
-The current surface is the documented `lastcorp` command set, options, machine-readable output, web workspace interactions, configuration/environment variables and the manifest's `lastcorp/*` schema identities and keys. Compatible upgrades preserve company, agent, communication, action and work-item records and their key-based access.
+The current surface is the documented `lastcorp` command set, options, machine-readable output, web workspace interactions, configuration/environment variables and the manifest's `lastcorp/*` schema identities and keys. Compatible upgrades preserve company, agent, communication, action and card records and their key-based access.
 
 LastCorp 0.5.9 required `papercuts: ^0.4.1` for the ordinary Papercuts subsystem. The optional LastSecrets credential fallback remains optional. Version 0.5.9 removes unsafe automatic interrupted-work requeue from shared bootstrap. Explicit server startup preserves and reports executing work whose owner and children cannot be verified; existing explicit work actions remain available. The release changes no schema, key layout, stored data format, SDK or runtime dependency.
 
@@ -254,7 +254,7 @@ A provider host that launchd still starts directly now moves behind the launcher
 
 ## 0.19.0
 
-Every employee has a board: cards in Next, Doing, Waiting and Done, in the new schema `lastcorp/Card`. A card is one record with its own id; `board` (the employee's id) and `state` are alternate keys. New agent tools `board`, `card`, `card_update` and `card_drop`; new commands `lastcorp board` and `lastcorp card`; new page **Boards**.
+Every employee has a board: cards in Next, Doing, Waiting and Done, in the new schema `lastcorp/Card`. A card is one record with its own id; `board` (the employee's id), `state` and `waiting_on` are alternate keys. New agent tools `board`, `card`, `card_update` and `card_drop`; new commands `lastcorp board` and `lastcorp card`; new page **Boards**.
 
 Incompatible for agents: an employee that starts a worker with `spawn` names a `card` on its board, and a call without one is refused with the list of its open cards. The new worker, its first mail and the card's move to Doing are one write. Hiring an employee and a worker's own helpers need none. `ask_owner` takes an optional `card` and moves it to Waiting with the question. `assign` with wake `off` answers with the open cards. When an employee is stopped or leaves, its open cards go to the nearest boss who is here, who gets mail about them.
 

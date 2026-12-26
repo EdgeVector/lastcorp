@@ -692,7 +692,7 @@ async function renderBoards() {
     .sort((x, y) => String(x.created_at).localeCompare(String(y.created_at)));
   const cardsOf = (a) => d.cards.filter((c) => c.board === a.id);
   const quiet = id ? [] : staff.filter((a) => a.on_break && !cardsOf(a).some((c) => c.state !== "done"));
-  const waits = d.cards.filter((c) => c.state === "waiting" && c.waiting_on === "owner");
+  const waits = id ? d.cards.filter((c) => c.state === "waiting" && c.waiting_on === "owner") : d.waiting_for_owner;
   const html = `<h2>${id ? esc(nameOf(id)) + "’s board" : "Boards"}</h2>` +
     (id ? `<div class="row"><button type="button" data-all>All boards</button><button type="button" data-talk="${esc(id)}">Conversation</button></div><br>` : "") +
     (waits.length ? `<h3>Waiting for you</h3>${waits.map((c) => `<div class="card waits"><button type="button" data-talk="${esc(c.board)}">${esc(c.title)}</button><div class="row">${esc(nameOf(c.board))}</div></div>`).join("")}<br>` : "") +
