@@ -79,14 +79,15 @@ AUTH=(
   -authenticationKeyIssuerID "$ASC_ISSUER_ID"
 )
 
+# The archive is not signed. A signed archive on a fresh runner would make a new development
+# certificate in the account on every release; the export below signs the app once, with the
+# team's cloud-managed distribution certificate.
 xcodebuild "${ARCHIVE[@]}" \
   DEVELOPMENT_TEAM="$APPLE_TEAM_ID" \
-  CODE_SIGN_STYLE=Automatic \
-  CODE_SIGNING_ALLOWED=YES \
-  CODE_SIGNING_REQUIRED=YES \
-  CODE_SIGN_IDENTITY="Apple Development" \
-  CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
-  "${AUTH[@]}"
+  CODE_SIGNING_ALLOWED=NO \
+  CODE_SIGNING_REQUIRED=NO \
+  CODE_SIGN_IDENTITY="" \
+  CURRENT_PROJECT_VERSION="$BUILD_NUMBER"
 
 cat > "$KEYS/ExportOptions.plist" << EOF
 <?xml version="1.0" encoding="UTF-8"?>
