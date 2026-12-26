@@ -5,6 +5,11 @@ an update that is ready, else the notes of the version that runs. Write for the 
 company, one line for each thing they can see. The top section is the version in
 `src-tauri/tauri.conf.json`; the desktop workflow checks that.
 
+## 0.8.0
+
+- LastCorp restarts itself when an update is ready. It waits until you are not at its window, starts again behind your other apps, and leaves a window that you closed closed.
+- While you are at the window, the update waits. Restart to update in the menu bar item still installs it at once.
+
 ## 0.7.0
 
 - The page takes the look of LastCorp for iPhone (with LastCorp 0.18.0 or newer): a dark sidebar that runs to the top of the window, an avatar and a status line for each employee, and a bar that shows how many are working.
