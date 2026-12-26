@@ -3,6 +3,7 @@
 use crate::board;
 use crate::company::{self, OWNER};
 use crate::lastdb::LastDbError;
+use crate::project;
 use crate::shifts::Runtime;
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
@@ -32,6 +33,8 @@ pub fn build_router(rt: Arc<Runtime>, port: u16) -> Router {
         .route("/api/agents/{id}/stop", post(stop))
         .route("/api/boards", get(boards))
         .route("/api/boards/{id}", get(board_view).post(add_card))
+        .route("/api/projects", post(add_project))
+        .route("/api/projects/{id}/review", post(review_project))
         .route("/api/owner/mail", get(owner_mail))
         .route("/api/owner/mail/read", post(owner_read))
         .route("/api/owner/mail/{id}/read", post(owner_read_one))
@@ -161,8 +164,14 @@ async fn agent_view(State(rt): App, Path(id): Path<String>) -> Response {
             // For the line above the conversation that opens the board. The conversation does not
             // depend on it: the page of the boards says why they cannot be read.
             if let Ok(open) = board::open_cards(&rt.db, &id).await {
-                let waits = open.iter().filter(|c| c.waiting_on == OWNER).count();
-                view["board"] = json!({"open": open.len(), "waits_for_owner": waits});
+                let mut driven = 0;
+                let mut waits = open.iter().filter(|c| c.waiting_on == OWNER).count();
+                if let Ok(projects) = project::one(&rt.db, &id, 0).await {
+                    driven = projects.len();
+                    waits += projects.iter().filter(|p| p.reviewer == OWNER).count();
+                }
+                view["board"] =
+                    json!({"open": open.len(), "projects": driven, "waits_for_owner": waits});
             }
         }
         // The rest of the page does not depend on the chat database.
@@ -235,32 +244,78 @@ async fn stop(State(rt): App, Path(id): Path<String>) -> Response {
     rt.stop(&id, OWNER).await.map(ok).unwrap_or_else(fail)
 }
 
-/// Every open card of the company, the newest finished ones, and what waits for the owner.
+/// Every open card and project of the company, the newest finished ones, and what waits for the
+/// owner.
 async fn boards(State(rt): App) -> Response {
     let result = async {
-        let cards = board::all(&rt.db).await?;
-        let waits = board::waiting_for(&rt.db, OWNER).await?;
         let agents = company::list_agents(&rt.db).await?;
-        let views = |cards: &[board::Card]| -> Vec<Value> {
+        let views = |cards: Vec<board::Card>| -> Vec<Value> {
             cards.iter().map(|c| board::view(c, &agents)).collect()
         };
-        Ok::<_, LastDbError>(json!({"cards": views(&cards), "waiting_for_owner": views(&waits)}))
+        Ok::<_, LastDbError>(json!({
+            "cards": views(board::all(&rt.db, board::DONE_ALL).await?),
+            "waiting_for_owner": views(board::waiting_for(&rt.db, OWNER).await?),
+            "projects": project::views(&project::all(&rt.db).await?),
+            "owner_reviews": project::views(&project::to_review(&rt.db, OWNER).await?),
+        }))
     }
     .await;
     result.map(ok).unwrap_or_else(fail)
 }
 
-/// One employee's cards.
+/// One employee's cards and projects.
 async fn board_view(State(rt): App, Path(id): Path<String>) -> Response {
-    cards_view(&rt, board::one(&rt.db, &id, board::DONE_SHOWN).await).await
+    let result = async {
+        let agents = company::list_agents(&rt.db).await?;
+        let cards = board::one(&rt.db, &id, board::DONE_SHOWN).await?;
+        let cards: Vec<Value> = cards.iter().map(|c| board::view(c, &agents)).collect();
+        let projects = project::one(&rt.db, &id, project::DONE_SHOWN).await?;
+        Ok::<_, LastDbError>(json!({"cards": cards, "projects": project::views(&projects)}))
+    }
+    .await;
+    result.map(ok).unwrap_or_else(fail)
 }
 
-async fn cards_view(rt: &Runtime, cards: Result<Vec<board::Card>, LastDbError>) -> Response {
+#[derive(Deserialize)]
+struct NewProject {
+    driver: String,
+    title: String,
+    done_when: String,
+}
+
+/// The owner starts a project for an employee whose supervisor they are.
+async fn add_project(State(rt): App, Json(new): Json<NewProject>) -> Response {
     let result = async {
-        let cards = cards?;
-        let agents = company::list_agents(&rt.db).await?;
-        let views: Vec<Value> = cards.iter().map(|c| board::view(c, &agents)).collect();
-        Ok::<_, LastDbError>(json!({"cards": views}))
+        let p = project::checked(&new.driver, OWNER, &new.title, new.done_when.trim(), "")?;
+        let p = project::add(&rt.db, OWNER, p).await?;
+        rt.nudge(Some(&p.driver));
+        rt.chat.mirror(&rt, &p.driver).await;
+        Ok::<_, LastDbError>(json!({"project": p}))
+    }
+    .await;
+    result.map(ok).unwrap_or_else(fail)
+}
+
+#[derive(Deserialize)]
+struct Review {
+    decision: String,
+    why: String,
+}
+
+/// The owner decides on a project.
+async fn review_project(
+    State(rt): App,
+    Path(id): Path<String>,
+    Json(said): Json<Review>,
+) -> Response {
+    let result = async {
+        let decision = project::Decision::parse(&said.decision)?;
+        let why = project::reason(&said.why)?;
+        let decided = project::review(&rt.db, OWNER, &id, decision, why).await?;
+        rt.nudge(Some(&decided.driver));
+        // The decision is also a message in the owner's conversation with the driver.
+        rt.chat.mirror(&rt, &decided.driver).await;
+        Ok::<_, LastDbError>(json!({"project": decided}))
     }
     .await;
     result.map(ok).unwrap_or_else(fail)

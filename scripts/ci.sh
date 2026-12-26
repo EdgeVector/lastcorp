@@ -65,7 +65,7 @@ jq -e --arg version "$want_version" '
   and .version == $version
   and .audience == "public"
   and (.dependencies == {"brain": "^6.0.0", "lastsecrets": "^5.0.0", "papercuts": "^0.8.0", "shipyard": "^0.5.0", "situations": ">=0.8.0 <0.10.0"})
-  and (.schemas | length == 15)
+  and (.schemas | length == 16)
   and (.schemas | all(has("owner_app_id") or has("identity_hash") or has("identity_hash_algo_version") | not))
   and (.schemas | all(.record_keys | has("alternates") | not))
   and ([.schemas[] | select(marks != {}) | {(.name): marks}] | add == {
@@ -73,15 +73,18 @@ jq -e --arg version "$want_version" '
         "CommMessage": {"thread_id": {"alternate_key": {"order_by": [{"field": "sent_at", "order": "largest_first"}]}}},
         "Card": {"board": {"alternate_key": {"order_by": ["state", {"field": "moved_at", "order": "largest_first"}]}},
                  "state": {"alternate_key": {"order_by": [{"field": "moved_at", "order": "largest_first"}]}},
-                 "waiting_on": {"alternate_key": {"order_by": [{"field": "moved_at", "order": "largest_first"}]}}}})
+                 "waiting_on": {"alternate_key": {"order_by": [{"field": "moved_at", "order": "largest_first"}]}}},
+        "Project": {"driver": {"alternate_key": {"order_by": ["state", {"field": "moved_at", "order": "largest_first"}]}},
+                    "state": {"alternate_key": {"order_by": [{"field": "moved_at", "order": "largest_first"}]}},
+                    "reviewer": {"alternate_key": {"order_by": [{"field": "moved_at", "order": "largest_first"}]}}}})
   and ([.schemas[] | select(.name == "CommMessage") | .fields.sent_at.type] == ["date_time"])
-  and ([.schemas[] | select(.name == "Card") | .fields.moved_at.type] == ["date_time"])
+  and ([.schemas[] | select(.name == "Card" or .name == "Project") | .fields.moved_at.type] == ["date_time", "date_time"])
   and (.install.links == [{"source": "dist/lastcorp", "command": "lastcorp"}])
   and ([.install.prepare[], .install.probe[], .install.post_install[]] | all((.timeout_ms | type == "number" and . == floor and . >= 1000 and . <= 600000)))
   and (.install.probe | map(.argv) == [["./dist/lastcorp", "--version"]])
   and (.access.extensions == ["changes", "app_bind", "databases"])
-  and (.access.read | length == 15)
-  and (.access.write | length == 15)
+  and (.access.read | length == 16)
+  and (.access.write | length == 16)
 ' lastdb-app.json >/dev/null || {
   echo "lastdb-app.json failed manifest validation (shape, declared dependency versions, app binding, or marked fields)" >&2
   exit 1
@@ -97,6 +100,6 @@ if [ "$got_version" != "lastcorp $want_version" ]; then
   echo "lastcorp --version printed '$got_version', want 'lastcorp $want_version'" >&2
   exit 1
 fi
-./target/release/lastcorp schemas | jq -e 'length == 15' >/dev/null
+./target/release/lastcorp schemas | jq -e 'length == 16' >/dev/null
 
 echo "ci gate PASSED"

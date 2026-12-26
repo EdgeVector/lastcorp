@@ -3,6 +3,7 @@
 use crate::board;
 use crate::company::{self, error, Alarm, Watch, LEFT, RESTING, WORKING};
 use crate::lastdb::{LastDbClient, LastDbError};
+use crate::project;
 use crate::shifts::Runtime;
 use crate::time_util::now_epoch_secs;
 use lastdb_app_client::WriteItem;
@@ -16,10 +17,15 @@ pub const GUIDE: &str = "\
 - inspect {id} : one agent, with its notes and latest mail.
 - spawn {name, short_name, instructions, card?, desk?, employee?, wake?} : start a new agent under you; it starts working at once. short_name is what the owner's phone lists it as: 1 to 18 characters, plain words for its role, different from every other agent's. employee: true hires a permanent employee: instructions are its responsibilities, and it wakes up regularly (wake, default \"every 4h\") to ask what it can do next. Default false starts a worker for one job, which leaves when the job is done. An employee names the card on its board that the worker is for, and the card moves to Doing; several workers may share one card, and helpers of a worker are on the same card. desk: \"own\" (default, a new empty directory) or \"mine\" (share your desk).
 - assign {id, responsibilities?, wake?, short_name?} : change an employee under you, or the short_name of any agent under you. responsibilities replaces the whole text and is mailed to it. wake is how often it wakes up by itself (\"every 2h\", \"every day 9am\"), or \"off\" to give it a break: it then works only when mail arrives. New responsibilities or a new wake end a break. The first agent also assigns its own.
-- board {id?} : a board: the open cards and the newest finished ones. Default your own; id is any employee.
-- card {title, serves, done_when, detail?, to?} : put a card in Next on your board: one piece of work, whole enough to be finished and checked, never a step or a checkpoint. serves is the responsibility it serves, done_when what will prove it is done. to asks another employee: the card goes on their board and they get mail; they decide.
-- card_update {id, state?, waiting_on?, result?, link?, title?, serves?, done_when?, detail?} : change or move a card on your board. state is next, doing, waiting or done. waiting needs waiting_on: owner, an agent id, or plain words with a date. done needs result: what was achieved and how you checked it. link is a pull request or a saved file.
+- board {id?, state?, project?, limit?} : look at a board: how many cards are in each column (done counts the newest 200), the open cards with the workers on them, and the newest finished ones. Default your own; id is any employee, or \"all\" for the whole company. state (next, doing, waiting or done) and project show only those cards; limit is how many finished ones (default 20, at most 200).
+- card {title, serves, done_when, detail?, project?, to?} : put a card in Next on your board: one piece of work, whole enough to be finished and checked, never a step or a checkpoint. serves is the responsibility it serves, done_when what will prove it is done, project the project of that board it is part of. to asks another employee: the card goes on their board and they get mail; they decide.
+- card_update {id, state?, waiting_on?, result?, link?, title?, serves?, done_when?, detail?, project?} : change or move a card on your board. state is next, doing, waiting or done. waiting needs waiting_on: owner, an agent id, or plain words with a date. done needs result: what was achieved and how you checked it. link is a pull request or a saved file.
 - card_drop {id, why} : take a card off your board that will not be done. Whoever asked for it gets the reason.
+- projects {id?} : the projects an employee drives, open and finished, and what waits for its review. Default your own.
+- project {title, done_when, detail?, to?} : start a project: an outcome that can be reached, which takes several cards and which you drive to the end. done_when is what will prove it. to gives it to an employee whose supervisor you are.
+- project_update {id, title?, done_when?, detail?, link?} : change an active project that you started, or that an employee under you drives. Ask your supervisor to change one that you were given; the link goes with project_submit.
+- project_submit {id, result, link?} : you think your project is done: result is what was achieved and how you checked it against done_when. Your supervisor gets it and decides. Its cards must be finished first.
+- project_review {id, decision, why} : for a supervisor. complete: you checked the real result against done_when yourself. back: it is not done, and why says what is missing. drop: it will not be done; this also ends an active project. You may drop an active project that you started for yourself; your supervisor gets the reason.
 - save_file {name, text} : create a text deliverable directly in LastDB. Return the resulting link verbatim in mail, notes or reports.
 - publish_file {path} : save an existing binary or text output (up to 32 MiB) from your desk or its deliverables/ folder in LastDB. Use the returned link, never a local path.
 - read_file {id} : read a saved text file back (up to 128 KiB). id is the file's id or its /files/ link. Use it to check a deliverable instead of trusting a report.
@@ -35,7 +41,7 @@ pub const GUIDE: &str = "\
 - rest {until?} : end your shift until mail arrives (or until the time, written like an alarm).
 - secretary {instructions?, interrupt_from?, max_hold?} : configure your secretary. Mail from the owner, your boss, alarms and watches always interrupts. Other mail is read by your secretary, a fast model, which interrupts you or queues the mail as high, normal or low by your instructions (plain words, for example \"interrupt me for build failures; progress reports can wait\"). interrupt_from lists agent ids whose mail always interrupts; max_hold (for example \"2m\", at most \"1h\") is how long queued mail may wait while you work (default 5m). No arguments: read the settings and recent decisions.
 - leave {result} : your job is done for good; your parent gets the result, which is your report: do not also send a separate message. Agents under you move to your parent. If more work may still come to you (review fixes, questions, a next round), send your result and rest instead; whoever started you can stop you when it is over.
-- stop {id} : stop an agent under you, and everyone under it. The open cards of an employee go to its boss.
+- stop {id} : stop an agent under you, and everyone under it. The open cards and projects of an employee go to its boss, also a project that waits for review.
 - charter {} : read the company charter.
 - app {app, args, stdin?} : run an installed app's command line, for example {\"app\":\"brain\",\"args\":[\"ask\",\"...\"]}.
 - work {repo, paths?} : who else is working on a repository right now: the owner's current situation notes, claims, unfinished work in worktrees on this machine, and open pull requests. With paths (files or directories you want to change) it says whether anyone is in the way.
@@ -356,6 +362,8 @@ pub async fn handle(
             // What a break would leave lying.
             if changed.on_break {
                 reply["open_cards"] = json!(card_lines(db, &id).await?);
+                let open = project::one(db, &id, 0).await?;
+                reply["open_projects"] = json!(open.iter().map(project::line).collect::<Vec<_>>());
             }
             Ok(reply)
         }
@@ -371,18 +379,36 @@ pub async fn handle(
                     ))
                 }
             };
-            let agents = company::list_agents(db).await?;
-            if !agents.iter().any(|a| a.id == id && a.is_employee()) {
-                return Err(error(404, "no_board", format!("No employee {id}")));
+            let state = optional(args, "state", 20)?;
+            if let Some(state) = &state {
+                board::check_state(state)?;
             }
-            let (open, done): (Vec<_>, Vec<_>) = board::one(db, &id, board::DONE_SHOWN)
-                .await?
-                .into_iter()
-                .partition(|c| c.is_open());
-            let views = |cards: &[board::Card]| -> Vec<Value> {
-                cards.iter().map(|c| board::view(c, &agents)).collect()
+            let project = optional(args, "project", 64)?;
+            let agents = company::list_agents(db).await?;
+            let done = limit(args, board::DONE_SHOWN, board::DONE_ALL);
+            let mut cards = if id == "all" {
+                board::all(db, board::DONE_ALL).await?
+            } else if agents.iter().any(|a| a.id == id && a.is_employee()) {
+                board::one(db, &id, board::DONE_ALL).await?
+            } else {
+                return Err(error(404, "no_board", format!("No employee {id}")));
             };
-            Ok(json!({"board": id, "open": views(&open), "done": views(&done)}))
+            cards.retain(|c| project.as_ref().is_none_or(|p| c.project == *p));
+            let count = |state: &str| cards.iter().filter(|c| c.state == state).count();
+            let mut reply = json!({"board": id, "count": {"next": count(board::NEXT),
+                "doing": count(board::DOING), "waiting": count(board::WAITING), "done": count(board::DONE)}});
+            let shown = |open: bool| -> Vec<Value> {
+                cards
+                    .iter()
+                    .filter(|c| c.is_open() == open)
+                    .filter(|c| state.as_ref().is_none_or(|s| c.state == *s))
+                    .take(if open { usize::MAX } else { done })
+                    .map(|c| board::view(c, &agents))
+                    .collect()
+            };
+            reply["open"] = json!(shown(true));
+            reply["done"] = json!(shown(false));
+            Ok(reply)
         }
         "card" => {
             own_board(&agent)?;
@@ -398,8 +424,9 @@ pub async fn handle(
             card.serves = text(args, "serves", board::LINE)?;
             card.done_when = text(args, "done_when", board::LINE)?;
             card.detail = optional(args, "detail", board::DETAIL)?.unwrap_or_default();
+            card.project = optional(args, "project", 64)?.unwrap_or_default();
             if to == me {
-                db.write_list(vec![card.create()?]).await?;
+                board::add(db, &card, None).await?;
             } else {
                 card = board::ask(db, me, card).await?;
                 rt.nudge(Some(&to));
@@ -411,15 +438,7 @@ pub async fn handle(
             let id = text(args, "id", 64)?;
             let state = optional(args, "state", 20)?;
             if let Some(state) = &state {
-                if ![board::NEXT, board::DOING, board::WAITING, board::DONE]
-                    .contains(&state.as_str())
-                {
-                    return Err(error(
-                        400,
-                        "invalid_arguments",
-                        "`state` is next, doing, waiting or done",
-                    ));
-                }
+                board::check_state(state)?;
             }
             let new_title = optional(args, "title", 1000)?
                 .map(|t| board::title(&t))
@@ -430,6 +449,7 @@ pub async fn handle(
             let serves = optional(args, "serves", board::LINE)?;
             let done_when = optional(args, "done_when", board::LINE)?;
             let detail = optional(args, "detail", board::DETAIL)?;
+            let part_of = optional(args, "project", 64)?;
             let card = board::update(db, &id, |c| {
                 board::check_mine(c, me)?;
                 for (field, new) in [
@@ -439,6 +459,7 @@ pub async fn handle(
                     (&mut c.serves, &serves),
                     (&mut c.done_when, &done_when),
                     (&mut c.detail, &detail),
+                    (&mut c.project, &part_of),
                 ] {
                     if let Some(new) = new {
                         *field = new.clone();
@@ -487,6 +508,69 @@ pub async fn handle(
                 rt.nudge(Some(to));
             }
             Ok(json!({"dropped": card.card_id, "told": told}))
+        }
+        "projects" => {
+            let id = optional(args, "id", 64)?.unwrap_or_else(|| me.to_string());
+            let agents = company::list_agents(db).await?;
+            if !agents.iter().any(|a| a.id == id && a.is_employee()) {
+                return Err(error(404, "no_projects", format!("No employee {id}")));
+            }
+            let (open, done): (Vec<_>, Vec<_>) = project::one(db, &id, project::DONE_SHOWN)
+                .await?
+                .into_iter()
+                .partition(|p| p.is_open());
+            let review = project::to_review(db, &id).await?;
+            Ok(
+                json!({"driver": id, "open": project::views(&open), "finished": project::views(&done),
+                "to_review": project::views(&review)}),
+            )
+        }
+        "project" => {
+            own_board(&agent)?;
+            let to = optional(args, "to", 64)?.unwrap_or_else(|| me.to_string());
+            let new = project::checked(
+                &to,
+                me,
+                &text(args, "title", 1000)?,
+                &text(args, "done_when", board::LINE)?,
+                &optional(args, "detail", board::DETAIL)?.unwrap_or_default(),
+            )?;
+            let new = project::add(db, me, new).await?;
+            if to != me {
+                rt.nudge(Some(&to));
+            }
+            Ok(json!({"project": new}))
+        }
+        "project_update" => {
+            let change = project::Change {
+                title: optional(args, "title", 1000)?
+                    .map(|t| board::title(&t))
+                    .transpose()?,
+                done_when: optional(args, "done_when", board::LINE)?,
+                detail: optional(args, "detail", board::DETAIL)?,
+                link: optional(args, "link", board::LINE)?,
+            };
+            let id = text(args, "id", 64)?;
+            Ok(json!({"project": project::edit(db, me, &id, &change).await?}))
+        }
+        "project_submit" => {
+            let id = text(args, "id", 64)?;
+            let result = text(args, "result", board::RESULT)?;
+            let link = optional(args, "link", board::LINE)?;
+            let sent = project::submit(db, me, &id, &result, link.as_deref()).await?;
+            if sent.reviewer == company::OWNER {
+                rt.wrote_owner(me).await;
+            }
+            rt.nudge(Some(&sent.reviewer));
+            Ok(json!({"project": sent}))
+        }
+        "project_review" => {
+            let id = text(args, "id", 64)?;
+            let decision = project::Decision::parse(&text(args, "decision", 20)?)?;
+            let why = text(args, "why", board::RESULT)?;
+            let decided = project::review(db, me, &id, decision, &why).await?;
+            rt.nudge(Some(&decided.driver));
+            Ok(json!({"project": decided}))
         }
         "save_file" | "publish_file" => {
             let doc = if op == "save_file" {

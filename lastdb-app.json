@@ -1,7 +1,7 @@
 {
   "app_id": "lastcorp",
   "app_api_version": 6,
-  "version": "0.19.1",
+  "version": "0.20.0",
   "skills": {
     "lastcorp-inspect-company": {
       "path": "skills/lastcorp-inspect-company/SKILL.md",
@@ -73,6 +73,7 @@
       "lastcorp/AgentDoc",
       "lastcorp/CommMessage",
       "lastcorp/Card",
+      "lastcorp/Project",
       "lastcorp/ActionLedger",
       "lastcorp/DailyDigest",
       "lastcorp/CompanyConfig",
@@ -90,6 +91,7 @@
       "lastcorp/AgentDoc",
       "lastcorp/CommMessage",
       "lastcorp/Card",
+      "lastcorp/Project",
       "lastcorp/ActionLedger",
       "lastcorp/DailyDigest",
       "lastcorp/CompanyConfig",
@@ -463,6 +465,11 @@
           "description": "owner or the agent id that asked for the work; empty when the employee added it.",
           "version": 1
         },
+        "project": {
+          "type": "string",
+          "description": "Project id that the work is part of, else empty.",
+          "version": 1
+        },
         "created_at": {
           "type": "date_time",
           "description": "UTC instant the card was added, RFC 3339 with three fraction digits (milliseconds) and a Z.",
@@ -471,6 +478,124 @@
         "moved_at": {
           "type": "date_time",
           "description": "UTC instant the card entered its column, RFC 3339 with three fraction digits (milliseconds) and a Z. Orders a column.",
+          "version": 1
+        }
+      }
+    },
+    {
+      "name": "Project",
+      "descriptive_name": "Project",
+      "purpose_statement": "An outcome that one employee drives and its supervisor reviews.",
+      "record_keys": {
+        "primary": {
+          "kind": "hash"
+        }
+      },
+      "fields": {
+        "project_id": {
+          "type": "string",
+          "description": "Stable project identifier; primary key.",
+          "version": 1
+        },
+        "driver": {
+          "type": "string",
+          "key": {
+            "alternate_key": {
+              "order_by": [
+                "state",
+                {
+                  "field": "moved_at",
+                  "order": "largest_first"
+                }
+              ]
+            }
+          },
+          "description": "Agent id of the employee who drives the project.",
+          "version": 1
+        },
+        "state": {
+          "type": "string",
+          "key": {
+            "alternate_key": {
+              "order_by": [
+                {
+                  "field": "moved_at",
+                  "order": "largest_first"
+                }
+              ]
+            }
+          },
+          "description": "active, review, complete or dropped.",
+          "version": 1
+        },
+        "reviewer": {
+          "type": "string",
+          "key": {
+            "alternate_key": {
+              "order_by": [
+                {
+                  "field": "moved_at",
+                  "order": "largest_first"
+                }
+              ]
+            }
+          },
+          "description": "Who has to review it now: an agent id, or owner. Empty unless the state is review.",
+          "version": 1
+        },
+        "title": {
+          "type": "string",
+          "description": "The outcome in one line of at most 120 characters.",
+          "version": 1
+        },
+        "done_when": {
+          "type": "string",
+          "description": "What will prove that the project is done.",
+          "version": 1
+        },
+        "detail": {
+          "type": "string",
+          "description": "Context for the driver, else empty.",
+          "version": 1
+        },
+        "result": {
+          "type": "string",
+          "description": "What was achieved and how it was checked, as last submitted, else empty.",
+          "version": 1
+        },
+        "link": {
+          "type": "string",
+          "description": "A pull request, a saved file or another record, else empty.",
+          "version": 1
+        },
+        "reviewed_by": {
+          "type": "string",
+          "description": "Who decided last: an agent id or owner, else empty.",
+          "version": 1
+        },
+        "review_note": {
+          "type": "string",
+          "description": "The reason of the last decision, else empty.",
+          "version": 1
+        },
+        "created_by": {
+          "type": "string",
+          "description": "owner or the agent id that started the project.",
+          "version": 1
+        },
+        "cards_at": {
+          "type": "date_time",
+          "description": "UTC instant an open card was last tied to the project, RFC 3339 with three fraction digits (milliseconds) and a Z.",
+          "version": 1
+        },
+        "created_at": {
+          "type": "date_time",
+          "description": "UTC instant the project was started, RFC 3339 with three fraction digits (milliseconds) and a Z.",
+          "version": 1
+        },
+        "moved_at": {
+          "type": "date_time",
+          "description": "UTC instant of the last change of state, RFC 3339 with three fraction digits (milliseconds) and a Z.",
           "version": 1
         }
       }

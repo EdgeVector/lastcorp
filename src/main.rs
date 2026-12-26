@@ -16,6 +16,7 @@ mod news;
 mod open;
 mod phone;
 mod process_identity;
+mod project;
 mod provider_host;
 mod provider_outcome;
 mod registry_catalog;
@@ -49,6 +50,12 @@ const HELP: &str = "lastcorp: a company of agents on LastDB.
   lastcorp board [<employee>] [--json]
                                      the open cards of everyone, or one board
   lastcorp card <employee> <title>   ask an employee for a piece of work
+  lastcorp projects [<employee>] [--json]
+                                     the projects that everyone, or one employee, drives
+  lastcorp project <employee> <title> <done when>
+                                     give the CEO a project
+  lastcorp project-review <project> complete|back|drop <why>
+                                     decide on a project
   lastcorp mail [--limit N]          the owner's inbox
   lastcorp stop <id>                 stop an agent and everyone under it
   lastcorp charter [--set <file>]    read or replace the company charter
@@ -72,6 +79,9 @@ fn command_help(command: &str) -> Option<&'static str> {
         "send" | "chat" => "usage: lastcorp send <id> <text> [--subject <s>]\n\nWrite to an agent. An agent that left comes back to work. Writes.",
         "board" => "usage: lastcorp board [<employee>] [--json]\n\nThe cards on an employee's board: Doing, Waiting, Next, and the newest finished ones. Without\nan employee, every board with cards. Reads only.\n  --json  print every field as JSON",
         "card" => "usage: lastcorp card <employee> \"<title>\"\n\nPut a card in Next on an employee's board and mail it the request. The title is one line of at\nmost 120 characters. The employee plans the work, or answers why it will not do it. Writes.",
+        "projects" => "usage: lastcorp projects [<employee>] [--json]\n\nThe projects that an employee drives: in review, active, and the newest finished ones. Without\nan employee, everyone's. Reads only.\n  --json  print every field as JSON",
+        "project" => "usage: lastcorp project <employee> \"<title>\" \"<done when>\"\n\nStart a project as the owner, for an employee whose supervisor you are: the CEO. It gets mail.\n<done when> is what will prove that the project is done. For anyone else, ask the CEO. Writes.",
+        "project-review" => "usage: lastcorp project-review <project> complete|back|drop \"<why>\"\n\nDecide on a project as the owner, who is the supervisor of the CEO; every other project is decided\nby its own supervisor. The driver gets the reason as mail. Writes.\n  complete  the submitted result is what was wanted\n  back      it is not done yet; <why> says what is missing\n  drop      it will not be done; this also ends a project that was not submitted",
         "mail" => "usage: lastcorp mail [--limit N]\n\nThe newest messages in the owner's inbox (20), as JSON. Reads only; marks nothing read.",
         "stop" => "usage: lastcorp stop <id>\n\nStop an agent and everyone under it. Writes.",
         "charter" => "usage: lastcorp charter [--set <file>]\n\nPrint the company charter. With --set, replace it from a file (writes).",
@@ -92,7 +102,8 @@ fn requested_help(args: &[String]) -> Option<&'static str> {
     let command = args.first()?;
     let rest = &args[1..];
     let searched = match command.as_str() {
-        "send" | "chat" | "card" | "publish-file" | "provider-host" => &rest[..rest.len().min(1)],
+        "send" | "chat" | "card" | "project" | "project-review" | "publish-file"
+        | "provider-host" => &rest[..rest.len().min(1)],
         _ => rest,
     };
     if searched.iter().any(|a| a == "-h" || a == "--help") {
@@ -188,6 +199,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             | "chat"
             | "board"
             | "card"
+            | "projects"
+            | "project"
+            | "project-review"
             | "mail"
             | "stop"
             | "charter"
@@ -293,7 +307,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     board::one(&db, id, board::DONE_SHOWN).await?
                 }
-                None => board::all(&db).await?,
+                None => board::all(&db, board::DONE_ALL).await?,
             };
             if args.iter().any(|a| a == "--json") {
                 let views: Vec<Value> = cards.iter().map(|c| board::view(c, &agents)).collect();
@@ -320,6 +334,54 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             let title = args.get(2).filter(|_| args.len() == 3).ok_or(usage)?;
             let card = board::Card::new(id, &board::title(title)?);
             print_json(json!({"card": board::ask(&db, company::OWNER, card).await?}))
+        }
+        "projects" => {
+            let id = args.get(1).filter(|a| !a.starts_with("--"));
+            let agents = company::list_agents(&db).await?;
+            let projects = match id {
+                Some(id) => {
+                    if !agents.iter().any(|a| a.id == *id && a.is_employee()) {
+                        return Err(format!("no employee `{id}`; see `lastcorp agents`").into());
+                    }
+                    project::one(&db, id, project::DONE_SHOWN).await?
+                }
+                None => project::all(&db).await?,
+            };
+            if args.iter().any(|a| a == "--json") {
+                return print_json(json!({"projects": project::views(&projects)}));
+            }
+            if projects.is_empty() {
+                println!("No projects.");
+            }
+            for a in agents.iter().filter(|a| a.is_employee()) {
+                let mine: Vec<_> = projects.iter().filter(|p| p.driver == a.id).collect();
+                if mine.is_empty() {
+                    continue;
+                }
+                println!("{} ({})", a.name, a.id);
+                for p in mine {
+                    println!("  {}", project::line(p));
+                }
+            }
+            Ok(())
+        }
+        "project" => {
+            let usage = "usage: lastcorp project <employee> \"<title>\" \"<done when>\"";
+            let [_, driver, title, done_when] = args.as_slice() else {
+                return Err(usage.into());
+            };
+            let p = project::checked(driver, company::OWNER, title, done_when.trim(), "")?;
+            print_json(json!({"project": project::add(&db, company::OWNER, p).await?}))
+        }
+        "project-review" => {
+            let usage = "usage: lastcorp project-review <project> complete|back|drop \"<why>\"";
+            let [_, id, decision, why] = args.as_slice() else {
+                return Err(usage.into());
+            };
+            let decision = project::Decision::parse(decision)?;
+            let why = project::reason(why)?;
+            let decided = project::review(&db, company::OWNER, id, decision, why).await?;
+            print_json(json!({"project": decided}))
         }
         "mail" => {
             let n = flag(&args, "--limit")

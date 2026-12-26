@@ -25,7 +25,7 @@ const OPEN: [&str; 3] = [DOING, WAITING, NEXT];
 /// Finished cards that a board shows.
 pub const DONE_SHOWN: usize = 20;
 /// Finished cards of the whole company that the page of all boards reads.
-const DONE_ALL: usize = 200;
+pub const DONE_ALL: usize = 200;
 
 /// The most characters of a title, and the most bytes of the other texts.
 pub const TITLE: usize = 120;
@@ -50,6 +50,9 @@ pub struct Card {
     pub link: String,
     /// Who asked for it, when that was not the employee itself.
     pub asked_by: String,
+    /// The project of the same employee that it is part of.
+    #[serde(default)]
+    pub project: String,
     pub created_at: String,
     pub moved_at: String,
 }
@@ -69,6 +72,7 @@ impl Card {
             result: String::new(),
             link: String::new(),
             asked_by: String::new(),
+            project: String::new(),
             created_at: now.clone(),
             moved_at: now,
         }
@@ -150,6 +154,33 @@ pub fn check_mine(card: &Card, me: &str) -> Result<(), LastDbError> {
     ))
 }
 
+/// Put a new card on its board, with the mail that belongs to it.
+pub async fn add(
+    db: &LastDbClient,
+    card: &Card,
+    mail: Option<WriteItem>,
+) -> Result<(), LastDbError> {
+    for _ in 0..6 {
+        let mut writes = vec![card.create()?];
+        writes.extend(mail.clone());
+        if !card.project.is_empty() {
+            writes.push(crate::project::tie_card(db, &card.project, &card.board).await?);
+        }
+        match db.write_list(writes).await {
+            Ok(_) => return Ok(()),
+            Err(e) if e.is_conflict() && !card.project.is_empty() => {
+                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(error(
+        409,
+        "project_busy",
+        format!("Project {} kept changing; try again", card.project),
+    ))
+}
+
 /// Read, change and write one card, again when it changed meanwhile. `change` returns the other
 /// records that belong to the change: LastDB takes all of them or none.
 pub async fn update<F>(db: &LastDbClient, id: &str, mut change: F) -> Result<Card, LastDbError>
@@ -158,7 +189,11 @@ where
 {
     for _ in 0..6 {
         let (mut card, revision) = read(db, id).await?;
+        let before = (card.is_open(), card.project.clone());
         let mut writes = change(&mut card)?;
+        if card.is_open() && !card.project.is_empty() && before != (true, card.project.clone()) {
+            writes.push(crate::project::tie_card(db, &card.project, &card.board).await?);
+        }
         writes.push(mutation::replace(
             SCHEMA_CARD,
             mutation::key(id),
@@ -260,7 +295,7 @@ pub async fn ask(db: &LastDbClient, from: &str, mut card: Card) -> Result<Card, 
         format!("New card: {}", card.title)
     };
     let mail = company::mail_write(from, &to.id, "message", &subject, &body, "")?.1;
-    db.write_list(vec![card.create()?, mail]).await?;
+    add(db, &card, Some(mail)).await?;
     Ok(card)
 }
 
@@ -270,26 +305,11 @@ async fn cards(
     via: &str,
     reads: &[(&str, Option<&str>, Option<usize>)],
 ) -> Result<Vec<Card>, LastDbError> {
-    let mut out = Vec::new();
-    for ((hash, prefix, limit), page) in reads
+    db.read_all_via(SCHEMA_CARD, via, reads)
+        .await?
         .iter()
-        .zip(db.read_ranges_via(SCHEMA_CARD, via, reads).await?)
-    {
-        let mut page = page;
-        loop {
-            for row in &page.records {
-                out.push(card_from(row)?);
-            }
-            // A read with a limit wants the newest only; the others want every card.
-            let Some(next) = page.next_cursor.filter(|_| limit.is_none()) else {
-                break;
-            };
-            page = db
-                .read_range_page(SCHEMA_CARD, hash, *prefix, Some(via), Some(&next), 500)
-                .await?;
-        }
-    }
-    Ok(out)
+        .map(card_from)
+        .collect()
 }
 
 /// Every unfinished card of one employee: Doing, then Waiting, then Next.
@@ -304,10 +324,21 @@ pub async fn one(db: &LastDbClient, board: &str, done: usize) -> Result<Vec<Card
     cards(db, "board", &reads).await
 }
 
-/// Every unfinished card of the company, then the newest finished ones.
-pub async fn all(db: &LastDbClient) -> Result<Vec<Card>, LastDbError> {
+pub fn check_state(state: &str) -> Result<(), LastDbError> {
+    if [NEXT, DOING, WAITING, DONE].contains(&state) {
+        return Ok(());
+    }
+    Err(error(
+        400,
+        "invalid_arguments",
+        "`state` is next, doing, waiting or done",
+    ))
+}
+
+/// Every unfinished card of the company, then its newest `done` finished ones.
+pub async fn all(db: &LastDbClient, done: usize) -> Result<Vec<Card>, LastDbError> {
     let mut reads = OPEN.map(|s| (s, None, None)).to_vec();
-    reads.push((DONE, None, Some(DONE_ALL)));
+    reads.push((DONE, None, Some(done)));
     cards(db, "state", &reads).await
 }
 
@@ -316,9 +347,9 @@ pub async fn waiting_for(db: &LastDbClient, whom: &str) -> Result<Vec<Card>, Las
     cards(db, "waiting_on", &[(whom, None, None)]).await
 }
 
-/// The unfinished cards of agents that left go to the nearest boss who is here and has a board.
-/// They keep their column and their age. A boss who did not stop the agent (`by`) gets mail in
-/// the same write: on a break, nothing else would wake it. Returns the boss and the moved cards.
+/// The unfinished cards and projects of agents that left go to the nearest boss who is here and
+/// has a board. Cards keep their column and their age. A boss who did not stop the agent (`by`) gets mail in
+/// the same write: on a break, nothing else would wake it. Returns the boss and what moved.
 pub async fn hand_over(
     db: &LastDbClient,
     left: &[String],
@@ -327,6 +358,7 @@ pub async fn hand_over(
     let agents = company::list_agents(db).await?;
     let mut to = None;
     let mut moved = Vec::new();
+    let mut projects = Vec::new();
     for id in left {
         let Some(agent) = agents.iter().find(|a| a.id == *id && a.is_employee()) else {
             continue;
@@ -335,12 +367,14 @@ pub async fn hand_over(
             continue;
         };
         let cards = move_open_cards(db, agent, boss, boss != by).await?;
-        if !cards.is_empty() {
+        let theirs = crate::project::hand_over(db, agent, boss, boss != by).await?;
+        if !cards.is_empty() || !theirs.is_empty() {
             to = Some(boss);
             moved.extend(cards);
+            projects.extend(theirs);
         }
     }
-    Ok(to.map(|to| json!({"to": to, "cards": moved})))
+    Ok(to.map(|to| json!({"to": to, "cards": moved, "projects": projects})))
 }
 
 /// All open cards of one agent to another board, in one write, again when one changed meanwhile.
@@ -407,7 +441,7 @@ async fn move_open_cards(
     ))
 }
 
-fn present_boss<'a>(agents: &'a [Agent], agent: &Agent) -> Option<&'a str> {
+pub fn present_boss<'a>(agents: &'a [Agent], agent: &Agent) -> Option<&'a str> {
     let mut cursor = agent.parent.as_deref();
     for _ in 0..64 {
         let boss = agents.iter().find(|a| Some(a.id.as_str()) == cursor)?;
@@ -468,7 +502,7 @@ pub fn view(card: &Card, agents: &[Agent]) -> Value {
     v
 }
 
-fn first_line(text: &str, max: usize) -> String {
+pub fn first_line(text: &str, max: usize) -> String {
     let line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
     line.trim().chars().take(max).collect()
 }
@@ -510,6 +544,9 @@ pub fn line(card: &Card, agents: &[Agent]) -> String {
     }
     if w.nobody {
         out.push_str("; nobody on it");
+    }
+    if !card.project.is_empty() {
+        out.push_str(&format!("; part of {}", card.project));
     }
     if !card.asked_by.is_empty() {
         out.push_str(&format!("; asked by {}", by_name(&card.asked_by)));
@@ -565,6 +602,15 @@ pub async fn prompt(db: &LastDbClient, agent: &Agent, agents: &[Agent]) -> Strin
         out.push_str(
             "(no open cards; if your notes show unfinished work, put it here with `card`)\n",
         );
+    }
+    if !open.is_empty() {
+        let count = |state: &str| open.iter().filter(|c| c.state == state).count();
+        out.push_str(&format!(
+            "{} next, {} doing, {} waiting.\n",
+            count(NEXT),
+            count(DOING),
+            count(WAITING)
+        ));
     }
     for card in open.iter().take(LINES) {
         out.push_str(&format!("- {}\n", line(card, agents)));
