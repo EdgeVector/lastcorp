@@ -375,9 +375,9 @@ dependencies = [
 
 [[package]]
 name = "lastdb_app_client"
-version = "7.9.0"
+version = "7.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "57b77a0e32d37423effc973a49a2b01ec3efb2502ffb9452fa44388f5efdb76d"
+checksum = "9ede8af080938b78cc0989a3d9420dd39501886568d3dd6bb6607d4a2d582d67"
 dependencies = [
  "httparse",
  "lastdb_api",
