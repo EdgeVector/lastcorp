@@ -19,7 +19,7 @@ struct ConversationView: View {
     @EnvironmentObject private var model: AppModel
     let thread: AgentThread
     @Binding var draft: String
-    /// Set where the conversation was pushed over the list.
+    /// Set where the conversation covers the list.
     let onBack: (() -> Void)?
     @State private var showingAbout = false
     /// A file a message names, while it is open.
@@ -111,7 +111,6 @@ struct ConversationView: View {
         .safeAreaInset(edge: .bottom, spacing: 0) {
             composer
         }
-        .toolbar(.hidden, for: .navigationBar)
         .sheet(isPresented: $showingAbout) {
             AboutAgentView(thread: thread)
         }
@@ -284,8 +283,10 @@ private struct MessageBubble: View {
                 .foregroundStyle(Palette.secondary)
                 .padding(.horizontal, 6)
         }
-        .frame(maxWidth: .infinity, alignment: mine ? .trailing : .leading)
+        // A line stays easy to read on a wide screen.
+        .frame(maxWidth: 560, alignment: mine ? .trailing : .leading)
         .padding(mine ? .leading : .trailing, 52)
+        .frame(maxWidth: .infinity, alignment: mine ? .trailing : .leading)
     }
 }
 

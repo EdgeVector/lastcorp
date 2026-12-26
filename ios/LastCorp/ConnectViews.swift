@@ -299,6 +299,9 @@ final class ScannerController: UIViewController, AVCaptureMetadataOutputObjectsD
     private let captureQueue = DispatchQueue(label: "lastcorp.scanner")
     private var preview: AVCaptureVideoPreviewLayer?
     private var taken = false
+    /// Follows the phone, and the camera in use, so the preview stays upright on each screen.
+    private var rotation: AVCaptureDevice.RotationCoordinator?
+    private var rotationWatch: NSKeyValueObservation?
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -320,6 +323,20 @@ final class ScannerController: UIViewController, AVCaptureMetadataOutputObjectsD
         layer.frame = view.bounds
         view.layer.addSublayer(layer)
         preview = layer
+
+        let rotation = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: layer)
+        self.rotation = rotation
+        rotationWatch = rotation.observe(
+            \.videoRotationAngleForHorizonLevelPreview, options: [.initial, .new]
+        ) { [weak layer] coordinator, _ in
+            let angle = coordinator.videoRotationAngleForHorizonLevelPreview
+            DispatchQueue.main.async {
+                guard let connection = layer?.connection,
+                      connection.isVideoRotationAngleSupported(angle)
+                else { return }
+                connection.videoRotationAngle = angle
+            }
+        }
     }
 
     override func viewDidLayoutSubviews() {
