@@ -8,10 +8,11 @@
 
 use lastdb_api::limits::READS_PER_REQUEST;
 use lastdb_api::{
-    DatabaseName, DatabaseSelector, DatabasesGrantRequest, DatabasesGrantsRequest,
-    DatabasesRemoveMemberRequest, DatabasesShareLinkRequest, GranteeSelector, KeyInput, OrderValue,
-    Range, RangeAll, RangeBounds, RangeFieldPrefix, RangePrefix, RangeSorted, ReadByKey,
-    ReadByRange, ReadKeyList, ReadRecordsPage, Record, Role, SchemaName,
+    DatabaseName, DatabaseSelector, DatabasesDeclareRequest, DatabasesGrantRequest,
+    DatabasesGrantsRequest, DatabasesRemoveMemberRequest, DatabasesSchema,
+    DatabasesShareLinkRequest, GranteeSelector, KeyInput, OrderValue, Range, RangeAll, RangeBounds,
+    RangeFieldPrefix, RangePrefix, RangeSorted, ReadByKey, ReadByRange, ReadKeyList,
+    ReadRecordsPage, Record, Role, SchemaName,
 };
 use lastdb_app_client::{
     ApiError, CallOptions, ChangesRequest, Client, Error, ErrorCode, ReadItem, ReadRequest,
@@ -777,6 +778,29 @@ impl LastDbClient {
             Some(grantee @ GranteeSelector::Member(_)) => Ok(grantee),
             _ => Err(Error::Request("a node key is 64 lowercase hex characters".into()).into()),
         }
+    }
+
+    /// Place the app's schemas in this client's database (action `declare_schema`), as
+    /// `lastdb --db <name> app prepare lastcorp` does. An upgrade of the app places them in the
+    /// default database only. A schema that is there already stays, with its records.
+    pub async fn place_schemas(&self) -> Result<(), LastDbError> {
+        for schema in crate::schemas::all() {
+            let schema: DatabasesSchema = serde_json::from_value(schema)
+                .map_err(|e| Error::Request(format!("a schema of the manifest: {e}")))?;
+            let mut request = DatabasesDeclareRequest::new(schema);
+            request.database = self.selector();
+            blocking(&self.client, move |c| {
+                c.databases_declare_schema_action(&request, &CallOptions::NONE)
+            })
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// The company's records are in a database that `LASTCORP_DATABASE` or `company-database`
+    /// names, not in the default one.
+    pub fn has_own_database(&self) -> bool {
+        self.database.is_some()
     }
 
     /// Let the node with `node_key` write this client's database (`POST /app/v6/x/databases`,

@@ -403,6 +403,24 @@ async fn serve(db: LastDbClient, args: &[String]) -> Result<(), Box<dyn std::err
     // With `--port 0` the system picks the port.
     let port = listener.local_addr()?.port();
     let _ = std::fs::write(&pid_file, format!("{}\n", std::process::id()));
+    if db.has_own_database() {
+        if let Err(e) = db.place_schemas().await {
+            // The company works on with the schemas that are there; a new one comes later.
+            eprintln!(
+                "the app's schemas are not in the company's database yet: {}",
+                e.message
+            );
+            let db = db.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                    if db.place_schemas().await.is_ok() {
+                        break;
+                    }
+                }
+            });
+        }
+    }
     let router = Arc::new(router::AgentRouter::new(db.clone()));
     router.bootstrap().await?;
     let runtime = shifts::Runtime::start(db.clone(), router).await?;
