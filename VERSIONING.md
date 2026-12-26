@@ -275,3 +275,9 @@ Every employee has a list of projects that it drives, in the new schema `lastcor
 Employees run their boards in parallel. Up to 12 agents work at the same time (4 before); `LASTCORP_MAX_ACTIVE` can only lower that. Workers leave 3 of these places to employees, and share the others evenly between the employees who started them. The native provider host takes 18 model calls at the same time (6 before). The tool `board` takes `state`, `project` and `limit`, counts the cards in each column, and shows the whole company with the id `all`. Each turn asks an employee what its projects still need, and to start a worker for every card that can go now.
 
 `lastcorp/Card` gains the optional field `project`, and the tools `card` and `card_update` take it. An older version ignores projects; a card that an older version rewrites loses its `project`. When an employee is stopped or leaves, its open projects and the reviews that waited for it go to the nearest boss, together with its cards. Dependencies and the other schemas are unchanged. `lastcorp serve` places the schemas in a company database of its own, as since 0.19.1.
+
+## 0.20.1
+
+When a supervisor changes a project, its driver gets mail with what changed, in the same write. Before, a resting driver did not notice, and a working one went on from the old text. Schemas are unchanged.
+
+LastCorp no longer depends on `shipyard`, which is being retired. Nothing in LastCorp called it.

@@ -1,4 +1,4 @@
-//! Installed apps this app declares as dependencies (Brain, Papercuts, Shipyard,
+//! Installed apps this app declares as dependencies (Brain, Papercuts,
 //! LastSecrets), run through the bindings the LastDB launcher gives this process.
 use crate::lastdb::LastDbError;
 use serde_json::Value;

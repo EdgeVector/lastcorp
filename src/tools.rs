@@ -23,7 +23,7 @@ pub const GUIDE: &str = "\
 - card_drop {id, why} : take a card off your board that will not be done. Whoever asked for it gets the reason.
 - projects {id?} : the projects an employee drives, open and finished, and what waits for its review. Default your own.
 - project {title, done_when, detail?, to?} : start a project: an outcome that can be reached, which takes several cards and which you drive to the end. done_when is what will prove it. to gives it to an employee whose supervisor you are.
-- project_update {id, title?, done_when?, detail?, link?} : change an active project that you started, or that an employee under you drives. Ask your supervisor to change one that you were given; the link goes with project_submit.
+- project_update {id, title?, done_when?, detail?, link?} : change an active project that you started, or that an employee under you drives, who then gets mail. Ask your supervisor to change one that you were given; the link goes with project_submit.
 - project_submit {id, result, link?} : you think your project is done: result is what was achieved and how you checked it against done_when. Your supervisor gets it and decides. Its cards must be finished first.
 - project_review {id, decision, why} : for a supervisor. complete: you checked the real result against done_when yourself. back: it is not done, and why says what is missing. drop: it will not be done; this also ends an active project. You may drop an active project that you started for yourself; your supervisor gets the reason.
 - save_file {name, text} : create a text deliverable directly in LastDB. Return the resulting link verbatim in mail, notes or reports.
@@ -551,7 +551,11 @@ pub async fn handle(
                 link: optional(args, "link", board::LINE)?,
             };
             let id = text(args, "id", 64)?;
-            Ok(json!({"project": project::edit(db, me, &id, &change).await?}))
+            let changed = project::edit(db, me, &id, &change).await?;
+            if changed.driver != me {
+                rt.nudge(Some(&changed.driver));
+            }
+            Ok(json!({"project": changed}))
         }
         "project_submit" => {
             let id = text(args, "id", 64)?;

@@ -222,7 +222,8 @@ pub struct Change {
     pub link: Option<String>,
 }
 
-/// The supervisor changes an active project, and the driver one that it started itself.
+/// The supervisor changes an active project, and the driver one that it started itself. A driver
+/// whose project someone else changed gets mail in the same write.
 pub async fn edit(
     db: &LastDbClient,
     me: &str,
@@ -245,17 +246,25 @@ pub async fn edit(
                 "Someone else gave you this project, so only your supervisor changes it; ask them",
             ));
         }
-        for (field, new) in [
-            (&mut p.title, &change.title),
-            (&mut p.done_when, &change.done_when),
-            (&mut p.detail, &change.detail),
-            (&mut p.link, &change.link),
+        let mut changed = String::new();
+        for (name, field, new) in [
+            ("Title", &mut p.title, &change.title),
+            ("Done when", &mut p.done_when, &change.done_when),
+            ("Detail", &mut p.detail, &change.detail),
+            ("Link", &mut p.link, &change.link),
         ] {
-            if let Some(new) = new {
+            if let Some(new) = new.as_ref().filter(|new| *new != field) {
                 *field = new.clone();
+                changed.push_str(&format!("{name}: {new}\n\n"));
             }
         }
-        Ok(Vec::new())
+        if me == p.driver || changed.is_empty() {
+            return Ok(Vec::new());
+        }
+        // The driver may rest, or work from the old text.
+        let subject = format!("Your project changed: {}", p.title);
+        let body = format!("{changed}(project {id})");
+        Ok(vec![mail(me, &p.driver, &subject, &body)?])
     })
     .await
 }
