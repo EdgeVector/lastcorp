@@ -1117,9 +1117,12 @@ impl Runtime {
         Ok(())
     }
 
-    /// Every agent whose last turn could not run.
+    /// Every agent whose last turn could not run. An agent whose next try is under way is not
+    /// among them; its record stays until that turn ends well, for the waits between tries.
     pub async fn failures(&self) -> HashMap<String, Failure> {
-        self.failures.lock().await.clone()
+        let mut failures = self.failures.lock().await.clone();
+        failures.retain(|id, _| !self.live.under_way(id));
+        failures
     }
 
     /// An agent may give its answer to the owner only as the last words of its turn. When it
