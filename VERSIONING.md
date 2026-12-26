@@ -281,3 +281,7 @@ Employees run their boards in parallel. Up to 12 agents work at the same time (4
 When a supervisor changes a project, its driver gets mail with what changed, in the same write. Before, a resting driver did not notice, and a working one went on from the old text. Schemas are unchanged.
 
 LastCorp no longer depends on `shipyard`, which is being retired. Nothing in LastCorp called it.
+
+## 0.20.2
+
+A turn asks the provider host again for up to 15 seconds before it gives up, and the reason and the log name the real problem. Before, one slow answer stopped the agent for 30 seconds. The page no longer says that an agent cannot work while its next try is working. A sign-in check that gives no answer in time keeps the program's last known state; before, it counted as signed out and could send the turn to another program. Schemas are unchanged.

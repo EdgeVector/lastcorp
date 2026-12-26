@@ -109,6 +109,15 @@ impl Live {
         });
     }
 
+    /// The agent's running turn has done something: its program started.
+    pub fn under_way(&self, id: &str) -> bool {
+        self.with(|all| {
+            all.get(id)
+                .and_then(VecDeque::back)
+                .is_some_and(|now| now.ended.is_none() && now.steps.len() > 1)
+        })
+    }
+
     /// One line for the list of agents: the agent's own last words, else its last step.
     pub fn headline(&self, id: &str) -> Option<String> {
         self.with(|all| {

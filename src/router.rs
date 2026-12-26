@@ -481,6 +481,41 @@ fn should_auto_enable_agy(rec: &Value, agy_installed: bool) -> bool {
     agy_installed || matches!(status, "has_credits" | "auth_ready")
 }
 
+/// How long a turn waits for the provider host before it gives up its place. One slow answer
+/// is common on a busy computer, and the host is away for about ten seconds when it changes
+/// to a new version.
+const HOST_PATIENCE: Duration = Duration::from_secs(15);
+
+/// Ask the provider host whether it takes turns, again until it does or `patience` is over.
+/// This runs before any provider starts, so asking again repeats no work.
+async fn host_readiness(patience: Duration) -> Result<Value, String> {
+    let started = Instant::now();
+    loop {
+        let answer = crate::provider_host::readiness().await;
+        let problem = match &answer {
+            Ok(host)
+                if host["matching_binary"].as_bool() == Some(true)
+                    && host["accepting"].as_bool() == Some(true) =>
+            {
+                return answer;
+            }
+            Ok(_) => "it is draining or changing versions",
+            Err(why) => why.as_str(),
+        };
+        if patience.is_zero() || !crate::provider_host::configured() {
+            return answer;
+        }
+        eprintln!(
+            "lastcorp: provider host: not ready after {} ms: {problem}",
+            started.elapsed().as_millis()
+        );
+        if started.elapsed() >= patience {
+            return answer;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
 impl AgentRouter {
     pub fn new(db: LastDbClient) -> Self {
         Self { db }
@@ -562,7 +597,14 @@ impl AgentRouter {
             if pid.is_empty() {
                 continue;
             }
-            let (bin_path, auth_ok, auth_note) = check_provider_auth_zero_token(&pid).await;
+            let (bin_path, sign_in, auth_note) = check_provider_auth_zero_token(&pid).await;
+            if sign_in == SignIn::Unknown {
+                // Keep the last known state. A turn that then starts without a sign-in fails
+                // with the program's own answer, and that is what gets recorded.
+                eprintln!("lastcorp: router: {auth_note}; its last known state stays");
+                continue;
+            }
+            let auth_ok = sign_in == SignIn::Yes;
             let has_bin = !bin_path.is_empty();
 
             self.db
@@ -877,16 +919,17 @@ impl AgentRouter {
     /// another provider; this choice is made only before a start.
     async fn operational_provider_admission(
         &self,
+        patience: Duration,
     ) -> Result<(Option<Value>, OperationalReadiness), LastDbError> {
         self.ensure_operational_providers().await?;
         // A stored ready state is not authentication. Reconfirm every program's
-        // zero-token sign-in before deterministic selection, so a revoked or
-        // indeterminate session can never start an acting turn.
+        // zero-token sign-in before deterministic selection, so a program that says it is
+        // signed out never starts an acting turn. No answer keeps the last known state.
         self.refresh_zero_token_auth().await?;
         let chosen = self.first_ready_provider().await?;
         let (provider, mut readiness) = chosen;
         if matches!(&readiness, OperationalReadiness::Ready) {
-            readiness = match crate::provider_host::readiness().await {
+            readiness = match host_readiness(patience).await {
                 Ok(host)
                     if host["matching_binary"].as_bool() == Some(true)
                         && host["accepting"].as_bool() == Some(true) =>
@@ -897,9 +940,12 @@ impl AgentRouter {
                     wake_at: format_rfc3339_secs(now_epoch_secs() + 30),
                     reason: "The native provider host is draining or changing versions".into(),
                 },
-                Err(_) if crate::provider_host::configured() => OperationalReadiness::Cooldown {
+                Err(why) if crate::provider_host::configured() => OperationalReadiness::Cooldown {
                     wake_at: format_rfc3339_secs(now_epoch_secs() + 30),
-                    reason: "The configured native provider host is temporarily unavailable".into(),
+                    reason: format!(
+                        "The configured native provider host is temporarily unavailable ({})",
+                        truncate_clean(&why, 200)
+                    ),
                 },
                 Err(_) => OperationalReadiness::Unavailable {
                     reason: "Install the native provider host before running an acting agent"
@@ -967,7 +1013,7 @@ impl AgentRouter {
     /// Inspect admission before claiming a provider turn. Dispatch rechecks the
     /// same policy, so a racing health update is a definitive not-started refusal.
     pub async fn operational_readiness(&self) -> Result<OperationalReadiness, LastDbError> {
-        self.operational_provider_admission()
+        self.operational_provider_admission(Duration::ZERO)
             .await
             .map(|(_, readiness)| readiness)
     }
@@ -987,19 +1033,19 @@ impl AgentRouter {
         tier: &str,
         report: Option<crate::live::Report>,
     ) -> Result<RouteResult, LastDbError> {
-        let (provider, readiness) =
-            self.operational_provider_admission()
-                .await
-                .map_err(|error| {
-                    OperationalReadiness::Unavailable {
-                        reason: format!(
-                            "Provider admission could not be confirmed ({}): {}",
-                            truncate_clean(&error.code, 80),
-                            truncate_clean(&error.message, 512)
-                        ),
-                    }
-                    .refusal()
-                })?;
+        let (provider, readiness) = self
+            .operational_provider_admission(HOST_PATIENCE)
+            .await
+            .map_err(|error| {
+                OperationalReadiness::Unavailable {
+                    reason: format!(
+                        "Provider admission could not be confirmed ({}): {}",
+                        truncate_clean(&error.code, 80),
+                        truncate_clean(&error.message, 512)
+                    ),
+                }
+                .refusal()
+            })?;
         if !matches!(&readiness, OperationalReadiness::Ready) {
             return Err(readiness.refusal());
         }
@@ -1413,9 +1459,18 @@ pub(crate) async fn resolve_claude_oauth_token() -> Option<String> {
     }
 }
 
-async fn check_provider_auth_zero_token(provider_id: &str) -> (String, bool, String) {
+/// What a program says about its sign-in. A check that gives no answer in time says nothing
+/// about the account: a busy computer is enough to cause it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SignIn {
+    Yes,
+    No,
+    Unknown,
+}
+
+async fn check_provider_auth_zero_token(provider_id: &str) -> (String, SignIn, String) {
     let Some(bin) = resolve_binary_path(provider_id) else {
-        return (String::new(), false, "CLI binary missing".to_string());
+        return (String::new(), SignIn::No, "CLI binary missing".to_string());
     };
 
     match provider_id {
@@ -1439,16 +1494,16 @@ async fn check_provider_auth_zero_token(provider_id: &str) -> (String, bool, Str
                 {
                     return (
                         bin,
-                        true,
+                        SignIn::Yes,
                         "ChatGPT login verified · click Probe Credits to test live quota"
                             .to_string(),
                     );
                 }
-                return (bin, false, truncate_clean(&combined, 120));
+                return (bin, SignIn::No, truncate_clean(&combined, 120));
             }
             (
                 bin,
-                false,
+                SignIn::Unknown,
                 "Codex did not answer its sign-in check".to_string(),
             )
         }
@@ -1474,20 +1529,20 @@ async fn check_provider_auth_zero_token(provider_id: &str) -> (String, bool, Str
                     };
                     return (
                         bin,
-                        true,
+                        SignIn::Yes,
                         format!("{} · click Probe Credits to test live quota", src),
                     );
                 }
                 return (
                     bin,
-                    false,
+                    SignIn::No,
                     "Claude OAuth not logged in (check CLAUDE_CODE_OAUTH_TOKEN or local secret provider)"
                         .to_string(),
                 );
             }
             (
                 bin,
-                false,
+                SignIn::Unknown,
                 "Claude did not answer its sign-in check".to_string(),
             )
         }
@@ -1500,12 +1555,16 @@ async fn check_provider_auth_zero_token(provider_id: &str) -> (String, bool, Str
             cmd.kill_on_drop(true);
             match tokio::time::timeout(Duration::from_millis(8000), cmd.output()).await {
                 Ok(Ok(out)) if out.status.success() => {
-                    (bin, true, "Antigravity sign-in found".to_string())
+                    (bin, SignIn::Yes, "Antigravity sign-in found".to_string())
                 }
-                Ok(Ok(_)) => (bin, false, "Not signed in · run `agy login`".to_string()),
+                Ok(Ok(_)) => (
+                    bin,
+                    SignIn::No,
+                    "Not signed in · run `agy login`".to_string(),
+                ),
                 _ => (
                     bin,
-                    false,
+                    SignIn::Unknown,
                     "Antigravity did not answer its sign-in check".to_string(),
                 ),
             }
@@ -1521,19 +1580,23 @@ async fn check_provider_auth_zero_token(provider_id: &str) -> (String, bool, Str
                     // The exit code is 0 either way; the answer is in the JSON.
                     let said = serde_json::from_slice::<Value>(&out.stdout).unwrap_or(Value::Null);
                     if said["isAuthenticated"] == true {
-                        (bin, true, "Grok Build sign-in found".to_string())
+                        (bin, SignIn::Yes, "Grok Build sign-in found".to_string())
                     } else {
-                        (bin, false, "Not signed in · run `grok login`".to_string())
+                        (
+                            bin,
+                            SignIn::No,
+                            "Not signed in · run `grok login`".to_string(),
+                        )
                     }
                 }
                 _ => (
                     bin,
-                    false,
+                    SignIn::Unknown,
                     "Grok Build did not answer its sign-in check".to_string(),
                 ),
             }
         }
-        _ => (bin, true, "Ready".to_string()),
+        _ => (bin, SignIn::Yes, "Ready".to_string()),
     }
 }
 
