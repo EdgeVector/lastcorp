@@ -263,3 +263,7 @@ The agent record gains an optional `card`. An older version ignores it and the c
 The manifest no longer declares `lastcorp/WorkItem`, which nothing has read or written since 0.7.0, and the app no longer asks for access to it. Dependencies and the other schemas are unchanged.
 
 An upgrade of the app places the new schema in the default database. A company database of its own (`LASTCORP_DATABASE` or `company-database`) needs `lastdb --db <name> app prepare lastcorp` right after the upgrade. Until then a turn says that its board cannot be read, and an employee cannot start a worker; everything else goes on.
+
+## 0.19.1
+
+`lastcorp serve` places the app's schemas in the company's database when it starts, if that database is not the default one. An upgrade places them in the default database only, so 0.19.0 needed `lastdb --db <name> app prepare lastcorp` before boards worked; that step is no longer needed. It uses the `databases` extension that the app already declares. If a schema cannot be placed, the company works on and the step is tried again every 30 seconds. A separate chat database is unchanged. Commands, schemas, keys, access grants, dependencies and stored records are unchanged.
