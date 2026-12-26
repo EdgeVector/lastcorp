@@ -10,7 +10,7 @@
 use crate::company::{self, error, Agent, LEFT, OWNER, RESTING};
 use crate::lastdb::{mutation, LastDbClient, LastDbError, StoredRecord};
 use crate::schemas::SCHEMA_CARD;
-use crate::time_util::{format_rfc3339_millis, now_epoch_ms, now_epoch_secs, parse_rfc3339_secs};
+use crate::time_util::{format_rfc3339_millis, now_epoch_ms, parse_rfc3339_millis};
 use lastdb_app_client::WriteItem;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -302,11 +302,8 @@ pub async fn all(db: &LastDbClient) -> Result<Vec<Card>, LastDbError> {
 }
 
 /// The unfinished cards of agents that left go to the nearest boss who is here and has a board.
-/// They keep their column and their age. Returns the boss and the moved cards.
-pub async fn hand_over(
-    db: &LastDbClient,
-    left: &[String],
-) -> Result<Option<(String, Vec<String>)>, LastDbError> {
+/// They keep their column and their age. Returns the boss and the ids of the moved cards.
+pub async fn hand_over(db: &LastDbClient, left: &[String]) -> Result<Option<Value>, LastDbError> {
     let agents = company::list_agents(db).await?;
     let mut moved: Option<(String, Vec<String>)> = None;
     for id in left {
@@ -334,7 +331,7 @@ pub async fn hand_over(
             }
         }
     }
-    Ok(moved)
+    Ok(moved.map(|(to, cards)| json!({"to": to, "cards": cards})))
 }
 
 fn present_boss<'a>(agents: &'a [Agent], agent: &Agent) -> Option<&'a str> {
@@ -404,8 +401,8 @@ fn first_line(text: &str, max: usize) -> String {
 }
 
 fn age(card: &Card) -> String {
-    let secs =
-        now_epoch_secs().saturating_sub(parse_rfc3339_secs(&card.moved_at).unwrap_or_default());
+    let moved = parse_rfc3339_millis(&card.moved_at).unwrap_or_default();
+    let secs = now_epoch_ms().saturating_sub(moved) / 1000;
     match secs {
         0..=3599 => format!("{} min", secs / 60),
         3600..=86_399 => format!("{} h", secs / 3600),
@@ -413,11 +410,18 @@ fn age(card: &Card) -> String {
     }
 }
 
+fn by_name(who: &str) -> &str {
+    match who {
+        OWNER => "the owner",
+        other => other,
+    }
+}
+
 /// A card on one line: for an agent's turn and for the terminal.
 pub fn line(card: &Card, agents: &[Agent]) -> String {
     let mut out = format!("{} [{}] {}", card.card_id, card.state, card.title);
     if card.state == WAITING {
-        out.push_str(&format!("; waits for {}", card.waiting_on));
+        out.push_str(&format!("; waits for {}", by_name(&card.waiting_on)));
     }
     let w = work(card, agents);
     if !w.here.is_empty() {
@@ -435,12 +439,7 @@ pub fn line(card: &Card, agents: &[Agent]) -> String {
         out.push_str("; nobody on it");
     }
     if !card.asked_by.is_empty() {
-        let by = if card.asked_by == OWNER {
-            "the owner"
-        } else {
-            &card.asked_by
-        };
-        out.push_str(&format!("; asked by {by}"));
+        out.push_str(&format!("; asked by {}", by_name(&card.asked_by)));
     }
     match card.state.as_str() {
         DONE => out.push_str(&format!("; result: {}", first_line(&card.result, 160))),

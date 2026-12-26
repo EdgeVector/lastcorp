@@ -667,7 +667,8 @@ function workCard(c) {
   if (c.workers.length) subs.push(["", `${c.workers.map((w) => nameOf(w.id)).join(", ")} on it`]);
   if (c.result_in) subs.push(["", `Result in from ${nameOf(c.result_in.id)}`]);
   if (c.nobody_on_it) subs.push(["alert", "Nobody on it"]);
-  if (c.state !== "done" && at) subs.push(["", `${span(Date.now() / 1000 - at)} in this column`]);
+  const age = Date.now() / 1000 - at;
+  if (c.state !== "done" && at && age >= 60) subs.push(["", `${age < 172800 ? span(age - age % 60) : Math.floor(age / 86400) + " days"} in this column`]);
   if (c.state === "done" && at) subs.push(["", when(at)]);
   const facts = [["Done when", c.done_when], ["Result", c.result], ["Worker's result", c.result_in?.says], ["Link", c.link], ["Asked by", c.asked_by && nameOf(c.asked_by)], ["Serves", c.serves], ["Detail", c.detail]];
   // A pull request opens; every other link stays text, as in the conversations.

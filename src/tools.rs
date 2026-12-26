@@ -209,10 +209,13 @@ pub async fn handle(
                     return Err(error(
                         400,
                         "card_needed",
-                        format!(
-                            "Name the `card` on your board that this worker is for. Your open cards:\n{}",
-                            card_lines(db, me).await?.join("\n")
-                        ),
+                        match card_lines(db, me).await?.as_slice() {
+                            [] => "Name the `card` that this worker is for. Your board has no open card: add one with `card` first".to_string(),
+                            open => format!(
+                                "Name the `card` on your board that this worker is for. Your open cards:\n{}",
+                                open.join("\n")
+                            ),
+                        },
                     ))
                 }
             };
