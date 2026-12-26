@@ -253,6 +253,9 @@ final class PhoneSession: @unchecked Sendable {
             return try body()
         } catch let error as PhoneError {
             throw error
+        } catch let error as FfiError {
+            // The description of this error is its Swift source form; the node's words are inside.
+            throw PhoneError(redact(error.nodeMessage ?? error.localizedDescription))
         } catch {
             throw PhoneError(redact(error.localizedDescription))
         }

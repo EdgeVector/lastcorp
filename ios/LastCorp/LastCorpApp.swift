@@ -126,7 +126,7 @@ final class AppModel: ObservableObject {
             }
             firstConnect = false
             if !ConnectedState.has(database),
-               (try? await ChatStore.connectedRecords(session: session, database: database, phoneSide: side)) == true {
+               (try? await ChatStore.saidHello(session: session, database: database, phoneSide: side)) == true {
                 ConnectedState.mark(database)
             }
             if ConnectedState.has(database) {

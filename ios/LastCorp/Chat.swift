@@ -522,21 +522,12 @@ enum ChatStore {
         }
     }
 
-    /// True when this phone holds the record that shows it connected: its hello record, or
-    /// the Mac's roster, which arrives only after the Mac gave access.
-    static func connectedRecords(session: PhoneSession, database: String, phoneSide: String) async throws -> Bool {
+    /// True when this phone holds its own hello record, which it writes only after the Mac gave
+    /// access. The roster proves nothing: it comes with the snapshot, before any access.
+    static func saidHello(session: PhoneSession, database: String, phoneSide: String) async throws -> Bool {
         try await session.run { node in
-            if try PhoneSession.fetch(
+            try PhoneSession.fetch(
                 node, database: database, schema: ChatSchema.thread, hash: ChatKeys.helloHash, range: phoneSide
-            ) != nil {
-                return true
-            }
-            return try PhoneSession.fetch(
-                node,
-                database: database,
-                schema: ChatSchema.roster,
-                hash: ChatKeys.rosterHash,
-                range: ChatKeys.rosterRange
             ) != nil
         }
     }
