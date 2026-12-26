@@ -237,3 +237,13 @@ In LastCorp's Mac app from 0.7.0 the page asks the window to let it draw the top
 ## 0.18.1
 
 `GET /api/company` no longer carries `provider`. Reading it ran the sign-in check of every AI program (one command of each program) and an upsert of each program's `lastcorp/ProviderCredit` record on every request, and the owner's page asks for the company every 3 seconds, the Mac app every 5: an answer took 3 seconds or more. The page has not read the value since 0.12.3; `lastcorp router status` gives the provider state. The page also starts no new request for the company while one has not answered. Commands, schemas, keys, access grants, dependencies and stored records are unchanged.
+
+## 0.18.2
+
+macOS no longer asks again about Photos, iCloud Drive or the media library after every update. It keeps the owner's answer to such a question by the path of the program that launchd started, and counts every process below that program, an agent's `find` included, as the program. The provider host was started from the registry install, whose path is new in every version, and the binary carried the linker's ad hoc signature, which names one build.
+
+`lastcorp provider-host install` now keeps a copy of the program at `<app data>/provider-host/launcher/lastcorp` and writes a LaunchAgent that starts `provider-host launch` from there. The launcher starts the installed host (`current/source/dist/lastcorp provider-host serve`) as a child, passes on SIGTERM, SIGINT and SIGHUP, and leaves with the host's exit code. The copy stays as it is until the launcher itself changes, so macOS sees one program at one path across app versions. A host that launchd still starts directly is drained and moved behind the launcher by the next `provider-host install`, under the same rules as an upgrade; the host, its identity checks, its socket and its records are unchanged.
+
+CI signs the darwin-arm64 release binary with the Developer ID (identifier `com.edgevector.lastcorp`, secure timestamp) before the checksum is taken. A run that cannot read the signing secrets, such as a pull request from a fork, leaves the linker's signature and says so in its summary. A source build is not signed.
+
+An agent with full access is told to stay out of iCloud Drive, the Photos library and the media library as well as the folders named before, and not to run `find`, `mdfind` or `mdls` over the home folder. Commands other than the new `provider-host launch`, schemas, keys, access grants, dependencies and stored records are unchanged.
