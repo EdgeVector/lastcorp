@@ -845,7 +845,7 @@ mod platform {
                 REFRESH_IVAR.as_ptr().cast(),
                 std::mem::size_of::<*mut c_void>(),
                 alignment,
-                b"^v\0".as_ptr().cast(),
+                c"^v".as_ptr(),
             ) {
                 return 0;
             }
@@ -855,7 +855,7 @@ mod platform {
                 new_class,
                 selector(b"refresh:\0"),
                 implementation,
-                b"v@:@\0".as_ptr().cast(),
+                c"v@:@".as_ptr(),
             ) {
                 return 0;
             }

@@ -77,7 +77,7 @@ mod platform {
     use super::{LeaseLoss, LeaseLossReason, LeaseNotice, LeaseObserver};
     use serde::{Deserialize, Serialize};
     use std::ffi::{c_void, CString};
-    use std::fs::{File, OpenOptions};
+    use std::fs::OpenOptions;
     use std::io::{ErrorKind, Read, Write};
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -206,6 +206,24 @@ mod platform {
                 generation
             };
 
+            let weak_shared = Arc::downgrade(self);
+            let lease_id = notice.lease_id.clone();
+            if std::thread::Builder::new()
+                .name("lastcorp-screen-lease-expiry".into())
+                .spawn(move || {
+                    if let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+                        std::thread::sleep(remaining);
+                    }
+                    if let Some(shared) = weak_shared.upgrade() {
+                        let _ = shared.revoke_generation(&lease_id, generation);
+                    }
+                })
+                .is_err()
+            {
+                self.revoke_generation(&notice.lease_id, generation)?;
+                return Err("Cannot start the screen-control lease revoker".into());
+            }
+
             let mut presentation = notice.clone();
             presentation.generation = generation;
             if let Err(error) = self.observer.show(&presentation) {
@@ -238,23 +256,6 @@ mod platform {
             if expired {
                 self.revoke_generation(&notice.lease_id, generation)?;
                 return Err("Screen-control lease ended before its visible acknowledgement".into());
-            }
-            let weak_shared = Arc::downgrade(self);
-            let lease_id = notice.lease_id.clone();
-            if std::thread::Builder::new()
-                .name("lastcorp-screen-lease-expiry".into())
-                .spawn(move || {
-                    if let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
-                        std::thread::sleep(remaining);
-                    }
-                    if let Some(shared) = weak_shared.upgrade() {
-                        let _ = shared.revoke_generation(&lease_id, generation);
-                    }
-                })
-                .is_err()
-            {
-                self.revoke_generation(&notice.lease_id, generation)?;
-                return Err("Cannot start the screen-control lease revoker".into());
             }
             Ok((deadline, generation))
         }
