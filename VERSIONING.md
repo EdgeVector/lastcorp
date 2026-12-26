@@ -233,3 +233,7 @@ The owner's page takes the look of LastCorp for iPhone. The list of agents is a 
 `GET /api/company` gains `unread` on each agent: the count of unread mail to the owner that this agent wrote. The page shows it on the agent's row. No other response, route, command, schema, key, access grant, dependency or stored record changes.
 
 In LastCorp's Mac app from 0.7.0 the page asks the window to let it draw the top (`plugin:window|set_title_bar_style`), and marks the head of the sidebar and of a conversation with `data-tauri-drag-region` so the window moves by them. In a browser, and in an older Mac app, the page keeps the window's own top.
+
+## 0.18.1
+
+`GET /api/company` no longer carries `provider`. Reading it ran the sign-in check of every AI program (one command of each program) and an upsert of each program's `lastcorp/ProviderCredit` record on every request, and the owner's page asks for the company every 3 seconds, the Mac app every 5: an answer took 3 seconds or more. The page has not read the value since 0.12.3; `lastcorp router status` gives the provider state. The page also starts no new request for the company while one has not answered. Commands, schemas, keys, access grants, dependencies and stored records are unchanged.

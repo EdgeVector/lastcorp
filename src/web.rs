@@ -114,7 +114,6 @@ async fn company_view(State(rt): App) -> Response {
         for mail in &unread {
             *unread_from.entry(mail.from.as_str()).or_default() += 1;
         }
-        let readiness = rt.router.operational_readiness().await.ok();
         let list: Vec<Value> = agents
             .iter()
             .map(|a| {
@@ -128,8 +127,9 @@ async fn company_view(State(rt): App) -> Response {
                 v
             })
             .collect();
-        Ok::<_, LastDbError>(json!({"agents": list, "owner_unread": owner_unread,
-            "provider": readiness.map(|r| serde_json::to_value(r).unwrap_or(Value::Null))}))
+        // No provider state here: reading it runs every program's sign-in check, and this
+        // answer is asked for every few seconds. `lastcorp router status` gives it.
+        Ok::<_, LastDbError>(json!({"agents": list, "owner_unread": owner_unread}))
     }
     .await;
     result.map(ok).unwrap_or_else(fail)
