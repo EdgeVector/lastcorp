@@ -1,0 +1,104 @@
+name: TestFlight
+
+# After the simulator build and launch pass on a push to main, archive the app for
+# a device, sign it through an App Store Connect API key, and upload it to
+# TestFlight for internal testers. The simulator workflow runs on a push to main
+# only when files under ios/ (or that workflow) change, so other pushes release
+# nothing.
+#
+# Secrets: ASC_KEY_ID, ASC_ISSUER_ID, ASC_PRIVATE_KEY (the .p8 text). When any
+# is missing the job writes a notice and ends with success, so CI stays green.
+# Variable (optional): APPLE_TEAM_ID.
+#
+# A manual run with `upload` off builds an unsigned device archive. It needs no
+# key and uploads nothing.
+
+on:
+  workflow_run:
+    workflows: ["iOS simulator"]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      upload:
+        description: "Sign and upload to TestFlight (off: unsigned device archive only)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: testflight-main
+  cancel-in-progress: false
+
+env:
+  CARGO_PROFILE_RELEASE_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: always
+  RUST_TOOLCHAIN: "1.96.1"
+  APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID || 'AMF33YZX7Z' }}
+
+jobs:
+  upload:
+    name: Upload to TestFlight
+    # A green push to main, or a manual run on main. A pull request never
+    # reaches this job, so a fork never sees the key.
+    # The main-only condition is a release gate, not a test: this job signs and
+    # uploads to TestFlight, so only main may release. A branch runs the iOS
+    # simulator build and launch in ios.yml.
+    if: >- # app-ci-rules-ok: main-only release gate for the TestFlight upload, see the comment above
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_repository.full_name == github.repository &&
+       github.event.workflow_run.head_branch == 'main')
+    runs-on: macos-latest
+    # No cache: this job holds the signing key, so it neither restores nor saves
+    # a cache. The release build runs in full each time.
+    timeout-minutes: 45
+    steps:
+      - name: Check the App Store Connect key
+        id: key
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+          UNSIGNED: ${{ github.event_name == 'workflow_dispatch' && !inputs.upload }}
+        run: |
+          set -euo pipefail
+          if [[ "$UNSIGNED" == "true" ]]; then
+            echo "Unsigned device archive: nothing is uploaded." >> "$GITHUB_STEP_SUMMARY"
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          elif [[ -z "$ASC_KEY_ID" || -z "$ASC_ISSUER_ID" || -z "$ASC_PRIVATE_KEY" ]]; then
+            echo "::notice title=TestFlight skipped::Set ASC_KEY_ID, ASC_ISSUER_ID and ASC_PRIVATE_KEY in the repository secrets to upload builds."
+            echo "TestFlight upload skipped: the App Store Connect key secrets are not set." >> "$GITHUB_STEP_SUMMARY"
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.key.outputs.ready == 'true'
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+      - name: Install Rust
+        if: steps.key.outputs.ready == 'true'
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target aarch64-apple-ios
+          rustup default "$RUST_TOOLCHAIN"
+      - name: Build the device library
+        if: steps.key.outputs.ready == 'true'
+        env:
+          LASTCORP_TARGET: device-release
+        run: ios/scripts/build-xcframework.sh
+      - name: Archive, sign, and upload
+        if: steps.key.outputs.ready == 'true'
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+          BUILD_NUMBER: ${{ github.run_number }}
+          LASTCORP_UNSIGNED: ${{ github.event_name == 'workflow_dispatch' && !inputs.upload && '1' || '0' }}
+        run: ios/scripts/testflight.sh
