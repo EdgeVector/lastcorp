@@ -562,18 +562,19 @@ private struct ChatRow: View {
     /// starts with "Working".
     private var line: AttributedString {
         let preview = thread.newest?.lastPreview ?? ""
-        var out = AttributedString()
-        if thread.isWorking {
-            var lead = AttributedString("Working · ")
-            lead.inlinePresentationIntent = .stronglyEmphasized
-            lead.swiftUI.foregroundColor = onCharcoal ? Palette.lime : Palette.ink
-            out += lead
-        }
         let now = ChatFormat.flat(thread.statusLine)
         let status = thread.isWorking
             ? now
             : [ChatFormat.state(thread.state), now].filter { !$0.isEmpty }.joined(separator: " · ")
-        var rest = AttributedString(preview.isEmpty ? status : preview)
+        let text = preview.isEmpty ? status : preview
+        var out = AttributedString()
+        if thread.isWorking {
+            var lead = AttributedString(text.isEmpty ? "Working" : "Working · ")
+            lead.inlinePresentationIntent = .stronglyEmphasized
+            lead.swiftUI.foregroundColor = onCharcoal ? Palette.lime : Palette.ink
+            out += lead
+        }
+        var rest = AttributedString(text)
         rest.swiftUI.foregroundColor = unread > 0 ? primary : quiet
         out += rest
         return out
