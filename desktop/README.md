@@ -30,10 +30,16 @@ the app downloads `LastCorp.app.zip` and checks it:
 | Apple notarized it | Gatekeeper accepts it. |
 | Its build number is the one named, and higher than the running one | Never an older build. |
 
-A build that passes is ready. The menu bar item then offers **Restart to update**, and one
-notification says so. Nothing is replaced while the app runs. The new build takes the old
-one's place when the app quits, and **Restart to update** quits, swaps and starts the app
-again. That command reads `latest.json` once more before it quits, with a short timeout: a
+A build that passes is ready, and the app restarts itself with it as soon as the owner is
+not at its window: the window is put away, minimized or behind another app. The updater looks
+every 15 seconds. The app that starts again stays behind the other apps, and a window that was
+put away stays put away. While the owner is at the window the build waits; the menu bar item
+then offers **Restart to update**, and one notification says so. Nothing is replaced while the
+app runs. The new build takes the old one's place when the app quits: on a plain quit, on
+**Restart to update**, which quits, swaps and starts the app again in front, and on the app's
+own restart. When the swap fails on the app's own restart, the old build starts again and
+does not restart by itself for that build a second time. Unsent text in the page is lost on a
+restart. Both restarts read `latest.json` once more before the quit, with a short timeout: a
 build that was published after the download is fetched and installed in its place, so one
 restart ends on the newest build. A plain quit never waits for the network; it installs what
 is ready, and the next start fetches anything newer. A server that this app started stops with the app, as on every quit; a LastCorp that
@@ -209,8 +215,11 @@ fork, says so in its summary, keeps the ad-hoc signature and publishes nothing.
 With the Developer ID the signing script also writes an older build: the same bundle with
 build number 1, version 0.0.1 and the same signature. It is never published and not notarized. The first-run
 job serves the zip and its `latest.json` on a local address, starts the older build there, and
-checks that it reports the notes of the bundle under test and that a quit installs that
-bundle. For **Restart to update** the signing script writes a second older build (build
+checks that it reports the notes of the bundle under test, that it keeps running for 40
+seconds while its window is in front, and that a quit installs that bundle. It starts the older
+build twice more for the app's own restart: with Finder brought in front the app must restart
+as the bundle under test, stay behind Finder and show its window; with its window closed it
+must restart and report the window as still put away. For **Restart to update** the signing script writes a second older build (build
 number 2, notarized, never published). The proof's address offers that middle build first and
 the bundle under test from the second read on: the older build downloads the middle one, and
 the restart must install the bundle under test without the middle build ever being
@@ -235,8 +244,11 @@ older than the published one replaces nothing.
 - `LASTCORP_DESKTOP_UPDATE_URL=<address>` reads `latest.json` and the archive from another
   address. The checks on the download stay the same.
 
-The app that **Restart to update** starts keeps the environment of the app it replaces, so a
-status file set for the old build goes on with the reports of the new one.
+The app that a restart starts keeps the environment of the app it replaces, so a
+status file set for the old build goes on with the reports of the new one. A restart also sets
+`LASTCORP_DESKTOP_WINDOW` (`away` keeps the window put away) and
+`LASTCORP_DESKTOP_UPDATE_HELD` (the build that could not be installed, else `0`) for the app
+it starts.
 
 ## Icon
 
