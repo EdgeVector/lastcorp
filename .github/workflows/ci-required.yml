@@ -1,7 +1,7 @@
 # Gate of record for EdgeVector/lastcorp.
 #
 # gate          scripts/ci.sh on ubuntu
-# build-macos   darwin-arm64 release artifact
+# build-macos   darwin-arm64 release artifact, signed with the Developer ID
 # product-gates shared LastDB dual gates (nightly required, stable waiting)
 # package       verifies the release asset
 # release       main only: GitHub release asset
@@ -58,6 +58,17 @@ jobs:
           cargo build --locked --release
           mkdir -p "$RUNNER_TEMP/release"
           cp target/release/lastcorp "$RUNNER_TEMP/release/lastcorp-darwin-arm64"
+      # The checksum is taken after signing: the signature is part of the file.
+      - name: Sign the binary with the Developer ID
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: bash scripts/cli-sign.sh "$RUNNER_TEMP/release/lastcorp-darwin-arm64"
+      - name: Checksum and run the binary
+        run: |
+          set -euo pipefail
           (cd "$RUNNER_TEMP/release" && shasum -a 256 lastcorp-darwin-arm64 > SHA256SUMS && cat SHA256SUMS)
           "$RUNNER_TEMP/release/lastcorp-darwin-arm64" --version
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

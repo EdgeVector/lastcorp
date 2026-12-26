@@ -14,7 +14,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicI32, AtomicUsize, Ordering},
     Arc, Mutex, OnceLock,
 };
 use std::time::Duration;
@@ -290,7 +290,10 @@ pub(crate) fn data_dir(args: &[String]) -> Result<PathBuf, String> {
     if !path.is_absolute() {
         return Err("Provider host data directory must be absolute".into());
     }
-    if matches!(args.first().map(String::as_str), Some("serve" | "install")) {
+    if matches!(
+        args.first().map(String::as_str),
+        Some("serve" | "install" | "launch")
+    ) {
         std::fs::create_dir_all(&path)
             .map_err(|_| "Cannot create provider host app data".to_string())?;
     }
@@ -393,6 +396,80 @@ fn same_binary(state: &HostState) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+/// Raise this when `launch` itself changes. `install` then replaces the launcher copy.
+const LAUNCHER_REVISION: &str = "1";
+static LAUNCHED: AtomicI32 = AtomicI32::new(0);
+
+/// The launcher is a copy of this program at a path that no app version changes. macOS
+/// remembers the owner's answer to a privacy question (Photos, iCloud Drive, the media
+/// library) by the path of the program that launchd started, and every process below it
+/// counts as that program. A registry install has a new path for each version, so a host
+/// started from there made macOS ask again after every update.
+fn launcher_path(data: &Path) -> PathBuf {
+    data.join("provider-host/launcher/lastcorp")
+}
+
+/// Put the launcher in place. An existing copy of this revision stays untouched, so the
+/// program macOS knows keeps its path and its code.
+fn place_launcher(data: &Path, binary: &Path) -> Result<PathBuf, String> {
+    private_dir(&data.join("provider-host"))?;
+    let folder = data.join("provider-host/launcher");
+    private_dir(&folder)?;
+    let launcher = launcher_path(data);
+    let mark = folder.join("revision");
+    let current = std::fs::read_to_string(&mark).is_ok_and(|text| text.trim() == LAUNCHER_REVISION);
+    if current && launcher.is_file() {
+        return Ok(launcher);
+    }
+    let fresh = folder.join(format!("lastcorp.{}.tmp", Uuid::new_v4().simple()));
+    let placed = std::fs::copy(binary, &fresh)
+        .and_then(|_| std::fs::set_permissions(&fresh, std::fs::Permissions::from_mode(0o700)))
+        .and_then(|_| std::fs::rename(&fresh, &launcher));
+    if placed.is_err() {
+        let _ = std::fs::remove_file(&fresh);
+        return Err("Cannot place the provider host launcher".into());
+    }
+    write_private(&mark, format!("{LAUNCHER_REVISION}\n").as_bytes())?;
+    Ok(launcher)
+}
+
+/// True when the LaunchAgent starts the host through the launcher of this revision.
+fn launcher_installed(data: &Path) -> bool {
+    let launcher = xml(&launcher_path(data).to_string_lossy());
+    let revision = data.join("provider-host/launcher/revision");
+    launcher_path(data).is_file()
+        && std::fs::read_to_string(revision).is_ok_and(|text| text.trim() == LAUNCHER_REVISION)
+        && std::fs::read_to_string(plist_path())
+            .is_ok_and(|plist| plist.contains(&format!("<string>{launcher}</string>")))
+}
+
+extern "C" fn forward_signal(signal: libc::c_int) {
+    let pid = LAUNCHED.load(Ordering::SeqCst);
+    if pid > 0 {
+        unsafe { libc::kill(pid, signal) };
+    }
+}
+
+/// `provider-host launch`: start the installed host as a child, pass on the signals launchd
+/// sends, and leave with the host's exit code. It does nothing else, so an old copy keeps
+/// working with every later app version.
+fn launch(data: &Path) -> Result<Value, String> {
+    let mut host = std::process::Command::new(installed_binary())
+        .args(["provider-host", "serve", "--data-dir"])
+        .arg(data)
+        .spawn()
+        .map_err(|_| "Cannot start the installed provider host".to_string())?;
+    LAUNCHED.store(host.id() as i32, Ordering::SeqCst);
+    let forward = forward_signal as extern "C" fn(libc::c_int);
+    for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+        unsafe { libc::signal(signal, forward as libc::sighandler_t) };
+    }
+    let status = host
+        .wait()
+        .map_err(|_| "Cannot wait for the provider host".to_string())?;
+    std::process::exit(status.code().unwrap_or(1));
 }
 
 fn installed_binary() -> PathBuf {
@@ -2067,7 +2144,10 @@ async fn install(data: PathBuf) -> Result<Value, String> {
             if !plist_path().is_file() {
                 return Err("A manual provider host is running; finish its coordinators and stop it before installing the LaunchAgent".into());
             }
-            return readiness_at(&data).await;
+            // A host that launchd started directly moves behind the launcher: drain it below.
+            if launcher_installed(&data) {
+                return readiness_at(&data).await;
+            }
         }
         if status.lifecycle_protocol == 0 {
             return Err("Existing provider host cannot establish coordinator ownership; reconcile its old roots before replacement".into());
@@ -2131,9 +2211,10 @@ async fn install(data: PathBuf) -> Result<Value, String> {
     std::fs::create_dir_all(&directory)
         .map_err(|_| "Cannot create owner LaunchAgents directory".to_string())?;
     let plist = directory.join(format!("{LABEL}.plist"));
+    let launcher = place_launcher(&data, &binary)?;
     let home = crate::config_env::home_dir();
     let path = format!("{home}/.local/bin:{home}/.bun/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin");
-    let contents = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>Label</key><string>{LABEL}</string><key>ProgramArguments</key><array><string>{}</string><string>provider-host</string><string>serve</string><string>--data-dir</string><string>{}</string></array><key>EnvironmentVariables</key><dict><key>HOME</key><string>{}</string><key>PATH</key><string>{}</string></dict><key>RunAtLoad</key><true/><key>KeepAlive</key><true/><key>ThrottleInterval</key><integer>10</integer><key>ProcessType</key><string>Background</string><key>StandardOutPath</key><string>/dev/null</string><key>StandardErrorPath</key><string>/dev/null</string></dict></plist>\n", xml(&binary.to_string_lossy()), xml(&data.to_string_lossy()), xml(&home), xml(&path));
+    let contents = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>Label</key><string>{LABEL}</string><key>ProgramArguments</key><array><string>{}</string><string>provider-host</string><string>launch</string><string>--data-dir</string><string>{}</string></array><key>EnvironmentVariables</key><dict><key>HOME</key><string>{}</string><key>PATH</key><string>{}</string></dict><key>RunAtLoad</key><true/><key>KeepAlive</key><true/><key>ThrottleInterval</key><integer>10</integer><key>ProcessType</key><string>Background</string><key>StandardOutPath</key><string>/dev/null</string><key>StandardErrorPath</key><string>/dev/null</string></dict></plist>\n", xml(&launcher.to_string_lossy()), xml(&data.to_string_lossy()), xml(&home), xml(&path));
     let contents = contents.replace(
         "</dict><key>RunAtLoad",
         &format!(
@@ -2181,7 +2262,7 @@ pub async fn command(args: &[String]) -> Result<Value, String> {
             )?;
         return outcome_at(&data_dir(args)?, run);
     }
-    if !matches!(action, "serve" | "install" | "status") {
+    if !matches!(action, "serve" | "install" | "launch" | "status") {
         return Err(
             "usage: lastcorp provider-host serve|install|status [--data-dir <app-data>]".into(),
         );
@@ -2192,11 +2273,12 @@ pub async fn command(args: &[String]) -> Result<Value, String> {
         [] if action == "status" => {},
         _ => return Err("usage: provider-host serve|install --data-dir <app-data>; provider-host status [--data-dir <app-data>]".into()),
     }
-    if matches!(action, "serve" | "install") {
+    if matches!(action, "serve" | "install" | "launch") {
         owner()?;
     }
     let data = data_dir(args)?;
     match action {
+        "launch" => launch(&data),
         "serve" => serve(data).await,
         "install" => install(data).await,
         _ => readiness_at(&data).await,

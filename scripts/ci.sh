@@ -14,6 +14,7 @@ bash -n scripts/release-asset.sh
 bash -n scripts/run-manifest-steps.sh
 bash -n scripts/desktop-first-run-proof.sh
 bash -n scripts/desktop-sign.sh
+bash -n scripts/cli-sign.sh
 
 echo "== ui js syntax =="
 python3 - <<'PY'

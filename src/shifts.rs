@@ -1394,7 +1394,7 @@ The owner gave you full access. Your shell reaches everything the owner's own te
 - The owner and their other agents work in the same folders. Change code in a clone or worktree in your desk and deliver it as a pull request with the github_* tools. Change a file that is in no repository in place, after you read all of it, and read it back.\n\
 - Write to the owner and to agents only with your tools, as yourself, never through the owner's page or as the owner.\n\
 - Use a password or key only in the command that needs it. Never print one, and never write one in a file, note, message or pull request.\n\
-- Look in named folders, not through the whole home folder: macOS asks the owner about Desktop, Documents, Downloads, Pictures, Music and Movies."
+- Look in named folders, never through the whole home folder or its `Library`, and not with `find`, `mdfind` or `mdls` from there: macOS asks the owner about Desktop, Documents, Downloads, Pictures, Music, Movies, iCloud Drive (`Library/Mobile Documents`, `Library/CloudStorage`), the Photos library and the media library. Stay out of those places unless the owner named one for this work."
     )
 }
 
