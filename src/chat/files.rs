@@ -22,6 +22,9 @@ use tokio::time::Instant;
 
 /// The newest files that are published and listed.
 const LISTED: usize = 200;
+/// The files attached in one step. Mirroring and delivery run between steps, so a backlog
+/// of files does not hold up messages.
+const BATCH: usize = 4;
 /// The largest file a record can name: 32 MiB less 29 bytes of LastDB's sealing.
 const MAX_ATTACHED: usize = 32 * 1024 * 1024 - 29;
 const INDEX_RANGE: &str = "index";
@@ -44,6 +47,9 @@ pub(super) struct Publisher {
     reported: HashSet<String>,
     /// The last error line of the step, so that a retry does not print it again.
     logged: String,
+    /// New files this step may still attach, and whether it left some for the next step.
+    budget: usize,
+    more: bool,
 }
 
 impl Publisher {
@@ -60,7 +66,7 @@ impl Publisher {
         }
         match self.publish(bridge, rt).await {
             Ok(()) => {
-                self.due = false;
+                self.due = self.more;
                 self.retry_at = None;
                 self.logged.clear();
             }
@@ -100,6 +106,8 @@ impl Publisher {
         // One file that fails does not stop the others. The first error is the answer.
         let mut failed = None;
         let mut listed = Vec::new();
+        self.budget = BATCH;
+        self.more = false;
         for row in entries.iter().take(LISTED) {
             match self.publish_one(bridge, rt, row).await {
                 Ok(Some(entry)) => listed.push(entry),
@@ -143,6 +151,12 @@ impl Publisher {
             if self.refused.contains(&id) {
                 return Ok(None);
             }
+            if self.budget == 0 {
+                // Listed once a later step has attached it.
+                self.more = true;
+                return Ok(None);
+            }
+            self.budget -= 1;
             match attach(bridge, rt, &doc, &id, &created_at, media_type).await {
                 Ok(()) => {
                     self.published.insert(id.clone());
