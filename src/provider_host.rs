@@ -445,6 +445,48 @@ fn launcher_installed(data: &Path) -> bool {
             .is_ok_and(|plist| plist.contains(&format!("<string>{launcher}</string>")))
 }
 
+/// A host that launchd started directly cannot be moved by `install` while a company is
+/// registered with it, and a company is registered for as long as it runs. So such a host
+/// moves itself when it starts, before any company can register: it starts `install` in a
+/// session of its own and leaves. `install` then finds no host, writes the LaunchAgent that
+/// starts the launcher and loads it. One try for each installed binary: if the move fails,
+/// launchd starts this host again and it serves as before.
+fn moves_behind_launcher(data: &Path) -> bool {
+    use std::os::unix::process::CommandExt;
+    if unsafe { libc::getppid() } != 1 || !plist_path().is_file() || launcher_installed(data) {
+        return false;
+    }
+    let Ok(own) = process_identity() else {
+        return false;
+    };
+    if private_dir(&data.join("provider-host")).is_err() {
+        return false;
+    }
+    let mark = data.join("provider-host/launcher-move");
+    let tried = format!("{}:{}", own.device, own.inode);
+    if std::fs::read_to_string(&mark).is_ok_and(|text| text.trim() == tried) {
+        return false;
+    }
+    if write_private(&mark, format!("{tried}\n").as_bytes()).is_err() {
+        return false;
+    }
+    let mut install = std::process::Command::new(&own.executable);
+    install
+        .args(["provider-host", "install", "--data-dir"])
+        .arg(data)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    // A session of its own: launchd ends what is left of this job when the host leaves.
+    unsafe {
+        install.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    install.spawn().is_ok()
+}
+
 extern "C" fn forward_signal(signal: libc::c_int) {
     let pid = LAUNCHED.load(Ordering::SeqCst);
     if pid > 0 {
@@ -1931,6 +1973,9 @@ impl Drop for HostCleanup {
 
 async fn serve(data: PathBuf) -> Result<Value, String> {
     owner()?;
+    if moves_behind_launcher(&data) {
+        return Ok(json!({"provider_host":"moving_behind_launcher"}));
+    }
     PRIVATE_APP_DATA
         .set(data.clone())
         .map_err(|_| "Provider host app data is already bound".to_string())?;
