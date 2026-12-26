@@ -278,4 +278,6 @@ Employees run their boards in parallel. Up to 12 agents work at the same time (4
 
 ## 0.20.1
 
-When a supervisor changes a project, its driver gets mail with what changed, in the same write. Before, a resting driver did not notice, and a working one went on from the old text. Schemas and dependencies are unchanged.
+When a supervisor changes a project, its driver gets mail with what changed, in the same write. Before, a resting driver did not notice, and a working one went on from the old text. Schemas are unchanged.
+
+LastCorp no longer depends on `shipyard`, which is being retired. Nothing in LastCorp called it.
