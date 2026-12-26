@@ -2,7 +2,7 @@
 
 A chat client for the owner: read and write the owner's conversations with the company's agents. The company itself (the agents, their turns and their desks) runs on the Mac.
 
-The phone holds its own LastDB node, embedded through the [LastDB Swift SDK](https://github.com/EdgeVector/lastdb) (`swift-v0.1.0` via Swift Package Manager). It is a separate node from the Mac, with its own node key, and it fetches one database: the chat database, which it names `lastcorp-chat`.
+The phone holds its own LastDB node, embedded through the [LastDB Swift SDK](https://github.com/EdgeVector/lastdb) (`swift-v0.1.1` via Swift Package Manager). It is a separate node from the Mac, with its own node key, and it fetches one database: the chat database, which it names `lastcorp-chat`.
 
 ## Connect
 
@@ -10,7 +10,7 @@ One scan connects the phone. The Mac makes the phone's key and grants it; the ph
 
 1. On the Mac, open LastCorp and choose Connect a phone. It shows a QR code for five minutes.
 2. Open the app and choose Scan the code. Without a camera, or without permission to use it, choose Paste a code instead.
-3. The app shows three steps: Found your company, Getting access, Downloading your conversations. Then it opens the chat list. The list is empty until the Mac's roster record arrives.
+3. The app shows three steps: Found your company, Downloading your conversations, Telling your Mac. The step in progress shows how much is on the phone and why it waits, and the screen stays on. Then it opens the chat list. The list is empty until the Mac's roster record arrives.
 
 The code is `lastcorp-connect-v1.` and the base64url (no padding) of a JSON object with two fields: `seed`, the 32 bytes of the phone's node key seed as 64 lowercase hex characters, and `link`, the share link of the chat database. The code is a secret. The app never logs it and never writes it to a file.
 
@@ -67,7 +67,7 @@ To send, the phone writes the message at its side's `count + 1`, then its thread
 
 ## Build
 
-CI resolves the LastDB Swift package and builds the app (`.github/workflows/ios.yml`), then keeps the simulator app as the artifact `lastcorp-ios-simulator`. No Rust toolchain is required locally or in CI: the SDK ships a prebuilt `LastDBFFI.xcframework`. The Xcode project pins `https://github.com/EdgeVector/lastdb` at revision `swift-v0.1.0`; bump that pin deliberately when adopting a newer Swift SDK release.
+CI resolves the LastDB Swift package and builds the app (`.github/workflows/ios.yml`), then keeps the simulator app as the artifact `lastcorp-ios-simulator`. No Rust toolchain is required locally or in CI: the SDK ships a prebuilt `LastDBFFI.xcframework`. The Xcode project pins `https://github.com/EdgeVector/lastdb` at revision `swift-v0.1.1`; bump that pin deliberately when adopting a newer Swift SDK release.
 
 ## TestFlight
 
