@@ -345,6 +345,7 @@ pub async fn effective_model(provider_id: &str, tier: &str, record: &Value) -> S
 #[derive(Clone)]
 pub struct AgentRouter {
     pub db: LastDbClient,
+    models: std::sync::Arc<crate::live::Models>,
 }
 
 /// Provider health observed for admission or an owned failed turn, independently
@@ -518,7 +519,15 @@ async fn host_readiness(patience: Duration) -> Result<Value, String> {
 
 impl AgentRouter {
     pub fn new(db: LastDbClient) -> Self {
-        Self { db }
+        Self {
+            db,
+            models: Default::default(),
+        }
+    }
+
+    /// Active provider/model selections only. When no call owns a selection, identity is unknown.
+    pub fn models_view(&self) -> Value {
+        self.models.view()
     }
 
     pub async fn bootstrap(&self) -> Result<(), LastDbError> {
@@ -1061,6 +1070,10 @@ impl AgentRouter {
             .to_string();
         let provider_id = provider_id.as_str();
         let model = effective_model(provider_id, tier, &provider).await;
+        // This is the first point at which both identities are authoritative. Keep them visible
+        // only while this exact provider call is active; configured defaults and completed logs
+        // cannot truthfully answer what is running now.
+        let current_model = self.models.activate(caller_agent, provider_id, &model);
         let started = Instant::now();
         let result = invoke_operational(
             provider_id,
@@ -1074,6 +1087,7 @@ impl AgentRouter {
             report,
         )
         .await;
+        drop(current_model);
         let elapsed_ms = started.elapsed().as_millis() as u64;
         let (outcome, reply, failure) = match result {
             Ok(OperationalReply::Completed(reply)) => ("ok", reply, None),
