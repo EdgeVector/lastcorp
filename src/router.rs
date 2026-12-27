@@ -381,12 +381,12 @@ fn has_health_backoff(status: &str) -> bool {
     matches!(status, "exhausted" | "rate_limited" | "transient_errors")
 }
 
-fn provider_readiness(provider: &Value, now: &str) -> OperationalReadiness {
+fn provider_health_readiness(provider: &Value, now: &str) -> OperationalReadiness {
     let status = provider["credit_status"].as_str().unwrap_or("auth_ready");
     let status_label = truncate_clean(status, 80);
     let unavailable = |reason: String| OperationalReadiness::Unavailable { reason };
-    if provider["enabled"].as_str() == Some("false") || status == "disabled" {
-        return unavailable("Provider is disabled by its owner".into());
+    if status == "disabled" {
+        return unavailable("Provider's last known health state is disabled".into());
     }
     if matches!(status, "missing_binary" | "auth_error") {
         return unavailable(format!("Provider is unavailable ({status_label})"));
@@ -415,6 +415,15 @@ fn provider_readiness(provider: &Value, now: &str) -> OperationalReadiness {
         ));
     }
     OperationalReadiness::Ready
+}
+
+fn provider_readiness(provider: &Value, now: &str) -> OperationalReadiness {
+    if provider["enabled"].as_str() == Some("false") {
+        return OperationalReadiness::Unavailable {
+            reason: "Provider is disabled by its owner".into(),
+        };
+    }
+    provider_health_readiness(provider, now)
 }
 
 #[derive(Debug)]
@@ -573,8 +582,8 @@ impl AgentRouter {
 
             let record = &row.record;
             let enabled = record["enabled"].as_str() != Some("false");
-            let readiness = provider_readiness(record, &now_rfc3339());
-            let (healthy, unavailable, dispatch_eligible) = match readiness {
+            let health = provider_health_readiness(record, &now_rfc3339());
+            let (healthy, unavailable, health_allows_dispatch) = match health {
                 OperationalReadiness::Ready => ("last_known_ready", String::new(), true),
                 OperationalReadiness::Cooldown { reason, .. } => {
                     ("last_known_cooldown", reason, false)
@@ -583,6 +592,8 @@ impl AgentRouter {
                     ("last_known_unavailable", reason, false)
                 }
             };
+            let adapter_supported = true;
+            let dispatch_eligible = enabled && adapter_supported && health_allows_dispatch;
             let mut selected = serde_json::Map::new();
             let mut effective = serde_json::Map::new();
             for tier in ["fast", "normal", "hard"] {
@@ -610,7 +621,7 @@ impl AgentRouter {
                 "installed": "unknown",
                 "authenticated": "unknown",
                 "authentication_note": "No fresh authentication result is available in this view",
-                "adapter_supported": true,
+                "adapter_supported": adapter_supported,
                 "healthy": healthy,
                 "health_basis": "last_known_dispatch_state",
                 "enabled": enabled,

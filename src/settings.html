@@ -69,6 +69,47 @@ function render() {
   view.providers.forEach((provider, index) => container.append(providerCard(provider, index)));
 }
 
+function captureDrafts(exceptProviderId) {
+  const drafts = new Map();
+  container.querySelectorAll("[data-provider]").forEach(card => {
+    const provider = view.providers.find(item => item.provider_id === card.dataset.provider);
+    if (!provider || provider.provider_id === exceptProviderId) return;
+    const draft = {models: {}};
+    const enabled = card.querySelector('[data-role="enabled"]');
+    if (enabled && enabled.checked !== provider.enabled) draft.enabled = enabled.checked;
+    card.querySelectorAll("select[data-tier]").forEach(select => {
+      if (!select.disabled && select.value !== select.dataset.original) {
+        draft.models[select.dataset.tier] = select.value;
+      }
+    });
+    if (draft.enabled !== undefined || Object.keys(draft.models).length) {
+      drafts.set(provider.provider_id, draft);
+    }
+  });
+  return drafts;
+}
+
+function restoreDrafts(drafts) {
+  drafts.forEach((draft, providerId) => {
+    const card = [...container.querySelectorAll("[data-provider]")]
+      .find(item => item.dataset.provider === providerId);
+    if (!card) return;
+    const enabled = card.querySelector('[data-role="enabled"]');
+    if (enabled && draft.enabled !== undefined) enabled.checked = draft.enabled;
+    Object.entries(draft.models).forEach(([tier, value]) => {
+      const select = [...card.querySelectorAll("select[data-tier]")]
+        .find(item => item.dataset.tier === tier);
+      if (!select || select.disabled) return;
+      if (![...select.options].some(option => option.value === value)) {
+        const preserved = new Option(`Unsaved choice (select a current model): ${value}`, value, true, true);
+        preserved.disabled = true;
+        select.add(preserved, 0);
+      }
+      select.value = value;
+    });
+  });
+}
+
 function providerCard(provider, index) {
   const card = document.createElement("article");
   card.className = "provider";
@@ -76,7 +117,12 @@ function providerCard(provider, index) {
   const head = document.createElement("div");
   head.className = "provider-head";
   const title = document.createElement("div");
-  title.append(text("h2", provider.display_name), text("p", provider.planned ? "Planned; controls are unavailable." : provider.unavailable || "No last-known dispatch blocker.", "subtle"));
+  const availability = provider.planned
+    ? "Planned; controls are unavailable."
+    : !provider.enabled
+      ? "Disabled by owner intent."
+      : provider.unavailable || "No last-known dispatch blocker.";
+  title.append(text("h2", provider.display_name), text("p", availability, "subtle"));
   const enabledLabel = document.createElement("label");
   const enabled = document.createElement("input");
   enabled.type = "checkbox";
@@ -161,11 +207,13 @@ async function saveProvider(provider, card, button) {
   });
   if (Object.keys(models).length) payload.models = models;
   if (payload.enabled === undefined && !payload.models) return showStatus("Nothing changed.", false);
+  const drafts = captureDrafts(provider.provider_id);
   button.disabled = true;
   try {
     view = await request(`/api/settings/ai/providers/${encodeURIComponent(provider.provider_id)}`, {method: "PATCH", body: JSON.stringify(payload)});
     showStatus("Provider setting saved.", true);
     render();
+    restoreDrafts(drafts);
   } catch (error) { showStatus(error.message, false); button.disabled = false; }
 }
 
@@ -174,11 +222,13 @@ async function move(id, offset) {
   const at = configurable.findIndex(provider => provider.provider_id === id);
   const other = at + offset;
   if (at < 0 || other < 0 || other >= configurable.length) return;
+  const drafts = captureDrafts();
   [configurable[at], configurable[other]] = [configurable[other], configurable[at]];
   try {
     view = await request("/api/settings/ai/order", {method: "POST", body: JSON.stringify({providers: configurable.map(provider => ({provider_id: provider.provider_id, revision: provider.revision}))})});
     showStatus("Provider order saved.", true);
     render();
+    restoreDrafts(drafts);
   } catch (error) { showStatus(error.message, false); }
 }
 

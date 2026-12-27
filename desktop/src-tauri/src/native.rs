@@ -201,8 +201,7 @@ pub fn begin(app: &AppHandle) -> tauri::Result<()> {
     let working = MenuItem::with_id(app, "working", "Looking for LastCorp", false, None::<&str>)?;
     let inbox = MenuItem::with_id(app, "inbox", "Inbox", true, None::<&str>)?;
     let open = MenuItem::with_id(app, "open", "Open LastCorp", true, None::<&str>)?;
-    let ai_settings =
-        MenuItem::with_id(app, "ai-settings", "AI Settings…", true, None::<&str>)?;
+    let ai_settings = MenuItem::with_id(app, "ai-settings", "AI Settings…", true, None::<&str>)?;
     // The updater sets these four lines (`set_update_menu`). The first can be chosen only
     // while a newer build is ready.
     let update = MenuItem::with_id(app, "update", "Checking for updates", false, None::<&str>)?;
