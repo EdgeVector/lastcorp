@@ -417,6 +417,14 @@ fn provider_health_readiness(provider: &Value, now: &str) -> OperationalReadines
     OperationalReadiness::Ready
 }
 
+/// Why the configured agent program cannot run at the owner's current global access level.
+/// Dispatch and owner-facing settings must use this same pre-launch constraint.
+fn agent_cli_refusal(provider_id: &str) -> Option<&'static str> {
+    let full = crate::provider_host::data_dir(&[])
+        .is_ok_and(|data| crate::access::read(&data) == crate::access::Access::Full);
+    crate::agent_cli::refuses(provider_id, full)
+}
+
 fn provider_readiness(provider: &Value, now: &str) -> OperationalReadiness {
     if provider["enabled"].as_str() == Some("false") {
         return OperationalReadiness::Unavailable {
@@ -583,7 +591,7 @@ impl AgentRouter {
             let record = &row.record;
             let enabled = record["enabled"].as_str() != Some("false");
             let health = provider_health_readiness(record, &now_rfc3339());
-            let (healthy, unavailable, health_allows_dispatch) = match health {
+            let (healthy, health_unavailable, health_allows_dispatch) = match health {
                 OperationalReadiness::Ready => ("last_known_ready", String::new(), true),
                 OperationalReadiness::Cooldown { reason, .. } => {
                     ("last_known_cooldown", reason, false)
@@ -592,8 +600,13 @@ impl AgentRouter {
                     ("last_known_unavailable", reason, false)
                 }
             };
-            let adapter_supported = true;
-            let dispatch_eligible = enabled && adapter_supported && health_allows_dispatch;
+            let adapter_supported = crate::agent_cli::runs_turns(seed.id);
+            let admission_refusal = agent_cli_refusal(seed.id);
+            let dispatch_eligible = enabled
+                && adapter_supported
+                && health_allows_dispatch
+                && admission_refusal.is_none();
+            let unavailable = admission_refusal.unwrap_or(&health_unavailable);
             let mut selected = serde_json::Map::new();
             let mut effective = serde_json::Map::new();
             for tier in ["fast", "normal", "hard"] {
@@ -1339,8 +1352,6 @@ impl AgentRouter {
         &self,
     ) -> Result<(Option<Value>, OperationalReadiness), LastDbError> {
         let now = now_rfc3339();
-        let full = crate::provider_host::data_dir(&[])
-            .is_ok_and(|data| crate::access::read(&data) == crate::access::Access::Full);
         let mut waits: Option<OperationalReadiness> = None;
         let mut refused: Option<OperationalReadiness> = None;
         for provider in self.list_providers().await? {
@@ -1348,7 +1359,7 @@ impl AgentRouter {
             if !crate::agent_cli::runs_turns(id) {
                 continue;
             }
-            let readiness = match crate::agent_cli::refuses(id, full) {
+            let readiness = match agent_cli_refusal(id) {
                 Some(why) if provider["enabled"].as_str() != Some("false") => {
                     OperationalReadiness::Unavailable { reason: why.into() }
                 }
