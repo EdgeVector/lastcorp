@@ -390,7 +390,7 @@
 			repositoryURL = "https://github.com/EdgeVector/devices";
 			requirement = {
 				kind = revision;
-				revision = 10d628f96e98b90f0e9abfdcf7cf93ba8a66a6b3;
+				revision = 3b92b270cd23c54f89677bef5acff77a71f0f618;
 			};
 		};
 /* End XCRemoteSwiftPackageReference section */
