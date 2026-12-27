@@ -12,6 +12,8 @@ mod flow;
 mod installer;
 mod lastdb;
 mod native;
+mod screen_control;
+mod screen_indicator;
 mod status;
 mod tools;
 mod update;
@@ -42,12 +44,26 @@ fn main() {
         .setup(|app| {
             flow::begin(app.handle().clone());
             native::begin(app.handle())?;
+            if let Some(screen_control) =
+                screen_control::begin(|| screen_indicator::observer(app.handle()))
+                    .map_err(std::io::Error::other)?
+            {
+                app.manage(screen_control);
+            }
             update::begin(app.handle());
             Ok(())
         })
         .build(tauri::generate_context!())
         .expect("the LastCorp window could not start");
     app.run(|handle, event| match event {
+        RunEvent::ExitRequested { api, code, .. } => {
+            if let Some(screen_control) = handle.try_state::<screen_control::ScreenControl>() {
+                let handle = handle.clone();
+                if screen_control.stop(move || handle.exit(code.unwrap_or_default())) {
+                    api.prevent_exit();
+                }
+            }
+        }
         RunEvent::Exit => {
             flow::stop_company(handle);
             // A newer build that is downloaded and checked takes this one's place now.
