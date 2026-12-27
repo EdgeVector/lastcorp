@@ -505,6 +505,7 @@ async fn antigravity(bin: &str, scope: &Scope<'_>) -> Result<Launch, Operational
         command
             .env("TMPDIR", &temp)
             .env("AGY_CLI_DISABLE_AUTO_UPDATE", "1")
+            .arg("--use_host_auth")
             .arg(format!("--gemini_dir={}", run.display()));
         command
     };
