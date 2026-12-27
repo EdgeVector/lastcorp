@@ -16,6 +16,7 @@ pub struct LeaseNotice {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LeaseLossReason {
     PresentationLost,
+    CleanupCompleted,
     CleanupUncertain,
 }
 
@@ -117,7 +118,7 @@ mod platform {
 mod platform {
     use super::{LeaseClear, LeaseLoss, LeaseLossReason, LeaseNotice, LeaseObserver};
     use serde::{Deserialize, Serialize};
-    use std::collections::{HashMap, VecDeque};
+    use std::collections::{HashMap, HashSet, VecDeque};
     use std::ffi::{c_void, CString};
     use std::fs::OpenOptions;
     use std::io::{ErrorKind, Read, Write};
@@ -217,6 +218,7 @@ mod platform {
         poisoned: bool,
         generation: u64,
         lease: Option<Lease>,
+        deferred_clears: HashSet<(String, u64)>,
         receipts: HashMap<String, ScreenAction>,
         receipt_order: VecDeque<String>,
     }
@@ -411,6 +413,12 @@ mod platform {
                     .is_some_and(|lease| lease.id == lease_id && lease.generation == generation)
                 {
                     admission.lease = None;
+                    // Register the exact obligation before `clear` can enter the main run loop.
+                    // A nested outer presentation may finish cleanup immediately after returning
+                    // `Deferred`, before this caller resumes on its broker thread.
+                    admission
+                        .deferred_clears
+                        .insert((lease_id.to_owned(), generation));
                     true
                 } else {
                     false
@@ -420,9 +428,20 @@ mod platform {
                 return Ok(());
             }
             match self.observer.clear(lease_id, generation) {
-                Ok(LeaseClear::Completed | LeaseClear::Deferred) => Ok(()),
+                Ok(LeaseClear::Completed) => {
+                    self.admission
+                        .lock()
+                        .map_err(|_| "Screen-control admission is unavailable")?
+                        .deferred_clears
+                        .remove(&(lease_id.to_owned(), generation));
+                    Ok(())
+                }
+                Ok(LeaseClear::Deferred) => Ok(()),
                 Err(error) => {
                     if let Ok(mut admission) = self.admission.lock() {
+                        admission
+                            .deferred_clears
+                            .remove(&(lease_id.to_owned(), generation));
                         admission.poisoned = true;
                     }
                     Err(format!(
@@ -443,6 +462,17 @@ mod platform {
                     .admission
                     .lock()
                     .map_err(|_| "Screen-control admission is unavailable")?;
+                if reason == LeaseLossReason::CleanupCompleted {
+                    if admission
+                        .deferred_clears
+                        .remove(&(lease_id.to_owned(), generation))
+                    {
+                        return Ok(());
+                    }
+                    return Err(
+                        "Screen-control presenter completed an unknown deferred clear".into(),
+                    );
+                }
                 if admission
                     .lease
                     .as_ref()
@@ -454,12 +484,13 @@ mod platform {
                     }
                     true
                 } else if reason == LeaseLossReason::CleanupUncertain
-                    && admission.lease.is_none()
-                    && admission.generation == generation
+                    && admission
+                        .deferred_clears
+                        .remove(&(lease_id.to_owned(), generation))
                 {
                     // A clear accepted during a nested run-loop turn can finish after the broker
-                    // removed the lease. Preserve fail-closed admission if that exact generation's
-                    // deferred cleanup later reports uncertainty, without poisoning a reused ID.
+                    // removed the lease. Only the exact deferred UUID and generation may report
+                    // later uncertainty, so a reused ID or unrelated generation cannot poison it.
                     admission.poisoned = true;
                     false
                 } else {
@@ -591,6 +622,7 @@ mod platform {
                 poisoned: false,
                 generation: 0,
                 lease: None,
+                deferred_clears: HashSet::new(),
                 receipts: HashMap::new(),
                 receipt_order: VecDeque::new(),
             }),

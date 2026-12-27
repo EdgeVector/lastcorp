@@ -27,6 +27,7 @@ mod platform {
 
 #[cfg(target_os = "macos")]
 mod platform {
+    use std::collections::HashSet;
     use std::ffi::{c_char, c_void};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{mpsc, Arc, Mutex, MutexGuard, OnceLock, TryLockError, Weak};
@@ -160,7 +161,7 @@ mod platform {
         app: AppHandle,
         state: Arc<Mutex<State>>,
         presenting: Arc<Mutex<Option<PendingPresentation>>>,
-        cancelled: Arc<Mutex<Option<CancelledLease>>>,
+        cancellation: Arc<Mutex<CancellationState>>,
     }
 
     #[derive(Default)]
@@ -183,16 +184,27 @@ mod platform {
         cancelled: bool,
     }
 
-    struct CancelledLease {
+    #[derive(Clone, Eq, Hash, PartialEq)]
+    struct LeaseKey {
         lease_id: String,
         generation: u64,
     }
 
+    #[derive(Default)]
+    struct CancellationState {
+        owners: HashSet<LeaseKey>,
+        requested: HashSet<LeaseKey>,
+    }
+
     struct PresentationGuard {
         presenting: Arc<Mutex<Option<PendingPresentation>>>,
-        cancelled: Arc<Mutex<Option<CancelledLease>>>,
-        lease_id: String,
-        generation: u64,
+        cancellation: Arc<Mutex<CancellationState>>,
+        key: LeaseKey,
+    }
+
+    struct CleanupOwnerGuard {
+        cancellation: Arc<Mutex<CancellationState>>,
+        key: LeaseKey,
     }
 
     #[derive(Clone, Copy)]
@@ -218,7 +230,7 @@ mod platform {
     struct RefreshContext {
         state: Weak<Mutex<State>>,
         space_revision: Arc<AtomicU64>,
-        cancelled: Arc<Mutex<Option<CancelledLease>>>,
+        cancellation: Arc<Mutex<CancellationState>>,
     }
 
     struct PresentationFailure {
@@ -253,7 +265,7 @@ mod platform {
             app: app.clone(),
             state: Arc::new(Mutex::new(State::default())),
             presenting: Arc::new(Mutex::new(None)),
-            cancelled: Arc::new(Mutex::new(None)),
+            cancellation: Arc::new(Mutex::new(CancellationState::default())),
         }))
     }
 
@@ -286,11 +298,15 @@ mod platform {
             let _ = lease.expires_at_unix_ms;
             let state = Arc::clone(&self.state);
             let presenting = Arc::clone(&self.presenting);
-            let cancelled = Arc::clone(&self.cancelled);
+            let cancellation = Arc::clone(&self.cancellation);
             let weak_state = Arc::downgrade(&state);
             run_on_main(&self.app, move || unsafe {
-                let presentation =
-                    PresentationGuard::begin(presenting, cancelled, lease_id.clone(), generation)?;
+                let presentation = PresentationGuard::begin(
+                    presenting,
+                    cancellation,
+                    lease_id.clone(),
+                    generation,
+                )?;
                 let loss = 'prepare: {
                     let mut state = lock_state_for_main(&state)?;
                     let handler = state.loss_handler.clone().ok_or_else(|| {
@@ -313,7 +329,7 @@ mod platform {
 
                     let refresh = match register_refresh_observer(
                         weak_state,
-                        Arc::clone(&presentation.cancelled),
+                        Arc::clone(&presentation.cancellation),
                     ) {
                         Ok(refresh) => refresh,
                         Err(error) => return Err(error),
@@ -336,6 +352,14 @@ mod platform {
                             Ok(panels) => panels,
                             Err(failure) if !failure.cleanup_uncertain => {
                                 unregister_refresh_observer(refresh);
+                                if presentation.cancelled() {
+                                    return cleanup_completed_error(
+                                        &handler,
+                                        &lease_id,
+                                        generation,
+                                        failure.error,
+                                    );
+                                }
                                 return Err(failure.error);
                             }
                             Err(failure) => {
@@ -362,7 +386,12 @@ mod platform {
                             match remove_panels(panels) {
                                 Ok(()) => {
                                     unregister_refresh_observer(refresh);
-                                    return Err(error.to_owned());
+                                    return cleanup_completed_error(
+                                        &handler,
+                                        &lease_id,
+                                        generation,
+                                        error.to_owned(),
+                                    );
                                 }
                                 Err(cleanup) => {
                                     state.active = Some(Active {
@@ -390,6 +419,15 @@ mod platform {
                             break panels;
                         }
                         match remove_panels(panels) {
+                            Ok(()) if presentation.cancelled() => {
+                                unregister_refresh_observer(refresh);
+                                return cleanup_completed_error(
+                                    &handler,
+                                    &lease_id,
+                                    generation,
+                                    "screen-use indicator presentation was cancelled during topology acknowledgement".to_owned(),
+                                );
+                            }
                             Ok(()) if Instant::now() < deadline => continue,
                             Ok(()) => {
                                 unregister_refresh_observer(refresh);
@@ -445,14 +483,16 @@ mod platform {
             let lease_id = lease_id.to_owned();
             let state = Arc::clone(&self.state);
             let presenting = Arc::clone(&self.presenting);
-            let cancelled = Arc::clone(&self.cancelled);
+            let cancellation = Arc::clone(&self.cancellation);
             run_on_main(&self.app, move || unsafe {
-                if !request_presentation_cancel(&presenting, &cancelled, &lease_id, generation)? {
-                    return Ok(LeaseClear::Completed);
-                }
+                let outer_owns_cleanup =
+                    request_presentation_cancel(&presenting, &cancellation, &lease_id, generation)?;
                 let mut state = match state.try_lock() {
                     Ok(state) => state,
-                    Err(TryLockError::WouldBlock) => return Ok(LeaseClear::Deferred),
+                    Err(TryLockError::WouldBlock) if outer_owns_cleanup => {
+                        return Ok(LeaseClear::Deferred)
+                    }
+                    Err(TryLockError::WouldBlock) => return Ok(LeaseClear::Completed),
                     Err(TryLockError::Poisoned(_)) => {
                         return Err("screen-use indicator state is poisoned".to_owned())
                     }
@@ -515,7 +555,7 @@ mod platform {
     impl PresentationGuard {
         fn begin(
             presenting: Arc<Mutex<Option<PendingPresentation>>>,
-            cancelled: Arc<Mutex<Option<CancelledLease>>>,
+            cancellation: Arc<Mutex<CancellationState>>,
             lease_id: String,
             generation: u64,
         ) -> Result<Self, String> {
@@ -525,28 +565,36 @@ mod platform {
             if pending.is_some() {
                 return Err("another screen-use indicator presentation is pending".to_owned());
             }
-            *pending = Some(PendingPresentation {
+            let key = LeaseKey {
                 lease_id: lease_id.clone(),
+                generation,
+            };
+            cancellation
+                .lock()
+                .map_err(|_| "screen-use indicator cancellation state is poisoned".to_owned())?
+                .owners
+                .insert(key.clone());
+            *pending = Some(PendingPresentation {
+                lease_id,
                 generation,
                 cancelled: false,
             });
             drop(pending);
             Ok(Self {
                 presenting,
-                cancelled,
-                lease_id,
-                generation,
+                cancellation,
+                key,
             })
         }
 
         fn cancelled(&self) -> bool {
-            if cancellation_matches(&self.cancelled, &self.lease_id, self.generation) {
+            if cancellation_matches(&self.cancellation, &self.key.lease_id, self.key.generation) {
                 return true;
             }
             match self.presenting.lock() {
                 Ok(pending) => pending.as_ref().is_some_and(|pending| {
-                    pending.lease_id == self.lease_id
-                        && pending.generation == self.generation
+                    pending.lease_id == self.key.lease_id
+                        && pending.generation == self.key.generation
                         && pending.cancelled
                 }),
                 Err(_) => true,
@@ -561,16 +609,52 @@ mod platform {
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
             if pending.as_ref().is_some_and(|pending| {
-                pending.lease_id == self.lease_id && pending.generation == self.generation
+                pending.lease_id == self.key.lease_id && pending.generation == self.key.generation
             }) {
                 *pending = None;
             }
+            let mut cancellation = self
+                .cancellation
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            cancellation.owners.remove(&self.key);
+            cancellation.requested.remove(&self.key);
+        }
+    }
+
+    impl CleanupOwnerGuard {
+        fn begin(
+            cancellation: Arc<Mutex<CancellationState>>,
+            lease_id: String,
+            generation: u64,
+        ) -> Result<Self, String> {
+            let key = LeaseKey {
+                lease_id,
+                generation,
+            };
+            cancellation
+                .lock()
+                .map_err(|_| "screen-use indicator cancellation state is poisoned".to_owned())?
+                .owners
+                .insert(key.clone());
+            Ok(Self { cancellation, key })
+        }
+    }
+
+    impl Drop for CleanupOwnerGuard {
+        fn drop(&mut self) {
+            let mut cancellation = self
+                .cancellation
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            cancellation.owners.remove(&self.key);
+            cancellation.requested.remove(&self.key);
         }
     }
 
     fn request_presentation_cancel(
         presenting: &Mutex<Option<PendingPresentation>>,
-        cancelled: &Mutex<Option<CancelledLease>>,
+        cancellation: &Mutex<CancellationState>,
         lease_id: &str,
         generation: u64,
     ) -> Result<bool, String> {
@@ -580,46 +664,50 @@ mod platform {
         let mut pending = presenting
             .lock()
             .map_err(|_| "screen-use indicator presentation state is poisoned".to_owned())?;
-        let mut stale = false;
         if let Some(pending) = pending.as_mut() {
-            if pending.lease_id != lease_id || pending.generation != generation {
-                if pending.generation >= generation {
-                    stale = true;
-                }
-            } else {
+            if pending.lease_id == lease_id && pending.generation == generation {
                 pending.cancelled = true;
             }
         }
         drop(pending);
-        if stale {
-            return Ok(false);
-        }
-        let mut cancelled = cancelled
-            .lock()
-            .map_err(|_| "screen-use indicator cancellation state is poisoned".to_owned())?;
-        if let Some(cancelled) = cancelled.as_ref() {
-            if cancelled.generation > generation
-                || (cancelled.generation == generation && cancelled.lease_id != lease_id)
-            {
-                return Ok(false);
-            }
-        }
-        *cancelled = Some(CancelledLease {
+        let key = LeaseKey {
             lease_id: lease_id.to_owned(),
             generation,
-        });
+        };
+        let mut cancellation = cancellation
+            .lock()
+            .map_err(|_| "screen-use indicator cancellation state is poisoned".to_owned())?;
+        if !cancellation.owners.contains(&key) {
+            return Ok(false);
+        }
+        cancellation.requested.insert(key);
         Ok(true)
     }
 
     fn cancellation_matches(
-        cancelled: &Mutex<Option<CancelledLease>>,
+        cancellation: &Mutex<CancellationState>,
         lease_id: &str,
         generation: u64,
     ) -> bool {
-        cancelled.lock().map_or(true, |cancelled| {
-            cancelled.as_ref().is_some_and(|cancelled| {
-                cancelled.lease_id == lease_id && cancelled.generation == generation
-            })
+        let key = LeaseKey {
+            lease_id: lease_id.to_owned(),
+            generation,
+        };
+        cancellation
+            .lock()
+            .map_or(true, |cancellation| cancellation.requested.contains(&key))
+    }
+
+    fn cleanup_completed_error(
+        handler: &LeaseLoss,
+        lease_id: &str,
+        generation: u64,
+        error: String,
+    ) -> Result<(), String> {
+        let completion = handler(lease_id, generation, LeaseLossReason::CleanupCompleted);
+        Err(match completion {
+            Ok(()) => error,
+            Err(completion) => format!("{error}; {completion}"),
         })
     }
 
@@ -995,7 +1083,7 @@ mod platform {
 
     unsafe fn register_refresh_observer(
         state: Weak<Mutex<State>>,
-        cancelled: Arc<Mutex<Option<CancelledLease>>>,
+        cancellation: Arc<Mutex<CancellationState>>,
     ) -> Result<RefreshRegistration, String> {
         let observer_class = refresh_observer_class()?;
         let default_center = msg_id0(
@@ -1019,7 +1107,7 @@ mod platform {
         let context = Box::into_raw(Box::new(RefreshContext {
             state,
             space_revision: Arc::clone(&space_revision),
-            cancelled,
+            cancellation,
         }));
         object_setInstanceVariable(
             observer,
@@ -1093,6 +1181,25 @@ mod platform {
 
             let lease_id = active.lease_id.clone();
             let generation = active.generation;
+            let cleanup_owner = match CleanupOwnerGuard::begin(
+                Arc::clone(&context.cancellation),
+                lease_id.clone(),
+                generation,
+            ) {
+                Ok(owner) => owner,
+                Err(_) => {
+                    let active = state
+                        .active
+                        .as_mut()
+                        .expect("active presentation was just checked");
+                    active.loss_notified = true;
+                    drop(state);
+                    if let Some(handler) = handler {
+                        let _ = handler(&lease_id, generation, LeaseLossReason::PresentationLost);
+                    }
+                    return;
+                }
+            };
 
             let refresh_outcome = (|| {
                 let active = state
@@ -1103,7 +1210,7 @@ mod platform {
                 loop {
                     // The marker is checked around every nested wait and immediately before a
                     // candidate can replace the active panels. A stale generation never matches.
-                    if cancellation_matches(&context.cancelled, &lease_id, generation) {
+                    if cancellation_matches(&context.cancellation, &lease_id, generation) {
                         return RefreshOutcome::Cancelled;
                     }
                     let refresh = active
@@ -1126,7 +1233,7 @@ mod platform {
                         }
                         if await_panels_visible(&active.panels, deadline).is_err() {
                             return if cancellation_matches(
-                                &context.cancelled,
+                                &context.cancellation,
                                 &lease_id,
                                 generation,
                             ) {
@@ -1135,7 +1242,7 @@ mod platform {
                                 RefreshOutcome::Lost(LeaseLossReason::PresentationLost)
                             };
                         }
-                        if cancellation_matches(&context.cancelled, &lease_id, generation) {
+                        if cancellation_matches(&context.cancellation, &lease_id, generation) {
                             return RefreshOutcome::Cancelled;
                         }
                         let final_topology = match topology_snapshot(refresh) {
@@ -1148,7 +1255,7 @@ mod platform {
                             && panels_match_topology(&active.panels, &final_topology)
                         {
                             return if cancellation_matches(
-                                &context.cancelled,
+                                &context.cancellation,
                                 &lease_id,
                                 generation,
                             ) {
@@ -1167,7 +1274,7 @@ mod platform {
                     let replacement = match make_visible_panels(&topology.frames, deadline) {
                         Ok(replacement) => replacement,
                         Err(mut failure) => {
-                            if cancellation_matches(&context.cancelled, &lease_id, generation) {
+                            if cancellation_matches(&context.cancellation, &lease_id, generation) {
                                 active.panels.append(&mut failure.retained_panels);
                                 return RefreshOutcome::Cancelled;
                             }
@@ -1180,7 +1287,7 @@ mod platform {
                             return RefreshOutcome::Lost(reason);
                         }
                     };
-                    if cancellation_matches(&context.cancelled, &lease_id, generation) {
+                    if cancellation_matches(&context.cancellation, &lease_id, generation) {
                         match remove_panels(replacement) {
                             Ok(()) => return RefreshOutcome::Cancelled,
                             Err(mut cleanup) => {
@@ -1198,7 +1305,7 @@ mod platform {
                             Ok(()) if Instant::now() < deadline => continue,
                             Ok(()) => {
                                 return if cancellation_matches(
-                                    &context.cancelled,
+                                    &context.cancellation,
                                     &lease_id,
                                     generation,
                                 ) {
@@ -1210,7 +1317,7 @@ mod platform {
                             Err(mut cleanup) => {
                                 active.panels.append(&mut cleanup.retained_panels);
                                 return if cancellation_matches(
-                                    &context.cancelled,
+                                    &context.cancellation,
                                     &lease_id,
                                     generation,
                                 ) {
@@ -1221,7 +1328,7 @@ mod platform {
                             }
                         }
                     }
-                    if cancellation_matches(&context.cancelled, &lease_id, generation) {
+                    if cancellation_matches(&context.cancellation, &lease_id, generation) {
                         match remove_panels(replacement) {
                             Ok(()) => return RefreshOutcome::Cancelled,
                             Err(mut cleanup) => {
@@ -1232,7 +1339,7 @@ mod platform {
                     }
                     let old = std::mem::replace(&mut active.panels, replacement);
                     let cleanup = remove_panels(old);
-                    if cancellation_matches(&context.cancelled, &lease_id, generation) {
+                    if cancellation_matches(&context.cancellation, &lease_id, generation) {
                         if let Err(mut cleanup) = cleanup {
                             active.panels.append(&mut cleanup.retained_panels);
                         }
@@ -1248,7 +1355,7 @@ mod platform {
                 }
             })();
 
-            match refresh_outcome {
+            let outcome = match refresh_outcome {
                 RefreshOutcome::Ready => return,
                 RefreshOutcome::Cancelled => {
                     let mut active = state
@@ -1259,7 +1366,14 @@ mod platform {
                         unregister_refresh_observer(refresh);
                     }
                     match remove_panels(active.panels) {
-                        Ok(()) => None,
+                        Ok(()) => handler.map(|handler| {
+                            (
+                                handler,
+                                lease_id,
+                                generation,
+                                LeaseLossReason::CleanupCompleted,
+                            )
+                        }),
                         Err(cleanup) => {
                             active.panels = cleanup.retained_panels;
                             active.loss_notified = true;
@@ -1283,7 +1397,9 @@ mod platform {
                     active.loss_notified = true;
                     handler.map(|handler| (handler, lease_id, generation, reason))
                 }
-            }
+            };
+            drop(cleanup_owner);
+            outcome
         };
 
         if let Some((handler, lease_id, generation, reason)) = loss {
