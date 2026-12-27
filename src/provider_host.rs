@@ -195,6 +195,12 @@ enum ScreenRequest<'a> {
     Action {
         auth: &'a str,
         lease_id: &'a str,
+        receipt: &'a str,
+        action: &'a ScreenAction,
+    },
+    Status {
+        auth: &'a str,
+        receipt: &'a str,
         action: &'a ScreenAction,
     },
     Release {
@@ -210,6 +216,17 @@ struct ScreenReply {
     ok: bool,
     #[serde(default)]
     error: String,
+    #[serde(default)]
+    receipt: String,
+    #[serde(default)]
+    status: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScreenOperation {
+    receipt: String,
+    action: ScreenAction,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -1630,6 +1647,14 @@ fn screen_reply(reply: ScreenReply, stage: &str) -> Result<(), String> {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn screen_action_reply(reply: ScreenReply, receipt: &str) -> Result<(), String> {
+    if reply.receipt != receipt || reply.status != "completed" {
+        return Err("LastCorp screen control returned an invalid action receipt".into());
+    }
+    screen_reply(reply, "the bounded action")
+}
+
 fn validate_screen_action(action: &ScreenAction) -> Result<(), String> {
     let coordinate = |value: i32| (-32_768..=32_768).contains(&value);
     match action {
@@ -1648,10 +1673,7 @@ fn validate_screen_action(action: &ScreenAction) -> Result<(), String> {
 }
 
 #[cfg(target_os = "macos")]
-async fn relay_screen_action(action: &ScreenAction) -> Result<Value, String> {
-    validate_screen_action(action)?;
-    let data = private_app_data().ok_or("Native host has no app state binding")?;
-    let state = read_screen_state(data)?;
+async fn open_screen(state: &ScreenState) -> Result<UnixStream, String> {
     let mut stream =
         tokio::time::timeout(Duration::from_secs(2), UnixStream::connect(&state.socket))
             .await
@@ -1663,6 +1685,56 @@ async fn relay_screen_action(action: &ScreenAction) -> Result<Value, String> {
         return Err("LastCorp screen-control process identity changed".into());
     }
     signed_process(pid, "com.edgevector.lastcorp.desktop")?;
+    Ok(stream)
+}
+
+fn screen_outcome(receipt: &str, outcome: &str, cleanup: &str) -> Value {
+    json!({
+        "screen_control": outcome,
+        "receipt": receipt,
+        "retry": "forbidden",
+        "cleanup": cleanup,
+    })
+}
+
+#[cfg(target_os = "macos")]
+async fn screen_status(
+    state: &ScreenState,
+    receipt: &str,
+    action: &ScreenAction,
+) -> Result<bool, String> {
+    let mut stream = open_screen(state).await?;
+    write_screen_frame(
+        &mut stream,
+        &ScreenRequest::Status {
+            auth: &state.auth,
+            receipt,
+            action,
+        },
+    )
+    .await?;
+    let reply = read_screen_frame(&mut stream).await?;
+    if reply.receipt != receipt {
+        return Err("LastCorp screen control returned the wrong action receipt".into());
+    }
+    let status = reply.status.clone();
+    screen_reply(reply, "the action receipt")?;
+    match status.as_str() {
+        "completed" => Ok(true),
+        "absent" => Ok(false),
+        _ => Err("LastCorp screen control returned an invalid receipt status".into()),
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn relay_screen_action(operation: &ScreenOperation) -> Result<Value, String> {
+    validate_screen_action(&operation.action)?;
+    if Uuid::parse_str(&operation.receipt).is_err() {
+        return Err("Screen-control action receipt is invalid".into());
+    }
+    let data = private_app_data().ok_or("Native host has no app state binding")?;
+    let state = read_screen_state(data)?;
+    let mut stream = open_screen(&state).await?;
 
     let lease_id = Uuid::new_v4().to_string();
     let expires_at_unix_ms: u64 = SystemTime::now()
@@ -1687,37 +1759,83 @@ async fn relay_screen_action(action: &ScreenAction) -> Result<Value, String> {
         &ScreenRequest::Action {
             auth: &state.auth,
             lease_id: &lease_id,
-            action,
+            receipt: &operation.receipt,
+            action: &operation.action,
         },
     )
     .await?;
-    screen_reply(read_screen_frame(&mut stream).await?, "the bounded action")?;
-    write_screen_frame(
+    let action_reply = match read_screen_frame(&mut stream).await {
+        Ok(reply) => reply,
+        Err(_) => {
+            drop(stream);
+            return match screen_status(&state, &operation.receipt, &operation.action).await {
+                Ok(true) => Ok(screen_outcome(&operation.receipt, "completed", "revoked")),
+                _ => Ok(screen_outcome(
+                    &operation.receipt,
+                    "unknown_no_retry",
+                    "uncertain",
+                )),
+            };
+        }
+    };
+    screen_action_reply(action_reply, &operation.receipt)?;
+    let release = match write_screen_frame(
         &mut stream,
         &ScreenRequest::Release {
             auth: &state.auth,
             lease_id: &lease_id,
         },
     )
-    .await?;
-    screen_reply(read_screen_frame(&mut stream).await?, "lease release")?;
-    Ok(json!({"screen_control":"completed"}))
+    .await
+    {
+        Ok(()) => read_screen_frame(&mut stream)
+            .await
+            .and_then(|reply| screen_reply(reply, "lease release")),
+        Err(error) => Err(error),
+    };
+    Ok(screen_outcome(
+        &operation.receipt,
+        "completed",
+        if release.is_ok() {
+            "released"
+        } else {
+            "uncertain"
+        },
+    ))
 }
 
 #[cfg(not(target_os = "macos"))]
-async fn relay_screen_action(_action: &ScreenAction) -> Result<Value, String> {
+async fn relay_screen_action(_operation: &ScreenOperation) -> Result<Value, String> {
     Err("Screen control is available only in signed LastCorp for macOS".into())
 }
 
 pub async fn screen_control(payload: Value) -> Result<Value, String> {
-    let action: ScreenAction =
-        serde_json::from_value(payload).map_err(|_| "Screen-control action is invalid")?;
-    validate_screen_action(&action)?;
-    native_call(
-        "screen_control",
-        serde_json::to_value(action).map_err(|_| "Cannot encode screen-control action")?,
-    )
-    .await
+    #[cfg(not(target_os = "macos"))]
+    return Err("Screen control is available only in signed LastCorp for macOS".into());
+
+    #[cfg(target_os = "macos")]
+    {
+        let action: ScreenAction =
+            serde_json::from_value(payload).map_err(|_| "Screen-control action is invalid")?;
+        validate_screen_action(&action)?;
+        let operation = ScreenOperation {
+            receipt: Uuid::new_v4().to_string(),
+            action,
+        };
+        let result = native_call(
+            "screen_control",
+            serde_json::to_value(&operation).map_err(|_| "Cannot encode screen-control action")?,
+        )
+        .await;
+        match result {
+            Ok(outcome) => Ok(outcome),
+            Err(_) => Ok(screen_outcome(
+                &operation.receipt,
+                "unknown_no_retry",
+                "uncertain",
+            )),
+        }
+    }
 }
 
 async fn native_call(operation: &str, payload: Value) -> Result<Value, String> {
@@ -1970,9 +2088,9 @@ async fn connection(
             )
             .await
         } else if request.operation == "screen_control" {
-            let action: ScreenAction = serde_json::from_value(payload.clone())
+            let operation: ScreenOperation = serde_json::from_value(payload.clone())
                 .map_err(|_| "Screen-control action is invalid")?;
-            relay_screen_action(&action).await
+            relay_screen_action(&operation).await
         } else {
             let result = native_app_host::start_coordinator(data, payload).await;
             // A failed response can follow a successful spawn. Reload the

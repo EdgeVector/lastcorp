@@ -76,6 +76,7 @@ mod platform {
 mod platform {
     use super::{LeaseLoss, LeaseLossReason, LeaseNotice, LeaseObserver};
     use serde::{Deserialize, Serialize};
+    use std::collections::HashMap;
     use std::ffi::{c_void, CString};
     use std::fs::OpenOptions;
     use std::io::{ErrorKind, Read, Write};
@@ -96,7 +97,7 @@ mod platform {
     const PROVIDER_REQUIREMENT: &str = "identifier \"com.edgevector.lastcorp\" and anchor apple generic and certificate leaf[subject.OU] = \"AMF33YZX7Z\"";
     const DESKTOP_REQUIREMENT: &str = "identifier \"com.edgevector.lastcorp.desktop\" and anchor apple generic and certificate leaf[subject.OU] = \"AMF33YZX7Z\"";
 
-    #[derive(Clone, Deserialize, Serialize)]
+    #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
     #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
     enum ScreenAction {
         MovePointer { x: i32, y: i32 },
@@ -116,6 +117,12 @@ mod platform {
         Action {
             auth: String,
             lease_id: String,
+            receipt: String,
+            action: ScreenAction,
+        },
+        Status {
+            auth: String,
+            receipt: String,
             action: ScreenAction,
         },
         Release {
@@ -129,16 +136,21 @@ mod platform {
             match self {
                 Self::Acquire { auth, .. }
                 | Self::Action { auth, .. }
+                | Self::Status { auth, .. }
                 | Self::Release { auth, .. } => auth,
             }
         }
     }
 
     #[derive(Serialize)]
-    struct Reply<'a> {
+    struct Reply {
         ok: bool,
-        #[serde(skip_serializing_if = "str::is_empty")]
-        error: &'a str,
+        #[serde(skip_serializing_if = "String::is_empty")]
+        error: String,
+        #[serde(skip_serializing_if = "String::is_empty")]
+        receipt: String,
+        #[serde(skip_serializing_if = "String::is_empty")]
+        status: String,
     }
 
     #[derive(Serialize, Deserialize)]
@@ -163,6 +175,7 @@ mod platform {
         poisoned: bool,
         generation: u64,
         lease: Option<Lease>,
+        receipts: HashMap<String, ScreenAction>,
     }
 
     struct Shared {
@@ -264,13 +277,24 @@ mod platform {
             &self,
             lease_id: &str,
             generation: u64,
+            receipt: &str,
             action: &ScreenAction,
         ) -> Result<(), String> {
+            if Uuid::parse_str(receipt).is_err() {
+                return Err("Screen-control action receipt is invalid".into());
+            }
             let failure = {
                 let mut admission = self
                     .admission
                     .lock()
                     .map_err(|_| "Screen-control admission is unavailable")?;
+                if let Some(recorded) = admission.receipts.get(receipt) {
+                    return if recorded == action {
+                        Ok(())
+                    } else {
+                        Err("Screen-control action receipt was reused".into())
+                    };
+                }
                 let permitted = admission.accepting && !admission.poisoned;
                 let lease = admission
                     .lease
@@ -290,6 +314,7 @@ mod platform {
                     match native_action(action) {
                         Ok(()) => {
                             lease.actions += 1;
+                            admission.receipts.insert(receipt.into(), action.clone());
                             return Ok(());
                         }
                         Err(error) => Some(error),
@@ -304,6 +329,21 @@ mod platform {
                     failure.unwrap_or_else(|| "Screen control was revoked".into())
                 ),
             })
+        }
+
+        fn status(&self, receipt: &str, action: &ScreenAction) -> Result<bool, String> {
+            if Uuid::parse_str(receipt).is_err() {
+                return Err("Screen-control action receipt is invalid".into());
+            }
+            let admission = self
+                .admission
+                .lock()
+                .map_err(|_| "Screen-control admission is unavailable")?;
+            match admission.receipts.get(receipt) {
+                Some(recorded) if recorded == action => Ok(true),
+                Some(_) => Err("Screen-control action receipt was reused".into()),
+                None => Ok(false),
+            }
         }
 
         fn revoke_generation(&self, lease_id: &str, generation: u64) -> Result<(), String> {
@@ -446,6 +486,7 @@ mod platform {
 
     pub fn begin(observer: Arc<dyn LeaseObserver>) -> Result<Controller, String> {
         signed_process(std::process::id() as libc::pid_t, DESKTOP_REQUIREMENT)?;
+        request_screen_control_access()?;
         let data = app_data()?;
         let state_path = data.join("screen-control.json");
         let socket_dir =
@@ -482,6 +523,7 @@ mod platform {
                 poisoned: false,
                 generation: 0,
                 lease: None,
+                receipts: HashMap::new(),
             }),
         });
         let weak_shared = Arc::downgrade(&shared);
@@ -582,6 +624,8 @@ mod platform {
             if !constant_time_equal(request.auth().as_bytes(), auth.as_bytes()) {
                 return Err("Screen-control authentication was lost".into());
             }
+            let mut reply_receipt = String::new();
+            let mut reply_status = String::new();
             let result = match request {
                 Request::Acquire {
                     lease_id,
@@ -598,10 +642,25 @@ mod platform {
                     })
                 }
                 Request::Action {
-                    lease_id, action, ..
+                    lease_id,
+                    receipt,
+                    action,
+                    ..
                 } if lease.key.as_ref().map(|(id, _)| id.as_str()) == Some(lease_id.as_str()) => {
                     let generation = lease.key.as_ref().expect("lease was just matched").1;
-                    lease.shared.action(&lease_id, generation, &action)
+                    reply_receipt = receipt.clone();
+                    lease
+                        .shared
+                        .action(&lease_id, generation, &receipt, &action)
+                        .map(|()| reply_status = "completed".into())
+                }
+                Request::Status {
+                    receipt, action, ..
+                } if lease.key.is_none() => {
+                    reply_receipt = receipt.clone();
+                    lease.shared.status(&receipt, &action).map(|completed| {
+                        reply_status = if completed { "completed" } else { "absent" }.into();
+                    })
                 }
                 Request::Release { lease_id, .. }
                     if lease.key.as_ref().map(|(id, _)| id.as_str()) == Some(lease_id.as_str()) =>
@@ -616,7 +675,9 @@ mod platform {
                     &mut stream,
                     &Reply {
                         ok: true,
-                        error: "",
+                        error: String::new(),
+                        receipt: reply_receipt,
+                        status: reply_status,
                     },
                 )?,
                 Err(error) => {
@@ -624,7 +685,9 @@ mod platform {
                         &mut stream,
                         &Reply {
                             ok: false,
-                            error: &error,
+                            error: error.clone(),
+                            receipt: reply_receipt,
+                            status: reply_status,
                         },
                     );
                     return Err(error);
@@ -905,17 +968,29 @@ mod platform {
 
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
+        static kCFBooleanTrue: Cf;
+        fn CFDictionaryCreate(
+            allocator: Cf,
+            keys: *const Cf,
+            values: *const Cf,
+            count: libc::c_long,
+            key_callbacks: Cf,
+            value_callbacks: Cf,
+        ) -> Cf;
         fn CFRelease(value: Cf);
     }
 
     #[link(name = "ApplicationServices", kind = "framework")]
     unsafe extern "C" {
+        static kAXTrustedCheckOptionPrompt: Cf;
         fn AXIsProcessTrusted() -> bool;
+        fn AXIsProcessTrustedWithOptions(options: Cf) -> bool;
     }
 
     #[link(name = "CoreGraphics", kind = "framework")]
     unsafe extern "C" {
         fn CGPreflightPostEventAccess() -> bool;
+        fn CGRequestPostEventAccess() -> bool;
         fn CGGetActiveDisplayList(max: u32, displays: *mut u32, count: *mut u32) -> i32;
         fn CGDisplayBounds(display: u32) -> Rect;
         fn CGEventCreateMouseEvent(source: Cf, kind: u32, point: Point, button: u32) -> Cf;
@@ -930,6 +1005,28 @@ mod platform {
         ) -> Cf;
         fn CGEventSetFlags(event: Cf, flags: u64);
         fn CGEventPost(location: u32, event: Cf);
+    }
+
+    fn request_screen_control_access() -> Result<(), String> {
+        unsafe {
+            let key = kAXTrustedCheckOptionPrompt;
+            let value = kCFBooleanTrue;
+            let options = CFDictionaryCreate(
+                std::ptr::null(),
+                &key,
+                &value,
+                1,
+                std::ptr::null(),
+                std::ptr::null(),
+            );
+            if options.is_null() {
+                return Err("Cannot request LastCorp Accessibility access".into());
+            }
+            let _ = AXIsProcessTrustedWithOptions(options);
+            CFRelease(options);
+        }
+        let _ = unsafe { CGRequestPostEventAccess() };
+        Ok(())
     }
 
     fn native_action(action: &ScreenAction) -> Result<(), String> {
