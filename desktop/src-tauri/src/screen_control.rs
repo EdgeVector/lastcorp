@@ -85,7 +85,7 @@ impl DropCleanup {
                     if state.controllers.is_empty() && state.closing {
                         return;
                     }
-                    state.controllers.drain(..).collect::<Vec<_>>()
+                    std::mem::take(&mut state.controllers)
                 };
                 for controller in controllers {
                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
