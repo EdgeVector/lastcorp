@@ -293,3 +293,7 @@ The provider host reads each finished run receipt once. Before, every check and 
 ## 0.20.4
 
 Every saved file opens inside the page. A file is text when its bytes are text, whatever its name, so patches and scripts show; before, only a fixed list of name endings counted. Images and PDFs show in the same dialog, and the link that left the page is gone. Schemas and stored files are unchanged.
+
+## 0.20.5
+
+The existing information panel shows the provider and model for each agent's current active route when the owner opens it, and says that the identity is unknown when no authoritative active route exists. The panel reads only the in-memory admitted route state, refreshes on demand and adds no persistent page clutter. Commands, schemas, keys, dependencies and stored files are unchanged.
