@@ -175,7 +175,7 @@ private struct ScanView: View {
             case .asking:
                 Spacer()
                 ProgressView()
-                    .tint(Palette.paper)
+                    .tint(Palette.lime)
                     .accessibilityLabel("Checking camera access")
                 Spacer()
             case .allowed:
@@ -204,9 +204,12 @@ private struct ScanView: View {
                     .multilineTextAlignment(.center)
                     .padding(.horizontal, 24)
             case .denied:
-                explanation("LastCorp may not use the camera. Allow the camera for LastCorp in Settings, or paste the code.")
+                explanation(
+                    "The camera is off for LastCorp",
+                    "Allow the camera for LastCorp in Settings, or paste the code."
+                )
             case .missing:
-                explanation("This device has no camera. Paste the code your Mac shows.")
+                explanation("No camera on this device", "Paste the code your Mac shows.")
             }
             Button("Paste a code instead", action: onPaste)
                 .buttonStyle(PlainInkButtonStyle())
@@ -227,16 +230,27 @@ private struct ScanView: View {
         .task { await askForCamera() }
     }
 
-    private func explanation(_ text: String) -> some View {
-        VStack {
+    private func explanation(_ title: String, _ text: String) -> some View {
+        VStack(spacing: 12) {
             Spacer()
+            Image(systemName: "camera.fill")
+                .font(.title2)
+                .foregroundStyle(Palette.lime)
+                .frame(width: 64, height: 64)
+                .background(Palette.charcoal2, in: Circle())
+                .padding(.bottom, 4)
+                .accessibilityHidden(true)
+            Text(title)
+                .font(.title3.weight(.bold))
+                .foregroundStyle(Palette.paper)
             Text(text)
                 .font(.body)
-                .foregroundStyle(Palette.paper)
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 32)
+                .foregroundStyle(Palette.dim)
             Spacer()
         }
+        .multilineTextAlignment(.center)
+        .padding(.horizontal, 32)
+        .accessibilityElement(children: .combine)
     }
 
     private func askForCamera() async {
@@ -304,7 +318,7 @@ final class ScannerController: UIViewController, AVCaptureMetadataOutputObjectsD
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = .black
+        view.backgroundColor = UIColor(Palette.charcoal2)
         guard let device = AVCaptureDevice.default(for: .video),
               let input = try? AVCaptureDeviceInput(device: device),
               capture.canAddInput(input)
@@ -442,6 +456,7 @@ private struct PasteView: View {
             .onDisappear { text = "" }
         }
         .tint(Palette.ink)
+        .preferredColorScheme(.light)
     }
 }
 

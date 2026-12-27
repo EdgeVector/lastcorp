@@ -329,9 +329,11 @@ struct ChatsView: View {
         VStack(spacing: 0) {
             StatusBarBand()
             VStack(spacing: 8) {
-                Text("Select a conversation")
-                    .font(.callout)
-                    .foregroundStyle(Palette.secondary)
+                EmptyNotice(
+                    systemImage: "bubble.left.and.bubble.right",
+                    title: "Select a conversation",
+                    detail: "Choose an agent from the list to read and reply."
+                )
                 if isWide, let showList {
                     Button("Show chats", action: showList)
                         .buttonStyle(.plain)
