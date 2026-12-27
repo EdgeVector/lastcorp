@@ -388,18 +388,20 @@ mod platform {
             })
         }
 
-        fn clear(&self, lease_id: &str) -> Result<(), String> {
+        fn clear(&self, lease_id: &str, generation: u64) -> Result<(), String> {
             let lease_id = lease_id.to_owned();
             let state = Arc::clone(&self.state);
             let presenting = Arc::clone(&self.presenting);
             run_on_main(&self.app, move || unsafe {
-                request_presentation_cancel(&presenting, &lease_id)?;
+                if !request_presentation_cancel(&presenting, &lease_id, generation)? {
+                    return Ok(());
+                }
                 let mut state = lock_state_for_main(&state)?;
                 let Some(active) = state.active.as_ref() else {
                     return Ok(());
                 };
-                if active.lease_id != lease_id {
-                    return Err("refusing to clear a different screen-control lease".to_owned());
+                if active.lease_id != lease_id || active.generation != generation {
+                    return Ok(());
                 }
                 let mut active = state.active.take().expect("active lease was just checked");
                 if let Some(refresh) = active.refresh.take() {
@@ -504,17 +506,18 @@ mod platform {
     fn request_presentation_cancel(
         presenting: &Mutex<Option<PendingPresentation>>,
         lease_id: &str,
-    ) -> Result<(), String> {
+        generation: u64,
+    ) -> Result<bool, String> {
         let mut pending = presenting
             .lock()
             .map_err(|_| "screen-use indicator presentation state is poisoned".to_owned())?;
-        if let Some(pending) = pending
-            .as_mut()
-            .filter(|pending| pending.lease_id == lease_id)
-        {
+        if let Some(pending) = pending.as_mut() {
+            if pending.lease_id != lease_id || pending.generation != generation {
+                return Ok(false);
+            }
             pending.cancelled = true;
         }
-        Ok(())
+        Ok(true)
     }
 
     unsafe fn screen_frames() -> Result<Vec<Rect>, String> {

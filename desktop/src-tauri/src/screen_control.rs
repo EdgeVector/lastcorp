@@ -23,7 +23,7 @@ pub type LeaseLoss = Arc<dyn Fn(&str, u64, LeaseLossReason) -> Result<(), String
 
 pub trait LeaseObserver: Send + Sync {
     fn show(&self, notice: &LeaseNotice) -> Result<(), String>;
-    fn clear(&self, lease_id: &str) -> Result<(), String>;
+    fn clear(&self, lease_id: &str, generation: u64) -> Result<(), String>;
     fn on_loss(&self, handler: LeaseLoss) -> Result<(), String>;
 }
 
@@ -413,7 +413,7 @@ mod platform {
             if !should_clear {
                 return Ok(());
             }
-            if let Err(error) = self.observer.clear(lease_id) {
+            if let Err(error) = self.observer.clear(lease_id, generation) {
                 if let Ok(mut admission) = self.admission.lock() {
                     admission.poisoned = true;
                 }
@@ -452,7 +452,7 @@ mod platform {
             if !should_clear {
                 return Err("Screen-control presenter reported an inactive lease".into());
             }
-            if let Err(error) = self.observer.clear(lease_id) {
+            if let Err(error) = self.observer.clear(lease_id, generation) {
                 if let Ok(mut admission) = self.admission.lock() {
                     admission.poisoned = true;
                 }
@@ -470,10 +470,13 @@ mod platform {
                     .lock()
                     .unwrap_or_else(|error| error.into_inner());
                 admission.accepting = false;
-                admission.lease.take().map(|lease| lease.id)
+                admission
+                    .lease
+                    .take()
+                    .map(|lease| (lease.id, lease.generation))
             };
-            if let Some(lease_id) = lease {
-                if self.observer.clear(&lease_id).is_err() {
+            if let Some((lease_id, generation)) = lease {
+                if self.observer.clear(&lease_id, generation).is_err() {
                     if let Ok(mut admission) = self.admission.lock() {
                         admission.poisoned = true;
                     }
