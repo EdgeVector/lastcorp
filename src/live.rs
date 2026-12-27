@@ -206,6 +206,18 @@ impl Live {
         })
     }
 
+    /// The newest nonempty response from the agent's running turn.
+    pub fn response(&self, id: &str) -> Option<String> {
+        self.with(|all| {
+            let now = all.get(id)?.back().filter(|now| now.ended.is_none())?;
+            now.steps
+                .iter()
+                .rev()
+                .find(|step| step.kind == "says" && !step.text.trim().is_empty())
+                .map(|step| step.text.clone())
+        })
+    }
+
     /// One line for the list of agents: the agent's own last words, else its last step.
     pub fn headline(&self, id: &str) -> Option<String> {
         self.with(|all| {
