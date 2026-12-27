@@ -529,8 +529,32 @@ mod platform {
             self.record_clear_result(
                 lease_id,
                 generation,
-                self.observer.clear(lease_id, generation),
+                self.clear_observer(lease_id, generation),
             )
+        }
+
+        fn clear_observer(&self, lease_id: &str, generation: u64) -> Result<LeaseClear, String> {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.observer.clear(lease_id, generation)
+            })) {
+                Ok(result) => result,
+                Err(_) => {
+                    // Contain a presenter panic before a consuming Controller::stop can unwind
+                    // into Controller::drop and re-enter this exact outstanding cleanup. The
+                    // durable cleanup owner can then keep retrying without losing the controller.
+                    let key = (lease_id.to_owned(), generation);
+                    let mut admission = self
+                        .admission
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    admission.deferred_clears.insert(key.clone());
+                    admission.uncertain_clears.insert(key);
+                    admission.poisoned = true;
+                    drop(admission);
+                    self.cleanup_changed.notify_all();
+                    Err("Visible screen-control lease cleanup panicked".into())
+                }
+            }
         }
 
         fn record_clear_result(
@@ -636,7 +660,7 @@ mod platform {
             self.record_clear_result(
                 lease_id,
                 generation,
-                self.observer.clear(lease_id, generation),
+                self.clear_observer(lease_id, generation),
             )
             .map_err(|error| {
                 format!("Lost screen-control presentation could not be cleared: {error}")
@@ -660,7 +684,7 @@ mod platform {
                 let _ = self.record_clear_result(
                     &lease_id,
                     generation,
-                    self.observer.clear(&lease_id, generation),
+                    self.clear_observer(&lease_id, generation),
                 );
             }
 
@@ -693,7 +717,7 @@ mod platform {
                     let _ = self.record_clear_result(
                         &lease_id,
                         generation,
-                        self.observer.clear(&lease_id, generation),
+                        self.clear_observer(&lease_id, generation),
                     );
                 }
             }
