@@ -289,3 +289,7 @@ A turn asks the provider host again for up to 15 seconds before it gives up, and
 ## 0.20.3
 
 The provider host reads each finished run receipt once. Before, every check and every turn read all kept receipts again, one after the other, so many agents starting together waited for each other. Schemas and stored files are unchanged.
+
+## 0.20.4
+
+Every saved file opens inside the page. A file is text when its bytes are text, whatever its name, so patches and scripts show; before, only a fixed list of name endings counted. Images and PDFs show in the same dialog, and the link that left the page is gone. Schemas and stored files are unchanged.
