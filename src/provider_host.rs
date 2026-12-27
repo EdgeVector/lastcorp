@@ -19,7 +19,9 @@ use std::sync::{
     atomic::{AtomicI32, AtomicUsize, Ordering},
     Arc, Mutex, OnceLock,
 };
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
+#[cfg(target_os = "macos")]
+use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{watch, Semaphore};
@@ -40,8 +42,11 @@ const LABEL: &str = "com.lastdb.lastcorp.provider-host";
 const MAX_COORDINATORS: usize = 256;
 /// The kind of a frame that carries one step of a turn that is still running.
 const PROGRESS: &str = "progress";
+#[cfg(target_os = "macos")]
 const SCREEN_PROTOCOL: u32 = 1;
+#[cfg(target_os = "macos")]
 const SCREEN_LEASE_MS: u64 = 5_000;
+#[cfg(target_os = "macos")]
 const SCREEN_WIRE_LIMIT: usize = 4 * 1024;
 static PRIVATE_APP_DATA: OnceLock<PathBuf> = OnceLock::new();
 static PROCESS_IDENTITY: OnceLock<ProcessIdentity> = OnceLock::new();
@@ -168,6 +173,7 @@ enum ScreenAction {
     Scroll { delta_y: i32 },
 }
 
+#[cfg(target_os = "macos")]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ScreenState {
@@ -177,6 +183,7 @@ struct ScreenState {
     auth: String,
 }
 
+#[cfg(target_os = "macos")]
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum ScreenRequest<'a> {
@@ -196,6 +203,7 @@ enum ScreenRequest<'a> {
     },
 }
 
+#[cfg(target_os = "macos")]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ScreenReply {
@@ -1530,10 +1538,12 @@ impl Drop for Active {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn screen_state_path(data: &Path) -> PathBuf {
     data.join("screen-control.json")
 }
 
+#[cfg(target_os = "macos")]
 fn read_screen_state(data: &Path) -> Result<ScreenState, String> {
     let file = OpenOptions::new()
         .read(true)
@@ -1569,6 +1579,7 @@ fn read_screen_state(data: &Path) -> Result<ScreenState, String> {
     Ok(state)
 }
 
+#[cfg(target_os = "macos")]
 async fn write_screen_frame<T: Serialize>(
     stream: &mut UnixStream,
     value: &T,
@@ -1586,6 +1597,7 @@ async fn write_screen_frame<T: Serialize>(
     .map_err(|_| "LastCorp screen-control connection ended".into())
 }
 
+#[cfg(target_os = "macos")]
 async fn read_screen_frame(stream: &mut UnixStream) -> Result<ScreenReply, String> {
     tokio::time::timeout(Duration::from_secs(2), async {
         let length = stream
@@ -1607,6 +1619,7 @@ async fn read_screen_frame(stream: &mut UnixStream) -> Result<ScreenReply, Strin
     .map_err(|_| "LastCorp screen control did not answer")?
 }
 
+#[cfg(target_os = "macos")]
 fn screen_reply(reply: ScreenReply, stage: &str) -> Result<(), String> {
     if reply.ok {
         Ok(())
@@ -1652,7 +1665,7 @@ async fn relay_screen_action(action: &ScreenAction) -> Result<Value, String> {
     signed_process(pid, "com.edgevector.lastcorp.desktop")?;
 
     let lease_id = Uuid::new_v4().to_string();
-    let expires_at_unix_ms = SystemTime::now()
+    let expires_at_unix_ms: u64 = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| "Cannot establish screen-control lease time")?
         .as_millis()
