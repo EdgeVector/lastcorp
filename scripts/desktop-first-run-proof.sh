@@ -277,7 +277,7 @@ ai="the app ran OpenAI's installer ($codex_version, signed by OpenAI) and starte
 # The other three programs. The page offers them when the installed LastCorp can run turns
 # with them; the machine pressed them all the same, to show that each maker's installer and
 # sign-in command work from this app on a Mac that never had them.
-jq -e '.ai_programs == ["codex"]' "$status" >/dev/null || fail "the page offers programs that this LastCorp cannot use: $(jq -c '.ai_programs' "$status")"
+jq -e '.ai_programs == ["codex", "claude", "agy", "grok"]' "$status" >/dev/null || fail "the page offers programs that this LastCorp cannot use: $(jq -c '.ai_programs' "$status")"
 others=""
 for entry in "claude:Q6L2SF6YDW:Anthropic" "agy:EQHXZ8M8AV:Google" "grok:5Y6N3AJ54S:xAI"; do
   name="${entry%%:*}"; rest="${entry#*:}"; team="${rest%%:*}"; maker="${rest#*:}"
