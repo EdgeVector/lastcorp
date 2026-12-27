@@ -11,7 +11,7 @@ use crate::board::{self, first_line, present_boss, DETAIL, LINE, RESULT};
 use crate::company::{self, error, Agent, LEFT, OWNER};
 use crate::lastdb::{mutation, LastDbClient, LastDbError, StoredRecord};
 use crate::schemas::SCHEMA_PROJECT;
-use crate::time_util::{format_rfc3339_millis, now_epoch_ms};
+use crate::time_util::{format_rfc3339_millis, now_epoch_ms, parse_rfc3339_millis};
 use lastdb_app_client::WriteItem;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -89,7 +89,7 @@ impl Project {
     }
 }
 
-fn project_from(row: &StoredRecord) -> Result<Project, LastDbError> {
+pub fn project_from(row: &StoredRecord) -> Result<Project, LastDbError> {
     serde_json::from_value(row.record.clone())
         .map_err(|_| error(500, "project_invalid", "A project record is invalid"))
 }
@@ -119,6 +119,24 @@ pub async fn tie_card(db: &LastDbClient, id: &str, board: &str) -> Result<WriteI
         mutation::key(id),
         p.record()?,
         &revision,
+    ))
+}
+
+/// A finished card can still become part of a project of the same employee, but not when it was
+/// finished before the project started: `board::finished_of` reads back to that start.
+pub async fn check_finished_in(db: &LastDbClient, card: &board::Card) -> Result<(), LastDbError> {
+    let (p, _) = read(db, &card.project).await?;
+    let at = |text: &str| parse_rfc3339_millis(text).unwrap_or_default();
+    if p.driver == card.board && at(&card.moved_at) >= at(&p.created_at) {
+        return Ok(());
+    }
+    Err(error(
+        409,
+        "not_on_that_project",
+        format!(
+            "{} was finished before {} started, or is not on its driver's board; name it in the project's result instead",
+            card.card_id, card.project
+        ),
     ))
 }
 
@@ -331,7 +349,7 @@ pub async fn submit(
             body.push_str(&format!("\n\nLink: {}", p.link));
         }
         body.push_str(&if reviewer == OWNER {
-            "\n\nAccept it or send it back on the Boards page.".to_string()
+            "\n\nAccept it or send it back on the Work page.".to_string()
         } else {
             format!("\n\nCheck it against \"done when\" yourself, then use project_review on {id}: complete, or back with what is missing.")
         });
@@ -654,4 +672,14 @@ pub fn reason(raw: &str) -> Result<&str, LastDbError> {
 
 pub fn views(projects: &[Project]) -> Vec<Value> {
     projects.iter().map(|p| json!(p)).collect()
+}
+
+/// As `views`, and how many cards of each project are finished. `cards` are the drivers' cards.
+pub fn views_with_progress(projects: &[Project], cards: &[board::Card]) -> Vec<Value> {
+    let mut views = views(projects);
+    for (v, p) in views.iter_mut().zip(projects) {
+        let done = |c: &&board::Card| c.project == p.project_id && !c.is_open();
+        v["cards_done"] = json!(cards.iter().filter(done).count());
+    }
+    views
 }
