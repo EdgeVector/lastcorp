@@ -78,7 +78,10 @@ function captureDrafts(exceptProviderId) {
     const enabled = card.querySelector('[data-role="enabled"]');
     if (enabled && enabled.checked !== provider.enabled) draft.enabled = enabled.checked;
     card.querySelectorAll("select[data-tier]").forEach(select => {
-      if (!select.disabled && select.value !== select.dataset.original) {
+      const selected = select.selectedOptions[0];
+      if (select.dataset.unsavedDraft !== undefined && (select.disabled || selected?.disabled)) {
+        draft.models[select.dataset.tier] = select.dataset.unsavedDraft;
+      } else if (!select.disabled && select.value !== select.dataset.original) {
         draft.models[select.dataset.tier] = select.value;
       }
     });
@@ -99,11 +102,15 @@ function restoreDrafts(drafts) {
     Object.entries(draft.models).forEach(([tier, value]) => {
       const select = [...card.querySelectorAll("select[data-tier]")]
         .find(item => item.dataset.tier === tier);
-      if (!select || select.disabled) return;
-      if (![...select.options].some(option => option.value === value)) {
-        const preserved = new Option(`Unsaved choice (select a current model): ${value}`, value, true, true);
+      if (!select) return;
+      if (![...select.options].some(option => option.value === value && !option.disabled)) {
+        const preserved = new Option(`Unsaved draft (not saved or used by the backend): ${value}`, value, true, true);
         preserved.disabled = true;
         select.add(preserved, 0);
+        select.dataset.unsavedDraft = value;
+        if (select.disabled) {
+          select.nextElementSibling.textContent = `Unsaved draft retained; not saved or used by the backend. ${select.nextElementSibling.textContent}`;
+        }
       }
       select.value = value;
     });
@@ -203,7 +210,7 @@ async function saveProvider(provider, card, button) {
   if (enabled !== provider.enabled) payload.enabled = enabled;
   const models = {};
   card.querySelectorAll("select[data-tier]").forEach(select => {
-    if (!select.disabled && select.value !== select.dataset.original) models[select.dataset.tier] = select.value;
+    if (!select.disabled && !select.selectedOptions[0]?.disabled && select.value !== select.dataset.original) models[select.dataset.tier] = select.value;
   });
   if (Object.keys(models).length) payload.models = models;
   if (payload.enabled === undefined && !payload.models) return showStatus("Nothing changed.", false);
