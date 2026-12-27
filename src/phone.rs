@@ -433,7 +433,7 @@ impl Phones {
         }
     }
 
-    /// The phones that hold the chat database, oldest first: every member other than this
+    /// The phones that hold the chat database, newest first: every member other than this
     /// computer whose grant is or was renewed. The list comes from the grants, which only
     /// this computer writes, so a phone cannot leave it or add to it. A hello record gives
     /// only the time of the connection. A phone is removed when its renewal has ended.
@@ -473,7 +473,7 @@ impl Phones {
             .collect();
         // A removed member that never said hello was a code that no phone used.
         list.retain(|(connected_at, _, removed)| !removed || !connected_at.is_empty());
-        list.sort();
+        list.sort_by(|left, right| right.0.cmp(&left.0));
         Ok(list
             .into_iter()
             .map(|(connected_at, side, removed)| {
