@@ -1,9 +1,10 @@
 //! The roster, and each agent's state and summary on its side `a` thread.
 use super::records::{text, thread_fields, ROSTER_RANGE, SIDE_AGENT};
 use super::{Bridge, Roster, State, Status};
-use crate::company::{self, Agent, LEFT};
+use crate::company::{self, Agent, LEFT, WORKING};
 use crate::lastdb::mutation::Fields;
 use crate::lastdb::LastDbError;
+use crate::live::Live;
 use crate::schemas::{SCHEMA_CHAT_ROSTER, SCHEMA_CHAT_THREAD};
 use crate::time_util::{format_rfc3339_millis, now_epoch_ms, now_rfc3339};
 use serde_json::{json, Value};
@@ -25,9 +26,22 @@ impl Status {
 
 /// The state word, the summary and the headline that an agent's side `a` thread shows.
 pub(super) fn status_of(agent: &Agent) -> Status {
+    selected_status(agent, None)
+}
+
+fn selected_status(agent: &Agent, live: Option<&Live>) -> Status {
+    let persisted = if agent.summary.trim().is_empty() {
+        &agent.headline
+    } else {
+        &agent.summary
+    };
+    let summary = live
+        .filter(|_| agent.state == WORKING)
+        .and_then(|live| live.response(&agent.id))
+        .unwrap_or_else(|| persisted.clone());
     Status {
         state: agent.state.clone(),
-        summary: agent.summary.chars().take(500).collect(),
+        summary: summary.chars().take(500).collect(),
         headline: agent.headline.chars().take(90).collect(),
     }
 }
@@ -103,13 +117,13 @@ impl Bridge {
 
     /// Bring the roster and each agent's status on its side `a` thread up to the listed
     /// agents. Only a value that differs from the stored one is written.
-    pub(super) async fn sync_status(&self, st: &mut State) -> Result<(), LastDbError> {
+    pub(super) async fn sync_status(&self, live: &Live, st: &mut State) -> Result<(), LastDbError> {
         self.sync_roster(st, None).await?;
         let stale: Vec<(String, Status)> = st
             .agents
             .iter()
             .flatten()
-            .map(|a| (a.id.clone(), status_of(a)))
+            .map(|a| (a.id.clone(), selected_status(a, Some(live))))
             .filter(|(id, want)| st.status.get(id) != Some(want))
             .collect();
         if stale.is_empty() {
