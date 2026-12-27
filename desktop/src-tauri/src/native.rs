@@ -348,14 +348,17 @@ fn show_settings(app: &AppHandle) {
     let Some(window) = app.get_webview_window(WINDOW) else {
         return;
     };
+    let at_settings = window.url().is_ok_and(|url| url.path() == "/settings");
     app.state::<PendingInbox>()
         .0
         .store(false, Ordering::Relaxed);
-    if let Some(mut url) = flow::page(app).and_then(|(page, _)| Url::parse(&page).ok()) {
-        url.set_path("/settings");
-        url.set_query(None);
-        url.set_fragment(None);
-        let _ = window.navigate(url);
+    if !at_settings {
+        if let Some(mut url) = flow::page(app).and_then(|(page, _)| Url::parse(&page).ok()) {
+            url.set_path("/settings");
+            url.set_query(None);
+            url.set_fragment(None);
+            let _ = window.navigate(url);
+        }
     }
     let _ = window.unminimize();
     let _ = window.show();
