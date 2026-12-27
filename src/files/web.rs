@@ -44,7 +44,9 @@ async fn download(State(db): State<LastDbClient>, Path(id): Path<String>) -> Res
     response(&db, &id, true).await.unwrap_or_else(fail)
 }
 
-fn media_type(name: &str) -> &'static str {
+/// A name does not have to say that a file is text: a patch, a script and a file without an
+/// extension are text too. A file is binary only if its bytes are not text.
+fn media_type(name: &str, data: &[u8]) -> &'static str {
     match name
         .rsplit('.')
         .next()
@@ -57,17 +59,14 @@ fn media_type(name: &str) -> &'static str {
         "png" => "image/png",
         "gif" => "image/gif",
         "webp" => "image/webp",
-        "md" | "markdown" | "txt" | "log" | "csv" | "tsv" | "json" | "yaml" | "yml" | "toml"
-        | "xml" | "html" | "htm" | "svg" | "rs" | "py" | "js" | "ts" | "css" => {
-            "text/plain; charset=utf-8"
-        }
+        _ if !data.contains(&0) && std::str::from_utf8(data).is_ok() => "text/plain; charset=utf-8",
         _ => "application/octet-stream",
     }
 }
 
 async fn response(db: &LastDbClient, id: &str, download: bool) -> Result<Response> {
     let (doc, data) = load(db, id).await?;
-    let media = media_type(&doc.name);
+    let media = media_type(&doc.name, &data);
     let mode = if download || media == "application/octet-stream" {
         "attachment"
     } else {
