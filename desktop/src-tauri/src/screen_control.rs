@@ -107,7 +107,7 @@ mod platform {
 mod platform {
     use super::{LeaseLoss, LeaseLossReason, LeaseNotice, LeaseObserver};
     use serde::{Deserialize, Serialize};
-    use std::collections::HashMap;
+    use std::collections::{HashMap, VecDeque};
     use std::ffi::{c_void, CString};
     use std::fs::OpenOptions;
     use std::io::{ErrorKind, Read, Write};
@@ -124,6 +124,7 @@ mod platform {
     const PROTOCOL: u32 = 1;
     const WIRE_LIMIT: usize = 4 * 1024;
     const MAX_LEASE: Duration = Duration::from_secs(10);
+    const MAX_COMPLETED_RECEIPTS: usize = 64;
     const IDLE_READ: Duration = Duration::from_secs(5);
     const PROVIDER_REQUIREMENT: &str = "identifier \"com.edgevector.lastcorp\" and anchor apple generic and certificate leaf[subject.OU] = \"AMF33YZX7Z\"";
     const DESKTOP_REQUIREMENT: &str = "identifier \"com.edgevector.lastcorp.desktop\" and anchor apple generic and certificate leaf[subject.OU] = \"AMF33YZX7Z\"";
@@ -207,6 +208,7 @@ mod platform {
         generation: u64,
         lease: Option<Lease>,
         receipts: HashMap<String, ScreenAction>,
+        receipt_order: VecDeque<String>,
     }
 
     struct Shared {
@@ -346,6 +348,12 @@ mod platform {
                         Ok(()) => {
                             lease.actions += 1;
                             admission.receipts.insert(receipt.into(), action.clone());
+                            admission.receipt_order.push_back(receipt.into());
+                            if admission.receipt_order.len() > MAX_COMPLETED_RECEIPTS {
+                                if let Some(expired) = admission.receipt_order.pop_front() {
+                                    admission.receipts.remove(&expired);
+                                }
+                            }
                             return Ok(());
                         }
                         Err(error) => Some(error),
@@ -522,21 +530,21 @@ mod platform {
         let state_path = data.join("screen-control.json");
         let socket_dir =
             PathBuf::from("/tmp").join(format!("lastcorp-screen-{}", Uuid::new_v4().simple()));
+        let auth = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         std::fs::DirBuilder::new()
             .mode(0o700)
             .create(&socket_dir)
             .map_err(|_| "Cannot create private screen-control socket directory")?;
-        let socket = socket_dir.join("broker.sock");
-        let listener = match UnixListener::bind(&socket) {
-            Ok(listener) => listener,
-            Err(_) => {
-                let _ = std::fs::remove_dir(&socket_dir);
-                return Err("Cannot bind private screen-control socket".into());
-            }
+        let cleanup = Cleanup {
+            state: state_path.clone(),
+            socket_dir: socket_dir.clone(),
+            auth: auth.clone(),
         };
+        let socket = socket_dir.join("broker.sock");
+        let listener =
+            UnixListener::bind(&socket).map_err(|_| "Cannot bind private screen-control socket")?;
         std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))
             .map_err(|_| "Cannot protect private screen-control socket")?;
-        let auth = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         let state = EndpointState {
             protocol: PROTOCOL,
             pid: std::process::id(),
@@ -555,6 +563,7 @@ mod platform {
                 generation: 0,
                 lease: None,
                 receipts: HashMap::new(),
+                receipt_order: VecDeque::new(),
             }),
         });
         let weak_shared = Arc::downgrade(&shared);
@@ -565,9 +574,6 @@ mod platform {
                 .lose(lease_id, generation, reason)
         });
         if let Err(error) = shared.observer.on_loss(loss) {
-            let _ = std::fs::remove_file(&state_path);
-            let _ = std::fs::remove_file(&socket);
-            let _ = std::fs::remove_dir(&socket_dir);
             return Err(format!(
                 "Cannot register screen-control presentation loss: {error}"
             ));
@@ -575,17 +581,11 @@ mod platform {
         let shutdown = Arc::new(AtomicBool::new(false));
         let run_shared = shared.clone();
         let run_shutdown = shutdown.clone();
-        let run_state = state_path.clone();
-        let run_dir = socket_dir.clone();
         let run_auth = auth.clone();
         let thread = std::thread::Builder::new()
             .name("lastcorp-screen-control".into())
             .spawn(move || {
-                let _cleanup = Cleanup {
-                    state: run_state,
-                    socket_dir: run_dir,
-                    auth: run_auth.clone(),
-                };
+                let _cleanup = cleanup;
                 while !run_shutdown.load(Ordering::SeqCst) {
                     let Ok((stream, _)) = listener.accept() else {
                         break;
