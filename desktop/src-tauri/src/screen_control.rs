@@ -29,8 +29,13 @@ pub enum LeaseClear {
     Uncertain,
 }
 
+pub enum LeasePresentationError {
+    Failed(String),
+    Uncertain(String),
+}
+
 pub trait LeaseObserver: Send + Sync {
-    fn show(&self, notice: &LeaseNotice) -> Result<(), String>;
+    fn show(&self, notice: &LeaseNotice) -> Result<(), LeasePresentationError>;
     fn clear(&self, lease_id: &str, generation: u64) -> Result<LeaseClear, String>;
     fn on_loss(&self, handler: LeaseLoss) -> Result<(), String>;
 }
@@ -214,7 +219,9 @@ mod platform {
 
 #[cfg(target_os = "macos")]
 mod platform {
-    use super::{LeaseClear, LeaseLoss, LeaseLossReason, LeaseNotice, LeaseObserver};
+    use super::{
+        LeaseClear, LeaseLoss, LeaseLossReason, LeaseNotice, LeaseObserver, LeasePresentationError,
+    };
     use serde::{Deserialize, Serialize};
     use std::collections::{HashMap, HashSet, VecDeque};
     use std::ffi::{c_void, CString};
@@ -385,10 +392,18 @@ mod platform {
             let mut presentation = notice.clone();
             presentation.generation = generation;
             if let Err(error) = self.observer.show(&presentation) {
-                let clear = self.revoke_generation(&notice.lease_id, generation);
-                return Err(match clear {
-                    Ok(()) => error,
-                    Err(clear) => format!("{error}; {clear}"),
+                return Err(match error {
+                    LeasePresentationError::Failed(error) => {
+                        let clear = self.revoke_generation(&notice.lease_id, generation);
+                        match clear {
+                            Ok(()) => error,
+                            Err(clear) => format!("{error}; {clear}"),
+                        }
+                    }
+                    LeasePresentationError::Uncertain(error) => {
+                        self.record_presentation_uncertainty(&notice.lease_id, generation);
+                        error
+                    }
                 });
             }
 
@@ -499,6 +514,26 @@ mod platform {
 
         fn revoke_generation(&self, lease_id: &str, generation: u64) -> Result<(), String> {
             self.revoke_matching(lease_id, generation)
+        }
+
+        fn record_presentation_uncertainty(&self, lease_id: &str, generation: u64) {
+            let key = (lease_id.to_owned(), generation);
+            let mut admission = self
+                .admission
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if admission
+                .lease
+                .as_ref()
+                .is_some_and(|lease| lease.id == lease_id && lease.generation == generation)
+            {
+                admission.lease = None;
+            }
+            admission.deferred_clears.remove(&key);
+            admission.uncertain_clears.insert(key);
+            admission.poisoned = true;
+            drop(admission);
+            self.cleanup_changed.notify_all();
         }
 
         fn revoke_matching(&self, lease_id: &str, generation: u64) -> Result<(), String> {

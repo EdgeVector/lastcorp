@@ -9,7 +9,9 @@ use std::sync::Arc;
 
 use tauri::AppHandle;
 
-use crate::screen_control::{LeaseClear, LeaseLoss, LeaseLossReason, LeaseNotice, LeaseObserver};
+use crate::screen_control::{
+    LeaseClear, LeaseLoss, LeaseLossReason, LeaseNotice, LeaseObserver, LeasePresentationError,
+};
 
 /// Construct the broker's screen-use presenter.
 pub fn observer(app: &AppHandle) -> Result<Arc<dyn LeaseObserver>, String> {
@@ -291,7 +293,7 @@ mod platform {
             Ok(())
         }
 
-        fn show(&self, lease: &LeaseNotice) -> Result<(), String> {
+        fn show(&self, lease: &LeaseNotice) -> Result<(), LeasePresentationError> {
             let lease_id = lease.lease_id.clone();
             let generation = lease.generation;
             // Expiry and every other loss path are broker-owned. Mirroring a timer here could hide
@@ -478,7 +480,12 @@ mod platform {
                     None => Ok(()),
                 }
             })
-            .map_err(MainThreadFailure::into_message)
+            .map_err(|error| match error {
+                MainThreadFailure::Panicked => LeasePresentationError::Uncertain(
+                    "the screen-use indicator AppKit presentation panicked".to_owned(),
+                ),
+                error => LeasePresentationError::Failed(error.into_message()),
+            })
         }
 
         fn clear(&self, lease_id: &str, generation: u64) -> Result<LeaseClear, String> {
