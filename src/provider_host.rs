@@ -1643,7 +1643,7 @@ fn screen_reply(reply: &ScreenReply, stage: &str) -> Result<(), String> {
     } else if reply.error.is_empty() {
         Err(format!("LastCorp screen control refused {stage}"))
     } else {
-        Err(reply.error)
+        Err(reply.error.clone())
     }
 }
 
