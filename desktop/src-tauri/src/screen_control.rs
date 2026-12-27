@@ -38,10 +38,7 @@ struct Lifecycle {
 
 impl ScreenControl {
     pub fn stop(&self, finished: impl FnOnce() + Send + 'static) -> bool {
-        let mut lifecycle = self
-            .inner
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let mut lifecycle = self.inner.lock().unwrap_or_else(|error| error.into_inner());
         if lifecycle.controller.is_none() {
             return lifecycle.stopping;
         }
