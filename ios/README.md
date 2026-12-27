@@ -28,6 +28,7 @@ Removed: the recovery phrase screen and the screen that showed the phone's key a
 
 ## Screens
 
+- **Opening**: the logo on charcoal, first as the launch screen (`LastCorp-Info.plist`), then as a view that adds a line of text at the same place.
 - **Welcome**, **Scan**, **Paste a code** and **Connecting**: the first run, described above.
 - **Chats**: one row per agent of the roster, in the roster's order (the CEO first, then the others as they were hired), with the newest message, its time and an unread count. Filters: All, Needs you (unread), Working. The system's split view shows the list beside the open conversation where there is room, such as the open screen of an iPhone Duo, and one of them where there is not. On an open iPhone Duo held upright the list closes when a conversation opens and an arrow brings it back, and the headers sit beside the clock. What is open stays open when the phone is folded or opened. Build with Xcode 27.1 or later: an app built with an older SDK does not fill the open screen.
 - **Conversation**: the messages of every side, a "Working" bubble while the agent works, and a composer.

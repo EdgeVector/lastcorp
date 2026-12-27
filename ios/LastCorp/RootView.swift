@@ -8,22 +8,7 @@ struct RootView: View {
         Group {
             switch model.stage {
             case .starting:
-                ZStack {
-                    Palette.charcoal.ignoresSafeArea()
-                    VStack(spacing: 12) {
-                        ProgressView()
-                            .tint(Palette.lime)
-                            .accessibilityHidden(true)
-                        Text("Opening LastDB")
-                            .font(.headline)
-                            .foregroundStyle(Palette.paper)
-                        Text("Getting your company ready")
-                            .font(.callout)
-                            .foregroundStyle(Palette.dim)
-                    }
-                    .accessibilityElement(children: .combine)
-                    .accessibilityLabel("Opening LastDB. Getting your company ready.")
-                }
+                OpeningView()
             case .welcome:
                 WelcomeView()
             case .connecting:
@@ -35,16 +20,39 @@ struct RootView: View {
             }
         }
         .tint(Palette.ink)
-        // The opening screen and chats have charcoal under the status bar and no navigation bar
-        // to color it, so the window prefers dark there for light status bar text.
-        .preferredColorScheme(
-            model.stage == .starting || model.stage == .ready ? .dark : .light
-        )
+        // Every screen has charcoal under the status bar, so the window prefers dark for light
+        // status bar text. The light views set their own scheme.
+        .preferredColorScheme(.dark)
         .task { await model.start() }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
                 Task { await model.refresh() }
             }
         }
+    }
+}
+
+/// The launch screen with a line under the logo. The logo has the size and the place it has on
+/// the launch screen (`LastCorp-Info.plist`), so nothing jumps when this view takes over.
+private struct OpeningView: View {
+    var body: some View {
+        ZStack {
+            Palette.charcoal
+            Image("Logo")
+                .overlay(alignment: .top) {
+                    VStack(spacing: 14) {
+                        Text("Opening your company")
+                            .font(.headline)
+                            .foregroundStyle(Palette.paper)
+                        ProgressView()
+                            .tint(Palette.lime)
+                    }
+                    .frame(width: 280)
+                    .offset(y: 132)
+                }
+        }
+        .ignoresSafeArea()
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Opening your company")
     }
 }

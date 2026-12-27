@@ -51,6 +51,30 @@ struct ConversationView: View {
         var isEnd: Bool { visible.maxY >= content.height - 40 }
     }
 
+    /// What an open conversation shows before its messages are read, and when it has none.
+    @ViewBuilder
+    private var placeholder: some View {
+        if !messages.isEmpty || !thread.statusLine.isEmpty || thread.isWorking {
+            EmptyView()
+        } else if model.conversations[thread.id] == nil {
+            VStack(spacing: 12) {
+                ProgressView()
+                    .tint(Palette.ink)
+                    .accessibilityHidden(true)
+                Text("Opening the conversation")
+                    .font(.callout)
+                    .foregroundStyle(Palette.secondary)
+            }
+        } else {
+            EmptyNotice(
+                systemImage: "bubble.left.and.bubble.right",
+                title: "No messages yet",
+                detail: "Write the first one below."
+            )
+            .padding(32)
+        }
+    }
+
     private static let bottomID = "conversation-bottom"
 
     private var messages: [ChatMessage] {
@@ -145,6 +169,7 @@ struct ConversationView: View {
             }
             .defaultScrollAnchor(.bottom)
             .webLinkGate()
+            .overlay { placeholder }
             .simultaneousGesture(
                 DragGesture(minimumDistance: 1).onChanged { value in
                     guard abs(value.translation.height) > abs(value.translation.width) else { return }
