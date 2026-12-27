@@ -28,7 +28,8 @@ mod platform {
 #[cfg(target_os = "macos")]
 mod platform {
     use std::ffi::{c_char, c_void};
-    use std::sync::{mpsc, Arc, Mutex, OnceLock, Weak};
+    use std::sync::{mpsc, Arc, Mutex, MutexGuard, OnceLock, TryLockError, Weak};
+    use std::time::{Duration, Instant};
 
     use super::*;
 
@@ -46,8 +47,10 @@ mod platform {
     const ANIMATION_BEHAVIOR_NONE: isize = 2;
     const SCREEN_SAVER_WINDOW_LEVEL_KEY: i32 = 13;
 
-    // kCGWindowListOptionOnScreenOnly | IncludingWindow | ExcludeDesktopElements.
-    const WINDOW_LIST_OPTIONS: u32 = (1 << 0) | (1 << 3) | (1 << 4);
+    // kCGWindowListOptionOnScreenOnly | ExcludeDesktopElements.
+    const WINDOW_LIST_OPTIONS: u32 = (1 << 0) | (1 << 4);
+    const COMPOSITOR_ACKNOWLEDGEMENT_TIMEOUT: Duration = Duration::from_millis(250);
+    const COMPOSITOR_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
     #[repr(C)]
     struct Object {
@@ -104,9 +107,16 @@ mod platform {
 
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
+        #[link_name = "kCFRunLoopDefaultMode"]
+        static CF_RUN_LOOP_DEFAULT_MODE: *const c_void;
         fn CFArrayGetCount(array: *const c_void) -> isize;
         fn CFArrayGetValueAtIndex(array: *const c_void, index: isize) -> *const c_void;
         fn CFRelease(value: *const c_void);
+        fn CFRunLoopRunInMode(
+            mode: *const c_void,
+            seconds: f64,
+            return_after_source_handled: u8,
+        ) -> i32;
     }
 
     #[link(name = "objc")]
@@ -240,9 +250,7 @@ mod platform {
             let weak_state = Arc::downgrade(&state);
             run_on_main(&self.app, move || unsafe {
                 let loss = 'prepare: {
-                    let mut state = state
-                        .lock()
-                        .map_err(|_| "screen-use indicator state is poisoned".to_owned())?;
+                    let mut state = lock_state_for_main(&state)?;
                     let handler = state.loss_handler.clone().ok_or_else(|| {
                         "the screen-use indicator loss handler is not registered".to_owned()
                     })?;
@@ -336,9 +344,7 @@ mod platform {
             let lease_id = lease_id.to_owned();
             let state = Arc::clone(&self.state);
             run_on_main(&self.app, move || unsafe {
-                let mut state = state
-                    .lock()
-                    .map_err(|_| "screen-use indicator state is poisoned".to_owned())?;
+                let mut state = lock_state_for_main(&state)?;
                 let Some(active) = state.active.as_ref() else {
                     return Ok(());
                 };
@@ -385,6 +391,15 @@ mod platform {
         msg_bool0(thread, b"isMainThread\0")
     }
 
+    fn lock_state_for_main(state: &Mutex<State>) -> Result<MutexGuard<'_, State>, String> {
+        state.try_lock().map_err(|error| match error {
+            TryLockError::WouldBlock => {
+                "the screen-use indicator state is busy during a run-loop turn".to_owned()
+            }
+            TryLockError::Poisoned(_) => "screen-use indicator state is poisoned".to_owned(),
+        })
+    }
+
     unsafe fn screen_frames() -> Result<Vec<Rect>, String> {
         let screens = msg_id0(required_class(b"NSScreen\0")?, b"screens\0");
         if screens.is_null() {
@@ -417,7 +432,7 @@ mod platform {
                 }
             }
         }
-        if let Err(error) = confirm_panels_visible(&panels) {
+        if let Err(error) = await_panels_visible(&panels) {
             return Err(cleanup_after_presentation_failure(error, panels));
         }
         Ok(panels)
@@ -523,7 +538,6 @@ mod platform {
         msg_void0(panel, b"displayIfNeeded\0");
         msg_void0(panel, b"orderFrontRegardless\0");
         msg_void0(panel, b"displayIfNeeded\0");
-        msg_void0(panel, b"flushWindow\0");
         Ok(())
     }
 
@@ -627,33 +641,87 @@ mod platform {
     }
 
     unsafe fn confirm_panels_visible(panels: &[Panel]) -> Result<(), String> {
+        let windows = visible_panel_windows(panels)?;
+        match window_server_missing_panel(&windows)? {
+            None => Ok(()),
+            Some(index) => Err(format!(
+                "WindowServer has not composited screen-use halo panel {index}"
+            )),
+        }
+    }
+
+    unsafe fn visible_panel_windows(panels: &[Panel]) -> Result<Vec<(usize, u32)>, String> {
         if panels.is_empty() {
             return Err("no display is available for the screen-use indicator".to_owned());
         }
-        for panel in panels {
+        let mut windows = Vec::with_capacity(panels.len());
+        for (index, panel) in panels.iter().enumerate() {
             let object = panel.object as Id;
             msg_void0(object, b"displayIfNeeded\0");
-            msg_void0(object, b"flushWindow\0");
             if !msg_bool0(object, b"isVisible\0") {
-                return Err("a screen-use halo is not visible".to_owned());
+                return Err(format!(
+                    "screen-use halo panel {index} is not AppKit-visible"
+                ));
             }
             let number = msg_isize0(object, b"windowNumber\0");
-            if number <= 0 || window_server_reports_on_screen(number as u32) != Some(true) {
-                return Err("WindowServer did not composite a screen-use halo".to_owned());
+            if number <= 0 || number > u32::MAX as isize {
+                return Err(format!(
+                    "screen-use halo panel {index} has an invalid window ID"
+                ));
+            }
+            windows.push((index, number as u32));
+        }
+        Ok(windows)
+    }
+
+    unsafe fn await_panels_visible(panels: &[Panel]) -> Result<(), String> {
+        let deadline = Instant::now() + COMPOSITOR_ACKNOWLEDGEMENT_TIMEOUT;
+        loop {
+            let windows = visible_panel_windows(panels)?;
+            match window_server_missing_panel(&windows)? {
+                None => return Ok(()),
+                Some(index) if Instant::now() >= deadline => {
+                    return Err(format!(
+                        "WindowServer did not composite screen-use halo panel {index} before the compositor acknowledgement deadline"
+                    ));
+                }
+                Some(_) => {
+                    let interval = deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(COMPOSITOR_POLL_INTERVAL);
+                    CFRunLoopRunInMode(
+                        CF_RUN_LOOP_DEFAULT_MODE,
+                        interval.as_secs_f64(),
+                        0,
+                    );
+                }
             }
         }
-        Ok(())
+    }
+
+    unsafe fn window_server_missing_panel(
+        windows: &[(usize, u32)],
+    ) -> Result<Option<usize>, String> {
+        let list = CGWindowListCreate(WINDOW_LIST_OPTIONS, 0);
+        if list.is_null() {
+            return Err("WindowServer did not return the on-screen window list".to_owned());
+        }
+        let count = CFArrayGetCount(list);
+        let missing = windows.iter().find_map(|(panel_index, window)| {
+            let present = (0..count)
+                .any(|index| CFArrayGetValueAtIndex(list, index) as usize == *window as usize);
+            (!present).then_some(*panel_index)
+        });
+        CFRelease(list);
+        Ok(missing)
     }
 
     unsafe fn window_server_reports_on_screen(window: u32) -> Option<bool> {
-        let list = CGWindowListCreate(WINDOW_LIST_OPTIONS, window);
-        if list.is_null() {
-            return None;
+        match window_server_missing_panel(&[(0, window)]) {
+            Ok(None) => Some(true),
+            Ok(Some(_)) => Some(false),
+            Err(_) => None,
         }
-        let present = (0..CFArrayGetCount(list))
-            .any(|index| CFArrayGetValueAtIndex(list, index) as usize == window as usize);
-        CFRelease(list);
-        Some(present)
     }
 
     unsafe fn remove_panels(panels: Vec<Panel>) -> Result<(), PanelCleanupFailure> {
@@ -757,7 +825,7 @@ mod platform {
             return;
         };
         let loss = {
-            let Ok(mut state) = state.lock() else {
+            let Ok(mut state) = lock_state_for_main(&state) else {
                 return;
             };
             let handler = state.loss_handler.clone();
@@ -784,7 +852,6 @@ mod platform {
                         let object = panel.object as Id;
                         msg_void0(object, b"orderFrontRegardless\0");
                         msg_void0(object, b"displayIfNeeded\0");
-                        msg_void0(object, b"flushWindow\0");
                     }
                     return confirm_panels_visible(&active.panels)
                         .map_err(|_| LeaseLossReason::PresentationLost);
