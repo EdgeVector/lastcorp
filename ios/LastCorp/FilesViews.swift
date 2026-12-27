@@ -20,11 +20,8 @@ struct FilesView: View {
         model.chat.thread(id)?.agent.displayName ?? id
     }
 
-    private var emptyText: String {
-        guard rows.isEmpty else { return "" }
-        return search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? "No files yet. Files your agents create show up here."
-            : "No files match your search."
+    private var isSearching: Bool {
+        !search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     var body: some View {
@@ -58,7 +55,7 @@ struct FilesView: View {
                             .lineLimit(1)
                     }
                     Text("Files")
-                        .font(.system(size: 38, weight: .heavy))
+                        .font(.system(.largeTitle, design: .default, weight: .heavy))
                         .tracking(-1.2)
                         .foregroundStyle(Palette.paper)
                         .accessibilityAddTraits(.isHeader)
@@ -116,12 +113,15 @@ struct FilesView: View {
         }
         .scrollDismissesKeyboard(.immediately)
         .overlay {
-            if !emptyText.isEmpty {
-                Text(verbatim: emptyText)
-                    .font(.callout)
-                    .foregroundStyle(Palette.secondary)
-                    .multilineTextAlignment(.center)
-                    .padding(32)
+            if rows.isEmpty {
+                EmptyNotice(
+                    systemImage: isSearching ? "magnifyingglass" : "folder",
+                    title: isSearching ? "No matching files" : "No files yet",
+                    detail: isSearching
+                        ? "Try another name."
+                        : "Files your agents create will show up here."
+                )
+                .padding(32)
             }
         }
         .refreshable { await model.refresh(force: true) }

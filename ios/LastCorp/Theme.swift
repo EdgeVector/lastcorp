@@ -215,3 +215,80 @@ struct HeaderBackground: View {
         }
     }
 }
+
+/// The small brand label shared by the first-run and recovery screens.
+struct BrandLabel: View {
+    var body: some View {
+        Text("LASTCORP")
+            .font(.caption.weight(.bold))
+            .tracking(1.4)
+            .foregroundStyle(Palette.lime)
+            .accessibilityLabel("LastCorp")
+    }
+}
+
+/// A consistent error presentation on either of the app's main surfaces.
+struct ErrorNotice: View {
+    let title: String
+    let message: String
+    var onCharcoal = false
+
+    private var foreground: Color { onCharcoal ? Palette.paper : Palette.ink }
+    private var secondary: Color { onCharcoal ? Palette.dim : Palette.secondary }
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: "exclamationmark.circle.fill")
+                .font(.title3)
+                .foregroundStyle(onCharcoal ? Palette.lime : Palette.ink)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(verbatim: title)
+                    .font(.headline)
+                    .foregroundStyle(foreground)
+                Text(verbatim: message)
+                    .font(.callout)
+                    .foregroundStyle(secondary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(16)
+        .background(
+            onCharcoal ? Palette.charcoal2 : Palette.card,
+            in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+        )
+        .overlay {
+            if !onCharcoal {
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .stroke(Palette.hairline, lineWidth: 1)
+            }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Error. \(title). \(message)")
+    }
+}
+
+/// A named empty state rather than an unexplained blank surface.
+struct EmptyNotice: View {
+    let systemImage: String
+    let title: String
+    let detail: String
+
+    var body: some View {
+        VStack(spacing: 10) {
+            Image(systemName: systemImage)
+                .font(.title2)
+                .foregroundStyle(Palette.secondary)
+                .accessibilityHidden(true)
+            Text(verbatim: title)
+                .font(.headline)
+                .foregroundStyle(Palette.ink)
+            Text(verbatim: detail)
+                .font(.callout)
+                .foregroundStyle(Palette.secondary)
+                .multilineTextAlignment(.center)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(title). \(detail)")
+    }
+}

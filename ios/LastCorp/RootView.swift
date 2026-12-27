@@ -8,7 +8,22 @@ struct RootView: View {
         Group {
             switch model.stage {
             case .starting:
-                ProgressView("Opening LastDB")
+                ZStack {
+                    Palette.charcoal.ignoresSafeArea()
+                    VStack(spacing: 12) {
+                        ProgressView()
+                            .tint(Palette.lime)
+                            .accessibilityHidden(true)
+                        Text("Opening LastDB")
+                            .font(.headline)
+                            .foregroundStyle(Palette.paper)
+                        Text("Getting your company ready")
+                            .font(.callout)
+                            .foregroundStyle(Palette.dim)
+                    }
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel("Opening LastDB. Getting your company ready.")
+                }
             case .welcome:
                 WelcomeView()
             case .connecting:
@@ -20,9 +35,11 @@ struct RootView: View {
             }
         }
         .tint(Palette.ink)
-        // The chats have charcoal under the status bar and no navigation bar to color it, so
-        // the window prefers dark there for light status bar text. ChatsView keeps its views light.
-        .preferredColorScheme(model.stage == .ready ? .dark : .light)
+        // The opening screen and chats have charcoal under the status bar and no navigation bar
+        // to color it, so the window prefers dark there for light status bar text.
+        .preferredColorScheme(
+            model.stage == .starting || model.stage == .ready ? .dark : .light
+        )
         .task { await model.start() }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
