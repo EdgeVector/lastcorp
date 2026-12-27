@@ -4,7 +4,7 @@
 //! one short lease. The visible observer must acknowledge `show` before an action can be admitted,
 //! and every end or uncertainty revokes admission before synchronously clearing the observer.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 #[derive(Clone, Debug)]
 pub struct LeaseNotice {
@@ -16,24 +16,113 @@ pub struct LeaseNotice {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LeaseLossReason {
     PresentationLost,
+    CleanupCompleted,
     CleanupUncertain,
 }
 
 pub type LeaseLoss = Arc<dyn Fn(&str, u64, LeaseLossReason) -> Result<(), String> + Send + Sync>;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LeaseClear {
+    Completed,
+    Deferred,
+    Uncertain,
+}
+
+pub enum LeasePresentationError {
+    Failed(String),
+    Uncertain(String),
+}
+
 pub trait LeaseObserver: Send + Sync {
-    fn show(&self, notice: &LeaseNotice) -> Result<(), String>;
-    fn clear(&self, lease_id: &str) -> Result<(), String>;
+    fn show(&self, notice: &LeaseNotice) -> Result<(), LeasePresentationError>;
+    fn clear(&self, lease_id: &str, generation: u64) -> Result<LeaseClear, String>;
     fn on_loss(&self, handler: LeaseLoss) -> Result<(), String>;
 }
 
 pub struct ScreenControl {
     inner: Arc<Mutex<Lifecycle>>,
+    drop_cleanup: DropCleanup,
 }
 
 struct Lifecycle {
     controller: Option<platform::Controller>,
     stopping: bool,
+}
+
+struct DropCleanup {
+    shared: Arc<DropCleanupShared>,
+}
+
+struct DropCleanupShared {
+    state: Mutex<DropCleanupState>,
+    changed: Condvar,
+}
+
+struct DropCleanupState {
+    controllers: Vec<platform::Controller>,
+    closing: bool,
+}
+
+impl DropCleanup {
+    fn start() -> Result<Self, String> {
+        let shared = Arc::new(DropCleanupShared {
+            state: Mutex::new(DropCleanupState {
+                controllers: Vec::new(),
+                closing: false,
+            }),
+            changed: Condvar::new(),
+        });
+        let run_shared = Arc::clone(&shared);
+        std::thread::Builder::new()
+            .name("lastcorp-screen-control-drop".into())
+            .spawn(move || loop {
+                let controllers = {
+                    let mut state = run_shared
+                        .state
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    while state.controllers.is_empty() && !state.closing {
+                        state = run_shared
+                            .changed
+                            .wait(state)
+                            .unwrap_or_else(|error| error.into_inner());
+                    }
+                    if state.controllers.is_empty() && state.closing {
+                        return;
+                    }
+                    std::mem::take(&mut state.controllers)
+                };
+                for controller in controllers {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        controller.stop();
+                    }));
+                }
+            })
+            .map_err(|_| "Cannot start the screen-control cleanup owner")?;
+        Ok(Self { shared })
+    }
+
+    fn retain(&self, controller: platform::Controller) {
+        self.shared
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .controllers
+            .push(controller);
+        self.shared.changed.notify_one();
+    }
+}
+
+impl Drop for DropCleanup {
+    fn drop(&mut self) {
+        self.shared
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .closing = true;
+        self.shared.changed.notify_one();
+    }
 }
 
 impl ScreenControl {
@@ -78,14 +167,35 @@ impl ScreenControl {
     }
 }
 
+impl Drop for ScreenControl {
+    fn drop(&mut self) {
+        let controller = {
+            let mut lifecycle = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+            if lifecycle.stopping {
+                None
+            } else {
+                lifecycle.controller.take()
+            }
+        };
+        if let Some(controller) = controller {
+            // Owner drop can happen on the AppKit thread, including from a nested run-loop turn.
+            // The cleanup owner was created before this controller, so drop only transfers
+            // ownership and cannot synchronously re-enter AppKit or lose a failed spawn race.
+            self.drop_cleanup.retain(controller);
+        }
+    }
+}
+
 pub fn begin(
     observer: impl FnOnce() -> Result<Arc<dyn LeaseObserver>, String>,
 ) -> Result<Option<ScreenControl>, String> {
+    let drop_cleanup = DropCleanup::start()?;
     Ok(platform::begin(observer)?.map(|controller| ScreenControl {
         inner: Arc::new(Mutex::new(Lifecycle {
             controller: Some(controller),
             stopping: false,
         })),
+        drop_cleanup,
     }))
 }
 
@@ -109,9 +219,11 @@ mod platform {
 
 #[cfg(target_os = "macos")]
 mod platform {
-    use super::{LeaseLoss, LeaseLossReason, LeaseNotice, LeaseObserver};
+    use super::{
+        LeaseClear, LeaseLoss, LeaseLossReason, LeaseNotice, LeaseObserver, LeasePresentationError,
+    };
     use serde::{Deserialize, Serialize};
-    use std::collections::{HashMap, VecDeque};
+    use std::collections::{HashMap, HashSet, VecDeque};
     use std::ffi::{c_void, CString};
     use std::fs::OpenOptions;
     use std::io::{ErrorKind, Read, Write};
@@ -120,7 +232,7 @@ mod platform {
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Condvar, Mutex};
     use std::thread::JoinHandle;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
     use uuid::Uuid;
@@ -211,6 +323,8 @@ mod platform {
         poisoned: bool,
         generation: u64,
         lease: Option<Lease>,
+        deferred_clears: HashSet<(String, u64)>,
+        uncertain_clears: HashSet<(String, u64)>,
         receipts: HashMap<String, ScreenAction>,
         receipt_order: VecDeque<String>,
     }
@@ -218,6 +332,7 @@ mod platform {
     struct Shared {
         observer: Arc<dyn LeaseObserver>,
         admission: Mutex<Admission>,
+        cleanup_changed: Condvar,
     }
 
     impl Shared {
@@ -277,10 +392,18 @@ mod platform {
             let mut presentation = notice.clone();
             presentation.generation = generation;
             if let Err(error) = self.observer.show(&presentation) {
-                let clear = self.revoke_generation(&notice.lease_id, generation);
-                return Err(match clear {
-                    Ok(()) => error,
-                    Err(clear) => format!("{error}; {clear}"),
+                return Err(match error {
+                    LeasePresentationError::Failed(error) => {
+                        let clear = self.revoke_generation(&notice.lease_id, generation);
+                        match clear {
+                            Ok(()) => error,
+                            Err(clear) => format!("{error}; {clear}"),
+                        }
+                    }
+                    LeasePresentationError::Uncertain(error) => {
+                        self.record_presentation_uncertainty(&notice.lease_id, generation);
+                        error
+                    }
                 });
             }
 
@@ -393,6 +516,26 @@ mod platform {
             self.revoke_matching(lease_id, generation)
         }
 
+        fn record_presentation_uncertainty(&self, lease_id: &str, generation: u64) {
+            let key = (lease_id.to_owned(), generation);
+            let mut admission = self
+                .admission
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if admission
+                .lease
+                .as_ref()
+                .is_some_and(|lease| lease.id == lease_id && lease.generation == generation)
+            {
+                admission.lease = None;
+            }
+            admission.deferred_clears.remove(&key);
+            admission.uncertain_clears.insert(key);
+            admission.poisoned = true;
+            drop(admission);
+            self.cleanup_changed.notify_all();
+        }
+
         fn revoke_matching(&self, lease_id: &str, generation: u64) -> Result<(), String> {
             let should_clear = {
                 let mut admission = self
@@ -405,6 +548,12 @@ mod platform {
                     .is_some_and(|lease| lease.id == lease_id && lease.generation == generation)
                 {
                     admission.lease = None;
+                    // Register the exact obligation before `clear` can enter the main run loop.
+                    // A nested outer presentation may finish cleanup immediately after returning
+                    // `Deferred`, before this caller resumes on its broker thread.
+                    admission
+                        .deferred_clears
+                        .insert((lease_id.to_owned(), generation));
                     true
                 } else {
                     false
@@ -413,15 +562,81 @@ mod platform {
             if !should_clear {
                 return Ok(());
             }
-            if let Err(error) = self.observer.clear(lease_id) {
-                if let Ok(mut admission) = self.admission.lock() {
+            self.record_clear_result(
+                lease_id,
+                generation,
+                self.clear_observer(lease_id, generation),
+            )
+        }
+
+        fn clear_observer(&self, lease_id: &str, generation: u64) -> Result<LeaseClear, String> {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.observer.clear(lease_id, generation)
+            })) {
+                Ok(result) => result,
+                Err(_) => {
+                    // Contain a presenter panic before a consuming Controller::stop can unwind
+                    // into Controller::drop and re-enter this exact outstanding cleanup. The
+                    // durable cleanup owner can then keep retrying without losing the controller.
+                    let key = (lease_id.to_owned(), generation);
+                    let mut admission = self
+                        .admission
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    admission.deferred_clears.insert(key.clone());
+                    admission.uncertain_clears.insert(key);
                     admission.poisoned = true;
+                    drop(admission);
+                    self.cleanup_changed.notify_all();
+                    Err("Visible screen-control lease cleanup panicked".into())
                 }
-                return Err(format!(
-                    "Visible screen-control lease could not be cleared: {error}"
-                ));
             }
-            Ok(())
+        }
+
+        fn record_clear_result(
+            &self,
+            lease_id: &str,
+            generation: u64,
+            result: Result<LeaseClear, String>,
+        ) -> Result<(), String> {
+            let key = (lease_id.to_owned(), generation);
+            match result {
+                Ok(LeaseClear::Completed) => {
+                    let mut admission = self
+                        .admission
+                        .lock()
+                        .map_err(|_| "Screen-control admission is unavailable")?;
+                    admission.deferred_clears.remove(&key);
+                    admission.uncertain_clears.remove(&key);
+                    drop(admission);
+                    self.cleanup_changed.notify_all();
+                    Ok(())
+                }
+                Ok(LeaseClear::Deferred) => Ok(()),
+                Ok(LeaseClear::Uncertain) => {
+                    let mut admission = self
+                        .admission
+                        .lock()
+                        .map_err(|_| "Screen-control admission is unavailable")?;
+                    admission.deferred_clears.remove(&key);
+                    admission.uncertain_clears.insert(key);
+                    admission.poisoned = true;
+                    drop(admission);
+                    self.cleanup_changed.notify_all();
+                    Err("Visible screen-control lease cleanup is permanently uncertain".into())
+                }
+                Err(error) => {
+                    if let Ok(mut admission) = self.admission.lock() {
+                        admission.deferred_clears.insert(key.clone());
+                        admission.uncertain_clears.insert(key);
+                        admission.poisoned = true;
+                    }
+                    self.cleanup_changed.notify_all();
+                    Err(format!(
+                        "Visible screen-control lease could not be cleared: {error}"
+                    ))
+                }
+            }
         }
 
         fn lose(
@@ -435,32 +650,69 @@ mod platform {
                     .admission
                     .lock()
                     .map_err(|_| "Screen-control admission is unavailable")?;
+                if reason == LeaseLossReason::CleanupCompleted {
+                    if admission
+                        .deferred_clears
+                        .remove(&(lease_id.to_owned(), generation))
+                    {
+                        admission
+                            .uncertain_clears
+                            .remove(&(lease_id.to_owned(), generation));
+                        drop(admission);
+                        self.cleanup_changed.notify_all();
+                        return Ok(());
+                    }
+                    return Err(
+                        "Screen-control presenter completed an unknown deferred clear".into(),
+                    );
+                }
                 if admission
                     .lease
                     .as_ref()
                     .is_some_and(|lease| lease.id == lease_id && lease.generation == generation)
                 {
                     admission.lease = None;
+                    admission
+                        .deferred_clears
+                        .insert((lease_id.to_owned(), generation));
                     if reason == LeaseLossReason::CleanupUncertain {
                         admission.poisoned = true;
+                        admission
+                            .uncertain_clears
+                            .insert((lease_id.to_owned(), generation));
                     }
                     true
+                } else if reason == LeaseLossReason::CleanupUncertain
+                    && admission
+                        .deferred_clears
+                        .contains(&(lease_id.to_owned(), generation))
+                {
+                    // A clear accepted during a nested run-loop turn can finish after the broker
+                    // removed the lease. Retain and retry only that exact obligation after the
+                    // outer owner has released the presenter state; a reused ID or unrelated
+                    // generation cannot poison or clear it.
+                    admission.poisoned = true;
+                    admission
+                        .uncertain_clears
+                        .insert((lease_id.to_owned(), generation));
+                    drop(admission);
+                    self.cleanup_changed.notify_all();
+                    true
                 } else {
-                    false
+                    return Err("Screen-control presenter reported an inactive lease".into());
                 }
             };
             if !should_clear {
-                return Err("Screen-control presenter reported an inactive lease".into());
+                return Ok(());
             }
-            if let Err(error) = self.observer.clear(lease_id) {
-                if let Ok(mut admission) = self.admission.lock() {
-                    admission.poisoned = true;
-                }
-                return Err(format!(
-                    "Lost screen-control presentation could not be cleared: {error}"
-                ));
-            }
-            Ok(())
+            self.record_clear_result(
+                lease_id,
+                generation,
+                self.clear_observer(lease_id, generation),
+            )
+            .map_err(|error| {
+                format!("Lost screen-control presentation could not be cleared: {error}")
+            })
         }
 
         fn stop(&self) {
@@ -470,13 +722,51 @@ mod platform {
                     .lock()
                     .unwrap_or_else(|error| error.into_inner());
                 admission.accepting = false;
-                admission.lease.take().map(|lease| lease.id)
+                admission.lease.take().map(|lease| {
+                    let key = (lease.id, lease.generation);
+                    admission.deferred_clears.insert(key.clone());
+                    key
+                })
             };
-            if let Some(lease_id) = lease {
-                if self.observer.clear(&lease_id).is_err() {
-                    if let Ok(mut admission) = self.admission.lock() {
-                        admission.poisoned = true;
+            if let Some((lease_id, generation)) = lease {
+                let _ = self.record_clear_result(
+                    &lease_id,
+                    generation,
+                    self.clear_observer(&lease_id, generation),
+                );
+            }
+
+            loop {
+                let retry = {
+                    let admission = self
+                        .admission
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    if admission.deferred_clears.is_empty() {
+                        break;
                     }
+                    // Do not release the controller, listener, or loss callback while an exact
+                    // cleanup is pending. The short wait lets a nested main-loop owner complete;
+                    // uncertain cleanup is then retried without spinning.
+                    let (admission, _) = self
+                        .cleanup_changed
+                        .wait_timeout(admission, Duration::from_millis(10))
+                        .unwrap_or_else(|error| error.into_inner());
+                    if admission.deferred_clears.is_empty() {
+                        break;
+                    }
+                    admission
+                        .uncertain_clears
+                        .iter()
+                        .cloned()
+                        .collect::<Vec<_>>()
+                };
+                for (lease_id, generation) in retry {
+                    let _ = self.record_clear_result(
+                        &lease_id,
+                        generation,
+                        self.clear_observer(&lease_id, generation),
+                    );
                 }
             }
         }
@@ -515,15 +805,27 @@ mod platform {
         shutdown: Arc<AtomicBool>,
         socket: PathBuf,
         shared: Arc<Shared>,
-        thread: JoinHandle<()>,
+        thread: Option<JoinHandle<()>>,
     }
 
     impl Controller {
-        pub fn stop(self) {
+        pub fn stop(mut self) {
+            self.shutdown();
+        }
+
+        fn shutdown(&mut self) {
             self.shared.stop();
             self.shutdown.store(true, Ordering::SeqCst);
             let _ = UnixStream::connect(&self.socket);
-            let _ = self.thread.join();
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    impl Drop for Controller {
+        fn drop(&mut self) {
+            self.shutdown();
         }
     }
 
@@ -571,9 +873,12 @@ mod platform {
                 poisoned: false,
                 generation: 0,
                 lease: None,
+                deferred_clears: HashSet::new(),
+                uncertain_clears: HashSet::new(),
                 receipts: HashMap::new(),
                 receipt_order: VecDeque::new(),
             }),
+            cleanup_changed: Condvar::new(),
         });
         let weak_shared = Arc::downgrade(&shared);
         let loss: LeaseLoss = Arc::new(move |lease_id, generation, reason| {
@@ -611,7 +916,7 @@ mod platform {
             shutdown,
             socket,
             shared,
-            thread,
+            thread: Some(thread),
         }))
     }
 
