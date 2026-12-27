@@ -360,7 +360,15 @@ struct ConversationView: View {
     }
 
     private func scrollToEnd(_ proxy: ScrollViewProxy, animated: Bool, kind: ProgrammaticScroll) {
-        programmaticScroll = kind
+        if place.isEnd {
+            atEnd = true
+            programmaticScroll = nil
+            if kind == .jump {
+                unseenMessageIDs = []
+            }
+        } else {
+            programmaticScroll = kind
+        }
         if animated && !reduceMotion {
             withAnimation {
                 proxy.scrollTo(Self.bottomID, anchor: .bottom)
