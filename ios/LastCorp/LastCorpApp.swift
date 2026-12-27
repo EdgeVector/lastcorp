@@ -78,6 +78,7 @@ final class AppModel: ObservableObject {
     private var environmentCodeUsed = false
     /// True while this node is not registered with LastDB Cloud.
     private var registrationPending = false
+    private var registrationError = ""
     /// True from a scan in this run until the phone is discarded or the app ends. Only then
     /// may a failed connect discard the phone without asking: the scan has just emptied it.
     private var firstConnect = false
@@ -178,12 +179,21 @@ final class AppModel: ObservableObject {
         if Self.proofMode {
             Proof.noteNodeKey(nodeKey)
         }
+        registrationPending = true
+        await register()
+        lastError = registrationError
+    }
+
+    /// Register this phone on LastDB Cloud when that is still to do. A failure stays on the
+    /// screen until a later try succeeds: without it a phone that cannot register looks slow.
+    private func register() async {
+        guard registrationPending else { return }
         do {
             try await session.connect()
             registrationPending = false
+            registrationError = ""
         } catch {
-            registrationPending = true
-            lastError = "LastDB Cloud: \(error.localizedDescription)"
+            registrationError = "LastDB Cloud: \(error.localizedDescription)"
         }
     }
 
@@ -239,6 +249,7 @@ final class AppModel: ObservableObject {
         fileFetches = [:]
         FileCache.removeAll()
         openAgent = nil
+        registrationError = ""
         helloPresent = false
         reloadOwed = false
         accessMissingSince = nil
@@ -381,12 +392,10 @@ final class AppModel: ObservableObject {
         var held: String?
         var granted = false
         for _ in 1...Self.syncTurnsPerWait {
-            if registrationPending, (try? await session.connect()) != nil {
-                registrationPending = false
-            }
+            await register()
             do {
                 _ = try await session.syncTick()
-                lastError = ""
+                lastError = registrationError
             } catch {
                 lastError = error.localizedDescription
             }
@@ -424,7 +433,7 @@ final class AppModel: ObservableObject {
             for _ in 0..<Self.downloadTurns where !chat.rosterFound {
                 do {
                     _ = try await session.syncTick()
-                    lastError = ""
+                    lastError = registrationError
                 } catch {
                     lastError = error.localizedDescription
                 }
@@ -463,15 +472,13 @@ final class AppModel: ObservableObject {
                 waiter.resume()
             }
         }
-        if registrationPending, (try? await session.connect()) != nil {
-            registrationPending = false
-        }
+        await register()
         var changed = force || !chat.rosterFound || reloadOwed
         do {
             if try await session.syncTick() {
                 changed = true
             }
-            lastError = ""
+            lastError = registrationError
         } catch {
             lastError = error.localizedDescription
         }
