@@ -1098,8 +1098,8 @@ function captureSubmitFocus(form) {
   saved.selection = control === input ? [control.selectionStart, control.selectionEnd, control.selectionDirection] : null;
   return saved;
 }
-function captureFocusReturn(control) {
-  if (document.activeElement !== control) return null;
+function captureFocusReturn(control, requireActive = true) {
+  if (requireActive && document.activeElement !== control) return null;
   const saved = { control, moved: false };
   saved.onfocus = (event) => { if (event.target !== saved.control) saved.moved = true; };
   saved.onblur = (event) => { if (event.target === window) saved.moved = true; };
@@ -1326,17 +1326,22 @@ function bindWork(box) {
     if (state.focus) { state.focus = false; input.focus({ preventScroll: true }); }
     close.onclick = async () => {
       if (state.sending) return;
-      const focusReturn = captureFocusReturn(close);
-      const chatContext = chatContexts.get(context.board);
-      state.open = false;
-      if (chatContext?.card_id === id) {
-        chatContexts.delete(context.board);
-        installOpenBoardReplyContext(context.board);
+      // WebKit pointer activation does not always focus a button. Guard the whole
+      // replacement anyway, while still respecting focus the user moves elsewhere.
+      const focusReturn = captureFocusReturn(close, false);
+      try {
+        const chatContext = chatContexts.get(context.board);
+        state.open = false;
+        if (chatContext?.card_id === id) {
+          chatContexts.delete(context.board);
+          installOpenBoardReplyContext(context.board);
+        }
+        retireBoardReplyState(id, state);
+        input.blur();
+        await render();
+      } finally {
+        releaseSubmitFocus(focusReturn);
       }
-      retireBoardReplyState(id, state);
-      input.blur();
-      await render();
-      releaseSubmitFocus(focusReturn);
       if (focusReturn && !focusReturn.moved && document.hasFocus()) {
         [...box.querySelectorAll("[data-reply-card]")].find((card) => card.dataset.replyCard === id)
           ?.querySelector("[data-open-reply]")?.focus({ preventScroll: true });
