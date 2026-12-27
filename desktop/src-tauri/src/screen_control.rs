@@ -26,6 +26,7 @@ pub type LeaseLoss = Arc<dyn Fn(&str, u64, LeaseLossReason) -> Result<(), String
 pub enum LeaseClear {
     Completed,
     Deferred,
+    Uncertain,
 }
 
 pub trait LeaseObserver: Send + Sync {
@@ -577,6 +578,18 @@ mod platform {
                     Ok(())
                 }
                 Ok(LeaseClear::Deferred) => Ok(()),
+                Ok(LeaseClear::Uncertain) => {
+                    let mut admission = self
+                        .admission
+                        .lock()
+                        .map_err(|_| "Screen-control admission is unavailable")?;
+                    admission.deferred_clears.remove(&key);
+                    admission.uncertain_clears.insert(key);
+                    admission.poisoned = true;
+                    drop(admission);
+                    self.cleanup_changed.notify_all();
+                    Err("Visible screen-control lease cleanup is permanently uncertain".into())
+                }
                 Err(error) => {
                     if let Ok(mut admission) = self.admission.lock() {
                         admission.deferred_clears.insert(key.clone());

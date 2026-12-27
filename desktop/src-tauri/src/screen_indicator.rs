@@ -259,7 +259,8 @@ mod platform {
             required_class(b"NSTextField\0")?;
             refresh_observer_class()?;
             Ok(())
-        })?;
+        })
+        .map_err(MainThreadFailure::into_message)?;
 
         Ok(Arc::new(ScreenIndicator {
             app: app.clone(),
@@ -477,6 +478,7 @@ mod platform {
                     None => Ok(()),
                 }
             })
+            .map_err(MainThreadFailure::into_message)
         }
 
         fn clear(&self, lease_id: &str, generation: u64) -> Result<LeaseClear, String> {
@@ -484,7 +486,7 @@ mod platform {
             let state = Arc::clone(&self.state);
             let presenting = Arc::clone(&self.presenting);
             let cancellation = Arc::clone(&self.cancellation);
-            run_on_main(&self.app, move || unsafe {
+            match run_on_main(&self.app, move || unsafe {
                 let outer_owns_cleanup =
                     request_presentation_cancel(&presenting, &cancellation, &lease_id, generation)?;
                 let mut state = match state.try_lock() {
@@ -516,26 +518,57 @@ mod platform {
                         Err(cleanup.error)
                     }
                 }
-            })
+            }) {
+                Ok(result) => Ok(result),
+                Err(MainThreadFailure::Panicked) => Ok(LeaseClear::Uncertain),
+                Err(error) => Err(error.into_message()),
+            }
         }
     }
 
-    fn run_on_main<T, F>(app: &AppHandle, operation: F) -> Result<T, String>
+    enum MainThreadFailure {
+        Dispatch(String),
+        AcknowledgementLost,
+        Operation(String),
+        Panicked,
+    }
+
+    impl MainThreadFailure {
+        fn into_message(self) -> String {
+            match self {
+                Self::Dispatch(error) => {
+                    format!("could not dispatch the screen-use indicator: {error}")
+                }
+                Self::AcknowledgementLost => {
+                    "the screen-use indicator main-thread acknowledgement was lost".to_owned()
+                }
+                Self::Operation(error) => error,
+                Self::Panicked => "the screen-use indicator AppKit operation panicked".to_owned(),
+            }
+        }
+    }
+
+    fn run_on_main<T, F>(app: &AppHandle, operation: F) -> Result<T, MainThreadFailure>
     where
         T: Send + 'static,
         F: FnOnce() -> Result<T, String> + Send + 'static,
     {
+        let invoke = |operation: F| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(operation))
+                .map_err(|_| MainThreadFailure::Panicked)?
+                .map_err(MainThreadFailure::Operation)
+        };
         if unsafe { is_main_thread() } {
-            return operation();
+            return invoke(operation);
         }
         let (sender, receiver) = mpsc::sync_channel(1);
         app.run_on_main_thread(move || {
-            let _ = sender.send(operation());
+            let _ = sender.send(invoke(operation));
         })
-        .map_err(|error| format!("could not dispatch the screen-use indicator: {error}"))?;
-        receiver.recv().map_err(|_| {
-            "the screen-use indicator main-thread acknowledgement was lost".to_owned()
-        })?
+        .map_err(|error| MainThreadFailure::Dispatch(error.to_string()))?;
+        receiver
+            .recv()
+            .map_err(|_| MainThreadFailure::AcknowledgementLost)?
     }
 
     unsafe fn is_main_thread() -> bool {
