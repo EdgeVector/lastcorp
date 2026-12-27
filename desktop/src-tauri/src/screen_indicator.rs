@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use tauri::AppHandle;
 
-use crate::screen_control::{LeaseLoss, LeaseLossReason, LeaseNotice, LeaseObserver};
+use crate::screen_control::{LeaseClear, LeaseLoss, LeaseLossReason, LeaseNotice, LeaseObserver};
 
 /// Construct the broker's screen-use presenter.
 pub fn observer(app: &AppHandle) -> Result<Arc<dyn LeaseObserver>, String> {
@@ -441,28 +441,34 @@ mod platform {
             })
         }
 
-        fn clear(&self, lease_id: &str, generation: u64) -> Result<(), String> {
+        fn clear(&self, lease_id: &str, generation: u64) -> Result<LeaseClear, String> {
             let lease_id = lease_id.to_owned();
             let state = Arc::clone(&self.state);
             let presenting = Arc::clone(&self.presenting);
             let cancelled = Arc::clone(&self.cancelled);
             run_on_main(&self.app, move || unsafe {
                 if !request_presentation_cancel(&presenting, &cancelled, &lease_id, generation)? {
-                    return Ok(());
+                    return Ok(LeaseClear::Completed);
                 }
-                let mut state = lock_state_for_main(&state)?;
+                let mut state = match state.try_lock() {
+                    Ok(state) => state,
+                    Err(TryLockError::WouldBlock) => return Ok(LeaseClear::Deferred),
+                    Err(TryLockError::Poisoned(_)) => {
+                        return Err("screen-use indicator state is poisoned".to_owned())
+                    }
+                };
                 let Some(active) = state.active.as_ref() else {
-                    return Ok(());
+                    return Ok(LeaseClear::Completed);
                 };
                 if active.lease_id != lease_id || active.generation != generation {
-                    return Ok(());
+                    return Ok(LeaseClear::Completed);
                 }
                 let mut active = state.active.take().expect("active lease was just checked");
                 if let Some(refresh) = active.refresh.take() {
                     unregister_refresh_observer(refresh);
                 }
                 match remove_panels(active.panels) {
-                    Ok(()) => Ok(()),
+                    Ok(()) => Ok(LeaseClear::Completed),
                     Err(cleanup) => {
                         active.panels = cleanup.retained_panels;
                         active.loss_notified = true;

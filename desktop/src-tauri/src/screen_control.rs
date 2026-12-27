@@ -21,9 +21,15 @@ pub enum LeaseLossReason {
 
 pub type LeaseLoss = Arc<dyn Fn(&str, u64, LeaseLossReason) -> Result<(), String> + Send + Sync>;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LeaseClear {
+    Completed,
+    Deferred,
+}
+
 pub trait LeaseObserver: Send + Sync {
     fn show(&self, notice: &LeaseNotice) -> Result<(), String>;
-    fn clear(&self, lease_id: &str, generation: u64) -> Result<(), String>;
+    fn clear(&self, lease_id: &str, generation: u64) -> Result<LeaseClear, String>;
     fn on_loss(&self, handler: LeaseLoss) -> Result<(), String>;
 }
 
@@ -109,7 +115,7 @@ mod platform {
 
 #[cfg(target_os = "macos")]
 mod platform {
-    use super::{LeaseLoss, LeaseLossReason, LeaseNotice, LeaseObserver};
+    use super::{LeaseClear, LeaseLoss, LeaseLossReason, LeaseNotice, LeaseObserver};
     use serde::{Deserialize, Serialize};
     use std::collections::{HashMap, VecDeque};
     use std::ffi::{c_void, CString};
@@ -413,15 +419,17 @@ mod platform {
             if !should_clear {
                 return Ok(());
             }
-            if let Err(error) = self.observer.clear(lease_id, generation) {
-                if let Ok(mut admission) = self.admission.lock() {
-                    admission.poisoned = true;
+            match self.observer.clear(lease_id, generation) {
+                Ok(LeaseClear::Completed | LeaseClear::Deferred) => Ok(()),
+                Err(error) => {
+                    if let Ok(mut admission) = self.admission.lock() {
+                        admission.poisoned = true;
+                    }
+                    Err(format!(
+                        "Visible screen-control lease could not be cleared: {error}"
+                    ))
                 }
-                return Err(format!(
-                    "Visible screen-control lease could not be cleared: {error}"
-                ));
             }
-            Ok(())
         }
 
         fn lose(
@@ -445,12 +453,21 @@ mod platform {
                         admission.poisoned = true;
                     }
                     true
-                } else {
+                } else if reason == LeaseLossReason::CleanupUncertain
+                    && admission.lease.is_none()
+                    && admission.generation == generation
+                {
+                    // A clear accepted during a nested run-loop turn can finish after the broker
+                    // removed the lease. Preserve fail-closed admission if that exact generation's
+                    // deferred cleanup later reports uncertainty, without poisoning a reused ID.
+                    admission.poisoned = true;
                     false
+                } else {
+                    return Err("Screen-control presenter reported an inactive lease".into());
                 }
             };
             if !should_clear {
-                return Err("Screen-control presenter reported an inactive lease".into());
+                return Ok(());
             }
             if let Err(error) = self.observer.clear(lease_id, generation) {
                 if let Ok(mut admission) = self.admission.lock() {
