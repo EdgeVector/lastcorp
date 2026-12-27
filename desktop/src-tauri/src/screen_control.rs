@@ -4,7 +4,7 @@
 //! one short lease. The visible observer must acknowledge `show` before an action can be admitted,
 //! and every end or uncertainty revokes admission before synchronously clearing the observer.
 
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex};
 
 #[derive(Clone, Debug)]
 pub struct LeaseNotice {
@@ -36,11 +36,87 @@ pub trait LeaseObserver: Send + Sync {
 
 pub struct ScreenControl {
     inner: Arc<Mutex<Lifecycle>>,
+    drop_cleanup: DropCleanup,
 }
 
 struct Lifecycle {
     controller: Option<platform::Controller>,
     stopping: bool,
+}
+
+struct DropCleanup {
+    shared: Arc<DropCleanupShared>,
+}
+
+struct DropCleanupShared {
+    state: Mutex<DropCleanupState>,
+    changed: Condvar,
+}
+
+struct DropCleanupState {
+    controllers: Vec<platform::Controller>,
+    closing: bool,
+}
+
+impl DropCleanup {
+    fn start() -> Result<Self, String> {
+        let shared = Arc::new(DropCleanupShared {
+            state: Mutex::new(DropCleanupState {
+                controllers: Vec::new(),
+                closing: false,
+            }),
+            changed: Condvar::new(),
+        });
+        let run_shared = Arc::clone(&shared);
+        std::thread::Builder::new()
+            .name("lastcorp-screen-control-drop".into())
+            .spawn(move || loop {
+                let controllers = {
+                    let mut state = run_shared
+                        .state
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    while state.controllers.is_empty() && !state.closing {
+                        state = run_shared
+                            .changed
+                            .wait(state)
+                            .unwrap_or_else(|error| error.into_inner());
+                    }
+                    if state.controllers.is_empty() && state.closing {
+                        return;
+                    }
+                    state.controllers.drain(..).collect::<Vec<_>>()
+                };
+                for controller in controllers {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        controller.stop();
+                    }));
+                }
+            })
+            .map_err(|_| "Cannot start the screen-control cleanup owner")?;
+        Ok(Self { shared })
+    }
+
+    fn retain(&self, controller: platform::Controller) {
+        self.shared
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .controllers
+            .push(controller);
+        self.shared.changed.notify_one();
+    }
+}
+
+impl Drop for DropCleanup {
+    fn drop(&mut self) {
+        self.shared
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .closing = true;
+        self.shared.changed.notify_one();
+    }
 }
 
 impl ScreenControl {
@@ -97,26 +173,9 @@ impl Drop for ScreenControl {
         };
         if let Some(controller) = controller {
             // Owner drop can happen on the AppKit thread, including from a nested run-loop turn.
-            // Retain cleanup before starting the worker so spawn failure cannot drop Controller
-            // synchronously here. A later owner drop retries every retained controller.
-            static RETAINED: OnceLock<Mutex<Vec<platform::Controller>>> = OnceLock::new();
-            let retained = RETAINED.get_or_init(|| Mutex::new(Vec::new()));
-            retained
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .push(controller);
-            let _ = std::thread::Builder::new()
-                .name("lastcorp-screen-control-drop".into())
-                .spawn(move || {
-                    let controllers = {
-                        let mut retained =
-                            retained.lock().unwrap_or_else(|error| error.into_inner());
-                        retained.drain(..).collect::<Vec<_>>()
-                    };
-                    for controller in controllers {
-                        controller.stop();
-                    }
-                });
+            // The cleanup owner was created before this controller, so drop only transfers
+            // ownership and cannot synchronously re-enter AppKit or lose a failed spawn race.
+            self.drop_cleanup.retain(controller);
         }
     }
 }
@@ -124,11 +183,13 @@ impl Drop for ScreenControl {
 pub fn begin(
     observer: impl FnOnce() -> Result<Arc<dyn LeaseObserver>, String>,
 ) -> Result<Option<ScreenControl>, String> {
+    let drop_cleanup = DropCleanup::start()?;
     Ok(platform::begin(observer)?.map(|controller| ScreenControl {
         inner: Arc::new(Mutex::new(Lifecycle {
             controller: Some(controller),
             stopping: false,
         })),
+        drop_cleanup,
     }))
 }
 
