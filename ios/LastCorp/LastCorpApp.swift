@@ -1,3 +1,4 @@
+import LastDBDevices
 import SwiftUI
 
 @main
@@ -82,6 +83,9 @@ final class AppModel: ObservableObject {
     /// True from a scan in this run until the phone is discarded or the app ends. Only then
     /// may a failed connect discard the phone without asking: the scan has just emptied it.
     private var firstConnect = false
+    /// The setup of the code scanned in this run, until it is done. "Try again" goes on
+    /// with it, so a lost connection does not cost the code.
+    private var setup: DeviceSetup?
     private var helloPresent = false
     private var proofWritten = false
     private var openAgent: String?
@@ -107,7 +111,7 @@ final class AppModel: ObservableObject {
 
     /// True under a connecting error when "Try again" keeps what is on this phone. The
     /// screen then also offers "Connect again", which asks first.
-    var keepsDataOnTryAgain: Bool { !firstConnect }
+    var keepsDataOnTryAgain: Bool { !firstConnect || setup != nil }
 
     func start() async {
         guard !started else { return }
@@ -211,21 +215,53 @@ final class AppModel: ObservableObject {
         firstConnect = true
         do {
             let decoded = try ConnectCode.decode(code)
-            try await session.closeAndDeleteHome()
             forget()
-            try PhoneSeedStore().save(decoded.seed)
-            try await session.open(seed: decoded.seed)
-            try await identify()
-            // Joining downloads the conversations when the Mac's grant is there already.
-            connectStep = .download
-            let progress = noteProgress()
-            defer { progress.cancel() }
-            database = try await session.join(link: decoded.link)
+            setup = DeviceSetup(code: decoded, node: session, patience: Self.accessWait) { [weak self] progress in
+                Task { @MainActor in self?.noteSetup(progress) }
+            }
         } catch {
             stopConnecting(error.localizedDescription)
             return
         }
-        await enter()
+        await runSetup()
+    }
+
+    private func noteSetup(_ progress: DeviceSetup.Progress) {
+        guard setup != nil, stage == .connecting else { return }
+        connectStep = .download
+        lastError = progress.problem ?? ""
+    }
+
+    /// Open the node of the scanned code, join the conversations and wait for the Mac's
+    /// grant. It can run again after a failure and goes on where it stopped.
+    private func runSetup() async {
+        guard let setup else { return }
+        stage = .connecting
+        connectError = ""
+        lastError = ""
+        let progress = noteProgress()
+        defer { progress.cancel() }
+        do {
+            database = try await setup.run().first
+            nodeKey = try await session.nodeKey()
+        } catch let error as DeviceSetup.NoAccess {
+            stopConnecting(error.problem
+                ?? "Your Mac did not give this phone access. If the code is older than 10 minutes, choose Connect again and scan a new one.")
+            return
+        } catch {
+            stopConnecting(error.localizedDescription)
+            return
+        }
+        self.setup = nil
+        registrationPending = false
+        registrationError = ""
+        lastError = ""
+        role = "write"
+        if Self.proofMode {
+            Proof.noteNodeKey(nodeKey)
+        }
+        progress.cancel()
+        await arrive()
     }
 
     /// Everything this run knows about the database, and what the phone stored about it
@@ -236,6 +272,7 @@ final class AppModel: ObservableObject {
         }
         ConnectedState.clear()
         database = nil
+        setup = nil
         nodeKey = ""
         role = ""
         chat = ChatState()
@@ -265,6 +302,10 @@ final class AppModel: ObservableObject {
         guard !connecting else { return }
         connecting = true
         defer { connecting = false }
+        if setup != nil {
+            await runSetup()
+            return
+        }
         if let database {
             if ConnectedState.has(database) {
                 await openChats()
@@ -412,12 +453,18 @@ final class AppModel: ObservableObject {
             stopConnecting(lastError.isEmpty ? advice : lastError)
             return
         }
-        ConnectedState.mark(database)
         progress.cancel()
+        await arrive()
+    }
+
+    /// This phone has access: say hello to the Mac, then open the conversations.
+    private func arrive() async {
+        guard let database else { return }
+        ConnectedState.mark(database)
         connectNote = ""
         connectStep = .finish
 
-        if held == "write" {
+        if role == "write" {
             do {
                 _ = try await ChatStore.hello(session: session, database: database, phoneSide: side)
                 helloPresent = true
