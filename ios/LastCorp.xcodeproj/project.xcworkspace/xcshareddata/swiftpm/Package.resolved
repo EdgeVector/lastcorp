@@ -1,0 +1,23 @@
+{
+  "originHash" : "1aa16ce21de13b14b6e905c8c1d4ffc1de0ec95cae8b07b6f0b6f65959d0d57a",
+  "pins" : [
+    {
+      "identity" : "devices",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/EdgeVector/devices",
+      "state" : {
+        "revision" : "91aa524b05da548758f3275f50add601d5677ce2"
+      }
+    },
+    {
+      "identity" : "lastdb",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/EdgeVector/lastdb",
+      "state" : {
+        "branch" : "swift-v0.1.5",
+        "revision" : "d5d2c5a750b9e5e62456bc7feb401567fcd751fe"
+      }
+    }
+  ],
+  "version" : 3
+}

@@ -1,29 +1,37 @@
 import Foundation
 import LastDB
+import LastDBDevices
 import Security
 
-/// The code the Mac shows: `lastcorp-connect-v1.` and the base64url (no padding) of a JSON
-/// object with the node seed and the share link of the chat database. It is a secret. It
-/// is never logged, and no error message here repeats any part of it.
-struct ConnectCode {
+/// The code the Mac shows. It is a secret: it is never logged, and no error message here
+/// repeats any part of it. There are two forms, and both are read:
+/// - `lastdb-device-v1.`, a code of the Devices app.
+/// - `lastcorp-connect-v1.` and the base64url (no padding) of a JSON object with the node
+///   seed as hex and the share link of the chat database.
+enum ConnectCode {
     static let family = "lastcorp-connect-"
     static let prefix = "lastcorp-connect-v1."
 
-    /// The 32 bytes this phone's node key is made from.
-    var seed: Data
-    var link: String
-
     /// True when the text looks like a connect code of any version.
     static func matches(_ text: String) -> Bool {
-        text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix(family)
+        text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix(family) || DeviceCode.matches(text)
     }
 
-    static func decode(_ text: String) throws -> ConnectCode {
+    static func decode(_ text: String) throws -> DeviceCode {
+        let otherVersion = PhoneError("This code is from a different version of LastCorp. Update LastCorp on this phone and on your Mac, then try again.")
+        let unreadable = PhoneError("The code could not be read. On your Mac, choose Connect a phone again and scan the new code.")
         let code = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard code.hasPrefix(prefix) else {
-            if code.hasPrefix(family) {
-                throw PhoneError("This code is from a different version of LastCorp. Update LastCorp on this phone and on your Mac, then try again.")
+        if DeviceCode.matches(code) {
+            do {
+                return try DeviceCode(code)
+            } catch DeviceCode.Problem.tooNew {
+                throw otherVersion
+            } catch {
+                throw unreadable
             }
+        }
+        guard code.hasPrefix(prefix) else {
+            if code.hasPrefix(family) { throw otherVersion }
             throw PhoneError("This is not a LastCorp code. On your Mac, open LastCorp and choose Connect a phone.")
         }
         var encoded = String(code.dropFirst(prefix.count))
@@ -35,12 +43,11 @@ struct ConnectCode {
         guard let data = Data(base64Encoded: encoded),
               let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let seedHex = object["seed"] as? String,
-              let seed = bytes(hex: seedHex), seed.count == 32,
-              let link = object["link"] as? String, !link.isEmpty
-        else {
-            throw PhoneError("The code could not be read. On your Mac, choose Connect a phone again and scan the new code.")
-        }
-        return ConnectCode(seed: seed, link: link)
+              let seed = bytes(hex: seedHex),
+              let link = object["link"] as? String,
+              let device = try? DeviceCode(name: "iPhone", seed: seed, database: PhoneSession.databaseName, link: link)
+        else { throw unreadable }
+        return device
     }
 
     /// Lowercase hex to bytes, or nil.
