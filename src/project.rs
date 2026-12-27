@@ -655,3 +655,13 @@ pub fn reason(raw: &str) -> Result<&str, LastDbError> {
 pub fn views(projects: &[Project]) -> Vec<Value> {
     projects.iter().map(|p| json!(p)).collect()
 }
+
+/// As `views`, and how many cards of each project are finished. `cards` are the drivers' cards.
+pub fn views_with_progress(projects: &[Project], cards: &[board::Card]) -> Vec<Value> {
+    let mut views = views(projects);
+    for (v, p) in views.iter_mut().zip(projects) {
+        let done = |c: &&board::Card| c.project == p.project_id && !c.is_open();
+        v["cards_done"] = json!(cards.iter().filter(done).count());
+    }
+    views
+}

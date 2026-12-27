@@ -30,6 +30,8 @@ pub const DONE_ALL: usize = 200;
 /// The most characters of a title, and the most bytes of the other texts.
 pub const TITLE: usize = 120;
 pub const LINE: usize = 500;
+/// The most characters of what a card waits for: every list shows it whole.
+pub const WAITS_FOR: usize = 100;
 pub const RESULT: usize = 2_000;
 pub const DETAIL: usize = 8_000;
 
@@ -190,7 +192,15 @@ where
     for _ in 0..6 {
         let (mut card, revision) = read(db, id).await?;
         let before = (card.is_open(), card.project.clone());
+        let waited_for = card.waiting_on.clone();
         let mut writes = change(&mut card)?;
+        if card.waiting_on != waited_for && card.waiting_on.chars().count() > WAITS_FOR {
+            return Err(error(
+                400,
+                "invalid_arguments",
+                format!("`waiting_on` has at most {WAITS_FOR} characters: an agent id, or who or what it waits for in plain words. Put the rest in `detail`"),
+            ));
+        }
         if card.is_open() && !card.project.is_empty() && before != (true, card.project.clone()) {
             writes.push(crate::project::tie_card(db, &card.project, &card.board).await?);
         }
@@ -338,8 +348,26 @@ pub fn check_state(state: &str) -> Result<(), LastDbError> {
 /// Every unfinished card of the company, then its newest `done` finished ones.
 pub async fn all(db: &LastDbClient, done: usize) -> Result<Vec<Card>, LastDbError> {
     let mut reads = OPEN.map(|s| (s, None, None)).to_vec();
-    reads.push((DONE, None, Some(done)));
+    if done > 0 {
+        reads.push((DONE, None, Some(done)));
+    }
     cards(db, "state", &reads).await
+}
+
+/// The newest `done` finished cards of each of these boards.
+pub async fn finished(
+    db: &LastDbClient,
+    boards: &[&str],
+    done: usize,
+) -> Result<Vec<Card>, LastDbError> {
+    if boards.is_empty() {
+        return Ok(Vec::new());
+    }
+    let reads: Vec<_> = boards
+        .iter()
+        .map(|b| (*b, Some(DONE), Some(done)))
+        .collect();
+    cards(db, "board", &reads).await
 }
 
 /// The cards that wait for `whom`. A card has a value here only while it is in Waiting.
