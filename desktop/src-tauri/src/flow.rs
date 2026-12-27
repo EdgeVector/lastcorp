@@ -32,6 +32,9 @@ use crate::update::Update;
 const AUTORUN_ENV: &str = "LASTCORP_DESKTOP_AUTORUN";
 const NOTICES_MARKER: &str = "notices-pending";
 const SERVE_WAIT: Duration = Duration::from_secs(120);
+/// How long one request to a LastCorp page may take. A busy Mac answers slowly, and a server
+/// that answers late is still a server. A port that nothing listens on refuses at once.
+const ANSWER_WAIT: Duration = Duration::from_secs(10);
 /// Apple's installer downloads the developer tools. On a slow line that takes a long time.
 const TOOLS_WAIT: Duration = Duration::from_secs(2 * 60 * 60);
 /// Give macOS a moment to show the installer process after `xcode-select --install` returns.
@@ -557,7 +560,7 @@ fn free_port() -> Result<u16, String> {
 
 fn answers(url: &str) -> bool {
     ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(2))
+        .timeout(ANSWER_WAIT)
         .build()
         .get(url)
         .call()
@@ -570,19 +573,61 @@ fn log_tail(path: &Path) -> String {
     lines[lines.len().saturating_sub(8)..].join("\n")
 }
 
-/// The address of a LastCorp server that was running before this window asked for one.
+/// The process that serves LastCorp already, when our own `serve` was refused because of it.
 ///
-/// `log` holds what our own `serve` printed. When it is LastCorp's refusal, the line names the
-/// process that serves. The local port that process listens on, and that answers, is the page.
-fn running_server(log: &Path) -> Option<(u16, String)> {
+/// `log` holds what our own `serve` printed. LastCorp's refusal names the process that serves.
+fn refusing_server(log: &Path) -> Option<u32> {
     let text = fs::read_to_string(log).ok()?;
-    let pid: u32 = text
-        .lines()
+    text.lines()
         .find_map(|line| line.split_once(ALREADY_RUNS))?
         .1
         .trim()
         .parse()
-        .ok()?;
+        .ok()
+}
+
+fn alive(pid: u32) -> bool {
+    Command::new("/bin/kill")
+        .args(["-0", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+/// What became of the LastCorp server that refused ours.
+enum Other {
+    /// It answers on this port and address. That is the page.
+    Serving(u16, String),
+    /// It stopped, for example because an update replaced it. Nothing refuses a new start.
+    Gone,
+    /// It runs and did not answer in time.
+    Silent,
+}
+
+/// Waits for the server `pid` to answer, for as long as a server of our own gets to start.
+///
+/// The other server may be starting, or the Mac may be busy, so one look is not enough.
+fn other_server(pid: u32) -> Other {
+    let started = Instant::now();
+    loop {
+        if let Some((port, url)) = serving(pid) {
+            return Other::Serving(port, url);
+        }
+        if !alive(pid) {
+            return Other::Gone;
+        }
+        if started.elapsed() > SERVE_WAIT {
+            return Other::Silent;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// The local port that the process listens on, and that answers.
+fn serving(pid: u32) -> Option<(u16, String)> {
     let out = Command::new("/usr/sbin/lsof")
         .args(["-nP", "-a", "-p", &pid.to_string()])
         .args(["-iTCP", "-sTCP:LISTEN", "-Fn"])
@@ -599,6 +644,11 @@ fn running_server(log: &Path) -> Option<(u16, String)> {
 }
 
 fn start_company(app: &AppHandle, cli: &Path) -> Result<(), String> {
+    start_company_once(app, cli, true)
+}
+
+/// `again` allows one more start when the server that refused this one stops meanwhile.
+fn start_company_once(app: &AppHandle, cli: &Path, again: bool) -> Result<(), String> {
     enter(app, State::Starting, "Starting LastCorp");
     stop_company(app);
     let port = free_port()?;
@@ -651,24 +701,37 @@ fn start_company(app: &AppHandle, cli: &Path) -> Result<(), String> {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .company = None;
-            if let Some((running_port, running_url)) = running_server(&log_path) {
-                // The owner already runs LastCorp. Show that page. This window started nothing,
-                // so quitting stops nothing.
-                update(app, |s| {
-                    s.state = State::Ready;
-                    s.message = "LastCorp was already running".to_owned();
-                    s.error = None;
-                    s.url = Some(running_url.clone());
-                    s.port = Some(running_port);
-                    s.attached = true;
-                    s.steps.push("company_already_running".to_owned());
-                });
-                return Ok(());
-            }
-            return Err(format!(
-                "LastCorp stopped while starting ({exit}).\n{}",
-                log_tail(&log_path)
-            ));
+            let Some(pid) = refusing_server(&log_path) else {
+                return Err(format!(
+                    "LastCorp stopped while starting ({exit}).\n{}",
+                    log_tail(&log_path)
+                ));
+            };
+            enter(app, State::Starting, "Connecting to the LastCorp that runs");
+            return match other_server(pid) {
+                Other::Serving(running_port, running_url) => {
+                    // The owner already runs LastCorp. Show that page. This window started
+                    // nothing, so quitting stops nothing.
+                    update(app, |s| {
+                        s.state = State::Ready;
+                        s.message = "LastCorp was already running".to_owned();
+                        s.error = None;
+                        s.url = Some(running_url.clone());
+                        s.port = Some(running_port);
+                        s.attached = true;
+                        s.steps.push("company_already_running".to_owned());
+                    });
+                    Ok(())
+                }
+                Other::Gone if again => start_company_once(app, cli, false),
+                Other::Gone => Err(format!(
+                    "LastCorp was already running as process {pid}, and that process stopped. Try again."
+                )),
+                Other::Silent => Err(format!(
+                    "LastCorp already runs as process {pid}, and it did not answer in {} seconds.",
+                    SERVE_WAIT.as_secs()
+                )),
+            };
         }
         if answers(&url) {
             break;
