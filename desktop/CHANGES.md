@@ -5,6 +5,12 @@ an update that is ready, else the notes of the version that runs. Write for the 
 company, one line for each thing they can see. The top section is the version in
 `src-tauri/tauri.conf.json`; the desktop workflow checks that.
 
+## 0.8.2
+
+- Download asks where to save the file. LastCorp no longer needs access to your Downloads folder, so you can turn that off in System Settings.
+- When a file cannot be saved, the window says why.
+- On a busy Mac, LastCorp waits for a company that already runs instead of saying that setup did not finish.
+
 ## 0.8.1
 
 - Download, beside a file from your employees, saves the file to your Downloads folder and shows it in Finder. Before, it did not save the file.
