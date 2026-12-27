@@ -11,7 +11,7 @@ use crate::board::{self, first_line, present_boss, DETAIL, LINE, RESULT};
 use crate::company::{self, error, Agent, LEFT, OWNER};
 use crate::lastdb::{mutation, LastDbClient, LastDbError, StoredRecord};
 use crate::schemas::SCHEMA_PROJECT;
-use crate::time_util::{format_rfc3339_millis, now_epoch_ms};
+use crate::time_util::{format_rfc3339_millis, now_epoch_ms, parse_rfc3339_millis};
 use lastdb_app_client::WriteItem;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -119,6 +119,24 @@ pub async fn tie_card(db: &LastDbClient, id: &str, board: &str) -> Result<WriteI
         mutation::key(id),
         p.record()?,
         &revision,
+    ))
+}
+
+/// A finished card can still become part of a project of the same employee, but not when it was
+/// finished before the project started: `board::finished_of` reads back to that start.
+pub async fn check_finished_in(db: &LastDbClient, card: &board::Card) -> Result<(), LastDbError> {
+    let (p, _) = read(db, &card.project).await?;
+    let at = |text: &str| parse_rfc3339_millis(text).unwrap_or_default();
+    if p.driver == card.board && at(&card.moved_at) >= at(&p.created_at) {
+        return Ok(());
+    }
+    Err(error(
+        409,
+        "not_on_that_project",
+        format!(
+            "{} was finished before {} started, or is not on its driver's board; name it in the project's result instead",
+            card.card_id, card.project
+        ),
     ))
 }
 

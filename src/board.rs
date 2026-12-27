@@ -205,6 +205,9 @@ where
         if card.is_open() && !card.project.is_empty() && before != (true, card.project.clone()) {
             writes.push(crate::project::tie_card(db, &card.project, &card.board).await?);
         }
+        if !card.is_open() && !card.project.is_empty() && card.project != before.1 {
+            crate::project::check_finished_in(db, &card).await?;
+        }
         writes.push(mutation::replace(
             SCHEMA_CARD,
             mutation::key(id),
