@@ -51,8 +51,8 @@ pub const GUIDE: &str = "\
 - github_push {path, branch, force?} : push a committed branch from a clone in your desk.
 - github_open_pr {repo, branch, title, body, base?, draft?} : open a pull request (returns the open one if it exists).
 - github_pr {repo, number} : state, mergeability, required checks, reviews, comments.
-- github_merge_plan {repo, number, expected_head, acceptance_id} : read-only evaluation of exact-head owner acceptance, reviews, checks and mergeability.
-- github_merge {repo, number, expected_head, acceptance_id, method?} : revalidate and merge only an accepted exact head with a complete green check inventory; never updates a branch.
+- github_merge_plan {repo, number, expected_head?, acceptance_id?} : read-only, non-authoritative pull request snapshot; it never reports merge eligibility.
+- github_merge {repo, number, expected_head?, acceptance_id?, method?} : always refuses without a GitHub mutation; send accepted delivery to the repository's native integration owner.
 - github_comment {repo, number, body} : comment on a pull request or issue.
 - github_search {text} : find files in all of the company's repositories that mention these words, to see what is already built or documented.\n\
 - github_read {path} : one GitHub API read, for example repos/owner/name/issues?state=open.
