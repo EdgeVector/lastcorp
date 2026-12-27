@@ -1,5 +1,6 @@
 import Foundation
 import LastDB
+import LastDBDevices
 
 struct PhoneError: Error, LocalizedError, Sendable {
     var message: String
@@ -263,9 +264,31 @@ final class PhoneSession: @unchecked Sendable {
 
     /// Drop an error that carries a share link or a connect code.
     static func redact(_ text: String) -> String {
-        if text.contains("lastdb-read-v") || text.contains(ConnectCode.family) {
+        if text.contains("lastdb-read-v") || text.contains(ConnectCode.family) || text.contains(DeviceCode.family) {
             return "an error included a secret and was redacted"
         }
         return text
+    }
+}
+
+/// The setup of the Devices library works on this node.
+extension PhoneSession: DeviceNode {
+    func begin(seed: Data) async throws {
+        try await closeAndDeleteHome()
+        try PhoneSeedStore().save(seed)
+        try await open(seed: seed)
+    }
+
+    func register() async throws {
+        try await connect()
+    }
+
+    /// The database keeps the name this app looks for, whatever the Mac calls it.
+    func join(link: String, name: String?) async throws -> String {
+        try await join(link: link)
+    }
+
+    func sync() async throws {
+        _ = try await syncTick()
     }
 }

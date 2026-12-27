@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
+use uuid::Uuid;
 
 const KEEP: usize = 40;
 /// Finished turns the owner can look back on, for each agent.
@@ -12,6 +13,93 @@ const TEXT: usize = 600;
 
 /// Receives each step of a running turn, in the order they happen.
 pub type Report = Arc<dyn Fn(Step) + Send + Sync>;
+
+/// A model identity that the router has selected for a call that is still in progress.
+#[derive(Clone, Debug, Serialize)]
+pub struct CurrentModel {
+    pub agent_id: String,
+    pub provider: String,
+    pub model: String,
+    pub selected_at: u64,
+    #[serde(skip)]
+    selection_order: u64,
+}
+
+/// The model identities that are authoritative right now. Finished route logs and configured
+/// defaults do not enter this snapshot.
+#[derive(Default)]
+struct ActiveModelSelections {
+    next_order: u64,
+    by_selection_id: HashMap<String, CurrentModel>,
+}
+
+#[derive(Default)]
+pub struct Models(Mutex<ActiveModelSelections>);
+
+impl Models {
+    fn with<T>(&self, f: impl FnOnce(&mut ActiveModelSelections) -> T) -> T {
+        f(&mut self.0.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Record a final router selection until the returned lease is dropped.
+    pub fn activate(self: &Arc<Self>, agent_id: &str, provider: &str, model: &str) -> ModelLease {
+        let selection_id = Uuid::new_v4().to_string();
+        self.with(|models| {
+            let selection_order = models.next_order;
+            models.next_order = models
+                .next_order
+                .checked_add(1)
+                .expect("active model selection order overflowed");
+            models.by_selection_id.insert(
+                selection_id.clone(),
+                CurrentModel {
+                    agent_id: agent_id.into(),
+                    provider: provider.into(),
+                    model: model.into(),
+                    selected_at: crate::time_util::now_epoch_secs(),
+                    selection_order,
+                },
+            );
+        });
+        ModelLease {
+            models: self.clone(),
+            selection_id,
+        }
+    }
+
+    /// An on-demand view of active authoritative selections. Empty is explicitly unknown.
+    pub fn view(&self) -> Value {
+        self.with(|models| {
+            let mut newest_by_agent: HashMap<&str, &CurrentModel> = HashMap::new();
+            for model in models.by_selection_id.values() {
+                let newest = newest_by_agent.entry(&model.agent_id).or_insert(model);
+                if model.selection_order > newest.selection_order {
+                    *newest = model;
+                }
+            }
+            let mut snapshot: Vec<_> = newest_by_agent.into_values().cloned().collect();
+            snapshot.sort_by(|a, b| a.agent_id.cmp(&b.agent_id));
+            json!({
+                "status": if snapshot.is_empty() { "unknown" } else { "known" },
+                "models": snapshot,
+            })
+        })
+    }
+}
+
+/// Removes exactly the selection it installed, leaving every overlapping lease intact.
+pub struct ModelLease {
+    models: Arc<Models>,
+    selection_id: String,
+}
+
+impl Drop for ModelLease {
+    fn drop(&mut self) {
+        self.models.with(|models| {
+            models.by_selection_id.remove(&self.selection_id);
+        });
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Step {

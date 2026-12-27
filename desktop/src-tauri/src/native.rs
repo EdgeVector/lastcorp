@@ -1,11 +1,15 @@
-//! The native pieces around the page: a menu bar item, the Dock badge, a notification for new
-//! mail, and a reload when the server comes back. They keep working while the window is closed:
-//! the close button only puts the window away, and the app runs until Quit.
+//! The window, and the native pieces around the page: a menu bar item, the Dock badge, a
+//! notification for new mail, and a reload when the server comes back. They keep working while
+//! the window is closed: the close button only puts the window away, and the app runs until
+//! Quit.
 //!
 //! One loop reads `/api/company`, the same address the page reads, and no more often than the
-//! page does. Everything here follows from that one answer.
+//! page does. Everything here but the window follows from that one answer.
 
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -13,6 +17,7 @@ use serde_json::Value;
 use tauri::image::Image;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
+use tauri::webview::{DownloadEvent, WebviewWindowBuilder};
 use tauri::{AppHandle, Manager, Url, Wry};
 use tauri_plugin_notification::NotificationExt;
 
@@ -82,8 +87,58 @@ pub struct UpdateMenu<'a> {
 /// this app started has stopped.
 struct Home(Url);
 
-/// Build the menu bar item and start the loop. Call it once, from the app's setup.
+/// Make the window that `tauri.conf.json` describes. That file says `"create": false`, because
+/// only a window made here can save a file: without a download handler, WebKit opens a file
+/// from the page's Download links in place of the page.
+fn make_window(app: &AppHandle) -> tauri::Result<()> {
+    for config in &app.config().app.windows {
+        // The Mac does not say where a finished download went, so its place is kept from the start.
+        let places: Mutex<HashMap<Url, PathBuf>> = Mutex::default();
+        WebviewWindowBuilder::from_config(app, config)?
+            .on_download(move |webview, event| {
+                let mut places = places.lock().unwrap_or_else(PoisonError::into_inner);
+                match event {
+                    // The place is already a free name in the owner's Downloads folder.
+                    DownloadEvent::Requested { url, destination } => {
+                        places.insert(url, destination.clone());
+                    }
+                    DownloadEvent::Finished { url, success, .. } => {
+                        saved(webview.app_handle(), places.remove(&url), success);
+                    }
+                    _ => {}
+                }
+                true
+            })
+            .build()?;
+    }
+    Ok(())
+}
+
+/// A download ended. Show the file in Finder, or say that it was not saved.
+fn saved(app: &AppHandle, place: Option<PathBuf>, success: bool) {
+    if success {
+        if let Some(place) = place {
+            // `open` answers at once. A thread waits for it, so the window does not.
+            std::thread::spawn(move || {
+                let _ = std::process::Command::new("/usr/bin/open")
+                    .arg("-R")
+                    .arg(place)
+                    .status();
+            });
+        }
+        return;
+    }
+    let _ = app
+        .notification()
+        .builder()
+        .title("The file was not saved")
+        .body("The download did not finish. Try again, and check that LastCorp may use your Downloads folder in System Settings.")
+        .show();
+}
+
+/// Make the window and the menu bar item, and start the loop. Call it once, from the app's setup.
 pub fn begin(app: &AppHandle) -> tauri::Result<()> {
+    make_window(app)?;
     let working = MenuItem::with_id(app, "working", "Looking for LastCorp", false, None::<&str>)?;
     let inbox = MenuItem::with_id(app, "inbox", "Inbox", true, None::<&str>)?;
     let open = MenuItem::with_id(app, "open", "Open LastCorp", true, None::<&str>)?;

@@ -293,3 +293,17 @@ The provider host reads each finished run receipt once. Before, every check and 
 ## 0.20.4
 
 Every saved file opens inside the page. A file is text when its bytes are text, whatever its name, so patches and scripts show; before, only a fixed list of name endings counted. Images and PDFs show in the same dialog, and the link that left the page is gone. Schemas and stored files are unchanged.
+
+## 0.20.5
+
+The existing information panel shows the provider and model for each agent's current active route when the owner opens it, and says that the identity is unknown when no authoritative active route exists. The panel reads only the in-memory admitted route state, refreshes on demand and adds no persistent page clutter. Commands, schemas, keys, dependencies and stored files are unchanged.
+
+## 0.21.0
+
+A phone is connected through the Devices app, a new dependency that LastDB installs with this version. Devices makes the phone's node, grants it the conversations and keeps it on the owner's list of devices; before, LastCorp did this itself and the list did not show the phone. The code on the page keeps its form, so every LastCorp on a phone reads it. Phones that are connected stay connected, and LastCorp still removes them. Schemas and stored files are unchanged.
+
+## 0.22.0
+
+An employee has two tabs on the page, **Chat** and **Board**. **Boards** is now **Work**: what needs the owner, then one line for each project of the company with its progress. The owner gives work in the conversation, so the fields for a project and for a piece of work are gone from the page, with the routes `POST /api/projects` and `POST /api/boards/{id}` that only they used; the commands `lastcorp project` and `lastcorp card` stay. `GET /api/boards` returns open cards only, and each project says how many of its cards are finished (`cards_done`).
+
+`waiting_on` of a card has at most 100 characters when an employee sets it (500 before): who or what the card waits for, with the rest in `detail`. Stored cards with a longer text stay as they are. A finished card can become part of a project only when it was finished after the project started and is on its driver's board. Schemas, dependencies and stored records are unchanged.

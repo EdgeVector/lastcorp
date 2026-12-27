@@ -1,7 +1,8 @@
 //! Connect a phone: this computer's part of the handshake.
 //!
-//! The phone is a LastDB node of its own. This computer makes the phone's node key, lets
-//! that key write the chat database, and shows one code that holds the key's seed and the
+//! The phone is a LastDB node of its own, and the Devices app owns it: Devices makes the
+//! phone's node key, lets that key write the chat database, and keeps the phone on the
+//! owner's list of devices. This computer shows the code, which holds the key's seed and the
 //! share link of the chat database. The phone opens its node with the seed, joins the chat
 //! database and writes a hello record on its side. The hello record is how this computer
 //! knows that the phone is connected: the record of the side that the database says was
@@ -23,7 +24,6 @@ use crate::schemas::SCHEMA_CHAT_THREAD;
 use crate::time_util::now_epoch_ms;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use ed25519_dalek::SigningKey;
 use qrcode::render::svg;
 use qrcode::{EcLevel, QrCode};
 use serde_json::{json, Value};
@@ -44,14 +44,18 @@ const SIDE_HEX: usize = 8;
 const CODE_LIFE: Duration = Duration::from_secs(300);
 /// How long the grant of a code lasts before its phone says hello. Removing a member only
 /// stops renewal, so this is what ends the access of a code that nobody used.
-const TRIAL_MS: u64 = 600 * 1000;
+const TRIAL_MINUTES: u64 = 10;
+const TRIAL_MS: u64 = TRIAL_MINUTES * 60 * 1000;
 /// A trial is not renewed in its last seconds: a renewal that is signed after the trial's
 /// end would be a new grant.
 const TRIAL_MARGIN_MS: u64 = 10 * 1000;
 /// How long before the end of a trial the last look for a late hello is.
 const LAST_LOOK_MS: u64 = 30 * 1000;
 /// How long the grant of a phone that said hello is renewed.
-const RENEW_MS: u64 = 365 * 24 * 60 * 60 * 1000;
+const RENEW_DAYS: u64 = 365;
+const RENEW_MS: u64 = RENEW_DAYS * 24 * 60 * 60 * 1000;
+/// The name of a phone on the owner's list of devices. A second one is "iPhone 2".
+const DEVICE_NAME: &str = "iPhone";
 
 #[derive(Clone)]
 pub struct Phones(Arc<Inner>);
@@ -173,16 +177,12 @@ impl Phones {
                 };
             }
         }
-        let (seed, node_key) = new_identity()?;
-        let side = side_of(&node_key);
         // From before the grant is signed, so that it is not after the grant's end.
         let trial_ends_ms = now_epoch_ms() + TRIAL_MS - TRIAL_MARGIN_MS;
-        self.0
-            .db
-            .grant_write(&node_key, Some(TRIAL_MS), None)
-            .await
-            .map_err(readable)?;
-        let shown = match self.code_for(&seed).await {
+        let made = self.new_device().await?;
+        let node_key = made.node_key.clone();
+        let side = side_of(&node_key);
+        let shown = match made.shown_code() {
             Ok((code, qr_svg)) => {
                 let expires_at_ms = now_epoch_ms() + CODE_LIFE.as_millis() as u64;
                 Shown {
@@ -215,12 +215,33 @@ impl Phones {
         Ok(shown)
     }
 
-    /// The code for `seed`, and its QR code.
-    async fn code_for(&self, seed: &[u8; 32]) -> Result<(Zeroizing<String>, String), LastDbError> {
-        let link = self.0.db.share_link().await.map_err(readable)?;
-        let code = connect_code(seed, &link);
-        let qr = qr_svg(&code)?;
-        Ok((code, qr))
+    /// A new phone on the owner's list of devices, with a trial grant of the chat database.
+    async fn new_device(&self) -> Result<NewDevice, LastDbError> {
+        let database = self.0.db.database_selector().ok_or_else(|| {
+            error(
+                409,
+                "chat_database_shared",
+                "The conversations have no database of their own.",
+            )
+        })?;
+        let answer = Zeroizing::new(
+            devices(&[
+                "add",
+                "--kind",
+                "ios",
+                "--name",
+                DEVICE_NAME,
+                "--next-name",
+                "--database",
+                &format!("{database}:write"),
+                "--trial-minutes",
+                &TRIAL_MINUTES.to_string(),
+                "--json",
+            ])
+            .await?,
+        );
+        NewDevice::read(&answer)
+            .ok_or_else(|| error(502, "phone_connect", "The Devices app gave no usable code."))
     }
 
     /// After the life of code `id`: the page is told that the code ended. Runs whether or
@@ -282,6 +303,14 @@ impl Phones {
     /// The phone said hello: its grant is renewed from now on. The end of the renewal.
     async fn keep(&self, _flow: &Flow<'_>, node_key: &str) -> Result<u64, LastDbError> {
         let until = now_epoch_ms() + RENEW_MS;
+        let days = RENEW_DAYS.to_string();
+        if devices(&["confirm", node_key, "--renew-days", &days, "--json"])
+            .await
+            .is_ok()
+        {
+            return Ok(until);
+        }
+        // A phone from before Devices kept the list is not on it.
         self.0
             .db
             .grant_write(node_key, None, Some(until))
@@ -290,14 +319,14 @@ impl Phones {
         Ok(until)
     }
 
-    async fn end_grant(&self, node_key: &str) -> Result<(), LastDbError> {
-        // A key that holds no grant needs no removal.
-        self.0
-            .db
-            .remove_member(node_key)
-            .await
-            .map(|_| ())
-            .map_err(readable)
+    async fn end_grant(&self, node_key: &str) -> Result<bool, LastDbError> {
+        // Devices stops the grant and takes the phone off the owner's list.
+        if devices(&["remove", node_key, "--json"]).await.is_ok() {
+            return Ok(true);
+        }
+        // A phone from before Devices kept the list is not on it. A key that holds no grant
+        // needs no removal.
+        self.0.db.remove_member(node_key).await.map_err(readable)
     }
 
     /// The time in the hello record of the phone with `node_key`. Only the record that the
@@ -442,6 +471,8 @@ impl Phones {
                 (connected_at, side.clone(), removed)
             })
             .collect();
+        // A removed member that never said hello was a code that no phone used.
+        list.retain(|(connected_at, _, removed)| !removed || !connected_at.is_empty());
         list.sort();
         Ok(list
             .into_iter()
@@ -482,7 +513,7 @@ impl Phones {
             }
         };
         let removed = match node_key {
-            Some(node_key) => self.0.db.remove_member(node_key).await.map_err(readable)?,
+            Some(node_key) => self.end_grant(node_key).await?,
             None => false,
         };
         // A code for this phone ends here, so that no later look renews its grant.
@@ -516,20 +547,82 @@ fn hello_time(row: &StoredRecord, node_key: &str) -> Option<String> {
         .then(|| row.record["last_at"].as_str().unwrap_or("").to_string())
 }
 
-/// A new seed from the operating system's secure random source, and its node key: the
-/// Ed25519 public key of the seed as lowercase hex.
-fn new_identity() -> Result<(Zeroizing<[u8; 32]>, String), LastDbError> {
-    let mut seed = Zeroizing::new([0u8; 32]);
-    getrandom::fill(seed.as_mut_slice()).map_err(|_| {
-        error(
-            500,
-            "random_unavailable",
-            "This computer gave no random numbers, so no code was made.",
-        )
-    })?;
-    // The signing key wipes its copy of the seed when it is dropped.
-    let node_key = hex(SigningKey::from_bytes(&seed).verifying_key().as_bytes());
-    Ok((seed, node_key))
+/// Run a command of the Devices app and give its answer.
+async fn devices(args: &[&str]) -> Result<Vec<u8>, LastDbError> {
+    let app = crate::deps::installed_dependencies()?
+        .into_iter()
+        .find(|app| app.app_id == "devices")
+        .ok_or_else(|| {
+            error(
+                503,
+                "devices_missing",
+                "LastCorp connects phones through the Devices app, which is not installed. \
+                 Update LastCorp through LastDB and try again.",
+            )
+        })?;
+    let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+    crate::deps::dependency_output(&app, &args, None, 256 * 1024)
+        .await
+        .map_err(|e| match e.code.as_str() {
+            // The command says why on its error output, which LastCorp does not read.
+            "dependency_refused" => error(
+                502,
+                "phone_connect",
+                "The Devices app could not do this. Your conversations may not be saved online \
+                 yet: wait a minute and try again.",
+            ),
+            _ => e,
+        })
+}
+
+/// What `devices add` made. The seed and the link are secrets.
+struct NewDevice {
+    node_key: String,
+    seed: Zeroizing<Vec<u8>>,
+    link: Zeroizing<String>,
+}
+
+impl NewDevice {
+    /// Read the answer of `devices add --json`.
+    fn read(answer: &[u8]) -> Option<Self> {
+        #[derive(serde::Deserialize)]
+        struct Answer {
+            device: Device,
+            code: Zeroizing<String>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Device {
+            node_key: String,
+        }
+        #[derive(serde::Deserialize)]
+        struct Code {
+            seed: Zeroizing<String>,
+            databases: Vec<Database>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Database {
+            link: Zeroizing<String>,
+        }
+        let answer: Answer = serde_json::from_slice(answer).ok()?;
+        let body = answer.code.strip_prefix("lastdb-device-v1.")?;
+        let body = Zeroizing::new(URL_SAFE_NO_PAD.decode(body).ok()?);
+        let code: Code = serde_json::from_slice(&body).ok()?;
+        let seed = Zeroizing::new(URL_SAFE_NO_PAD.decode(code.seed.as_bytes()).ok()?);
+        let link = code.databases.into_iter().next()?.link;
+        (seed.len() == 32 && answer.device.node_key.len() == 64).then_some(Self {
+            node_key: answer.device.node_key,
+            seed,
+            link,
+        })
+    }
+
+    /// The code to show, and its QR code. It has the form that every LastCorp on a phone
+    /// reads. A LastCorp that also reads a code of Devices came later.
+    fn shown_code(&self) -> Result<(Zeroizing<String>, String), LastDbError> {
+        let code = connect_code(&self.seed, &self.link);
+        let qr = qr_svg(&code)?;
+        Ok((code, qr))
+    }
 }
 
 /// The side of the phone with this node key.
@@ -561,7 +654,7 @@ fn hex(bytes: &[u8]) -> String {
 
 /// The code: the prefix, then base64url without padding of a JSON object with the seed as
 /// hex and the share link.
-fn connect_code(seed: &[u8; 32], link: &str) -> Zeroizing<String> {
+fn connect_code(seed: &[u8], link: &str) -> Zeroizing<String> {
     let seed_hex = Zeroizing::new(hex(seed));
     let payload = Zeroizing::new(json!({"seed": seed_hex.as_str(), "link": link}).to_string());
     let mut code = Zeroizing::new(String::with_capacity(

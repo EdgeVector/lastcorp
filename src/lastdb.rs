@@ -9,10 +9,9 @@
 use lastdb_api::limits::READS_PER_REQUEST;
 use lastdb_api::{
     DatabaseName, DatabaseSelector, DatabasesDeclareRequest, DatabasesGrantRequest,
-    DatabasesGrantsRequest, DatabasesRemoveMemberRequest, DatabasesSchema,
-    DatabasesShareLinkRequest, GranteeSelector, KeyInput, OrderValue, Range, RangeAll, RangeBounds,
-    RangeFieldPrefix, RangePrefix, RangeSorted, ReadByKey, ReadByRange, ReadKeyList,
-    ReadRecordsPage, Record, Role, SchemaName,
+    DatabasesGrantsRequest, DatabasesRemoveMemberRequest, DatabasesSchema, GranteeSelector,
+    KeyInput, OrderValue, Range, RangeAll, RangeBounds, RangeFieldPrefix, RangePrefix, RangeSorted,
+    ReadByKey, ReadByRange, ReadKeyList, ReadRecordsPage, Record, Role, SchemaName,
 };
 use lastdb_app_client::{
     ApiError, CallOptions, ChangesRequest, Client, Error, ErrorCode, ReadItem, ReadRequest,
@@ -637,6 +636,30 @@ impl LastDbClient {
         Ok(out)
     }
 
+    /// The records behind one value of a marked field, page by page in its order, as long as
+    /// `more` holds for the last record of a page.
+    pub async fn read_via_while(
+        &self,
+        schema: &str,
+        via: &str,
+        value: &str,
+        more: impl Fn(&StoredRecord) -> bool,
+    ) -> Result<Vec<StoredRecord>, LastDbError> {
+        let mut out = Vec::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let page = self
+                .read_range_page(schema, value, None, Some(via), cursor.as_deref(), 200)
+                .await?;
+            let go_on = page.records.last().is_some_and(&more);
+            out.extend(page.records);
+            cursor = page.next_cursor.filter(|_| go_on);
+            if cursor.is_none() {
+                return Ok(out);
+            }
+        }
+    }
+
     /// One page of the records under `hash` whose range is from `start` (included) up to
     /// `end` (not included), in range order.
     pub async fn read_range_bounds(
@@ -801,6 +824,11 @@ impl LastDbClient {
             .map(|name| DatabaseSelector(name.0.clone()))
     }
 
+    /// The database of this client as another app's command names it.
+    pub fn database_selector(&self) -> Option<String> {
+        self.database.as_ref().map(|name| name.0.clone())
+    }
+
     fn grantee(node_key: &str) -> Result<GranteeSelector, LastDbError> {
         match GranteeSelector::parse(node_key) {
             Some(grantee @ GranteeSelector::Member(_)) => Ok(grantee),
@@ -858,25 +886,6 @@ impl LastDbClient {
         })
         .await?;
         Ok(())
-    }
-
-    /// The share link of this client's database (action `share_link`): what another node
-    /// needs to open the database. An answer that cannot be read is reported without its text.
-    pub async fn share_link(&self) -> Result<String, LastDbError> {
-        let mut request = DatabasesShareLinkRequest::new();
-        request.database = self.selector();
-        let reply = blocking(&self.client, move |c| {
-            c.databases_share_link_action(&request, &CallOptions::NONE)
-        })
-        .await;
-        match reply {
-            Ok(reply) => Ok(reply.link),
-            Err(error) if error.api().is_some() => Err(error.into()),
-            Err(error @ (Error::NoSocket(_) | Error::Transport(_))) => Err(error.into()),
-            Err(_) => {
-                Err(Error::Unexpected("the share link answer could not be read".into()).into())
-            }
-        }
     }
 
     /// Stop renewing the grant of the node with `node_key` (action `remove_member`). Its
