@@ -193,8 +193,13 @@ impl Bridge {
             let agents = company::list_agents(&rt.db).await?;
             let mut st = self.state.lock().await;
             st.agents = Some(agents);
-            self.sync_status(&mut st).await?;
             changed.agents = false;
+        }
+        // Live responses change in memory without an agent-record notification. Reevaluate on
+        // every existing bridge tick; sync_status writes only when the selected values changed.
+        {
+            let mut st = self.state.lock().await;
+            self.sync_status(&rt.live, &mut st).await?;
         }
         if changed.all {
             let mut st = self.state.lock().await;
