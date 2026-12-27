@@ -1637,7 +1637,7 @@ async fn read_screen_frame(stream: &mut UnixStream) -> Result<ScreenReply, Strin
 }
 
 #[cfg(target_os = "macos")]
-fn screen_reply(reply: ScreenReply, stage: &str) -> Result<(), String> {
+fn screen_reply(reply: &ScreenReply, stage: &str) -> Result<(), String> {
     if reply.ok {
         Ok(())
     } else if reply.error.is_empty() {
@@ -1648,11 +1648,14 @@ fn screen_reply(reply: ScreenReply, stage: &str) -> Result<(), String> {
 }
 
 #[cfg(target_os = "macos")]
-fn screen_action_reply(reply: ScreenReply, receipt: &str) -> Result<(), String> {
+fn screen_action_reply(reply: &ScreenReply, receipt: &str) -> Result<Option<String>, String> {
+    if let Err(reason) = screen_reply(reply, "the bounded action") {
+        return Ok(Some(reason));
+    }
     if reply.receipt != receipt || reply.status != "completed" {
         return Err("LastCorp screen control returned an invalid action receipt".into());
     }
-    screen_reply(reply, "the bounded action")
+    Ok(None)
 }
 
 #[cfg(target_os = "macos")]
@@ -1700,6 +1703,18 @@ fn screen_outcome(receipt: &str, outcome: &str, cleanup: &str) -> Value {
 }
 
 #[cfg(target_os = "macos")]
+fn screen_refusal(receipt: &str, stage: &str, reason: String) -> Value {
+    json!({
+        "screen_control": "not_completed",
+        "receipt": receipt,
+        "retry": "forbidden",
+        "cleanup": "uncertain",
+        "stage": stage,
+        "reason": reason,
+    })
+}
+
+#[cfg(target_os = "macos")]
 async fn screen_status(
     state: &ScreenState,
     receipt: &str,
@@ -1720,7 +1735,7 @@ async fn screen_status(
         return Err("LastCorp screen control returned the wrong action receipt".into());
     }
     let status = reply.status.clone();
-    screen_reply(reply, "the action receipt")?;
+    screen_reply(&reply, "the action receipt")?;
     match status.as_str() {
         "completed" => Ok(true),
         "absent" => Ok(false),
@@ -1755,7 +1770,10 @@ async fn relay_screen_action(operation: &ScreenOperation) -> Result<Value, Strin
         },
     )
     .await?;
-    screen_reply(read_screen_frame(&mut stream).await?, "the visible lease")?;
+    let lease_reply = read_screen_frame(&mut stream).await?;
+    if let Err(reason) = screen_reply(&lease_reply, "the visible lease") {
+        return Ok(screen_refusal(&operation.receipt, "visible_lease", reason));
+    }
     write_screen_frame(
         &mut stream,
         &ScreenRequest::Action {
@@ -1780,7 +1798,9 @@ async fn relay_screen_action(operation: &ScreenOperation) -> Result<Value, Strin
             };
         }
     };
-    screen_action_reply(action_reply, &operation.receipt)?;
+    if let Some(reason) = screen_action_reply(&action_reply, &operation.receipt)? {
+        return Ok(screen_refusal(&operation.receipt, "action", reason));
+    }
     let release = match write_screen_frame(
         &mut stream,
         &ScreenRequest::Release {
@@ -1792,7 +1812,7 @@ async fn relay_screen_action(operation: &ScreenOperation) -> Result<Value, Strin
     {
         Ok(()) => read_screen_frame(&mut stream)
             .await
-            .and_then(|reply| screen_reply(reply, "lease release")),
+            .and_then(|reply| screen_reply(&reply, "lease release")),
         Err(error) => Err(error),
     };
     Ok(screen_outcome(
