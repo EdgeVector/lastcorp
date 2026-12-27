@@ -689,11 +689,7 @@ mod platform {
                     let interval = deadline
                         .saturating_duration_since(Instant::now())
                         .min(COMPOSITOR_POLL_INTERVAL);
-                    CFRunLoopRunInMode(
-                        CF_RUN_LOOP_DEFAULT_MODE,
-                        interval.as_secs_f64(),
-                        0,
-                    );
+                    CFRunLoopRunInMode(CF_RUN_LOOP_DEFAULT_MODE, interval.as_secs_f64(), 0);
                 }
             }
         }
