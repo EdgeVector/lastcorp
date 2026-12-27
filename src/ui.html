@@ -1625,13 +1625,18 @@ function phoneList() {
   if (phone.listError) return `<div role="alert">${infoState("Connected phones could not be read", phone.listError, "err", '<button type="button" data-retry-phones>Try again</button>')}</div>`;
   if (!phone.list) return "";
   const removeError = phone.removeError ? `<p class="err" role="alert">${esc(phone.removeError)}</p>` : "";
-  if (!phone.list.length) return removeError + emptyState("No connected phones", "Show a code above to connect one.");
-  return removeError + phone.list.map((p) => {
-    const at = Date.parse(p.connected_at) / 1000;
-    const when = at ? `Connected ${day(at) || "today, "}${clock(at)}` : "Connected";
-    const act = p.removed ? `<span class="muted">Removed</span>` : `<button class="danger" data-side="${esc(p.side)}">Remove</button>`;
+  const current = phone.list.filter((p) => !p.removed);
+  const history = phone.list.filter((p) => p.removed);
+  const cards = (phones, removed) => phones.map((p) => {
+    const parsed = p.connected_at ? Date.parse(p.connected_at) : NaN;
+    const at = parsed / 1000;
+    const when = Number.isFinite(parsed) ? `Connected ${day(at) || "today, "}${clock(at)}` : "Connection time unavailable";
+    const act = removed ? `<span class="muted">Removed</span>` : `<button class="danger" data-side="${esc(p.side)}">Remove</button>`;
     return `<div class="card"><span class="head">Phone ${esc(p.side.slice(2))}</span><div class="row"><b style="color:var(--ink)">${esc(when)}</b>${act}</div></div>`;
   }).join("");
+  const currentList = current.length ? cards(current, false) : emptyState("No current phones", "Show a code above to connect one.");
+  const historyList = history.length ? cards(history, true) : `<p class="muted">No renewal history.</p>`;
+  return `${removeError}${currentList}<details><summary><b>Renewal history (${history.length})</b></summary>${historyList}</details>`;
 }
 async function loadPhones() {
   phone.listAt = Date.now();
