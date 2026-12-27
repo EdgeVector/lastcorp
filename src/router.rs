@@ -530,6 +530,335 @@ impl AgentRouter {
         self.models.view()
     }
 
+    /// Owner-facing configuration. This is deliberately separate from `/api/models`, whose
+    /// answer is only the identity selected by calls that are active right now.
+    ///
+    /// ProviderCredit does not prove where an executable came from, and an unknown zero-token
+    /// authentication check preserves the last known dispatch state. Those two facts are
+    /// therefore reported as unknown here instead of being inferred from `binary_path` or
+    /// `credit_status`.
+    pub async fn settings_view(&self) -> Result<Value, LastDbError> {
+        let rows = self.db.read_all_in_schema(SCHEMA_PROVIDER_CREDIT).await?;
+        let catalog = codex_catalog().await;
+        let catalog_choices: Vec<String> = catalog
+            .iter()
+            .filter(|model| model.listed)
+            .map(|model| model.slug.clone())
+            .collect();
+        let mut providers = Vec::with_capacity(DEFAULT_PROVIDERS.len() + 1);
+
+        for seed in DEFAULT_PROVIDERS {
+            let Some(row) = rows
+                .iter()
+                .find(|row| row.record["provider_id"].as_str() == Some(seed.id))
+            else {
+                providers.push(json!({
+                    "provider_id": seed.id,
+                    "display_name": seed.display_name,
+                    "configured": false,
+                    "installed": "unknown",
+                    "authenticated": "unknown",
+                    "adapter_supported": true,
+                    "healthy": "unknown",
+                    "enabled": false,
+                    "selected": Value::Null,
+                    "effective": Value::Null,
+                    "unavailable": "Configuration record is missing",
+                    "configurable": false,
+                    "model_editable": false,
+                    "catalog": [],
+                }));
+                continue;
+            };
+
+            let record = &row.record;
+            let enabled = record["enabled"].as_str() != Some("false");
+            let readiness = provider_readiness(record, &now_rfc3339());
+            let (healthy, unavailable, dispatch_eligible) = match readiness {
+                OperationalReadiness::Ready => ("last_known_ready", String::new(), true),
+                OperationalReadiness::Cooldown { reason, .. } => {
+                    ("last_known_cooldown", reason, false)
+                }
+                OperationalReadiness::Unavailable { reason } => {
+                    ("last_known_unavailable", reason, false)
+                }
+            };
+            let mut selected = serde_json::Map::new();
+            let mut effective = serde_json::Map::new();
+            for tier in ["fast", "normal", "hard"] {
+                let key = tier_model_key(tier);
+                let automatic = stored_model_is_auto(seed.id, tier, record);
+                let value = if automatic {
+                    AUTO_MODEL.to_owned()
+                } else {
+                    record[key].as_str().unwrap_or("").to_owned()
+                };
+                selected.insert(
+                    tier.to_owned(),
+                    json!({"value": value, "mode": if automatic { "auto" } else { "pinned" }}),
+                );
+                effective.insert(
+                    tier.to_owned(),
+                    json!(effective_model(seed.id, tier, record).await),
+                );
+            }
+            let model_editable = seed.id == "codex" && !catalog_choices.is_empty();
+            providers.push(json!({
+                "provider_id": seed.id,
+                "display_name": seed.display_name,
+                "configured": true,
+                "installed": "unknown",
+                "authenticated": "unknown",
+                "authentication_note": "No fresh authentication result is available in this view",
+                "adapter_supported": true,
+                "healthy": healthy,
+                "health_basis": "last_known_dispatch_state",
+                "enabled": enabled,
+                "selected": Value::Object(selected),
+                "effective": Value::Object(effective),
+                "dispatch_eligible": dispatch_eligible,
+                "unavailable": unavailable,
+                "configurable": true,
+                "model_editable": model_editable,
+                "catalog": if seed.id == "codex" { json!(catalog_choices.clone()) } else { json!([]) },
+                "priority_rank": record["priority_rank"],
+                "revision": row.revision.clone(),
+            }));
+        }
+
+        providers.sort_by_key(|provider| {
+            provider["priority_rank"]
+                .as_str()
+                .and_then(|rank| rank.parse::<u32>().ok())
+                .unwrap_or(99)
+        });
+
+        providers.push(json!({
+            "provider_id": "ollama",
+            "display_name": "Ollama",
+            "configured": false,
+            "installed": "unknown",
+            "authenticated": "unknown",
+            "adapter_supported": false,
+            "healthy": "unknown",
+            "enabled": false,
+            "selected": Value::Null,
+            "effective": Value::Null,
+            "unavailable": "Planned support; LastCorp cannot run Ollama yet",
+            "configurable": false,
+            "model_editable": false,
+            "catalog": [],
+            "planned": true,
+        }));
+
+        Ok(json!({
+            "providers": providers,
+            "authentication_fresh": false,
+            "installation_provenance_available": false,
+        }))
+    }
+
+    /// Change only owner intent in one ProviderCredit record at the revision the settings page
+    /// read. Runtime counters, health, cooldowns, paths and active model leases are preserved.
+    pub async fn update_provider_settings(
+        &self,
+        provider_id: &str,
+        revision: &str,
+        enabled: Option<bool>,
+        models: &[(&str, &str)],
+    ) -> Result<Value, LastDbError> {
+        let invalid = |message: String| LastDbError {
+            status: 400,
+            code: "provider_settings_invalid".into(),
+            message,
+            index: None,
+            reason: None,
+        };
+        if !DEFAULT_PROVIDERS.iter().any(|seed| seed.id == provider_id) {
+            return Err(invalid(format!(
+                "{provider_id} is not a configurable AI provider"
+            )));
+        }
+        if enabled.is_none() && models.is_empty() {
+            return Err(invalid("Choose at least one setting to change".into()));
+        }
+        let mut seen = Vec::new();
+        for (tier, _) in models {
+            if !matches!(*tier, "fast" | "normal" | "hard") {
+                return Err(invalid(format!("{tier} is not a model tier")));
+            }
+            if seen.contains(tier) {
+                return Err(invalid(format!("{tier} is named twice")));
+            }
+            seen.push(*tier);
+        }
+        if !models.is_empty() && provider_id != "codex" {
+            return Err(invalid(format!(
+                "LastCorp has no authoritative model catalog for {provider_id}; its saved choices are read-only"
+            )));
+        }
+        let catalog = if models.is_empty() {
+            Vec::new()
+        } else {
+            codex_catalog().await
+        };
+        if !models.is_empty() && !catalog.iter().any(|model| model.listed) {
+            return Err(invalid(
+                "The current Codex model catalog is unavailable; saved choices are read-only"
+                    .into(),
+            ));
+        }
+        for (_, choice) in models {
+            if *choice != AUTO_MODEL
+                && !catalog
+                    .iter()
+                    .any(|model| model.listed && model.slug == *choice)
+            {
+                return Err(invalid(format!(
+                    "{choice} is not in the current Codex model catalog"
+                )));
+            }
+        }
+
+        let Some(current) = self
+            .db
+            .read_one(SCHEMA_PROVIDER_CREDIT, provider_id, None)
+            .await?
+        else {
+            return Err(LastDbError {
+                status: 404,
+                code: "provider_not_configured".into(),
+                message: format!("{provider_id} has no configuration record"),
+                index: None,
+                reason: None,
+            });
+        };
+        if current.revision != revision {
+            return Err(LastDbError {
+                status: 409,
+                code: "provider_settings_changed".into(),
+                message: "These settings changed elsewhere. Reload before saving.".into(),
+                index: None,
+                reason: Some("revision".into()),
+            });
+        }
+        let mut record = current.record;
+        if let Some(enabled) = enabled {
+            record["enabled"] = json!(if enabled { "true" } else { "false" });
+            let note = record["remaining_note"].as_str().unwrap_or("");
+            record["remaining_note"] = json!(if enabled {
+                strip_manual_disabled_tag(note)
+            } else {
+                stamp_manual_disabled_tag(note, None)
+            });
+        }
+        for (tier, choice) in models {
+            let key = tier_model_key(tier);
+            record[key] = json!(choice);
+            record[format!("{key}_mode")] = json!(if *choice == AUTO_MODEL {
+                "auto"
+            } else {
+                "pinned"
+            });
+        }
+        self.db
+            .write_list(vec![mutation::replace(
+                SCHEMA_PROVIDER_CREDIT,
+                mutation::key(provider_id),
+                mutation::object(record)?,
+                revision,
+            )])
+            .await
+            .map_err(|error| {
+                if error.is_conflict() {
+                    LastDbError {
+                        status: 409,
+                        code: "provider_settings_changed".into(),
+                        message: "These settings changed elsewhere. Reload before saving.".into(),
+                        index: error.index,
+                        reason: error.reason,
+                    }
+                } else {
+                    error
+                }
+            })?;
+        self.settings_view().await
+    }
+
+    /// Reorder every operational provider in one conditional write. A single stale revision
+    /// rejects the whole request, so the owner never gets a partial order.
+    pub async fn update_provider_order(
+        &self,
+        requested: &[(&str, &str)],
+    ) -> Result<Value, LastDbError> {
+        let invalid = |message: String| LastDbError {
+            status: 400,
+            code: "provider_order_invalid".into(),
+            message,
+            index: None,
+            reason: None,
+        };
+        if requested.len() != DEFAULT_PROVIDERS.len() {
+            return Err(invalid(
+                "Name every configurable provider exactly once".into(),
+            ));
+        }
+        for seed in DEFAULT_PROVIDERS {
+            if requested.iter().filter(|(id, _)| *id == seed.id).count() != 1 {
+                return Err(invalid(format!("Name {} exactly once", seed.id)));
+            }
+        }
+        if let Some((id, _)) = requested
+            .iter()
+            .find(|(id, _)| !DEFAULT_PROVIDERS.iter().any(|seed| seed.id == *id))
+        {
+            return Err(invalid(format!("{id} is not an orderable provider")));
+        }
+
+        let keys: Vec<_> = requested
+            .iter()
+            .map(|(id, _)| (SCHEMA_PROVIDER_CREDIT, *id, None))
+            .collect();
+        let current = self.db.read_keys(&keys).await?;
+        let mut writes = Vec::with_capacity(requested.len());
+        for (place, ((id, revision), row)) in requested.iter().zip(current).enumerate() {
+            let Some(row) = row else {
+                return Err(invalid(format!("{id} has no configuration record")));
+            };
+            if row.revision != *revision {
+                return Err(LastDbError {
+                    status: 409,
+                    code: "provider_order_changed".into(),
+                    message: "The provider order changed elsewhere. Reload before saving.".into(),
+                    index: None,
+                    reason: Some("revision".into()),
+                });
+            }
+            let mut record = row.record;
+            record["priority_rank"] = json!((place + 1).to_string());
+            writes.push(mutation::replace(
+                SCHEMA_PROVIDER_CREDIT,
+                mutation::key(id),
+                mutation::object(record)?,
+                revision,
+            ));
+        }
+        self.db.write_list(writes).await.map_err(|error| {
+            if error.is_conflict() {
+                LastDbError {
+                    status: 409,
+                    code: "provider_order_changed".into(),
+                    message: "The provider order changed elsewhere. Reload before saving.".into(),
+                    index: error.index,
+                    reason: error.reason,
+                }
+            } else {
+                error
+            }
+        })?;
+        self.settings_view().await
+    }
+
     pub async fn bootstrap(&self) -> Result<(), LastDbError> {
         let now = now_rfc3339();
         for p in DEFAULT_PROVIDERS {
@@ -773,17 +1102,45 @@ impl AgentRouter {
                 order.push(id);
             }
         }
-        for (place, id) in order.iter().enumerate() {
-            self.db
-                .upsert_with(SCHEMA_PROVIDER_CREDIT, id, None, |existing| {
-                    let mut record = existing
-                        .map(|found| found.record.clone())
-                        .unwrap_or_else(|| json!({"provider_id": id}));
-                    record["priority_rank"] = json!((place + 1).to_string());
-                    record
-                })
-                .await?;
+        let keys: Vec<_> = order
+            .iter()
+            .map(|id| (SCHEMA_PROVIDER_CREDIT, id.as_str(), None))
+            .collect();
+        let records = self.db.read_keys(&keys).await?;
+        let mut writes = Vec::with_capacity(order.len());
+        for (place, (id, record)) in order.iter().zip(records).enumerate() {
+            let Some(record) = record else {
+                return Err(LastDbError {
+                    status: 409,
+                    code: "provider_order_changed".into(),
+                    message: format!("{id} disappeared while its order was changing"),
+                    index: None,
+                    reason: Some("absent".into()),
+                });
+            };
+            let mut value = record.record;
+            value["priority_rank"] = json!((place + 1).to_string());
+            writes.push(mutation::replace(
+                SCHEMA_PROVIDER_CREDIT,
+                mutation::key(id),
+                mutation::object(value)?,
+                &record.revision,
+            ));
         }
+        self.db.write_list(writes).await.map_err(|error| {
+            if error.is_conflict() {
+                LastDbError {
+                    status: 409,
+                    code: "provider_order_changed".into(),
+                    message: "The provider order changed concurrently; run the command again"
+                        .into(),
+                    index: error.index,
+                    reason: error.reason,
+                }
+            } else {
+                error
+            }
+        })?;
         Ok(order)
     }
 
