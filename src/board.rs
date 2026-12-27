@@ -9,11 +9,13 @@
 //! out from the agents whenever a board is read, and never stored.
 use crate::company::{self, error, Agent, LEFT, OWNER, RESTING};
 use crate::lastdb::{mutation, LastDbClient, LastDbError, StoredRecord};
-use crate::schemas::SCHEMA_CARD;
+use crate::project::Project;
+use crate::schemas::{SCHEMA_CARD, SCHEMA_PROJECT};
 use crate::time_util::{format_rfc3339_millis, now_epoch_ms, parse_rfc3339_millis};
 use lastdb_app_client::WriteItem;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 
 pub const NEXT: &str = "next";
 pub const DOING: &str = "doing";
@@ -354,20 +356,73 @@ pub async fn all(db: &LastDbClient, done: usize) -> Result<Vec<Card>, LastDbErro
     cards(db, "state", &reads).await
 }
 
-/// The newest `done` finished cards of each of these boards.
-pub async fn finished(
+/// All finished cards of the open projects among `projects`. A board's finished cards come newest
+/// first, so the read of a driver's board stops at the start of its oldest open project.
+pub async fn finished_of(
     db: &LastDbClient,
-    boards: &[&str],
-    done: usize,
+    projects: &[Project],
 ) -> Result<Vec<Card>, LastDbError> {
-    if boards.is_empty() {
+    let mut since: HashMap<&str, u64> = HashMap::new();
+    for p in projects.iter().filter(|p| p.is_open()) {
+        let start = parse_rfc3339_millis(&p.created_at).unwrap_or_default();
+        let first = since.entry(&p.driver).or_insert(start);
+        *first = start.min(*first);
+    }
+    if since.is_empty() {
         return Ok(Vec::new());
     }
-    let reads: Vec<_> = boards
+    let reads: Vec<_> = since.keys().map(|driver| (*driver, Some(DONE))).collect();
+    let rows = db
+        .read_via_while(SCHEMA_CARD, "board", &reads, |driver, row| {
+            let moved = row.record["moved_at"]
+                .as_str()
+                .and_then(parse_rfc3339_millis);
+            moved.unwrap_or_default() >= since[driver]
+        })
+        .await?;
+    let mut cards = rows.iter().map(card_from).collect::<Result<Vec<_>, _>>()?;
+    cards.retain(|c| {
+        projects
+            .iter()
+            .any(|p| p.is_open() && p.project_id == c.project)
+    });
+    Ok(cards)
+}
+
+/// The cards and projects that `cards` wait for by id: a card may wait for another board.
+pub async fn awaited(
+    db: &LastDbClient,
+    cards: &[Card],
+) -> Result<(Vec<Card>, Vec<Project>), LastDbError> {
+    let mut ids: Vec<&str> = cards
         .iter()
-        .map(|b| (*b, Some(DONE), Some(done)))
+        .flat_map(|c| {
+            c.waiting_on
+                .split(|x: char| !x.is_ascii_alphanumeric() && x != '-')
+        })
+        .filter(|w| w.len() == 10 && (w.starts_with("c-") || w.starts_with("p-")))
         .collect();
-    cards(db, "board", &reads).await
+    ids.sort_unstable();
+    ids.dedup();
+    if ids.is_empty() {
+        return Ok(Default::default());
+    }
+    let keys: Vec<_> = ids
+        .iter()
+        .map(|id| match id.starts_with("c-") {
+            true => (SCHEMA_CARD, *id, None),
+            false => (SCHEMA_PROJECT, *id, None),
+        })
+        .collect();
+    let (mut cards, mut projects) = (Vec::new(), Vec::new());
+    for (id, row) in ids.iter().zip(db.read_keys(&keys).await?) {
+        match row {
+            Some(row) if id.starts_with("c-") => cards.push(card_from(&row)?),
+            Some(row) => projects.push(crate::project::project_from(&row)?),
+            None => {}
+        }
+    }
+    Ok((cards, projects))
 }
 
 /// The cards that wait for `whom`. A card has a value here only while it is in Waiting.

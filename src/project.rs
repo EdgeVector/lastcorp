@@ -89,7 +89,7 @@ impl Project {
     }
 }
 
-fn project_from(row: &StoredRecord) -> Result<Project, LastDbError> {
+pub fn project_from(row: &StoredRecord) -> Result<Project, LastDbError> {
     serde_json::from_value(row.record.clone())
         .map_err(|_| error(500, "project_invalid", "A project record is invalid"))
 }
@@ -331,7 +331,7 @@ pub async fn submit(
             body.push_str(&format!("\n\nLink: {}", p.link));
         }
         body.push_str(&if reviewer == OWNER {
-            "\n\nAccept it or send it back on the Boards page.".to_string()
+            "\n\nAccept it or send it back on the Work page.".to_string()
         } else {
             format!("\n\nCheck it against \"done when\" yourself, then use project_review on {id}: complete, or back with what is missing.")
         });

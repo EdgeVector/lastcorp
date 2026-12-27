@@ -915,7 +915,7 @@ function factText(name, x) {
 const factList = (facts) => `<dl class="facts">${facts.filter(([, x]) => x).map(([n, x]) => `<dt>${esc(n)}</dt><dd>${factText(n, x)}</dd>`).join("")}</dl>`;
 const foldOf = (key, cls, summary, body) => `<details class="${cls}" data-card="${esc(key)}"${openCards.has(key) ? " open" : ""}><summary>${summary}</summary>${body}</details>`;
 // The open project that a card waits for, when it names one.
-const awaited = (c, d) => c.state === "waiting" ? d.projects.find((p) => p.driver !== c.board && (p.state === "active" || p.state === "review") && c.waiting_on.includes(p.project_id)) : null;
+const awaited = (c, d) => c.state === "waiting" ? d.awaited.projects.find((p) => p.driver !== c.board && (p.state === "active" || p.state === "review") && c.waiting_on.includes(p.project_id)) : null;
 // What a card waits for, short: the employee when it names one, else its first words.
 function waiting(c, d) {
   const text = c.waiting_on;
@@ -926,8 +926,11 @@ function waiting(c, d) {
   if (other) return "Waiting for " + nameOf(other.id);
   const project = awaited(c, d);
   if (project) return "Waiting for " + nameOf(project.driver);
-  const card = d.cards.find((x) => x.card_id !== c.card_id && x.state !== "done" && text.includes(x.card_id));
+  const named = d.awaited.cards.filter((x) => x.card_id !== c.card_id && text.includes(x.card_id)), card = named.find((x) => x.state !== "done") || (words ? null : named[0]);
   if (card) return `Waiting for “${card.title}”`;
+  // Only an id: say its title, or keep the id when nothing has it any more.
+  const own = d.awaited.projects.find((p) => text.includes(p.project_id));
+  if (!words) return own ? `Waiting for “${own.title}”` : "Waiting: " + text;
   return "Waiting: " + (words.length > 100 ? words.slice(0, 99).trimEnd() + "…" : words);
 }
 function ageOf(c) {

@@ -13,6 +13,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 const UI: &str = include_str!("ui.html");
@@ -168,7 +169,7 @@ async fn agent_view(State(rt): App, Path(id): Path<String>) -> Response {
         let mut view = json!({"agent": v, "notes": notes, "mail": mail});
         if agent.is_employee() {
             // For the name of the Board tab above the conversation. The conversation does not
-            // depend on it: the page of the boards says why they cannot be read.
+            // depend on it: the board itself says why they cannot be read.
             if let Ok(open) = board::open_cards(&rt.db, &id).await {
                 let mut driven = 0;
                 let waiting = open.iter().filter(|c| c.state == board::WAITING).count();
@@ -260,16 +261,12 @@ async fn boards(State(rt): App) -> Response {
             cards.iter().map(|c| board::view(c, &agents)).collect()
         };
         let projects = project::all(&rt.db).await?;
-        let mut drivers: Vec<&str> = projects
-            .iter()
-            .filter(|p| p.is_open())
-            .map(|p| p.driver.as_str())
-            .collect();
-        drivers.sort_unstable();
-        drivers.dedup();
-        let done = board::finished(&rt.db, &drivers, board::DONE_ALL).await?;
+        let done = board::finished_of(&rt.db, &projects).await?;
+        let cards = board::all(&rt.db, 0).await?;
+        let (wait_cards, wait_projects) = board::awaited(&rt.db, &cards).await?;
         Ok::<_, LastDbError>(json!({
-            "cards": views(board::all(&rt.db, 0).await?),
+            "cards": views(cards),
+            "awaited": {"cards": wait_cards, "projects": wait_projects},
             "waiting_for_owner": views(board::waiting_for(&rt.db, OWNER).await?),
             "projects": project::views_with_progress(&projects, &done),
             "owner_reviews": project::views_with_progress(&project::to_review(&rt.db, OWNER).await?, &done),
@@ -283,29 +280,22 @@ async fn boards(State(rt): App) -> Response {
 async fn board_view(State(rt): App, Path(id): Path<String>) -> Response {
     let result = async {
         let agents = company::list_agents(&rt.db).await?;
-        let all = board::one(&rt.db, &id, board::DONE_ALL).await?;
+        let mut cards = board::one(&rt.db, &id, board::DONE_SHOWN).await?;
         let projects = project::one(&rt.db, &id, project::DONE_SHOWN).await?;
-        // Of the finished cards, those of an open project and the newest others.
-        let open = |c: &board::Card| {
-            projects
-                .iter()
-                .any(|p| p.is_open() && p.project_id == c.project)
-        };
-        let mut others = 0;
-        let cards: Vec<Value> = all
-            .iter()
-            .filter(|c| {
-                if c.is_open() || open(c) {
-                    return true;
-                }
-                others += 1;
-                others <= board::DONE_SHOWN
-            })
-            .map(|c| board::view(c, &agents))
-            .collect();
-        Ok::<_, LastDbError>(
-            json!({"cards": cards, "projects": project::views_with_progress(&projects, &all)}),
-        )
+        let done = board::finished_of(&rt.db, &projects).await?;
+        let newest: HashSet<String> = cards.iter().map(|c| c.card_id.clone()).collect();
+        cards.extend(
+            done.iter()
+                .filter(|c| !newest.contains(&c.card_id))
+                .cloned(),
+        );
+        let (wait_cards, wait_projects) = board::awaited(&rt.db, &cards).await?;
+        let cards: Vec<Value> = cards.iter().map(|c| board::view(c, &agents)).collect();
+        Ok::<_, LastDbError>(json!({
+            "cards": cards,
+            "awaited": {"cards": wait_cards, "projects": wait_projects},
+            "projects": project::views_with_progress(&projects, &done),
+        }))
     }
     .await;
     result.map(ok).unwrap_or_else(fail)

@@ -636,6 +636,34 @@ impl LastDbClient {
         Ok(out)
     }
 
+    /// The records behind each (value, prefix) of a marked field, page by page in its order, as
+    /// long as `more` holds for the last record of a page.
+    pub async fn read_via_while(
+        &self,
+        schema: &str,
+        via: &str,
+        reads: &[(&str, Option<&str>)],
+        more: impl Fn(&str, &StoredRecord) -> bool,
+    ) -> Result<Vec<StoredRecord>, LastDbError> {
+        const PAGE: usize = 200;
+        let first: Vec<_> = reads.iter().map(|(h, p)| (*h, *p, Some(PAGE))).collect();
+        let pages = self.read_ranges_via(schema, via, &first).await?;
+        let mut out = Vec::new();
+        for ((hash, prefix), mut page) in reads.iter().zip(pages) {
+            loop {
+                let go_on = page.records.last().is_some_and(|r| more(hash, r));
+                out.extend(page.records);
+                let Some(next) = page.next_cursor.filter(|_| go_on) else {
+                    break;
+                };
+                page = self
+                    .read_range_page(schema, hash, *prefix, Some(via), Some(&next), PAGE)
+                    .await?;
+            }
+        }
+        Ok(out)
+    }
+
     /// One page of the records under `hash` whose range is from `start` (included) up to
     /// `end` (not included), in range order.
     pub async fn read_range_bounds(
