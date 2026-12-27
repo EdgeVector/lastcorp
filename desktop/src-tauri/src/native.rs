@@ -6,10 +6,9 @@
 //! One loop reads `/api/company`, the same address the page reads, and no more often than the
 //! page does. Everything here but the window follows from that one answer.
 
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::io::Read;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -19,6 +18,7 @@ use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::webview::{DownloadEvent, WebviewWindowBuilder};
 use tauri::{AppHandle, Manager, Url, Wry};
+use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 use tauri_plugin_notification::NotificationExt;
 
 use crate::{flow, update};
@@ -87,53 +87,94 @@ pub struct UpdateMenu<'a> {
 /// this app started has stopped.
 struct Home(Url);
 
+/// The owner is choosing where a file goes, or the file is being written.
+#[derive(Default)]
+struct Saving(AtomicBool);
+
 /// Make the window that `tauri.conf.json` describes. That file says `"create": false`, because
 /// only a window made here can save a file: without a download handler, WebKit opens a file
 /// from the page's Download links in place of the page.
 fn make_window(app: &AppHandle) -> tauri::Result<()> {
+    app.manage(Saving::default());
     for config in &app.config().app.windows {
-        // The Mac does not say where a finished download went, so its place is kept from the start.
-        let places: Mutex<HashMap<Url, PathBuf>> = Mutex::default();
         WebviewWindowBuilder::from_config(app, config)?
-            .on_download(move |webview, event| {
-                let mut places = places.lock().unwrap_or_else(PoisonError::into_inner);
-                match event {
-                    // The place is already a free name in the owner's Downloads folder.
-                    DownloadEvent::Requested { url, destination } => {
-                        places.insert(url, destination.clone());
-                    }
-                    DownloadEvent::Finished { url, success, .. } => {
-                        saved(webview.app_handle(), places.remove(&url), success);
-                    }
-                    _ => {}
+            .on_download(|webview, event| {
+                if let DownloadEvent::Requested { url, destination } = event {
+                    let name = destination
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    ask_where(webview.app_handle(), url, name);
                 }
-                true
+                // WebKit never saves the file. It would need the owner's permission for the
+                // whole Downloads folder. A place chosen in a Save dialog needs none.
+                false
             })
             .build()?;
     }
     Ok(())
 }
 
-/// A download ended. Show the file in Finder, or say that it was not saved.
-fn saved(app: &AppHandle, place: Option<PathBuf>, success: bool) {
-    if success {
-        if let Some(place) = place {
-            // `open` answers at once. A thread waits for it, so the window does not.
-            std::thread::spawn(move || {
-                let _ = std::process::Command::new("/usr/bin/open")
-                    .arg("-R")
-                    .arg(place)
-                    .status();
-            });
-        }
+/// Ask the owner where the file goes, and save it there. Cancel saves nothing.
+fn ask_where(app: &AppHandle, url: Url, name: String) {
+    // One dialog at a time: a double click on Download asks once.
+    if app.state::<Saving>().0.swap(true, Ordering::Relaxed) {
         return;
     }
-    let _ = app
-        .notification()
-        .builder()
+    let mut dialog = app.dialog().file().set_file_name(name);
+    if let Some(window) = window(app) {
+        dialog = dialog.set_parent(&window);
+    }
+    let app = app.clone();
+    // The answer comes on a thread of its own, so the window does not wait for the file.
+    dialog.save_file(move |place| {
+        let result = match place {
+            Some(place) => place
+                .into_path()
+                .map_err(|e| e.to_string())
+                .and_then(|place| save(&app, &url, &place)),
+            None => Ok(()),
+        };
+        app.state::<Saving>().0.store(false, Ordering::Relaxed);
+        if let Err(why) = result {
+            not_saved(&app, &why);
+        }
+    });
+}
+
+/// Read the file from the page's own server and write it to `place`. The write goes straight
+/// to the chosen path: macOS allows that path, not its folder.
+fn save(app: &AppHandle, url: &Url, place: &Path) -> Result<(), String> {
+    let own = flow::page(app)
+        .and_then(|(page, _)| Url::parse(&page).ok())
+        .is_some_and(|page| page.origin() == url.origin());
+    if !own {
+        return Err("The file is not from this LastCorp.".to_owned());
+    }
+    let mut data = Vec::new();
+    ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(120))
+        .build()
+        .get(url.as_str())
+        .call()
+        .map_err(|e| format!("LastCorp did not send the file: {e}"))?
+        .into_reader()
+        .read_to_end(&mut data)
+        .map_err(|e| format!("LastCorp did not send the whole file: {e}"))?;
+    std::fs::write(place, data).map_err(|e| format!("The file could not be written: {e}"))
+}
+
+/// Say on the window that a file was not saved, and why.
+fn not_saved(app: &AppHandle, why: &str) {
+    let mut dialog = app
+        .dialog()
+        .message(why)
         .title("The file was not saved")
-        .body("The download did not finish. Try again, and check that LastCorp may use your Downloads folder in System Settings.")
-        .show();
+        .kind(MessageDialogKind::Error);
+    if let Some(window) = window(app) {
+        dialog = dialog.parent(&window);
+    }
+    dialog.show(|_| {});
 }
 
 /// Make the window and the menu bar item, and start the loop. Call it once, from the app's setup.
@@ -224,8 +265,12 @@ pub fn put_away(app: &AppHandle) -> bool {
         .is_some_and(|closed| closed.0.load(Ordering::Relaxed))
 }
 
-/// The owner is at the window: it is on screen and takes the keys.
+/// The owner is at the window: it is on screen and takes the keys, or it is saving a file for
+/// them. A Save dialog takes the keys from the window, and an update must not close it.
 pub fn in_front(app: &AppHandle) -> bool {
+    if app.state::<Saving>().0.load(Ordering::Relaxed) {
+        return true;
+    }
     !put_away(app)
         && app.get_webview_window(WINDOW).is_some_and(|window| {
             window.is_visible().unwrap_or(false)
