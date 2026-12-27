@@ -536,7 +536,10 @@ private struct ChatList: View {
 
     var body: some View {
         ScrollView {
-            LazyVStack(spacing: onCharcoal ? 2 : 0) {
+            // Not lazy: with rows whose height changes above the visible part, a lazy stack can
+            // place its rows again and again without end, and the app freezes. There is one row for
+            // each agent, so there is little to save.
+            VStack(spacing: onCharcoal ? 2 : 0) {
                 ForEach(rows) { thread in
                     Button {
                         open(thread.id)
