@@ -28,31 +28,65 @@ pub trait LeaseObserver: Send + Sync {
 }
 
 pub struct ScreenControl {
-    inner: Mutex<Option<platform::Controller>>,
+    inner: Arc<Mutex<Lifecycle>>,
+}
+
+struct Lifecycle {
+    controller: Option<platform::Controller>,
+    stopping: bool,
 }
 
 impl ScreenControl {
-    pub fn stop(&self) {
-        if let Some(controller) = self
+    pub fn stop(&self, finished: impl FnOnce() + Send + 'static) -> bool {
+        let mut lifecycle = self
             .inner
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .take()
-        {
-            controller.stop();
+            .unwrap_or_else(|error| error.into_inner());
+        if lifecycle.controller.is_none() {
+            return lifecycle.stopping;
         }
-    }
-}
+        if lifecycle.stopping {
+            return true;
+        }
+        lifecycle.stopping = true;
+        drop(lifecycle);
 
-impl Drop for ScreenControl {
-    fn drop(&mut self) {
-        self.stop();
+        let inner = Arc::clone(&self.inner);
+        if std::thread::Builder::new()
+            .name("lastcorp-screen-control-stop".into())
+            .spawn(move || {
+                let controller = inner
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .controller
+                    .take();
+                if let Some(controller) = controller {
+                    controller.stop();
+                }
+                inner
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .stopping = false;
+                finished();
+            })
+            .is_err()
+        {
+            self.inner
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .stopping = false;
+            return false;
+        }
+        true
     }
 }
 
 pub fn begin(observer: Arc<dyn LeaseObserver>) -> Result<ScreenControl, String> {
     Ok(ScreenControl {
-        inner: Mutex::new(Some(platform::begin(observer)?)),
+        inner: Arc::new(Mutex::new(Lifecycle {
+            controller: Some(platform::begin(observer)?),
+            stopping: false,
+        })),
     })
 }
 

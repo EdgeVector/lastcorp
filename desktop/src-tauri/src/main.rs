@@ -54,10 +54,15 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("the LastCorp window could not start");
     app.run(|handle, event| match event {
-        RunEvent::Exit => {
+        RunEvent::ExitRequested { api, code, .. } => {
             if let Some(screen_control) = handle.try_state::<screen_control::ScreenControl>() {
-                screen_control.stop();
+                let handle = handle.clone();
+                if screen_control.stop(move || handle.exit(code.unwrap_or_default())) {
+                    api.prevent_exit();
+                }
             }
+        }
+        RunEvent::Exit => {
             flow::stop_company(handle);
             // A newer build that is downloaded and checked takes this one's place now.
             update::finish(handle);
