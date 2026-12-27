@@ -8,8 +8,5 @@
     <key>NSAllowsLocalNetworking</key>
     <true/>
   </dict>
-  <!-- A file's Download link saves it there. -->
-  <key>NSDownloadsFolderUsageDescription</key>
-  <string>LastCorp saves the files you download from your company there.</string>
 </dict>
 </plist>

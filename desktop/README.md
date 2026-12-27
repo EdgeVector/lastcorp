@@ -139,7 +139,7 @@ seconds, and all four follow from that answer.
 | Menu bar item | The number of employees in a turn, and `· N new` when the owner has unread mail. Its menu has the same two facts in words, **Open LastCorp**, four lines about updates (see Updates above), and **Quit LastCorp**. The inbox line opens the page's inbox. `--` means the server does not answer. |
 | Dock badge | The owner's unread mail count. No badge when there is none. |
 | Notification | One when the unread count goes up while the app runs: the sender and subject for one new message, the count for more. Mail that was already unread when the app started sends none. |
-| Download | A file's **Download** link saves it to the owner's Downloads folder and shows it in Finder. A notification says when a file was not saved. |
+| Download | A file's **Download** link opens a Save dialog on the window, and the app writes the file to the place the owner chooses. The app needs no access to the Downloads folder. A message on the window says when a file was not saved, and why. An update waits until the save ends. |
 | Reload | When the server stops answering for ten seconds and answers again, the window loads the page again. If the app started the server and it has stopped, the app starts it again, once; if that fails the window shows the error and **Try again**. A server the app did not start is never started by the app. |
 
 Closing the window does not quit the app. The window is put away, and the menu bar item, the
