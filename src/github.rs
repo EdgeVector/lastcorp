@@ -1,9 +1,10 @@
 //! GitHub, done natively for agents. An agent's shell has no GitHub credential: it commits in
-//! its desk and asks for a clone, a push, a pull request or a merge here. The token comes
-//! from the declared LastSecrets dependency and never reaches the agent.
+//! its desk and asks for a clone, a push, a pull request or read-only merge planning here. The
+//! token comes from the declared LastSecrets dependency and never reaches the agent.
 //!
-//! Merging requires an immutable expected head and an exact-head approval stored by GitHub.
-//! The read-only plan and the mutating operation share the same fail-closed evaluator.
+//! Merge planning is observational and non-authoritative. The generic merge operation always
+//! refuses without mutation and routes accepted delivery to the repository's native integration
+//! owner.
 use crate::company::error;
 use crate::lastdb::LastDbError;
 use serde_json::{json, Value};
