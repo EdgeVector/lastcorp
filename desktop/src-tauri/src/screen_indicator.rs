@@ -28,6 +28,7 @@ mod platform {
 #[cfg(target_os = "macos")]
 mod platform {
     use std::ffi::{c_char, c_void};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{mpsc, Arc, Mutex, MutexGuard, OnceLock, TryLockError, Weak};
     use std::time::{Duration, Instant};
 
@@ -198,10 +199,12 @@ mod platform {
         default_center: usize,
         workspace_center: usize,
         context: usize,
+        topology_dirty: Arc<AtomicBool>,
     }
 
     struct RefreshContext {
         state: Weak<Mutex<State>>,
+        topology_dirty: Arc<AtomicBool>,
     }
 
     struct PresentationFailure {
@@ -286,41 +289,83 @@ mod platform {
                         return Ok(());
                     }
 
-                    let frames = screen_frames()?;
-                    if frames.is_empty() {
-                        return Err(
-                            "no display is available for the screen-use indicator".to_owned()
-                        );
-                    }
-                    let panels = match make_visible_panels(&frames) {
-                        Ok(panels) => panels,
-                        Err(failure) if !failure.cleanup_uncertain => {
-                            return Err(failure.error);
-                        }
-                        Err(failure) => {
-                            state.active = Some(Active {
-                                lease_id: lease_id.clone(),
-                                generation,
-                                panels: failure.retained_panels,
-                                refresh: None,
-                                loss_notified: true,
-                            });
-                            break 'prepare Some((
-                                handler,
-                                lease_id.clone(),
-                                generation,
-                                failure.error,
-                            ));
-                        }
+                    let refresh = match register_refresh_observer(weak_state) {
+                        Ok(refresh) => refresh,
+                        Err(error) => return Err(error),
                     };
-                    // The compositor wait advances the main run loop. A broker clear can therefore
-                    // re-enter above, fail to acquire `state`, and leave this operation responsible
-                    // for ordering out the panels before it returns.
-                    if presentation.cancelled() {
+                    let deadline = Instant::now() + COMPOSITOR_ACKNOWLEDGEMENT_TIMEOUT;
+                    let panels = loop {
+                        refresh.topology_dirty.store(false, Ordering::Relaxed);
+                        let frames = match screen_frames() {
+                            Ok(frames) if !frames.is_empty() => frames,
+                            Ok(_) => {
+                                unregister_refresh_observer(refresh);
+                                return Err("no display is available for the screen-use indicator"
+                                    .to_owned());
+                            }
+                            Err(error) => {
+                                unregister_refresh_observer(refresh);
+                                return Err(error);
+                            }
+                        };
+                        let panels = match make_visible_panels(&frames, deadline) {
+                            Ok(panels) => panels,
+                            Err(failure) if !failure.cleanup_uncertain => {
+                                unregister_refresh_observer(refresh);
+                                return Err(failure.error);
+                            }
+                            Err(failure) => {
+                                state.active = Some(Active {
+                                    lease_id: lease_id.clone(),
+                                    generation,
+                                    panels: failure.retained_panels,
+                                    refresh: Some(refresh),
+                                    loss_notified: true,
+                                });
+                                break 'prepare Some((
+                                    handler,
+                                    lease_id.clone(),
+                                    generation,
+                                    failure.error,
+                                ));
+                            }
+                        };
+                        // The compositor wait advances the main run loop. A broker clear can
+                        // therefore re-enter above, fail to acquire `state`, and leave this
+                        // operation responsible for ordering out the panels before it returns.
+                        if presentation.cancelled() {
+                            let error = "screen-use indicator presentation was cancelled before compositor acknowledgement";
+                            match remove_panels(panels) {
+                                Ok(()) => {
+                                    unregister_refresh_observer(refresh);
+                                    return Err(error.to_owned());
+                                }
+                                Err(cleanup) => {
+                                    state.active = Some(Active {
+                                        lease_id: lease_id.clone(),
+                                        generation,
+                                        panels: cleanup.retained_panels,
+                                        refresh: Some(refresh),
+                                        loss_notified: true,
+                                    });
+                                    break 'prepare Some((
+                                        handler,
+                                        lease_id.clone(),
+                                        generation,
+                                        format!("{error}; {}", cleanup.error),
+                                    ));
+                                }
+                            }
+                        }
+                        if !refresh.topology_dirty.swap(false, Ordering::Relaxed) {
+                            break panels;
+                        }
                         match remove_panels(panels) {
+                            Ok(()) if Instant::now() < deadline => continue,
                             Ok(()) => {
+                                unregister_refresh_observer(refresh);
                                 return Err(
-                                    "screen-use indicator presentation was cancelled before compositor acknowledgement"
+                                    "display topology kept changing before the compositor acknowledgement deadline"
                                         .to_owned(),
                                 );
                             }
@@ -329,7 +374,7 @@ mod platform {
                                     lease_id: lease_id.clone(),
                                     generation,
                                     panels: cleanup.retained_panels,
-                                    refresh: None,
+                                    refresh: Some(refresh),
                                     loss_notified: true,
                                 });
                                 break 'prepare Some((
@@ -337,33 +382,12 @@ mod platform {
                                     lease_id.clone(),
                                     generation,
                                     format!(
-                                        "screen-use indicator presentation was cancelled before compositor acknowledgement; {}",
+                                        "display topology changed during compositor acknowledgement; {}",
                                         cleanup.error
                                     ),
                                 ));
                             }
                         }
-                    }
-                    let refresh = match register_refresh_observer(weak_state) {
-                        Ok(refresh) => refresh,
-                        Err(error) => match remove_panels(panels) {
-                            Ok(()) => return Err(error),
-                            Err(cleanup) => {
-                                state.active = Some(Active {
-                                    lease_id: lease_id.clone(),
-                                    generation,
-                                    panels: cleanup.retained_panels,
-                                    refresh: None,
-                                    loss_notified: true,
-                                });
-                                break 'prepare Some((
-                                    handler,
-                                    lease_id.clone(),
-                                    generation,
-                                    format!("{error}; {}", cleanup.error),
-                                ));
-                            }
-                        },
                     };
                     state.active = Some(Active {
                         lease_id,
@@ -537,7 +561,10 @@ mod platform {
         Ok(frames)
     }
 
-    unsafe fn make_visible_panels(frames: &[Rect]) -> Result<Vec<Panel>, PresentationFailure> {
+    unsafe fn make_visible_panels(
+        frames: &[Rect],
+        deadline: Instant,
+    ) -> Result<Vec<Panel>, PresentationFailure> {
         let mut panels = Vec::with_capacity(frames.len());
         for frame in frames {
             match make_panel(*frame) {
@@ -552,7 +579,7 @@ mod platform {
                 }
             }
         }
-        if let Err(error) = await_panels_visible(&panels) {
+        if let Err(error) = await_panels_visible(&panels, deadline) {
             return Err(cleanup_after_presentation_failure(error, panels));
         }
         Ok(panels)
@@ -794,8 +821,7 @@ mod platform {
         Ok(windows)
     }
 
-    unsafe fn await_panels_visible(panels: &[Panel]) -> Result<(), String> {
-        let deadline = Instant::now() + COMPOSITOR_ACKNOWLEDGEMENT_TIMEOUT;
+    unsafe fn await_panels_visible(panels: &[Panel], deadline: Instant) -> Result<(), String> {
         loop {
             let windows = visible_panel_windows(panels)?;
             match window_server_missing_panel(&windows)? {
@@ -886,7 +912,11 @@ mod platform {
         if observer.is_null() {
             return Err("AppKit could not create the display-change observer".to_owned());
         }
-        let context = Box::into_raw(Box::new(RefreshContext { state }));
+        let topology_dirty = Arc::new(AtomicBool::new(false));
+        let context = Box::into_raw(Box::new(RefreshContext {
+            state,
+            topology_dirty: Arc::clone(&topology_dirty),
+        }));
         object_setInstanceVariable(
             observer,
             REFRESH_IVAR.as_ptr().cast(),
@@ -915,6 +945,7 @@ mod platform {
             default_center: default_center as usize,
             workspace_center: workspace_center as usize,
             context: context as usize,
+            topology_dirty,
         })
     }
 
@@ -937,6 +968,10 @@ mod platform {
         let Some(context) = (context as *const RefreshContext).as_ref() else {
             return;
         };
+        // This must happen before taking `state`: a nested run-loop turn can re-enter while the
+        // current preparation or replacement owns that lock. The owner will observe the dirty bit
+        // after its compositor acknowledgement and repeat from a fresh screen snapshot.
+        context.topology_dirty.store(true, Ordering::Relaxed);
         let Some(state) = context.state.upgrade() else {
             return;
         };
@@ -953,46 +988,74 @@ mod platform {
             }
 
             let refresh_result: Result<(), LeaseLossReason> = (|| {
-                let frames = screen_frames().map_err(|_| LeaseLossReason::PresentationLost)?;
-                if frames.is_empty() {
-                    return Err(LeaseLossReason::PresentationLost);
-                }
+                let deadline = Instant::now() + COMPOSITOR_ACKNOWLEDGEMENT_TIMEOUT;
+                loop {
+                    let topology_dirty = Arc::clone(
+                        &active
+                            .refresh
+                            .as_ref()
+                            .expect("active presentation retains its refresh observer")
+                            .topology_dirty,
+                    );
+                    topology_dirty.store(false, Ordering::Relaxed);
+                    let frames = screen_frames().map_err(|_| LeaseLossReason::PresentationLost)?;
+                    if frames.is_empty() {
+                        return Err(LeaseLossReason::PresentationLost);
+                    }
 
-                if active
-                    .panels
-                    .iter()
-                    .map(|panel| panel.frame)
-                    .eq(frames.iter().copied())
-                {
-                    for panel in &active.panels {
-                        let object = panel.object as Id;
-                        msg_void0(object, b"orderFrontRegardless\0");
-                        msg_void0(object, b"displayIfNeeded\0");
+                    if active
+                        .panels
+                        .iter()
+                        .map(|panel| panel.frame)
+                        .eq(frames.iter().copied())
+                    {
+                        for panel in &active.panels {
+                            let object = panel.object as Id;
+                            msg_void0(object, b"orderFrontRegardless\0");
+                            msg_void0(object, b"displayIfNeeded\0");
+                        }
+                        await_panels_visible(&active.panels, deadline)
+                            .map_err(|_| LeaseLossReason::PresentationLost)?;
+                        if topology_dirty.swap(false, Ordering::Relaxed) {
+                            if Instant::now() < deadline {
+                                continue;
+                            }
+                            return Err(LeaseLossReason::PresentationLost);
+                        }
+                        return Ok(());
                     }
-                    return confirm_panels_visible(&active.panels)
-                        .map_err(|_| LeaseLossReason::PresentationLost);
-                }
 
-                // Construct and confirm the replacement before disturbing the current panels.
-                let replacement = match make_visible_panels(&frames) {
-                    Ok(replacement) => replacement,
-                    Err(mut failure) => {
-                        let reason = if failure.cleanup_uncertain {
-                            active.panels.append(&mut failure.retained_panels);
-                            LeaseLossReason::CleanupUncertain
-                        } else {
-                            LeaseLossReason::PresentationLost
-                        };
-                        return Err(reason);
+                    // Construct and confirm the replacement before disturbing the current panels.
+                    let replacement = match make_visible_panels(&frames, deadline) {
+                        Ok(replacement) => replacement,
+                        Err(mut failure) => {
+                            let reason = if failure.cleanup_uncertain {
+                                active.panels.append(&mut failure.retained_panels);
+                                LeaseLossReason::CleanupUncertain
+                            } else {
+                                LeaseLossReason::PresentationLost
+                            };
+                            return Err(reason);
+                        }
+                    };
+                    if topology_dirty.swap(false, Ordering::Relaxed) {
+                        match remove_panels(replacement) {
+                            Ok(()) if Instant::now() < deadline => continue,
+                            Ok(()) => return Err(LeaseLossReason::PresentationLost),
+                            Err(mut cleanup) => {
+                                active.panels.append(&mut cleanup.retained_panels);
+                                return Err(LeaseLossReason::CleanupUncertain);
+                            }
+                        }
                     }
-                };
-                let old = std::mem::replace(&mut active.panels, replacement);
-                match remove_panels(old) {
-                    Ok(()) => Ok(()),
-                    Err(mut cleanup) => {
-                        active.panels.append(&mut cleanup.retained_panels);
-                        Err(LeaseLossReason::CleanupUncertain)
-                    }
+                    let old = std::mem::replace(&mut active.panels, replacement);
+                    return match remove_panels(old) {
+                        Ok(()) => Ok(()),
+                        Err(mut cleanup) => {
+                            active.panels.append(&mut cleanup.retained_panels);
+                            Err(LeaseLossReason::CleanupUncertain)
+                        }
+                    };
                 }
             })();
 
