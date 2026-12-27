@@ -297,3 +297,7 @@ Every saved file opens inside the page. A file is text when its bytes are text, 
 ## 0.20.5
 
 The existing information panel shows the provider and model for each agent's current active route when the owner opens it, and says that the identity is unknown when no authoritative active route exists. The panel reads only the in-memory admitted route state, refreshes on demand and adds no persistent page clutter. Commands, schemas, keys, dependencies and stored files are unchanged.
+
+## 0.21.0
+
+A phone is connected through the Devices app, a new dependency that LastDB installs with this version. Devices makes the phone's node, grants it the conversations and keeps it on the owner's list of devices; before, LastCorp did this itself and the list did not show the phone. The code on the page keeps its form, so every LastCorp on a phone reads it. Phones that are connected stay connected, and LastCorp still removes them. Schemas and stored files are unchanged.
