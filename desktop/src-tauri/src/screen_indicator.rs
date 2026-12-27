@@ -158,6 +158,7 @@ mod platform {
     struct ScreenIndicator {
         app: AppHandle,
         state: Arc<Mutex<State>>,
+        presenting: Arc<Mutex<Option<PendingPresentation>>>,
     }
 
     #[derive(Default)]
@@ -172,6 +173,18 @@ mod platform {
         panels: Vec<Panel>,
         refresh: Option<RefreshRegistration>,
         loss_notified: bool,
+    }
+
+    struct PendingPresentation {
+        lease_id: String,
+        generation: u64,
+        cancelled: bool,
+    }
+
+    struct PresentationGuard {
+        presenting: Arc<Mutex<Option<PendingPresentation>>>,
+        lease_id: String,
+        generation: u64,
     }
 
     #[derive(Clone, Copy)]
@@ -216,6 +229,7 @@ mod platform {
         Ok(Arc::new(ScreenIndicator {
             app: app.clone(),
             state: Arc::new(Mutex::new(State::default())),
+            presenting: Arc::new(Mutex::new(None)),
         }))
     }
 
@@ -247,8 +261,11 @@ mod platform {
             // the acknowledgement while the broker still has admission disabled but is clearing.
             let _ = lease.expires_at_unix_ms;
             let state = Arc::clone(&self.state);
+            let presenting = Arc::clone(&self.presenting);
             let weak_state = Arc::downgrade(&state);
             run_on_main(&self.app, move || unsafe {
+                let presentation =
+                    PresentationGuard::begin(presenting, lease_id.clone(), generation)?;
                 let loss = 'prepare: {
                     let mut state = lock_state_for_main(&state)?;
                     let handler = state.loss_handler.clone().ok_or_else(|| {
@@ -296,6 +313,37 @@ mod platform {
                             ));
                         }
                     };
+                    // The compositor wait advances the main run loop. A broker clear can therefore
+                    // re-enter above, fail to acquire `state`, and leave this operation responsible
+                    // for ordering out the panels before it returns.
+                    if presentation.cancelled() {
+                        match remove_panels(panels) {
+                            Ok(()) => {
+                                return Err(
+                                    "screen-use indicator presentation was cancelled before compositor acknowledgement"
+                                        .to_owned(),
+                                );
+                            }
+                            Err(cleanup) => {
+                                state.active = Some(Active {
+                                    lease_id: lease_id.clone(),
+                                    generation,
+                                    panels: cleanup.retained_panels,
+                                    refresh: None,
+                                    loss_notified: true,
+                                });
+                                break 'prepare Some((
+                                    handler,
+                                    lease_id.clone(),
+                                    generation,
+                                    format!(
+                                        "screen-use indicator presentation was cancelled before compositor acknowledgement; {}",
+                                        cleanup.error
+                                    ),
+                                ));
+                            }
+                        }
+                    }
                     let refresh = match register_refresh_observer(weak_state) {
                         Ok(refresh) => refresh,
                         Err(error) => match remove_panels(panels) {
@@ -343,7 +391,9 @@ mod platform {
         fn clear(&self, lease_id: &str) -> Result<(), String> {
             let lease_id = lease_id.to_owned();
             let state = Arc::clone(&self.state);
+            let presenting = Arc::clone(&self.presenting);
             run_on_main(&self.app, move || unsafe {
+                request_presentation_cancel(&presenting, &lease_id)?;
                 let mut state = lock_state_for_main(&state)?;
                 let Some(active) = state.active.as_ref() else {
                     return Ok(());
@@ -398,6 +448,73 @@ mod platform {
             }
             TryLockError::Poisoned(_) => "screen-use indicator state is poisoned".to_owned(),
         })
+    }
+
+    impl PresentationGuard {
+        fn begin(
+            presenting: Arc<Mutex<Option<PendingPresentation>>>,
+            lease_id: String,
+            generation: u64,
+        ) -> Result<Self, String> {
+            let mut pending = presenting
+                .lock()
+                .map_err(|_| "screen-use indicator presentation state is poisoned".to_owned())?;
+            if pending.is_some() {
+                return Err("another screen-use indicator presentation is pending".to_owned());
+            }
+            *pending = Some(PendingPresentation {
+                lease_id: lease_id.clone(),
+                generation,
+                cancelled: false,
+            });
+            drop(pending);
+            Ok(Self {
+                presenting,
+                lease_id,
+                generation,
+            })
+        }
+
+        fn cancelled(&self) -> bool {
+            match self.presenting.lock() {
+                Ok(pending) => pending.as_ref().is_some_and(|pending| {
+                    pending.lease_id == self.lease_id
+                        && pending.generation == self.generation
+                        && pending.cancelled
+                }),
+                Err(_) => true,
+            }
+        }
+    }
+
+    impl Drop for PresentationGuard {
+        fn drop(&mut self) {
+            let mut pending = self
+                .presenting
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if pending.as_ref().is_some_and(|pending| {
+                pending.lease_id == self.lease_id && pending.generation == self.generation
+            }) {
+                *pending = None;
+            }
+        }
+    }
+
+    fn request_presentation_cancel(
+        presenting: &Mutex<Option<PendingPresentation>>,
+        lease_id: &str,
+    ) -> Result<(), String> {
+        let mut pending = presenting
+            .lock()
+            .map_err(|_| "screen-use indicator presentation state is poisoned".to_owned())?;
+        if let Some(pending) = pending
+            .as_mut()
+            .filter(|pending| pending.lease_id == lease_id)
+        {
+            pending.cancelled = true;
+        }
+        Ok(())
     }
 
     unsafe fn screen_frames() -> Result<Vec<Rect>, String> {
