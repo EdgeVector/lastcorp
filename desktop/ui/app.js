@@ -15,6 +15,7 @@ const sectionOf = {
   notices: 'notices',
   failed: 'failed',
 };
+let shownSection;
 
 function show(status) {
   if (status.state === 'ready' && status.url) {
@@ -27,6 +28,14 @@ function show(status) {
   }
   document.getElementById('working-message').textContent = status.message || 'Working';
   document.getElementById('error').textContent = status.error || '';
+  const activeSection = document.getElementById(active);
+  const announcement = status.message || activeSection.querySelector('.lead').textContent;
+  document.getElementById('setup-status').textContent = announcement;
+  document.getElementById('setup-shell').setAttribute('aria-busy', active === 'working');
+  if (shownSection !== active) {
+    activeSection.focus({ preventScroll: true });
+    shownSection = active;
+  }
   for (const button of document.querySelectorAll('button')) {
     button.disabled = false;
   }

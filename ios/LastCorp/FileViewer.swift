@@ -84,8 +84,9 @@ struct FileViewer: View {
             VStack(spacing: 12) {
                 ProgressView()
                     .tint(Palette.ink)
+                    .accessibilityHidden(true)
                 Text(verbatim: "Opening " + entry.name)
-                    .font(.callout)
+                    .font(.headline)
                     .foregroundStyle(Palette.ink)
                     .lineLimit(3)
                     .truncationMode(.middle)
@@ -95,12 +96,11 @@ struct FileViewer: View {
                     .foregroundStyle(Palette.secondary)
             }
             .padding(32)
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("Opening \(entry.name). \(entry.sizeText)")
         case .failed(let message):
             VStack(spacing: 14) {
-                Text(verbatim: message)
-                    .font(.callout)
-                    .foregroundStyle(Palette.ink)
-                    .multilineTextAlignment(.center)
+                ErrorNotice(title: "Could not open file", message: message)
                 Button {
                     phase = .loading
                     attempt += 1
