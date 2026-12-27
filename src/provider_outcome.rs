@@ -589,3 +589,89 @@ pub fn unfinished(data: &Path) -> Result<usize, String> {
     *finished = still;
     Ok(unfinished)
 }
+
+/// Whether the provider that a receipt names is gone for good: no process has its recorded
+/// birth marker, and its own process group has no member left. Any doubt answers `false`.
+async fn provider_gone(provider: &Value) -> bool {
+    let Some(process) = provider["pid"]
+        .as_u64()
+        .and_then(|value| u32::try_from(value).ok())
+        .filter(|value| *value > 0 && *value <= i32::MAX as u32)
+    else {
+        return false;
+    };
+    match crate::process_identity::process_marker(process).await {
+        Ok(None) => {}
+        // Another process took the number. Without a recorded birth marker nothing tells the two
+        // apart, so that receipt stays as it is.
+        Ok(Some(now))
+            if provider["start_marker"]
+                .as_str()
+                .is_some_and(|then| then != now) => {}
+        _ => return false,
+    }
+    // SAFETY: kill takes scalar values. Signal 0 delivers nothing; it only asks whether the
+    // provider's own process group still has a member.
+    let members = unsafe { libc::kill(-(process as libc::pid_t), 0) };
+    members != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+/// Finishes the receipts of turns that could not confirm their provider's stop, once that
+/// provider is provably gone. One such receipt closes admission for every agent, and the turn
+/// that wrote it never comes back to it. A receipt that a live turn still holds, one whose
+/// provider never started or may still run, and an unreadable one all stay untouched. Returns
+/// how many receipts it finished.
+pub async fn reconcile(data: &Path) -> Result<usize, String> {
+    let directory = directory(data)?;
+    let active = {
+        let _index_lock = Lock::serialize(&directory.join("index.lock"))?;
+        keys(&index(&directory)?, "active_runs", MAX_ACTIVE)?
+    };
+    let mut finished = Vec::new();
+    for run in active {
+        let path = receipt_path(&directory, &run);
+        // A live turn holds this lock for as long as it owns the receipt.
+        let Ok(_owner) = Lock::acquire(&path.with_extension("lock")) else {
+            continue;
+        };
+        let Ok(Some(mut value)) = load(&path, MAX_RECEIPT_BYTES) else {
+            continue;
+        };
+        if valid_receipt(&value, &run).is_err()
+            || value["finished"] == true
+            || value["provider_started"] != true
+            || value["cleanup_confirmed"] == true
+            || !provider_gone(&value["provider"]).await
+        {
+            continue;
+        }
+        // The turn's own outcome stays when it recorded one. A turn that ended before it could
+        // record one stopped without confirmation, which is what this code already means.
+        if !value["outcome_kind"].is_string() || !value["outcome_code"].is_string() {
+            value["outcome_kind"] = json!("runtime");
+            value["outcome_code"] = json!("operational_stop_unconfirmed");
+        }
+        value["cleanup_confirmed"] = json!(true);
+        value["finished"] = json!(true);
+        value["state"] = json!("finished");
+        value["updated_at"] = json!(crate::time_util::now_rfc3339());
+        if valid_receipt(&value, &run).is_ok() && save(&path, &value, MAX_RECEIPT_BYTES).is_ok() {
+            finished.push(run);
+        }
+    }
+    if !finished.is_empty() {
+        // The finished receipt is already durable, and `prepare` drops finished runs from the
+        // active list too, so a failure here loses nothing.
+        let _retired: Result<(), String> = (|| {
+            let _index_lock = Lock::serialize(&directory.join("index.lock"))?;
+            let mut membership = index(&directory)?;
+            let active: Vec<_> = keys(&membership, "active_runs", MAX_ACTIVE)?
+                .into_iter()
+                .filter(|id| !finished.contains(id))
+                .collect();
+            membership["active_runs"] = json!(active);
+            save(&directory.join("index.json"), &membership, MAX_INDEX_BYTES)
+        })();
+    }
+    Ok(finished.len())
+}
