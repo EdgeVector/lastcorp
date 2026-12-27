@@ -1769,7 +1769,7 @@ async fn relay_screen_action(operation: &ScreenOperation) -> Result<Value, Strin
         Err(_) => {
             drop(stream);
             return match screen_status(&state, &operation.receipt, &operation.action).await {
-                Ok(true) => Ok(screen_outcome(&operation.receipt, "completed", "revoked")),
+                Ok(true) => Ok(screen_outcome(&operation.receipt, "completed", "uncertain")),
                 _ => Ok(screen_outcome(
                     &operation.receipt,
                     "unknown_no_retry",
