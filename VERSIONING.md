@@ -310,4 +310,4 @@ An employee has two tabs on the page, **Chat** and **Board**. **Boards** is now 
 
 ## 0.22.1
 
-A generic GitHub merge refuses to act unless the pull request belongs to the expected repository, its native owner has stopped, the exact current head has an approving review and every required check is present and successful. Unknown inventory, unresolved or rejected reviews, stale or wrong heads, and failed or missing checks all fail closed without a merge, update or delete write. Schemas, dependencies and stored records are unchanged.
+The repository-generic GitHub merge operation is disabled and always refuses without a merge, update or delete write, routing accepted delivery to the native integration owner. Schemas, dependencies and stored records are unchanged.
