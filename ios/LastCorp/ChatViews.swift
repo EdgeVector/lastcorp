@@ -457,8 +457,8 @@ private struct WorkingCard: View {
                             .foregroundStyle(Palette.lime)
                             .lineLimit(1)
                     }
-                    if !thread.statusLine.isEmpty {
-                        Text(verbatim: ChatFormat.flat(thread.statusLine))
+                    if !thread.currentSummary.isEmpty {
+                        Text(verbatim: ChatFormat.flat(thread.currentSummary))
                             .font(.footnote)
                             .foregroundStyle(Palette.dim)
                             .lineLimit(2)
@@ -613,15 +613,19 @@ private struct ChatRow: View {
 
     private var quiet: Color { onCharcoal ? Palette.dim : Palette.secondary }
 
-    /// The newest message, else what the agent says it is doing. A working agent's line
-    /// starts with "Working".
+    /// A working agent's current summary. Otherwise the newer of its status and message.
     private var line: AttributedString {
         let preview = thread.newest?.lastPreview ?? ""
-        let now = ChatFormat.flat(thread.statusLine)
+        let now = ChatFormat.flat(thread.currentSummary)
         let status = thread.isWorking
             ? now
             : [ChatFormat.state(thread.state), now].filter { !$0.isEmpty }.joined(separator: " · ")
-        let text = preview.isEmpty ? status : preview
+        let statusIsNewer = thread.activeDate.map { active in
+            thread.newestDate.map { active > $0 } ?? true
+        } ?? false
+        let text = thread.isWorking || preview.isEmpty || (!status.isEmpty && statusIsNewer)
+            ? status
+            : preview
         var out = AttributedString()
         if thread.isWorking {
             var lead = AttributedString(text.isEmpty ? "Working" : "Working · ")
@@ -646,7 +650,7 @@ private struct ChatRow: View {
                         .lineLimit(1)
                         .accessibilityLabel(Text(verbatim: thread.agent.name))
                     Spacer(minLength: 8)
-                    if let date = thread.newestDate ?? thread.activeDate {
+                    if let date = thread.listDate {
                         Text(verbatim: ChatFormat.listTime(date))
                             .font(.caption)
                             .foregroundStyle(quiet)

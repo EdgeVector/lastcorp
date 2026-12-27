@@ -118,6 +118,8 @@ struct Now {
     started: u64,
     ended: Option<u64>,
     steps: VecDeque<Step>,
+    #[serde(skip)]
+    response: Option<String>,
 }
 
 #[derive(Default)]
@@ -148,6 +150,7 @@ impl Live {
                 started: now,
                 ended: None,
                 steps: VecDeque::from([first]),
+                response: None,
             });
             while turns.len() > TURNS {
                 turns.pop_front();
@@ -164,6 +167,9 @@ impl Live {
             else {
                 return;
             };
+            if step.kind == "says" && !step.text.trim().is_empty() {
+                now.response = Some(step.text.clone());
+            }
             if let Some(known) = now.steps.iter_mut().find(|s| s.id == step.id) {
                 known.text = step.text;
                 known.state = step.state;
@@ -190,6 +196,7 @@ impl Live {
                 turns.pop_back();
             } else if let Some(now) = turns.back_mut().filter(|now| now.ended.is_none()) {
                 now.ended = Some(crate::time_util::now_epoch_secs());
+                now.response = None;
                 for step in now.steps.iter_mut().filter(|s| s.state == "running") {
                     step.state = "done".into();
                 }
@@ -203,6 +210,14 @@ impl Live {
             all.get(id)
                 .and_then(VecDeque::back)
                 .is_some_and(|now| now.ended.is_none() && now.steps.len() > 1)
+        })
+    }
+
+    /// The newest nonempty response from the agent's running turn.
+    pub fn response(&self, id: &str) -> Option<String> {
+        self.with(|all| {
+            let now = all.get(id)?.back().filter(|now| now.ended.is_none())?;
+            now.response.clone()
         })
     }
 

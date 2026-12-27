@@ -195,11 +195,18 @@ struct AgentThread: Identifiable, Equatable {
 
     var newestDate: Date? { newest.flatMap { ChatTime.parse($0.lastAt) } }
 
+    /// The canonical summary published for the current state, with old records as fallback.
+    var currentSummary: String { summary.isEmpty ? headline : summary }
+
     var statusLine: String { headline.isEmpty ? summary : headline }
 
     /// `active_at`, else `updated_at`, else the newest message time.
     var activeDate: Date? {
         ChatTime.parse(activeAt) ?? ChatTime.parse(updatedAt) ?? newestDate
+    }
+
+    var listDate: Date? {
+        [activeDate, newestDate].compactMap { $0 }.max()
     }
 }
 
