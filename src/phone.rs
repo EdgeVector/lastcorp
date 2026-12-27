@@ -471,6 +471,8 @@ impl Phones {
                 (connected_at, side.clone(), removed)
             })
             .collect();
+        // A removed member that never said hello was a code that no phone used.
+        list.retain(|(connected_at, _, removed)| !removed || !connected_at.is_empty());
         list.sort();
         Ok(list
             .into_iter()
