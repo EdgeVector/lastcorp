@@ -138,9 +138,11 @@ function providerCard(provider, index) {
   const title = document.createElement("div");
   const availability = provider.planned
     ? "Planned; controls are unavailable."
-    : !provider.enabled
-      ? "Disabled by owner intent."
-      : provider.unavailable || "No last-known dispatch blocker.";
+    : !provider.configured
+      ? provider.unavailable || "Configuration record is missing."
+      : !provider.enabled
+        ? "Disabled by owner intent."
+        : provider.unavailable || "No last-known dispatch blocker.";
   title.append(text("h2", provider.display_name), text("p", availability, "subtle"));
   const enabledLabel = document.createElement("label");
   const enabled = document.createElement("input");
