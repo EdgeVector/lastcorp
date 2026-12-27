@@ -28,7 +28,7 @@ mod platform {
 #[cfg(target_os = "macos")]
 mod platform {
     use std::ffi::{c_char, c_void};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{mpsc, Arc, Mutex, MutexGuard, OnceLock, TryLockError, Weak};
     use std::time::{Duration, Instant};
 
@@ -194,17 +194,23 @@ mod platform {
         frame: Rect,
     }
 
+    #[derive(PartialEq)]
+    struct TopologySnapshot {
+        frames: Vec<Rect>,
+        space_revision: u64,
+    }
+
     struct RefreshRegistration {
         observer: usize,
         default_center: usize,
         workspace_center: usize,
         context: usize,
-        topology_dirty: Arc<AtomicBool>,
+        space_revision: Arc<AtomicU64>,
     }
 
     struct RefreshContext {
         state: Weak<Mutex<State>>,
-        topology_dirty: Arc<AtomicBool>,
+        space_revision: Arc<AtomicU64>,
     }
 
     struct PresentationFailure {
@@ -295,9 +301,8 @@ mod platform {
                     };
                     let deadline = Instant::now() + COMPOSITOR_ACKNOWLEDGEMENT_TIMEOUT;
                     let panels = loop {
-                        refresh.topology_dirty.store(false, Ordering::Relaxed);
-                        let frames = match screen_frames() {
-                            Ok(frames) if !frames.is_empty() => frames,
+                        let topology = match topology_snapshot(&refresh) {
+                            Ok(topology) if !topology.frames.is_empty() => topology,
                             Ok(_) => {
                                 unregister_refresh_observer(refresh);
                                 return Err("no display is available for the screen-use indicator"
@@ -308,7 +313,7 @@ mod platform {
                                 return Err(error);
                             }
                         };
-                        let panels = match make_visible_panels(&frames, deadline) {
+                        let panels = match make_visible_panels(&topology.frames, deadline) {
                             Ok(panels) => panels,
                             Err(failure) if !failure.cleanup_uncertain => {
                                 unregister_refresh_observer(refresh);
@@ -357,7 +362,11 @@ mod platform {
                                 }
                             }
                         }
-                        if !refresh.topology_dirty.swap(false, Ordering::Relaxed) {
+                        let final_topology = topology_snapshot(&refresh);
+                        if final_topology.as_ref().is_ok_and(|final_topology| {
+                            final_topology == &topology
+                                && panels_match_topology(&panels, final_topology)
+                        }) {
                             break panels;
                         }
                         match remove_panels(panels) {
@@ -365,7 +374,7 @@ mod platform {
                             Ok(()) => {
                                 unregister_refresh_observer(refresh);
                                 return Err(
-                                    "display topology kept changing before the compositor acknowledgement deadline"
+                                    "display or space topology did not stabilize before the compositor acknowledgement deadline"
                                         .to_owned(),
                                 );
                             }
@@ -382,7 +391,7 @@ mod platform {
                                     lease_id.clone(),
                                     generation,
                                     format!(
-                                        "display topology changed during compositor acknowledgement; {}",
+                                        "display or space topology changed during compositor acknowledgement; {}",
                                         cleanup.error
                                     ),
                                 ));
@@ -559,6 +568,29 @@ mod platform {
             frames.push(msg_rect0(screen, b"frame\0"));
         }
         Ok(frames)
+    }
+
+    unsafe fn topology_snapshot(refresh: &RefreshRegistration) -> Result<TopologySnapshot, String> {
+        // NSScreen is the authoritative display snapshot. AppKit does not expose an active-space
+        // identifier, so the observer's monotonic revision is the space component. Reading it on
+        // both sides makes a notification delivered during the snapshot fail closed as uncertain.
+        let before = refresh.space_revision.load(Ordering::Acquire);
+        let frames = screen_frames()?;
+        let after = refresh.space_revision.load(Ordering::Acquire);
+        if before != after {
+            return Err("display or space topology changed while it was being read".to_owned());
+        }
+        Ok(TopologySnapshot {
+            frames,
+            space_revision: after,
+        })
+    }
+
+    fn panels_match_topology(panels: &[Panel], topology: &TopologySnapshot) -> bool {
+        panels
+            .iter()
+            .map(|panel| panel.frame)
+            .eq(topology.frames.iter().copied())
     }
 
     unsafe fn make_visible_panels(
@@ -912,10 +944,10 @@ mod platform {
         if observer.is_null() {
             return Err("AppKit could not create the display-change observer".to_owned());
         }
-        let topology_dirty = Arc::new(AtomicBool::new(false));
+        let space_revision = Arc::new(AtomicU64::new(0));
         let context = Box::into_raw(Box::new(RefreshContext {
             state,
-            topology_dirty: Arc::clone(&topology_dirty),
+            space_revision: Arc::clone(&space_revision),
         }));
         object_setInstanceVariable(
             observer,
@@ -945,7 +977,7 @@ mod platform {
             default_center: default_center as usize,
             workspace_center: workspace_center as usize,
             context: context as usize,
-            topology_dirty,
+            space_revision,
         })
     }
 
@@ -969,9 +1001,9 @@ mod platform {
             return;
         };
         // This must happen before taking `state`: a nested run-loop turn can re-enter while the
-        // current preparation or replacement owns that lock. The owner will observe the dirty bit
-        // after its compositor acknowledgement and repeat from a fresh screen snapshot.
-        context.topology_dirty.store(true, Ordering::Relaxed);
+        // current preparation or replacement owns that lock. The owner compares this revision and
+        // a fresh NSScreen snapshot after compositor acknowledgement before admitting the panels.
+        context.space_revision.fetch_add(1, Ordering::Release);
         let Some(state) = context.state.upgrade() else {
             return;
         };
@@ -990,25 +1022,17 @@ mod platform {
             let refresh_result: Result<(), LeaseLossReason> = (|| {
                 let deadline = Instant::now() + COMPOSITOR_ACKNOWLEDGEMENT_TIMEOUT;
                 loop {
-                    let topology_dirty = Arc::clone(
-                        &active
-                            .refresh
-                            .as_ref()
-                            .expect("active presentation retains its refresh observer")
-                            .topology_dirty,
-                    );
-                    topology_dirty.store(false, Ordering::Relaxed);
-                    let frames = screen_frames().map_err(|_| LeaseLossReason::PresentationLost)?;
-                    if frames.is_empty() {
+                    let refresh = active
+                        .refresh
+                        .as_ref()
+                        .expect("active presentation retains its refresh observer");
+                    let topology = topology_snapshot(refresh)
+                        .map_err(|_| LeaseLossReason::PresentationLost)?;
+                    if topology.frames.is_empty() {
                         return Err(LeaseLossReason::PresentationLost);
                     }
 
-                    if active
-                        .panels
-                        .iter()
-                        .map(|panel| panel.frame)
-                        .eq(frames.iter().copied())
-                    {
+                    if panels_match_topology(&active.panels, &topology) {
                         for panel in &active.panels {
                             let object = panel.object as Id;
                             msg_void0(object, b"orderFrontRegardless\0");
@@ -1016,17 +1040,21 @@ mod platform {
                         }
                         await_panels_visible(&active.panels, deadline)
                             .map_err(|_| LeaseLossReason::PresentationLost)?;
-                        if topology_dirty.swap(false, Ordering::Relaxed) {
-                            if Instant::now() < deadline {
-                                continue;
-                            }
-                            return Err(LeaseLossReason::PresentationLost);
+                        let final_topology = topology_snapshot(refresh)
+                            .map_err(|_| LeaseLossReason::PresentationLost)?;
+                        if final_topology == topology
+                            && panels_match_topology(&active.panels, &final_topology)
+                        {
+                            return Ok(());
                         }
-                        return Ok(());
+                        if Instant::now() < deadline {
+                            continue;
+                        }
+                        return Err(LeaseLossReason::PresentationLost);
                     }
 
                     // Construct and confirm the replacement before disturbing the current panels.
-                    let replacement = match make_visible_panels(&frames, deadline) {
+                    let replacement = match make_visible_panels(&topology.frames, deadline) {
                         Ok(replacement) => replacement,
                         Err(mut failure) => {
                             let reason = if failure.cleanup_uncertain {
@@ -1038,7 +1066,11 @@ mod platform {
                             return Err(reason);
                         }
                     };
-                    if topology_dirty.swap(false, Ordering::Relaxed) {
+                    let final_topology = topology_snapshot(refresh);
+                    if !final_topology.as_ref().is_ok_and(|final_topology| {
+                        final_topology == &topology
+                            && panels_match_topology(&replacement, final_topology)
+                    }) {
                         match remove_panels(replacement) {
                             Ok(()) if Instant::now() < deadline => continue,
                             Ok(()) => return Err(LeaseLossReason::PresentationLost),
