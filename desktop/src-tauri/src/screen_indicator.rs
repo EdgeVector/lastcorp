@@ -106,7 +106,6 @@ mod platform {
     unsafe extern "C" {
         fn CFArrayGetCount(array: *const c_void) -> isize;
         fn CFArrayGetValueAtIndex(array: *const c_void, index: isize) -> *const c_void;
-        fn CFNumberGetValue(number: *const c_void, number_type: i32, value: *mut c_void) -> bool;
         fn CFRelease(value: *const c_void);
     }
 
@@ -647,19 +646,12 @@ mod platform {
     }
 
     unsafe fn window_server_reports_on_screen(window: u32) -> Option<bool> {
-        const SINT64: i32 = 4;
-
         let list = CGWindowListCreate(WINDOW_LIST_OPTIONS, window);
         if list.is_null() {
             return None;
         }
-        let present = (0..CFArrayGetCount(list)).any(|index| {
-            let mut listed = 0_i64;
-            let number = CFArrayGetValueAtIndex(list, index);
-            !number.is_null()
-                && CFNumberGetValue(number, SINT64, (&mut listed as *mut i64).cast())
-                && listed == i64::from(window)
-        });
+        let present = (0..CFArrayGetCount(list))
+            .any(|index| CFArrayGetValueAtIndex(list, index) as usize == window as usize);
         CFRelease(list);
         Some(present)
     }
