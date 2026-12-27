@@ -5,6 +5,10 @@ an update that is ready, else the notes of the version that runs. Write for the 
 company, one line for each thing they can see. The top section is the version in
 `src-tauri/tauri.conf.json`; the desktop workflow checks that.
 
+## 0.8.1
+
+- Download, beside a file from your employees, saves the file to your Downloads folder and shows it in Finder. Before, it did not save the file.
+
 ## 0.8.0
 
 - LastCorp restarts itself when an update is ready. It waits until you are not at its window, starts again behind your other apps, and leaves a window that you closed closed.
