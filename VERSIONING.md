@@ -285,3 +285,7 @@ LastCorp no longer depends on `shipyard`, which is being retired. Nothing in Las
 ## 0.20.2
 
 A turn asks the provider host again for up to 15 seconds before it gives up, and the reason and the log name the real problem. Before, one slow answer stopped the agent for 30 seconds. The page no longer says that an agent cannot work while its next try is working. A sign-in check that gives no answer in time keeps the program's last known state; before, it counted as signed out and could send the turn to another program. Schemas are unchanged.
+
+## 0.20.3
+
+The provider host reads each finished run receipt once. Before, every check and every turn read all kept receipts again, one after the other, so many agents starting together waited for each other. Schemas and stored files are unchanged.

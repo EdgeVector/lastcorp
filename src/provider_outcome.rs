@@ -2,12 +2,13 @@
 //! missing or incomplete records never authorize another provider launch.
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write as _};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 const MAX_RECORDS: usize = 1024;
 const MAX_ACTIVE: usize = 256;
@@ -532,19 +533,59 @@ fn projection(value: &Value) -> Value {
         "updated_at":value["updated_at"]})
 }
 
+/// Which file a receipt was when it was read. Every write replaces the file, and any other
+/// change to it moves the change time.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+    device: u64,
+    inode: u64,
+    size: u64,
+    changed: (i64, i64),
+}
+
+fn stamp(path: &Path) -> Option<Stamp> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    Some(Stamp {
+        device: meta.dev(),
+        inode: meta.ino(),
+        size: meta.len(),
+        changed: (meta.ctime(), meta.ctime_nsec()),
+    })
+}
+
+/// Receipts that were read and are finished. Nothing writes a finished receipt again, so the
+/// same file needs no second read. Every check and every turn counts the unfinished receipts,
+/// one at a time; reading hundreds of files each time made them wait for each other.
+static FINISHED: Mutex<BTreeMap<PathBuf, Stamp>> = Mutex::new(BTreeMap::new());
+
 pub fn unfinished(data: &Path) -> Result<usize, String> {
     let directory = directory(data)?;
     let _lock = Lock::serialize(&directory.join("index.lock"))?;
     let membership = index(&directory)?;
+    let mut finished = FINISHED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut still = BTreeMap::new();
     let mut unfinished = 0;
     // Known-key point reads bound both reconciliation work and total retained
     // files. Missing/corrupt records cannot disappear from the safety count.
     for run in keys(&membership, "known_runs", MAX_RECORDS)? {
-        match load(&receipt_path(&directory, &run), MAX_RECEIPT_BYTES) {
-            Ok(Some(value)) if valid_receipt(&value, &run).is_ok() && value["finished"] == true => {
+        let path = receipt_path(&directory, &run);
+        // Taken before the read: a file replaced in between has another stamp next time.
+        let now = stamp(&path);
+        if now.is_none() || finished.get(&path) != now.as_ref() {
+            match load(&path, MAX_RECEIPT_BYTES) {
+                Ok(Some(value))
+                    if valid_receipt(&value, &run).is_ok() && value["finished"] == true => {}
+                _ => {
+                    unfinished += 1;
+                    continue;
+                }
             }
-            _ => unfinished += 1,
+        }
+        if let Some(now) = now {
+            still.insert(path, now);
         }
     }
+    // Only the runs that the index still names: the retired ones go.
+    *finished = still;
     Ok(unfinished)
 }
