@@ -580,6 +580,8 @@ impl AgentRouter {
                     "enabled": false,
                     "selected": Value::Null,
                     "effective": Value::Null,
+                    "dispatch_eligible": Value::Null,
+                    "last_known_pre_host_eligible": Value::Null,
                     "unavailable": "Configuration record is missing",
                     "configurable": false,
                     "model_editable": false,
@@ -602,11 +604,13 @@ impl AgentRouter {
             };
             let adapter_supported = crate::agent_cli::runs_turns(seed.id);
             let admission_refusal = agent_cli_refusal(seed.id);
-            let dispatch_eligible = enabled
+            let last_known_pre_host_eligible = enabled
                 && adapter_supported
                 && health_allows_dispatch
                 && admission_refusal.is_none();
-            let unavailable = admission_refusal.unwrap_or(&health_unavailable);
+            let unavailable = admission_refusal.or_else(|| {
+                (!health_unavailable.is_empty()).then_some(health_unavailable.as_str())
+            });
             let mut selected = serde_json::Map::new();
             let mut effective = serde_json::Map::new();
             for tier in ["fast", "normal", "hard"] {
@@ -640,7 +644,10 @@ impl AgentRouter {
                 "enabled": enabled,
                 "selected": Value::Object(selected),
                 "effective": Value::Object(effective),
-                "dispatch_eligible": dispatch_eligible,
+                // Final dispatch eligibility also depends on a fresh provider-host observation,
+                // which this settings projection deliberately does not perform.
+                "dispatch_eligible": Value::Null,
+                "last_known_pre_host_eligible": last_known_pre_host_eligible,
                 "unavailable": unavailable,
                 "configurable": true,
                 "model_editable": model_editable,
@@ -668,6 +675,8 @@ impl AgentRouter {
             "enabled": false,
             "selected": Value::Null,
             "effective": Value::Null,
+            "dispatch_eligible": Value::Null,
+            "last_known_pre_host_eligible": Value::Null,
             "unavailable": "Planned support; LastCorp cannot run Ollama yet",
             "configurable": false,
             "model_editable": false,
