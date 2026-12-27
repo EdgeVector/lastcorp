@@ -51,7 +51,8 @@ pub const GUIDE: &str = "\
 - github_push {path, branch, force?} : push a committed branch from a clone in your desk.
 - github_open_pr {repo, branch, title, body, base?, draft?} : open a pull request (returns the open one if it exists).
 - github_pr {repo, number} : state, mergeability, required checks, reviews, comments.
-- github_merge {repo, number, method?} : merge when GitHub says mergeable and required checks are green; a branch behind its base is updated instead.
+- github_merge_plan {repo, number, expected_head, acceptance_id} : read-only evaluation of exact-head owner acceptance, reviews, checks and mergeability.
+- github_merge {repo, number, expected_head, acceptance_id, method?} : revalidate and merge only an accepted exact head with a complete green check inventory; never updates a branch.
 - github_comment {repo, number, body} : comment on a pull request or issue.
 - github_search {text} : find files in all of the company's repositories that mention these words, to see what is already built or documented.\n\
 - github_read {path} : one GitHub API read, for example repos/owner/name/issues?state=open.
@@ -932,6 +933,7 @@ pub async fn handle(
         "github_push" => crate::github::push(&desk, args).await,
         "github_open_pr" => crate::github::open_pr(args).await,
         "github_pr" => crate::github::pr(args).await,
+        "github_merge_plan" => crate::github::merge_plan(args).await,
         "github_merge" => crate::github::merge(args).await,
         "github_comment" => crate::github::comment(args).await,
         "github_read" => crate::github::read(args).await,

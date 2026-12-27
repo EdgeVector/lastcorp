@@ -2,8 +2,8 @@
 //! its desk and asks for a clone, a push, a pull request or a merge here. The token comes
 //! from the declared LastSecrets dependency and never reaches the agent.
 //!
-//! One rule for merging: GitHub must report the pull request mergeable with every required
-//! check green. A branch behind its base is updated, and the agent rests until CI reports.
+//! Merging requires an immutable expected head and an exact-head approval stored by GitHub.
+//! The read-only plan and the mutating operation share the same fail-closed evaluator.
 use crate::company::error;
 use crate::lastdb::LastDbError;
 use serde_json::{json, Value};
@@ -492,7 +492,7 @@ pub async fn open_pr(args: &Value) -> Result<Value, LastDbError> {
     )
 }
 
-const PR_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){number url title state isDraft mergeable mergeStateStatus headRefName baseRefName headRefOid reviewDecision merged mergeCommit{oid} commits(last:1){nodes{commit{statusCheckRollup{state contexts(first:100){nodes{__typename ... on CheckRun{name status conclusion isRequired(pullRequestNumber:$number) detailsUrl} ... on StatusContext{context state isRequired(pullRequestNumber:$number) targetUrl}}}}}}} comments(last:10){nodes{author{login} body createdAt}} reviews(last:10){nodes{author{login} state body}}}}}";
+const PR_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){number url title state isDraft mergeable mergeStateStatus headRefName baseRefName headRefOid reviewDecision merged mergeCommit{oid} commits(last:1){nodes{commit{statusCheckRollup{state contexts(first:100){totalCount pageInfo{hasNextPage} nodes{__typename ... on CheckRun{name status conclusion isRequired(pullRequestNumber:$number) detailsUrl} ... on StatusContext{context state isRequired(pullRequestNumber:$number) targetUrl}}}}}}} comments(last:10){nodes{author{login} body createdAt}} reviews(first:100){totalCount pageInfo{hasNextPage} nodes{id author{login} authorAssociation state body submittedAt commit{oid}}} reviewThreads(first:100){totalCount pageInfo{hasNextPage} nodes{isResolved comments(first:1){nodes{pullRequestReview{id}}}}}}}}";
 
 async fn pr_state(token: &str, repo: &str, number: u64) -> Result<Value, LastDbError> {
     let (owner, name) = repo.split_once('/').expect("owner/name");
@@ -513,55 +513,59 @@ async fn pr_state(token: &str, repo: &str, number: u64) -> Result<Value, LastDbE
     Ok(pr)
 }
 
-/// Summarize the checks: required ones decide; the rest are listed.
+/// Summarize the complete check rollup. Uncertain inventories are not green.
 fn checks(pr: &Value) -> Value {
-    let nodes = pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"]["nodes"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
+    let rollup = &pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"];
+    let contexts = &rollup["contexts"];
+    let nodes = contexts["nodes"].as_array().cloned();
+    let total = contexts["totalCount"].as_u64();
+    let complete = nodes.as_ref().is_some_and(|nodes| {
+        !contexts["pageInfo"]["hasNextPage"]
+            .as_bool()
+            .unwrap_or(true)
+            && total == Some(nodes.len() as u64)
+    });
     let mut required = Vec::new();
     let mut other = Vec::new();
-    for node in nodes {
-        let (name, state) = if node["__typename"] == "CheckRun" {
-            let state = if node["status"] != "COMPLETED" {
-                "pending".to_string()
-            } else {
-                node["conclusion"]
-                    .as_str()
-                    .unwrap_or("")
-                    .to_ascii_lowercase()
-            };
-            (node["name"].as_str().unwrap_or("").to_string(), state)
-        } else {
-            (
-                node["context"].as_str().unwrap_or("").to_string(),
-                node["state"].as_str().unwrap_or("").to_ascii_lowercase(),
-            )
+    let mut valid = complete && rollup.is_object();
+    let mut seen = std::collections::HashSet::new();
+    for node in nodes.unwrap_or_default() {
+        let (kind, name, state) = match node["__typename"].as_str() {
+            Some("CheckRun") => (
+                "check",
+                node["name"].as_str().unwrap_or(""),
+                if node["status"] == "COMPLETED" {
+                    node["conclusion"].as_str().unwrap_or("")
+                } else {
+                    "pending"
+                },
+            ),
+            Some("StatusContext") => (
+                "status",
+                node["context"].as_str().unwrap_or(""),
+                node["state"].as_str().unwrap_or(""),
+            ),
+            _ => ("", "", ""),
         };
-        let entry = json!({"name": name, "state": state});
+        let state = state.to_ascii_lowercase();
+        valid &= !kind.is_empty()
+            && !name.is_empty()
+            && node["isRequired"].is_boolean()
+            && seen.insert(format!("{kind}:{name}"));
+        let entry = json!({"kind": kind, "name": name, "state": state});
         if node["isRequired"] == true {
             required.push(entry);
         } else {
             other.push(entry);
         }
     }
-    let green = |s: &str| matches!(s, "success" | "neutral" | "skipped");
-    let failed = |s: &str| {
-        matches!(
-            s,
-            "failure" | "error" | "cancelled" | "timed_out" | "action_required" | "startup_failure"
-        )
-    };
-    let required_green = required
-        .iter()
-        .all(|c| green(c["state"].as_str().unwrap_or("")));
-    let required_failed: Vec<Value> = required
-        .iter()
-        .filter(|c| failed(c["state"].as_str().unwrap_or("")))
-        .cloned()
-        .collect();
-    json!({"required": required, "other": other, "required_green": required_green,
-        "required_failed": required_failed, "required_count": required.len()})
+    let all: Vec<&Value> = required.iter().chain(other.iter()).collect();
+    let all_green = valid
+        && !required.is_empty()
+        && !all.is_empty()
+        && all.iter().all(|c| c["state"].as_str() == Some("success"));
+    json!({"required": required, "other": other, "complete": valid,
+        "all_green": all_green, "required_count": required.len(), "total_count": all.len()})
 }
 
 /// The most open pull requests that `open_pulls` returns.
@@ -624,61 +628,226 @@ pub async fn pr(args: &Value) -> Result<Value, LastDbError> {
     )
 }
 
-/// `github_merge {repo, number}`: merge when mergeable and every required check is green.
-/// Behind its base: update the branch and come back after CI. Never merges otherwise.
-pub async fn merge(args: &Value) -> Result<Value, LastDbError> {
+fn full_oid(args: &Value) -> Result<String, LastDbError> {
+    let oid = text(args, "expected_head", 40)?.to_ascii_lowercase();
+    if oid.len() != 40 || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(error(
+            400,
+            "expected_head_invalid",
+            "`expected_head` must be a full 40-character commit OID",
+        ));
+    }
+    Ok(oid)
+}
+
+fn refusal(repo: &str, number: u64, expected_head: &str, code: &str, reason: &str) -> Value {
+    json!({"eligible": false, "merged": false, "repo": repo, "number": number,
+        "expected_head": expected_head, "code": code, "reason": reason})
+}
+
+/// One fail-closed evaluator for both planning and merging.
+async fn merge_evaluation(token: &str, args: &Value) -> Result<Value, LastDbError> {
     let repo = repository(args)?;
     let number = number(args)?;
-    let token = token().await?;
-    let pr = pr_state(&token, &repo, number).await?;
+    let expected_head = full_oid(args)?;
+    let acceptance_id = text(args, "acceptance_id", 300)?;
+    let pr = pr_state(token, &repo, number).await?;
     if pr["merged"] == true {
-        return Ok(json!({"merged": true, "already": true, "commit": pr["mergeCommit"]["oid"]}));
+        return Ok(refusal(
+            &repo,
+            number,
+            &expected_head,
+            "PR_NOT_OPEN",
+            "The pull request is already merged",
+        ));
     }
     if pr["state"] != "OPEN" {
-        return Ok(
-            json!({"merged": false, "reason": format!("The pull request is {}", pr["state"])}),
-        );
+        return Ok(refusal(
+            &repo,
+            number,
+            &expected_head,
+            "PR_NOT_OPEN",
+            "The pull request is not open",
+        ));
     }
     if pr["isDraft"] == true {
-        return Ok(
-            json!({"merged": false, "reason": "The pull request is a draft; mark it ready first"}),
-        );
+        return Ok(refusal(
+            &repo,
+            number,
+            &expected_head,
+            "PR_DRAFT",
+            "The pull request is a draft",
+        ));
+    }
+    if pr["headRefOid"].as_str() != Some(expected_head.as_str()) {
+        return Ok(refusal(
+            &repo,
+            number,
+            &expected_head,
+            "HEAD_MISMATCH",
+            "The pull request head does not match `expected_head`",
+        ));
+    }
+    let reviews = &pr["reviews"];
+    let review_nodes = reviews["nodes"].as_array();
+    let reviews_complete = review_nodes.is_some_and(|nodes| {
+        !reviews["pageInfo"]["hasNextPage"].as_bool().unwrap_or(true)
+            && reviews["totalCount"].as_u64() == Some(nodes.len() as u64)
+    });
+    if !reviews_complete {
+        return Ok(refusal(
+            &repo,
+            number,
+            &expected_head,
+            "REVIEW_STATE_UNKNOWN",
+            "The complete review inventory is unavailable",
+        ));
+    }
+    let exact_reviews: Vec<&Value> = review_nodes
+        .into_iter()
+        .flatten()
+        .filter(|review| review["commit"]["oid"].as_str() == Some(expected_head.as_str()))
+        .collect();
+    let acceptance = exact_reviews
+        .iter()
+        .copied()
+        .find(|review| review["id"].as_str() == Some(acceptance_id.as_str()));
+    let Some(acceptance) = acceptance else {
+        return Ok(refusal(
+            &repo,
+            number,
+            &expected_head,
+            "HEAD_NOT_ACCEPTED",
+            "No server-side acceptance with that id exists for the exact head",
+        ));
+    };
+    let trusted_association = matches!(
+        acceptance["authorAssociation"].as_str(),
+        Some("OWNER" | "MEMBER" | "COLLABORATOR")
+    );
+    if acceptance["state"] != "APPROVED"
+        || acceptance["author"]["login"]
+            .as_str()
+            .unwrap_or("")
+            .is_empty()
+        || acceptance["submittedAt"].as_str().unwrap_or("").is_empty()
+        || !trusted_association
+    {
+        return Ok(refusal(
+            &repo,
+            number,
+            &expected_head,
+            "HEAD_NOT_ACCEPTED",
+            "The exact-head acceptance is absent, stale, stopped, or untrusted",
+        ));
+    }
+    let reviewer = acceptance["author"]["login"].as_str().unwrap_or("");
+    let accepted_at = acceptance["submittedAt"].as_str().unwrap_or("");
+    if exact_reviews.iter().any(|review| {
+        review["state"] == "CHANGES_REQUESTED"
+            || (review["author"]["login"].as_str() == Some(reviewer)
+                && review["submittedAt"].as_str().unwrap_or("") > accepted_at)
+    }) {
+        return Ok(refusal(
+            &repo,
+            number,
+            &expected_head,
+            "REVIEW_REJECTED",
+            "The exact head has a rejection or a later owner disposition",
+        ));
+    }
+    let threads = &pr["reviewThreads"];
+    let thread_nodes = threads["nodes"].as_array();
+    let threads_complete = thread_nodes.is_some_and(|nodes| {
+        !threads["pageInfo"]["hasNextPage"].as_bool().unwrap_or(true)
+            && threads["totalCount"].as_u64() == Some(nodes.len() as u64)
+    });
+    if !threads_complete {
+        return Ok(refusal(
+            &repo,
+            number,
+            &expected_head,
+            "REVIEW_STATE_UNKNOWN",
+            "The complete review-thread inventory is unavailable",
+        ));
+    }
+    let exact_review_ids: std::collections::HashSet<&str> = exact_reviews
+        .iter()
+        .filter_map(|review| review["id"].as_str())
+        .collect();
+    if thread_nodes.into_iter().flatten().any(|thread| {
+        thread["isResolved"] != true
+            && thread["comments"]["nodes"][0]["pullRequestReview"]["id"]
+                .as_str()
+                .is_none_or(|id| exact_review_ids.contains(id))
+    }) {
+        return Ok(refusal(
+            &repo,
+            number,
+            &expected_head,
+            "REVIEW_UNRESOLVED",
+            "The exact head has an unresolved review thread",
+        ));
     }
     let checks = checks(&pr);
-    if pr["mergeStateStatus"] == "BEHIND" {
-        let out = gh(
-            &token,
-            &[
-                "api",
-                "-X",
-                "PUT",
-                &format!("repos/{repo}/pulls/{number}/update-branch"),
-            ],
-            None,
-        )
-        .await?;
-        return Ok(json!({"merged": false, "updated_branch": out.ok,
-            "reason": "The branch was behind its base and was updated; CI runs again",
-            "next": "Set an alarm (for example `in 10m`) and rest, then try github_merge again"}));
-    }
-    if pr["mergeable"] == "CONFLICTING" {
-        return Ok(
-            json!({"merged": false, "reason": "The branch conflicts with its base; merge or rebase it in your desk and push again"}),
+    if checks["complete"] != true {
+        let mut answer = refusal(
+            &repo,
+            number,
+            &expected_head,
+            "CHECK_STATE_UNKNOWN",
+            "The complete check inventory is unavailable or ambiguous",
         );
+        answer["checks"] = checks;
+        return Ok(answer);
     }
-    if checks["required_failed"]
-        .as_array()
-        .is_some_and(|f| !f.is_empty())
-    {
-        return Ok(json!({"merged": false, "reason": "Required checks failed", "checks": checks}));
-    }
-    if checks["required_green"] != true || pr["mergeable"] != "MERGEABLE" {
-        return Ok(
-            json!({"merged": false, "reason": "Required checks are still running or GitHub is still computing mergeability",
-            "checks": checks, "next": "Set an alarm and rest, then try again"}),
+    if checks["all_green"] != true {
+        let mut answer = refusal(
+            &repo,
+            number,
+            &expected_head,
+            "CHECKS_NOT_GREEN",
+            "Every required and applicable check must be present, terminal, and successful",
         );
+        answer["checks"] = checks;
+        return Ok(answer);
     }
-    let head = pr["headRefOid"].as_str().unwrap_or("").to_string();
+    if pr["mergeable"] != "MERGEABLE" || pr["mergeStateStatus"] != "CLEAN" {
+        return Ok(refusal(
+            &repo,
+            number,
+            &expected_head,
+            "NOT_MERGEABLE",
+            "GitHub does not report the exact head clean and mergeable",
+        ));
+    }
+    Ok(
+        json!({"eligible": true, "merged": false, "repo": repo, "number": number,
+        "expected_head": expected_head, "acceptance_id": acceptance_id,
+        "accepted_by": reviewer, "checks": checks}),
+    )
+}
+
+/// `github_merge_plan`: evaluate without constructing or calling a GitHub write endpoint.
+pub async fn merge_plan(args: &Value) -> Result<Value, LastDbError> {
+    let token = token().await?;
+    merge_evaluation(&token, args).await
+}
+
+/// `github_merge`: evaluate twice, then merge the immutable expected head. It never updates a branch.
+pub async fn merge(args: &Value) -> Result<Value, LastDbError> {
+    let token = token().await?;
+    let first = merge_evaluation(&token, args).await?;
+    if first["eligible"] != true {
+        return Ok(first);
+    }
+    let final_evaluation = merge_evaluation(&token, args).await?;
+    if final_evaluation["eligible"] != true {
+        return Ok(final_evaluation);
+    }
+    let repo = repository(args)?;
+    let number = number(args)?;
+    let expected_head = full_oid(args)?;
     let merged = gh_json(
         &token,
         &[
@@ -689,11 +858,12 @@ pub async fn merge(args: &Value) -> Result<Value, LastDbError> {
             "--input",
             "-",
         ],
-        Some(json!({"merge_method": args["method"].as_str().unwrap_or("squash"), "sha": head})),
+        Some(json!({"merge_method": args["method"].as_str().unwrap_or("squash"), "sha": expected_head})),
     )
     .await;
     match merged {
         Ok(reply) if reply["merged"] == true => {
+            let pr = pr_state(&token, &repo, number).await?;
             let branch = pr["headRefName"].as_str().unwrap_or("");
             if !branch.is_empty() {
                 let _ = gh(
