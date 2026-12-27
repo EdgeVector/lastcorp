@@ -900,6 +900,13 @@ function connectChatComposer(id) {
 function showTab() {
   const employee = !!page.d?.agent.employee, board = employee && view.tab === "board";
   const chat = document.getElementById("chatPane"), shown = chat.hidden && !board;
+  if (board) {
+    for (const state of boardReplies.values()) {
+      if (!state.open || state.context?.board !== view.id) continue;
+      state.text = drafts[boardDraftKey(state.context)] ?? state.text;
+      paintBoardReplyState(state.context, state);
+    }
+  }
   document.getElementById("tabs").hidden = !employee;
   chat.hidden = board;
   document.getElementById("boardPane").hidden = !board;
@@ -1086,12 +1093,14 @@ function installOpenBoardReplyContext(id) {
 function captureSubmitFocus(form) {
   const control = document.activeElement, input = form.querySelector("textarea"), send = form.querySelector('[type="submit"]');
   if (control !== input && control !== send) return null;
-  const saved = {
-    control,
-    selector: control === input ? "textarea" : '[type="submit"]',
-    selection: control === input ? [control.selectionStart, control.selectionEnd, control.selectionDirection] : null,
-    moved: false
-  };
+  const saved = captureFocusReturn(control);
+  saved.selector = control === input ? "textarea" : '[type="submit"]';
+  saved.selection = control === input ? [control.selectionStart, control.selectionEnd, control.selectionDirection] : null;
+  return saved;
+}
+function captureFocusReturn(control) {
+  if (document.activeElement !== control) return null;
+  const saved = { control, moved: false };
   saved.onfocus = (event) => { if (event.target !== saved.control) saved.moved = true; };
   saved.onblur = (event) => { if (event.target === window) saved.moved = true; };
   document.addEventListener("focusin", saved.onfocus, true);
@@ -1315,8 +1324,9 @@ function bindWork(box) {
       send.textContent = "Sending…";
     }
     if (state.focus) { state.focus = false; input.focus({ preventScroll: true }); }
-    close.onclick = () => {
+    close.onclick = async () => {
       if (state.sending) return;
+      const focusReturn = captureFocusReturn(close);
       const chatContext = chatContexts.get(context.board);
       state.open = false;
       if (chatContext?.card_id === id) {
@@ -1325,7 +1335,12 @@ function bindWork(box) {
       }
       retireBoardReplyState(id, state);
       input.blur();
-      render();
+      await render();
+      releaseSubmitFocus(focusReturn);
+      if (focusReturn && !focusReturn.moved && document.hasFocus()) {
+        [...box.querySelectorAll("[data-reply-card]")].find((card) => card.dataset.replyCard === id)
+          ?.querySelector("[data-open-reply]")?.focus({ preventScroll: true });
+      }
     };
     form.querySelector("[data-open-chat]").onclick = () => {
       activateBoardReplyContext(context);
