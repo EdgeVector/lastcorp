@@ -16,6 +16,7 @@ private enum ConversationEntry: Identifiable {
 }
 
 struct ConversationView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @EnvironmentObject private var model: AppModel
     let thread: AgentThread
     @Binding var draft: String
@@ -31,6 +32,16 @@ struct ConversationView: View {
     /// phone is folded or turned, the keyboard opens or a message arrives.
     @State private var atEnd = true
     @State private var place = Place()
+    /// Messages that arrived after the owner left the end of the conversation.
+    @State private var unseenMessageIDs: [String] = []
+    /// The scroll request whose geometry updates must not look like owner scrolling.
+    @State private var programmaticScroll: ProgrammaticScroll?
+    @State private var ownerIsDragging = false
+
+    private enum ProgrammaticScroll: Equatable {
+        case follow
+        case jump
+    }
 
     /// Where the messages are in the scroll view.
     private struct Place: Equatable {
@@ -83,6 +94,9 @@ struct ConversationView: View {
                                 .padding(.vertical, 4)
                                 .frame(maxWidth: .infinity)
                         case .message(let message):
+                            if message.id == unseenMessageIDs.first {
+                                newMessagesMarker
+                            }
                             MessageBubble(
                                 message: message,
                                 delivered: model.delivered(message, in: thread),
@@ -107,27 +121,61 @@ struct ConversationView: View {
                 } action: { new in
                     let old = place
                     place = new
-                    if old.content == new.content, old.visible.size == new.visible.size {
+                    let onlyPositionMoved = old.content == new.content && old.visible.size == new.visible.size
+                    if let programmaticScroll {
+                        if new.isEnd {
+                            atEnd = true
+                            self.programmaticScroll = nil
+                            if programmaticScroll == .jump {
+                                unseenMessageIDs = []
+                            }
+                        } else if !onlyPositionMoved {
+                            scrollToEnd(proxy, animated: false, kind: programmaticScroll)
+                        }
+                    } else if onlyPositionMoved {
                         // Only the position moved: the owner scrolled.
                         atEnd = new.isEnd
+                        if new.isEnd {
+                            unseenMessageIDs = []
+                        }
                     } else if atEnd {
-                        proxy.scrollTo(Self.bottomID, anchor: .bottom)
+                        scrollToEnd(proxy, animated: false, kind: .follow)
                     }
                 }
             }
             .defaultScrollAnchor(.bottom)
             .webLinkGate()
-            .onAppear {
-                proxy.scrollTo(Self.bottomID, anchor: .bottom)
-            }
-            .onChange(of: messages.last?.id) { _, _ in
-                withAnimation {
-                    proxy.scrollTo(Self.bottomID, anchor: .bottom)
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 1).onChanged { value in
+                    guard abs(value.translation.height) > abs(value.translation.width) else { return }
+                    ownerIsDragging = true
+                    programmaticScroll = nil
+                    atEnd = false
+                }.onEnded { _ in
+                    guard ownerIsDragging else { return }
+                    ownerIsDragging = false
+                    atEnd = place.isEnd
+                    if atEnd {
+                        unseenMessageIDs = []
+                    }
+                }
+            )
+            .overlay(alignment: .bottomTrailing) {
+                if !unseenMessageIDs.isEmpty {
+                    jumpToLatestButton(proxy)
+                        .padding(.trailing, 14)
+                        .padding(.bottom, 10)
                 }
             }
+            .onAppear {
+                scrollToEnd(proxy, animated: false, kind: .follow)
+            }
+            .onChange(of: messages.map(\.id)) { oldIDs, newIDs in
+                messagesChanged(from: oldIDs, to: newIDs, proxy: proxy)
+            }
             .onChange(of: thread.isWorking) { _, _ in
-                withAnimation {
-                    proxy.scrollTo(Self.bottomID, anchor: .bottom)
+                if atEnd {
+                    scrollToEnd(proxy, animated: true, kind: .follow)
                 }
             }
         }
@@ -250,6 +298,84 @@ struct ConversationView: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
         .background(Palette.paper, ignoresSafeAreaEdges: .bottom)
+    }
+
+    private var newMessagesMarker: some View {
+        HStack(spacing: 10) {
+            Rectangle()
+                .fill(Palette.hairline)
+                .frame(height: 1)
+            Text("NEW MESSAGES")
+                .font(.caption2.weight(.heavy))
+                .tracking(0.8)
+                .foregroundStyle(Palette.secondary)
+                .fixedSize()
+            Rectangle()
+                .fill(Palette.hairline)
+                .frame(height: 1)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("New messages start here")
+    }
+
+    private func jumpToLatestButton(_ proxy: ScrollViewProxy) -> some View {
+        Button {
+            scrollToEnd(proxy, animated: true, kind: .jump)
+        } label: {
+            HStack(spacing: 7) {
+                Image(systemName: "arrow.down")
+                    .accessibilityHidden(true)
+                Text(verbatim: "\(unseenMessageIDs.count) new")
+            }
+            .font(.subheadline.weight(.bold))
+            .foregroundStyle(Palette.paper)
+            .padding(.horizontal, 16)
+            .frame(minHeight: 44)
+            .background(Palette.charcoal, in: Capsule())
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Jump to latest")
+        .accessibilityValue(newMessageCountDescription)
+    }
+
+    private var newMessageCountDescription: String {
+        let count = unseenMessageIDs.count
+        return count == 1 ? "1 new message" : "\(count) new messages"
+    }
+
+    private func messagesChanged(from oldIDs: [String], to newIDs: [String], proxy: ScrollViewProxy) {
+        let currentIDs = Set(newIDs)
+        unseenMessageIDs.removeAll { !currentIDs.contains($0) }
+
+        let oldIDs = Set(oldIDs)
+        let addedIDs = newIDs.filter { !oldIDs.contains($0) }
+        guard !addedIDs.isEmpty else { return }
+
+        if atEnd {
+            scrollToEnd(proxy, animated: true, kind: .follow)
+        } else {
+            unseenMessageIDs.append(contentsOf: addedIDs)
+        }
+    }
+
+    private func scrollToEnd(_ proxy: ScrollViewProxy, animated: Bool, kind: ProgrammaticScroll) {
+        if place.isEnd {
+            atEnd = true
+            programmaticScroll = nil
+            if kind == .jump {
+                unseenMessageIDs = []
+            }
+        } else {
+            programmaticScroll = kind
+        }
+        if animated && !reduceMotion {
+            withAnimation {
+                proxy.scrollTo(Self.bottomID, anchor: .bottom)
+            }
+        } else {
+            proxy.scrollTo(Self.bottomID, anchor: .bottom)
+        }
     }
 
     private func send() {
