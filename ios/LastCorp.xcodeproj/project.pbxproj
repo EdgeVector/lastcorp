@@ -23,7 +23,6 @@
 		A20000000000000000000064 /* LinkGate.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000064 /* LinkGate.swift */; };
 		A20000000000000000000070 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000070 /* Assets.xcassets */; };
 		A20000000000000000000071 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000071 /* PrivacyInfo.xcprivacy */; };
-		B20000000000000000000001 /* LastDB in Frameworks */ = {isa = PBXBuildFile; productRef = B30000000000000000000002 /* LastDB */; };
 		B20000000000000000000002 /* LastDBDevices in Frameworks */ = {isa = PBXBuildFile; productRef = B30000000000000000000004 /* LastDBDevices */; };
 /* End PBXBuildFile section */
 
@@ -52,7 +51,6 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				B20000000000000000000001 /* LastDB in Frameworks */,
 				B20000000000000000000002 /* LastDBDevices in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -116,7 +114,6 @@
 			);
 			name = LastCorp;
 			packageProductDependencies = (
-				B30000000000000000000002 /* LastDB */,
 				B30000000000000000000004 /* LastDBDevices */,
 			);
 			productName = LastCorp;
@@ -147,7 +144,6 @@
 			);
 			mainGroup = A10000000000000000000020;
 			packageReferences = (
-				B30000000000000000000001 /* XCRemoteSwiftPackageReference "lastdb" */,
 				B30000000000000000000003 /* XCRemoteSwiftPackageReference "devices" */,
 			);
 			productRefGroup = A10000000000000000000023 /* Products */;
@@ -383,30 +379,17 @@
 /* End XCConfigurationList section */
 
 /* Begin XCRemoteSwiftPackageReference section */
-		B30000000000000000000001 /* XCRemoteSwiftPackageReference "lastdb" */ = {
-			isa = XCRemoteSwiftPackageReference;
-			repositoryURL = "https://github.com/EdgeVector/lastdb";
-			requirement = {
-				kind = revision;
-				revision = "swift-v0.1.13";
-			};
-		};
 		B30000000000000000000003 /* XCRemoteSwiftPackageReference "devices" */ = {
 			isa = XCRemoteSwiftPackageReference;
 			repositoryURL = "https://github.com/EdgeVector/devices";
 			requirement = {
-				kind = revision;
-				revision = 62983435bd3b627276636259275e3261cccd53e1;
+				kind = upToNextMinorVersion;
+				minimumVersion = 0.2.0;
 			};
 		};
 /* End XCRemoteSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
-		B30000000000000000000002 /* LastDB */ = {
-			isa = XCSwiftPackageProductDependency;
-			package = B30000000000000000000001 /* XCRemoteSwiftPackageReference "lastdb" */;
-			productName = LastDB;
-		};
 		B30000000000000000000004 /* LastDBDevices */ = {
 			isa = XCSwiftPackageProductDependency;
 			package = B30000000000000000000003 /* XCRemoteSwiftPackageReference "devices" */;

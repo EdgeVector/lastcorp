@@ -52,8 +52,8 @@ struct PhoneRecord: Sendable {
 }
 
 /// The phone's own LastDB node, in Application Support. The phone is a separate node from
-/// the Mac. Its seed comes from the Mac's connect code and is kept in the Keychain: the
-/// node is always opened with that seed and never creates an identity of its own.
+/// the Mac. LastDBDevice receives its seed from the Mac's one code and keeps it in the
+/// Keychain; this session only opens that node and never creates an identity of its own.
 final class PhoneSession: @unchecked Sendable {
     static let databaseName = "lastcorp-chat"
     static let defaultRelay = "https://api.lastdb.com"
@@ -143,21 +143,6 @@ final class PhoneSession: @unchecked Sendable {
         }
     }
 
-    /// Close the node and delete its home, so the next open starts clean. The node's
-    /// lock on the home ends when the node is released.
-    func closeAndDeleteHome() async throws {
-        let home = try Self.homeLocation()
-        try await core.run { [self] in
-            if let open = db {
-                try? open.close()
-            }
-            db = nil
-            if FileManager.default.fileExists(atPath: home.path) {
-                try FileManager.default.removeItem(at: home)
-            }
-        }
-    }
-
     /// Register this node's identity with LastDB Cloud. A node that is registered returns at once.
     func connect() async throws {
         let dev = Self.usesDev
@@ -186,17 +171,6 @@ final class PhoneSession: @unchecked Sendable {
             let db = try opened()
             let rows = try Self.redacted { try db.listDatabases() }
             return rows.first(where: { $0.name == Self.databaseName })?.id
-        }
-    }
-
-    /// Add the database the share link names. Reading it still needs the Mac's grant.
-    func join(link: String) async throws -> String {
-        try await core.run { [self] in
-            let db = try opened()
-            let added = try Self.redacted {
-                try db.acceptLink(link: link, name: Self.databaseName)
-            }
-            return added.id
         }
     }
 
@@ -268,27 +242,5 @@ final class PhoneSession: @unchecked Sendable {
             return "an error included a secret and was redacted"
         }
         return text
-    }
-}
-
-/// The setup of the Devices library works on this node.
-extension PhoneSession: DeviceNode {
-    func begin(seed: Data) async throws {
-        try await closeAndDeleteHome()
-        try PhoneSeedStore().save(seed)
-        try await open(seed: seed)
-    }
-
-    func register() async throws {
-        try await connect()
-    }
-
-    /// The database keeps the name this app looks for, whatever the Mac calls it.
-    func join(link: String, name: String?) async throws -> String {
-        try await join(link: link)
-    }
-
-    func sync() async throws {
-        _ = try await syncTick()
     }
 }

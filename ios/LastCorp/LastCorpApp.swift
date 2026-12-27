@@ -73,6 +73,14 @@ final class AppModel: ObservableObject {
     @Published private(set) var canConnectAgain = false
 
     private let session = PhoneSession()
+    /// Devices owns receiving and storing the host-created node key. The existing session
+    /// opens that node after setup so the rest of LastCorp keeps its established data path.
+    private let receivingDevice = LastDBDevice(
+        app: "LastCorp",
+        relayURL: PhoneSession.relayURL,
+        directory: URL.applicationSupportDirectory.appendingPathComponent("LastCorp", isDirectory: true),
+        seedStore: PhoneSeedStore()
+    )
     private var database: String?
     private var started = false
     private var connecting = false
@@ -85,7 +93,7 @@ final class AppModel: ObservableObject {
     private var firstConnect = false
     /// The setup of the code scanned in this run, until it is done. "Try again" goes on
     /// with it, so a lost connection does not cost the code.
-    private var setup: DeviceSetup?
+    private var setup: DeviceCode?
     private var helloPresent = false
     private var proofWritten = false
     private var openAgent: String?
@@ -216,9 +224,7 @@ final class AppModel: ObservableObject {
         do {
             let decoded = try ConnectCode.decode(code)
             forget()
-            setup = DeviceSetup(code: decoded, node: session, patience: Self.accessWait) { [weak self] progress in
-                Task { @MainActor in self?.noteSetup(progress) }
-            }
+            setup = decoded
         } catch {
             stopConnecting(error.localizedDescription)
             return
@@ -242,7 +248,18 @@ final class AppModel: ObservableObject {
         let progress = noteProgress()
         defer { progress.cancel() }
         do {
-            database = try await setup.run().first
+            let databases = try await receivingDevice.connect(
+                setup,
+                patience: Self.accessWait
+            ) { [weak self] progress in
+                Task { @MainActor in self?.noteSetup(progress) }
+            }
+            try await receivingDevice.close()
+            guard let seed = try PhoneSeedStore().load() else {
+                throw PhoneError("Devices did not store this phone's key.")
+            }
+            try await session.open(seed: seed)
+            database = databases.first?.id
             nodeKey = try await session.nodeKey()
         } catch let error as DeviceSetup.NoAccess {
             stopConnecting(error.problem
@@ -334,7 +351,8 @@ final class AppModel: ObservableObject {
     }
 
     private func discard() async {
-        try? await session.closeAndDeleteHome()
+        await session.close()
+        try? await receivingDevice.disconnect()
         PhoneSeedStore().delete()
         forget()
         firstConnect = false
