@@ -15,7 +15,6 @@ use crate::time_util::{format_rfc3339_millis, now_epoch_ms, parse_rfc3339_millis
 use lastdb_app_client::WriteItem;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
 
 pub const NEXT: &str = "next";
 pub const DOING: &str = "doing";
@@ -356,36 +355,28 @@ pub async fn all(db: &LastDbClient, done: usize) -> Result<Vec<Card>, LastDbErro
     cards(db, "state", &reads).await
 }
 
-/// All finished cards of the open projects among `projects`. A board's finished cards come newest
-/// first, so the read of a driver's board stops at the start of its oldest open project.
+/// All finished cards of the open projects among `projects`, also those that stayed on the board
+/// of a driver who left. Finished cards come newest first, so the read stops at the start of the
+/// oldest open project.
 pub async fn finished_of(
     db: &LastDbClient,
     projects: &[Project],
 ) -> Result<Vec<Card>, LastDbError> {
-    let mut since: HashMap<&str, u64> = HashMap::new();
-    for p in projects.iter().filter(|p| p.is_open()) {
-        let start = parse_rfc3339_millis(&p.created_at).unwrap_or_default();
-        let first = since.entry(&p.driver).or_insert(start);
-        *first = start.min(*first);
-    }
-    if since.is_empty() {
+    let open: Vec<&Project> = projects.iter().filter(|p| p.is_open()).collect();
+    let starts = open.iter().map(|p| parse_rfc3339_millis(&p.created_at));
+    let Some(since) = starts.map(Option::unwrap_or_default).min() else {
         return Ok(Vec::new());
-    }
-    let reads: Vec<_> = since.keys().map(|driver| (*driver, Some(DONE))).collect();
+    };
     let rows = db
-        .read_via_while(SCHEMA_CARD, "board", &reads, |driver, row| {
+        .read_via_while(SCHEMA_CARD, "state", DONE, |row| {
             let moved = row.record["moved_at"]
                 .as_str()
                 .and_then(parse_rfc3339_millis);
-            moved.unwrap_or_default() >= since[driver]
+            moved.unwrap_or_default() >= since
         })
         .await?;
     let mut cards = rows.iter().map(card_from).collect::<Result<Vec<_>, _>>()?;
-    cards.retain(|c| {
-        projects
-            .iter()
-            .any(|p| p.is_open() && p.project_id == c.project)
-    });
+    cards.retain(|c| open.iter().any(|p| p.project_id == c.project));
     Ok(cards)
 }
 
