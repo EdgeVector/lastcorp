@@ -2670,6 +2670,30 @@ async fn readiness_at(data: &Path) -> Result<Value, String> {
     )
 }
 
+/// Why a running host takes no turn right now, from its own readiness answer, in words the owner
+/// reads in the notice. The first cause that holds is the one to act on.
+pub fn refusal_reason(host: &Value) -> String {
+    let count = |name: &str| host[name].as_u64().unwrap_or(0);
+    let unfinished = count("unfinished_provider_outcomes");
+    if host["matching_binary"].as_bool() != Some(true) {
+        "it runs another LastCorp version than this one and is changing over".into()
+    } else if unfinished > 0 {
+        format!(
+            "{unfinished} earlier turn(s) could not confirm that their model program stopped, and it waits until that is known"
+        )
+    } else if count("native_launch_unknown") > 0 {
+        "it cannot tell whether an earlier native action is still running".into()
+    } else if count("coordinator_unknown") > 0 {
+        "it cannot tell whether the LastCorp that started it is still running".into()
+    } else if host["upgrade_pending"].as_bool() == Some(true)
+        || host["upgrade_identity_unknown"].as_bool() == Some(true)
+    {
+        "a new LastCorp version is installed and it is changing over".into()
+    } else {
+        "it is finishing its current turns before it stops".into()
+    }
+}
+
 /// Read-only router admission: callable inside the app sandbox and independent
 /// of the owner-only installation/serve commands and their environment guard.
 pub async fn readiness() -> Result<Value, String> {

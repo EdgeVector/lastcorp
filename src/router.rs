@@ -500,8 +500,8 @@ async fn host_readiness(patience: Duration) -> Result<Value, String> {
             {
                 return answer;
             }
-            Ok(_) => "it is draining or changing versions",
-            Err(why) => why.as_str(),
+            Ok(host) => crate::provider_host::refusal_reason(host),
+            Err(why) => why.clone(),
         };
         if patience.is_zero() || !crate::provider_host::configured() {
             return answer;
@@ -945,9 +945,12 @@ impl AgentRouter {
                 {
                     OperationalReadiness::Ready
                 }
-                Ok(_) => OperationalReadiness::Cooldown {
+                Ok(host) => OperationalReadiness::Cooldown {
                     wake_at: format_rfc3339_secs(now_epoch_secs() + 30),
-                    reason: "The native provider host is draining or changing versions".into(),
+                    reason: format!(
+                        "The native provider host takes no turns right now: {}",
+                        crate::provider_host::refusal_reason(&host)
+                    ),
                 },
                 Err(why) if crate::provider_host::configured() => OperationalReadiness::Cooldown {
                     wake_at: format_rfc3339_secs(now_epoch_secs() + 30),
