@@ -4,7 +4,7 @@
 //! one short lease. The visible observer must acknowledge `show` before an action can be admitted,
 //! and every end or uncertainty revokes admission before synchronously clearing the observer.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 #[derive(Clone, Debug)]
 pub struct LeaseNotice {
@@ -97,11 +97,26 @@ impl Drop for ScreenControl {
         };
         if let Some(controller) = controller {
             // Owner drop can happen on the AppKit thread, including from a nested run-loop turn.
-            // Transfer shutdown to a worker so a deferred main-thread cleanup can finish before
-            // the controller and its loss callback are released.
+            // Retain cleanup before starting the worker so spawn failure cannot drop Controller
+            // synchronously here. A later owner drop retries every retained controller.
+            static RETAINED: OnceLock<Mutex<Vec<platform::Controller>>> = OnceLock::new();
+            let retained = RETAINED.get_or_init(|| Mutex::new(Vec::new()));
+            retained
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .push(controller);
             let _ = std::thread::Builder::new()
                 .name("lastcorp-screen-control-drop".into())
-                .spawn(move || controller.stop());
+                .spawn(move || {
+                    let controllers = {
+                        let mut retained =
+                            retained.lock().unwrap_or_else(|error| error.into_inner());
+                        retained.drain(..).collect::<Vec<_>>()
+                    };
+                    for controller in controllers {
+                        controller.stop();
+                    }
+                });
         }
     }
 }
