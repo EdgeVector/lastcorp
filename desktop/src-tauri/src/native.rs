@@ -320,10 +320,14 @@ pub fn show_window(app: &AppHandle, inbox: bool) {
         return;
     };
     let at_root = window.url().is_ok_and(|url| url.path() == "/");
+    let at_settings = window.url().is_ok_and(|url| url.path() == "/settings");
     app.state::<PendingInbox>()
         .0
         .store(inbox && !at_root, Ordering::Relaxed);
-    if let Some(mut url) = flow::page(app).and_then(|(page, _)| Url::parse(&page).ok()) {
+    if let Some(mut url) = flow::page(app)
+        .and_then(|(page, _)| Url::parse(&page).ok())
+        .filter(|_| !at_settings || inbox)
+    {
         url.set_path("/");
         url.set_query(None);
         url.set_fragment(None);
