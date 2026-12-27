@@ -1655,6 +1655,7 @@ fn screen_action_reply(reply: ScreenReply, receipt: &str) -> Result<(), String> 
     screen_reply(reply, "the bounded action")
 }
 
+#[cfg(target_os = "macos")]
 fn validate_screen_action(action: &ScreenAction) -> Result<(), String> {
     let coordinate = |value: i32| (-32_768..=32_768).contains(&value);
     match action {
@@ -1688,6 +1689,7 @@ async fn open_screen(state: &ScreenState) -> Result<UnixStream, String> {
     Ok(stream)
 }
 
+#[cfg(target_os = "macos")]
 fn screen_outcome(receipt: &str, outcome: &str, cleanup: &str) -> Value {
     json!({
         "screen_control": outcome,
@@ -1809,32 +1811,32 @@ async fn relay_screen_action(_operation: &ScreenOperation) -> Result<Value, Stri
     Err("Screen control is available only in signed LastCorp for macOS".into())
 }
 
-pub async fn screen_control(payload: Value) -> Result<Value, String> {
-    #[cfg(not(target_os = "macos"))]
-    return Err("Screen control is available only in signed LastCorp for macOS".into());
+#[cfg(not(target_os = "macos"))]
+pub async fn screen_control(_payload: Value) -> Result<Value, String> {
+    Err("Screen control is available only in signed LastCorp for macOS".into())
+}
 
-    #[cfg(target_os = "macos")]
-    {
-        let action: ScreenAction =
-            serde_json::from_value(payload).map_err(|_| "Screen-control action is invalid")?;
-        validate_screen_action(&action)?;
-        let operation = ScreenOperation {
-            receipt: Uuid::new_v4().to_string(),
-            action,
-        };
-        let result = native_call(
-            "screen_control",
-            serde_json::to_value(&operation).map_err(|_| "Cannot encode screen-control action")?,
-        )
-        .await;
-        match result {
-            Ok(outcome) => Ok(outcome),
-            Err(_) => Ok(screen_outcome(
-                &operation.receipt,
-                "unknown_no_retry",
-                "uncertain",
-            )),
-        }
+#[cfg(target_os = "macos")]
+pub async fn screen_control(payload: Value) -> Result<Value, String> {
+    let action: ScreenAction =
+        serde_json::from_value(payload).map_err(|_| "Screen-control action is invalid")?;
+    validate_screen_action(&action)?;
+    let operation = ScreenOperation {
+        receipt: Uuid::new_v4().to_string(),
+        action,
+    };
+    let result = native_call(
+        "screen_control",
+        serde_json::to_value(&operation).map_err(|_| "Cannot encode screen-control action")?,
+    )
+    .await;
+    match result {
+        Ok(outcome) => Ok(outcome),
+        Err(_) => Ok(screen_outcome(
+            &operation.receipt,
+            "unknown_no_retry",
+            "uncertain",
+        )),
     }
 }
 
