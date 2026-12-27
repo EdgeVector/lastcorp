@@ -2,7 +2,7 @@
 
 A chat client for the owner: read and write the owner's conversations with the company's agents. The company itself (the agents, their turns and their desks) runs on the Mac.
 
-The app is built for iPhone and iPad. On Apple Vision Pro it runs as the iPad app, so it opens in a wide iPad window with the chat list beside the conversation, not in a tall iPhone window. Vision Pro gives a compatible app no camera, so connect there with Paste a code.
+The app is built for iPhone and iPad. On Apple Vision Pro it runs as the iPad app, so it opens in a wide iPad window with the chat list beside the conversation, not in a tall iPhone window. An app on Vision Pro cannot see the room, so there the first screen has no Scan the code: it offers Paste a code, for the code that Copy code on the Mac puts in the clipboard.
 
 The phone holds its own LastDB node, embedded through the [LastDB Swift SDK](https://github.com/EdgeVector/lastdb) (`swift-v0.1.13` via Swift Package Manager). It is a separate node from the Mac, with its own node key, and it fetches one database: the chat database, which it names `lastcorp-chat`.
 
