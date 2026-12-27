@@ -36,6 +36,7 @@ struct ConversationView: View {
     @State private var unseenMessageIDs: [String] = []
     /// The scroll request whose geometry updates must not look like owner scrolling.
     @State private var programmaticScroll: ProgrammaticScroll?
+    @State private var ownerIsDragging = false
 
     private enum ProgrammaticScroll: Equatable {
         case follow
@@ -147,8 +148,16 @@ struct ConversationView: View {
             .simultaneousGesture(
                 DragGesture(minimumDistance: 1).onChanged { value in
                     guard abs(value.translation.height) > abs(value.translation.width) else { return }
+                    ownerIsDragging = true
                     programmaticScroll = nil
                     atEnd = false
+                }.onEnded { _ in
+                    guard ownerIsDragging else { return }
+                    ownerIsDragging = false
+                    atEnd = place.isEnd
+                    if atEnd {
+                        unseenMessageIDs = []
+                    }
                 }
             )
             .overlay(alignment: .bottomTrailing) {
