@@ -660,9 +660,15 @@ PY
     sleep 0.5
   done
   [ -n "$restarted" ] || fail "the older build did not restart as the newer one: $(jq -c '.update' "$status4" 2>/dev/null) $(cat "$HOME/Library/Logs/com.edgevector.lastcorp.desktop/update.log" 2>/dev/null)"
-  # The status file holds the older build's last report, or already the first report of the
-  # newer build: the app that starts again gets the same environment.
-  jq -e --argjson build "$new_build" '(.update.build == 1 and .update.state == "ready" and .update.ready_build == $build) or .update.build == $build' "$status4" >/dev/null ||
+  # The status file holds the older build's last report, or already a report of the newer
+  # build: the app that starts again gets the same environment. The newer build's first
+  # report comes before its updater has read its own build number, so wait for that number.
+  from_ready='(.update.build == 1 and .update.state == "ready" and .update.ready_build == $build) or .update.build == $build'
+  for _ in $(seq 1 45); do
+    jq -e --argjson build "$new_build" "$from_ready" "$status4" >/dev/null 2>&1 && break
+    sleep 2
+  done
+  jq -e --argjson build "$new_build" "$from_ready" "$status4" >/dev/null ||
     fail "the restart did not come from a ready update: $(jq -c '.update' "$status4")"
   # The older build downloaded both builds, and read the address twice before it quit.
   grep -q 'GET /LastCorp-middle.app.zip' "$out/feed-steps.log" || fail "the older build did not download the middle build first"
