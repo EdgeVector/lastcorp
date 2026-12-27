@@ -1,9 +1,10 @@
 //! GitHub, done natively for agents. An agent's shell has no GitHub credential: it commits in
-//! its desk and asks for a clone, a push, a pull request or a merge here. The token comes
-//! from the declared LastSecrets dependency and never reaches the agent.
+//! its desk and asks for a clone, a push, a pull request or read-only merge planning here. The
+//! token comes from the declared LastSecrets dependency and never reaches the agent.
 //!
-//! One rule for merging: GitHub must report the pull request mergeable with every required
-//! check green. A branch behind its base is updated, and the agent rests until CI reports.
+//! Merge planning is observational and non-authoritative. The generic merge operation always
+//! refuses without mutation and routes accepted delivery to the repository's native integration
+//! owner.
 use crate::company::error;
 use crate::lastdb::LastDbError;
 use serde_json::{json, Value};
@@ -492,7 +493,7 @@ pub async fn open_pr(args: &Value) -> Result<Value, LastDbError> {
     )
 }
 
-const PR_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){number url title state isDraft mergeable mergeStateStatus headRefName baseRefName headRefOid reviewDecision merged mergeCommit{oid} commits(last:1){nodes{commit{statusCheckRollup{state contexts(first:100){nodes{__typename ... on CheckRun{name status conclusion isRequired(pullRequestNumber:$number) detailsUrl} ... on StatusContext{context state isRequired(pullRequestNumber:$number) targetUrl}}}}}}} comments(last:10){nodes{author{login} body createdAt}} reviews(last:10){nodes{author{login} state body}}}}}";
+const PR_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){number url title state isDraft mergeable mergeStateStatus headRefName baseRefName headRefOid reviewDecision merged mergeCommit{oid} commits(last:1){nodes{commit{statusCheckRollup{state contexts(first:100){totalCount pageInfo{hasNextPage} nodes{__typename ... on CheckRun{name status conclusion isRequired(pullRequestNumber:$number) detailsUrl} ... on StatusContext{context state isRequired(pullRequestNumber:$number) targetUrl}}}}}}} comments(last:10){nodes{author{login} body createdAt}} reviews(last:10){nodes{author{login} state body}}}}}";
 
 async fn pr_state(token: &str, repo: &str, number: u64) -> Result<Value, LastDbError> {
     let (owner, name) = repo.split_once('/').expect("owner/name");
@@ -513,55 +514,65 @@ async fn pr_state(token: &str, repo: &str, number: u64) -> Result<Value, LastDbE
     Ok(pr)
 }
 
-/// Summarize the checks: required ones decide; the rest are listed.
+/// Summarize the check contexts observed on the pull request.
+///
+/// Even a complete GraphQL page is not an authoritative inventory of every
+/// applicable check: a workflow that has not emitted a context is absent.
 fn checks(pr: &Value) -> Value {
-    let nodes = pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"]["nodes"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
+    let rollup = &pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"];
+    let contexts = &rollup["contexts"];
+    let nodes = contexts["nodes"].as_array().cloned();
+    let total = contexts["totalCount"].as_u64();
+    let observed_page_complete = nodes.as_ref().is_some_and(|nodes| {
+        !contexts["pageInfo"]["hasNextPage"]
+            .as_bool()
+            .unwrap_or(true)
+            && total == Some(nodes.len() as u64)
+    });
     let mut required = Vec::new();
     let mut other = Vec::new();
-    for node in nodes {
-        let (name, state) = if node["__typename"] == "CheckRun" {
-            let state = if node["status"] != "COMPLETED" {
-                "pending".to_string()
-            } else {
-                node["conclusion"]
-                    .as_str()
-                    .unwrap_or("")
-                    .to_ascii_lowercase()
-            };
-            (node["name"].as_str().unwrap_or("").to_string(), state)
-        } else {
-            (
-                node["context"].as_str().unwrap_or("").to_string(),
-                node["state"].as_str().unwrap_or("").to_ascii_lowercase(),
-            )
+    let mut observed_contexts_valid = rollup.is_object();
+    let mut seen = std::collections::HashSet::new();
+    for node in nodes.unwrap_or_default() {
+        let (kind, name, state) = match node["__typename"].as_str() {
+            Some("CheckRun") => (
+                "check",
+                node["name"].as_str().unwrap_or(""),
+                if node["status"] == "COMPLETED" {
+                    node["conclusion"].as_str().unwrap_or("")
+                } else {
+                    "pending"
+                },
+            ),
+            Some("StatusContext") => (
+                "status",
+                node["context"].as_str().unwrap_or(""),
+                node["state"].as_str().unwrap_or(""),
+            ),
+            _ => ("", "", ""),
         };
-        let entry = json!({"name": name, "state": state});
+        let state = state.to_ascii_lowercase();
+        observed_contexts_valid &= !kind.is_empty()
+            && !name.is_empty()
+            && node["isRequired"].is_boolean()
+            && seen.insert(format!("{kind}:{name}"));
+        let entry = json!({"kind": kind, "name": name, "state": state});
         if node["isRequired"] == true {
             required.push(entry);
         } else {
             other.push(entry);
         }
     }
-    let green = |s: &str| matches!(s, "success" | "neutral" | "skipped");
-    let failed = |s: &str| {
-        matches!(
-            s,
-            "failure" | "error" | "cancelled" | "timed_out" | "action_required" | "startup_failure"
-        )
-    };
-    let required_green = required
-        .iter()
-        .all(|c| green(c["state"].as_str().unwrap_or("")));
-    let required_failed: Vec<Value> = required
-        .iter()
-        .filter(|c| failed(c["state"].as_str().unwrap_or("")))
-        .cloned()
-        .collect();
-    json!({"required": required, "other": other, "required_green": required_green,
-        "required_failed": required_failed, "required_count": required.len()})
+    let all: Vec<&Value> = required.iter().chain(other.iter()).collect();
+    let observed_all_successful = observed_page_complete
+        && observed_contexts_valid
+        && !all.is_empty()
+        && all.iter().all(|c| c["state"].as_str() == Some("success"));
+    json!({"required": required, "other": other,
+        "observed_page_complete": observed_page_complete,
+        "observed_contexts_valid": observed_contexts_valid,
+        "observed_all_successful": observed_all_successful,
+        "required_count": required.len(), "observed_count": all.len()})
 }
 
 /// The most open pull requests that `open_pulls` returns.
@@ -624,95 +635,36 @@ pub async fn pr(args: &Value) -> Result<Value, LastDbError> {
     )
 }
 
-/// `github_merge {repo, number}`: merge when mergeable and every required check is green.
-/// Behind its base: update the branch and come back after CI. Never merges otherwise.
+/// `github_merge_plan`: return a read-only, non-authoritative pull request snapshot.
+pub async fn merge_plan(args: &Value) -> Result<Value, LastDbError> {
+    let snapshot = pr(args).await?;
+    Ok(json!({
+        "authoritative": false,
+        "eligible": false,
+        "merged": false,
+        "repo": snapshot["repo"],
+        "number": snapshot["number"],
+        "code": "NATIVE_INTEGRATION_OWNER_REQUIRED",
+        "reason": "This generic read cannot establish repository-specific merge authority or a complete applicable-check inventory",
+        "next": "Send accepted delivery to the repository's native integration owner",
+        "snapshot": snapshot,
+    }))
+}
+
+/// `github_merge`: refuse without constructing or calling any GitHub mutation.
 pub async fn merge(args: &Value) -> Result<Value, LastDbError> {
     let repo = repository(args)?;
     let number = number(args)?;
-    let token = token().await?;
-    let pr = pr_state(&token, &repo, number).await?;
-    if pr["merged"] == true {
-        return Ok(json!({"merged": true, "already": true, "commit": pr["mergeCommit"]["oid"]}));
-    }
-    if pr["state"] != "OPEN" {
-        return Ok(
-            json!({"merged": false, "reason": format!("The pull request is {}", pr["state"])}),
-        );
-    }
-    if pr["isDraft"] == true {
-        return Ok(
-            json!({"merged": false, "reason": "The pull request is a draft; mark it ready first"}),
-        );
-    }
-    let checks = checks(&pr);
-    if pr["mergeStateStatus"] == "BEHIND" {
-        let out = gh(
-            &token,
-            &[
-                "api",
-                "-X",
-                "PUT",
-                &format!("repos/{repo}/pulls/{number}/update-branch"),
-            ],
-            None,
-        )
-        .await?;
-        return Ok(json!({"merged": false, "updated_branch": out.ok,
-            "reason": "The branch was behind its base and was updated; CI runs again",
-            "next": "Set an alarm (for example `in 10m`) and rest, then try github_merge again"}));
-    }
-    if pr["mergeable"] == "CONFLICTING" {
-        return Ok(
-            json!({"merged": false, "reason": "The branch conflicts with its base; merge or rebase it in your desk and push again"}),
-        );
-    }
-    if checks["required_failed"]
-        .as_array()
-        .is_some_and(|f| !f.is_empty())
-    {
-        return Ok(json!({"merged": false, "reason": "Required checks failed", "checks": checks}));
-    }
-    if checks["required_green"] != true || pr["mergeable"] != "MERGEABLE" {
-        return Ok(
-            json!({"merged": false, "reason": "Required checks are still running or GitHub is still computing mergeability",
-            "checks": checks, "next": "Set an alarm and rest, then try again"}),
-        );
-    }
-    let head = pr["headRefOid"].as_str().unwrap_or("").to_string();
-    let merged = gh_json(
-        &token,
-        &[
-            "api",
-            "-X",
-            "PUT",
-            &format!("repos/{repo}/pulls/{number}/merge"),
-            "--input",
-            "-",
-        ],
-        Some(json!({"merge_method": args["method"].as_str().unwrap_or("squash"), "sha": head})),
-    )
-    .await;
-    match merged {
-        Ok(reply) if reply["merged"] == true => {
-            let branch = pr["headRefName"].as_str().unwrap_or("");
-            if !branch.is_empty() {
-                let _ = gh(
-                    &token,
-                    &[
-                        "api",
-                        "-X",
-                        "DELETE",
-                        &format!("repos/{repo}/git/refs/heads/{branch}"),
-                    ],
-                    None,
-                )
-                .await;
-            }
-            Ok(json!({"merged": true, "commit": reply["sha"], "repo": repo, "number": number}))
-        }
-        Ok(reply) => Ok(json!({"merged": false, "reason": reply["message"]})),
-        Err(e) => Ok(json!({"merged": false, "reason": e.message})),
-    }
+    Ok(json!({
+        "authoritative": false,
+        "eligible": false,
+        "merged": false,
+        "repo": repo,
+        "number": number,
+        "code": "NATIVE_INTEGRATION_OWNER_REQUIRED",
+        "reason": "The repository-generic merge operation is disabled because it cannot atomically enforce repository-specific authority and policy",
+        "next": "Send accepted delivery to the repository's native integration owner",
+    }))
 }
 
 /// `github_comment {repo, number, body}`.
