@@ -35,7 +35,10 @@
   .segs i.on { background:var(--lime); }
   .count { font-size:12px; font-weight:600; color:var(--dim); min-height:18px; }
   .count b { color:var(--lime); font-weight:600; }
-  #tree { flex:1; min-height:0; overflow:auto; padding:4px 10px 10px; }
+  #tree { flex:1; min-height:0; overflow:auto; padding:4px 10px 10px; color-scheme:dark; scrollbar-color:var(--charcoal3) var(--charcoal); }
+  #tree::-webkit-scrollbar, #tree::-webkit-scrollbar-corner { background:var(--charcoal); }
+  #tree::-webkit-scrollbar-track { background:var(--charcoal); }
+  #tree::-webkit-scrollbar-thumb { background:var(--charcoal3); border:3px solid var(--charcoal); border-radius:999px; }
   .node { --size:36px; width:100%; display:flex; gap:12px; align-items:center; text-align:left; border:0; border-radius:14px; padding:8px; background:transparent; color:var(--paper); font-size:14px; transition:none; }
   .node:hover { --surface:#383e3b; background:#383e3b; color:var(--paper); }
   .node.sel { --surface:var(--charcoal2); background:var(--charcoal2); }
@@ -44,8 +47,8 @@
   .name, .line { display:block; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   .first { display:flex; gap:8px; align-items:baseline; }
   .name { font-weight:600; letter-spacing:-.01em; flex:1; min-width:0; }
-  .time { font-size:11px; color:var(--dim); flex:none; }
-  .line { font-size:12px; color:var(--dim); }
+  .time { font-size:12px; color:var(--dim); flex:none; }
+  .line { font-size:13px; color:var(--dim); }
   .line b { color:var(--lime); font-weight:600; }
   .line b.err { color:var(--pink); }
   .badge { background:var(--lime); color:var(--ink); font-size:11px; font-weight:800; border-radius:10px; padding:1px 7px; flex:none; }
@@ -113,10 +116,19 @@
   textarea { min-height:96px; }
   .err { color:#b0168f; }
   .muted { color:var(--muted); }
+  .infoState { max-width:620px; background:var(--card); border:1px solid var(--line); border-radius:14px; padding:16px 18px; }
+  .infoState b, .infoState span { display:block; }
+  .infoState span { margin-top:3px; color:var(--muted); }
+  .infoState button { margin-top:12px; }
+  .infoState.err { border-left:5px solid var(--pink); color:var(--ink); }
   .dot { width:9px; height:9px; border-radius:50%; display:inline-block; flex:none; background:#b7bcb4; }
   .dot.turn { background:var(--lime); box-shadow:0 0 0 1px var(--ink); }
   .pulse { animation:beat 1.6s ease-in-out infinite; }
-  @media (prefers-reduced-motion: reduce) { .pulse, .av.turn::after { animation:none; } }
+  @media (prefers-reduced-motion: reduce) {
+    .pulse, .av.turn::after { animation:none; }
+    button, .did details > summary::before { transition:none; }
+    button.primary:hover, #send:hover { transform:none; }
+  }
 
   /* One agent: who it is and what it does now, the conversation, and the message box. */
   #detail:has(#chat) { padding:0; overflow:hidden; }
@@ -140,7 +152,7 @@
   .say b { display:block; }
   .say .body b { display:inline; }
   .say .body { white-space:pre-wrap; overflow-wrap:anywhere; }
-  .say .at { display:block; font-size:11px; color:var(--muted); margin-top:4px; }
+  .say .at { display:block; font-size:12px; color:var(--muted); margin-top:4px; }
   .say.mine .at { color:var(--dim); text-align:right; }
   .say.mine code { background:var(--charcoal3); }
   .did { font-size:13px; color:var(--muted); }
@@ -217,7 +229,7 @@
   .group summary:hover { background:var(--wash); }
   .group .sub { font-size:12px; }
   dl.facts { margin:0; padding:2px 8px 8px; font-size:13px; }
-  .facts dt { font-size:11px; font-weight:600; color:var(--muted); margin-top:6px; }
+  .facts dt { font-size:12px; font-weight:600; color:var(--muted); margin-top:6px; }
   .facts dd { margin:0; white-space:pre-wrap; overflow-wrap:anywhere; }
   .about { margin-top:8px; color:var(--muted); }
   .about .facts { color:var(--ink); }
@@ -229,7 +241,7 @@
   .review textarea { flex:1 1 100%; min-height:64px; font-size:14px; }
   .review button { padding:5px 16px; font-size:13px; }
   @media (max-width: 900px) { .line1 { grid-template-columns:auto minmax(0,1fr); } .line1 .state { grid-column:2; } #boardPane { padding:16px; } }
-  @media (max-width: 900px) { main { grid-template-columns:minmax(0,1fr); grid-template-rows:auto minmax(0,1fr); } #side { max-height:44vh; } #sideHead { padding:12px 14px 8px; } #side h1 { font-size:22px; margin-bottom:8px; } #tools { grid-template-columns:repeat(5, auto); padding:6px 8px; } #detail { padding:20px; } #talk, #write { padding-left:16px; padding-right:16px; } }
+  @media (max-width: 900px) { main { grid-template-columns:minmax(0,1fr); grid-template-rows:auto minmax(0,1fr); } #side { max-height:44vh; } #sideHead { padding:12px 14px 8px; } #side h1 { font-size:22px; margin-bottom:8px; } #tools { grid-template-columns:repeat(5, minmax(74px,1fr)); padding:6px 8px; overflow-x:auto; } #tools button, #tools a { min-width:0; white-space:nowrap; } #detail { padding:20px; } #talk, #write { padding-left:16px; padding-right:16px; } }
 </style>
 </head>
 <body>
@@ -284,6 +296,8 @@ try { if (localStorage.getItem("tab") === "board") lastTab = "board"; } catch (e
 function openAgent(id, tab) {
   const a = company.agents.find((x) => x.id === id);
   view = { kind: "agent", id, tab: tab || (a?.unread ? "chat" : lastTab) };
+  renderTree();
+  showViewLoading();
   render();
 }
 // Unsent text survives the 3-second refresh, keyed by box.
@@ -292,6 +306,28 @@ function keepDraft(el, key) { el.value = drafts[key] ?? el.value; el.oninput = (
 
 function esc(s) {
   return String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+const viewKey = (target = view) => target.kind === "agent" ? `${target.kind}:${target.id}` : target.kind;
+function viewTitle(target = view) {
+  if (target.kind === "inbox") return "Your inbox";
+  if (target.kind === "boards") return "Work";
+  if (target.kind === "charter") return "Company charter";
+  if (target.kind === "phone") return "Connect a phone";
+  return company.agents.find((a) => a.id === target.id)?.name || "Conversation";
+}
+const infoState = (title, detail, cls = "", action = "") => `<div class="infoState${cls ? " " + cls : ""}"><b>${esc(title)}</b><span>${esc(detail)}</span>${action}</div>`;
+const emptyState = (title, detail) => infoState(title, detail);
+const loadingState = (title) => infoState(`Opening ${title}…`, "Getting the latest information.");
+function showViewLoading(target = view) {
+  const title = viewTitle(target);
+  setHtml(document.getElementById("detail"), `<h2>${esc(title)}</h2><div role="status">${loadingState(title)}</div>`);
+}
+function showViewError(error, target = view) {
+  if (viewKey(target) !== viewKey()) return;
+  const title = viewTitle(target);
+  setHtml(document.getElementById("detail"), `<h2>${esc(title)}</h2><div role="alert">${infoState(`${title} could not be opened`, error.message, "err", '<button type="button" data-retry-view>Try again</button>')}</div>`);
+  const retry = document.querySelector("[data-retry-view]");
+  if (retry) retry.onclick = () => { showViewLoading(target); render(); };
 }
 // Only local, content-addressed LastCorp file links are interactive.
 function prose(s) {
@@ -511,7 +547,11 @@ function renderTree() {
   setHtml(document.getElementById("tree"), rows +
     (left ? `<label class="row" style="margin:12px 8px"><input type="checkbox" id="showLeft" style="width:auto" ${includeLeft ? "checked" : ""}> show ${left} that left</label>` : ""));
   renderPulse(shown.filter((a) => a.state !== "left"));
-  for (const b of document.querySelectorAll("#tools button")) b.classList.toggle("sel", b.id === view.kind + "Btn");
+  for (const b of document.querySelectorAll("#tools button")) {
+    const selected = b.id === view.kind + "Btn";
+    b.classList.toggle("sel", selected);
+    if (selected) b.setAttribute("aria-current", "page"); else b.removeAttribute("aria-current");
+  }
 }
 // One piece for each agent that is here, lime for the ones that work.
 function renderPulse(here) {
@@ -524,7 +564,7 @@ function renderPulse(here) {
     `<div class="segs${here.length > 40 ? " many" : ""}" aria-hidden="true">${"<i class='on'></i>".repeat(on)}${"<i></i>".repeat(off)}</div><div class="count">${text}</div>`);
 }
 function mailCards(mail, owner = false) {
-  if (!mail.length) return `<div class="row">No mail.</div>`;
+  if (!mail.length) return emptyState("No mail", "New messages to the owner will appear here.");
   return mail.map((m) => {
     const writer = company.agents.find((a) => a.id === m.from);
     const who = writer ? `${avatar({ ...writer, state: "", in_turn: false, failure: null })}<b>${esc(face(writer).label)}</b>` : `<b>${esc(m.from)}</b>`;
@@ -1023,7 +1063,14 @@ async function renderBoard(id) {
   const here = () => view.kind === "agent" && view.id === id && view.tab === "board" && document.getElementById("boardPane") === pane;
   let d;
   try { d = await api(`/api/boards/${encodeURIComponent(id)}`); } catch (e) {
-    if (here()) setHtml(pane, `<p class="err">The board cannot be read: ${esc(e.message)}</p>`);
+    if (here()) {
+      setHtml(pane, `<div role="alert">${infoState("The board could not be opened", e.message, "err", '<button type="button" data-retry-board>Try again</button>')}</div>`);
+      const retry = pane.querySelector("[data-retry-board]");
+      if (retry) retry.onclick = () => {
+        setHtml(pane, `<div role="status">${loadingState("the board")}</div>`);
+        renderBoard(id);
+      };
+    }
     return;
   }
   // What the owner writes here stays while it is written.
@@ -1036,7 +1083,7 @@ async function renderBoard(id) {
   const html = forYou(reviews, waits) +
     (projects.length ? `<h3>Projects · ${projects.length}</h3>${projects.map((p) => projectCard(p, d)).join("")}` : "") +
     (open.length ? `<h3>${projects.length ? "Other work" : "Work"} · ${open.length}</h3><section class="card">${cardGroups("open", open, 0, d)}</section>` : "") +
-    (projects.length || open.length || reviews.length || waits.length ? "" : `<p class="muted">${esc(nameOf(id))} has no open work. Write in the chat to give it some.</p>`) +
+    (projects.length || open.length || reviews.length || waits.length ? "" : emptyState("No open work", `${nameOf(id)} has no open work. Write in the chat to give it some.`)) +
     (over.length || done.length ? foldOf("over:" + id, "fold", "Finished", `<section class="card">${over.length ? `<div class="group"><span>Projects</span><div>${over.map((p) => foldOf(p.project_id, "work", `${esc(p.title)}<span class="sub">${p.state === "dropped" ? "Dropped, " : ""}${esc(when(stamp(p.moved_at)))}</span>`, factList(projectFacts(p)))).join("")}</div></div>` : ""}${done.length ? `<div class="group"><span>Cards</span><div>${done.map((c) => workCard(c, d)).join("")}</div></div>` : ""}</section>`) : "");
   if (setHtml(pane, html)) bindWork(pane);
 }
@@ -1065,9 +1112,9 @@ async function renderBoards() {
   const html = `<h2>Work</h2>` + forYou(d.owner_reviews, d.waiting_for_owner) +
     (projects.length ? `<h3>Projects · ${projects.length}</h3><div class="list">${projects.map((p) => { const g = progress(p, d); return row(p.driver, p.title, nowOf(p, d), (g.all ? `<span class="bar"><i style="width:${Math.round(100 * p.cards_done / g.all)}%"></i></span>` : "") + esc(g.text)); }).join("")}</div>` : "") +
     (others.length ? `<h3>Other work · ${others.length}</h3><div class="list">${others.map((c) => row(c.board, c.title, about(c), esc(ageOf(c)))).join("")}</div>` : "") +
-    (projects.length || others.length ? "" : `<p class="muted">Nobody has open work. Tell the CEO in the chat what you want.</p>`) +
+    (projects.length || others.length ? "" : emptyState("No open work", "Tell the CEO in the chat what you want the company to do.")) +
     (over.length ? foldOf("over", "fold", `Finished · ${many(over.length, "project")}`, `<div class="list">${over.slice(0, 20).map((p) => row(p.driver, p.title, ["", p.state === "dropped" ? "Dropped" : "Complete"], esc(when(stamp(p.moved_at))))).join("")}</div>`) : "") +
-    (none.length ? `<p class="muted">No open work: ${none.map((a) => esc(face(a).label)).join(", ")}</p>` : "");
+    (none.length ? emptyState("Available for work", `${none.map((a) => face(a).label).join(", ")}. Message one in Chat to give it work.`) : "");
   const detail = document.getElementById("detail");
   // Another view may have replaced the content since: then the kept text says nothing.
   if (!detail.querySelector("#boards")) detail.innerHTML = `<div id="boards"></div>`;
@@ -1085,7 +1132,8 @@ async function renderInbox() {
   if (document.activeElement?.closest(".reply form")) return;
   const focused = document.activeElement;
   const focusedId = focused?.closest("article")?.dataset.id;
-  detail.innerHTML = `<h2>Your inbox</h2><div class="row"><button id="readBtn">Mark all read</button><span class="err" role="alert"></span></div><h3>Mail to the owner</h3>${mailCards(d.mail, true)}`;
+  const html = `<h2>Your inbox</h2><div class="row"><button id="readBtn">Mark all read</button><span class="err" role="alert"></span></div><h3>Mail to the owner</h3>${mailCards(d.mail, true)}`;
+  if (!setHtml(detail, html)) return;
   document.getElementById("readBtn").onclick = async () => { await api("/api/owner/mail/read", {}); refresh(); };
   const cards = detail.querySelectorAll("article");
   for (const [index, m] of d.mail.entries()) {
@@ -1177,10 +1225,10 @@ function endCode(state) {
   if (view.kind === "phone") renderPhone();
 }
 function phoneList() {
-  if (phone.listError) return `<p class="err">${esc(phone.listError)}</p>`;
+  if (phone.listError) return `<div role="alert">${infoState("Connected phones could not be read", phone.listError, "err", '<button type="button" data-retry-phones>Try again</button>')}</div>`;
   if (!phone.list) return "";
   const removeError = phone.removeError ? `<p class="err" role="alert">${esc(phone.removeError)}</p>` : "";
-  if (!phone.list.length) return removeError + `<div class="row">No phone is connected.</div>`;
+  if (!phone.list.length) return removeError + emptyState("No connected phones", "Show a code above to connect one.");
   return removeError + phone.list.map((p) => {
     const at = Date.parse(p.connected_at) / 1000;
     const when = at ? `Connected ${day(at) || "today, "}${clock(at)}` : "Connected";
@@ -1245,7 +1293,14 @@ async function renderPhone() {
   if (view.kind !== "phone") return;
   const list = document.getElementById("phoneList");
   if (!setHtml(list, phoneList())) return;
-  for (const button of list.querySelectorAll("button")) button.onclick = async () => {
+  const retry = list.querySelector("[data-retry-phones]");
+  if (retry) retry.onclick = () => {
+    phone.listAt = 0;
+    phone.listError = "";
+    setHtml(list, `<div role="status">${loadingState("connected phones")}</div>`);
+    renderPhone();
+  };
+  for (const button of list.querySelectorAll("button[data-side]")) button.onclick = async () => {
     if (!confirm("Remove this phone? It stops getting your conversations within a day.")) return;
     try { await api(`/api/phones/${encodeURIComponent(button.dataset.side)}/remove`, {}); phone.removeError = ""; }
     catch (e) { phone.removeError = "The phone was not removed: " + e.message; }
@@ -1257,6 +1312,7 @@ async function render() {
   // Leaving the Phone view drops the code.
   phoneLeft();
   renderTree();
+  const target = { ...view };
   try {
     if (view.kind === "inbox") await renderInbox();
     else if (view.kind === "boards") await renderBoards();
@@ -1264,7 +1320,7 @@ async function render() {
     else if (view.kind === "phone") await renderPhone();
     else await renderAgent(view.id);
   } catch (e) {
-    document.getElementById("detail").innerHTML = `<p class="err">${esc(e.message)}</p>`;
+    showViewError(e, target);
   }
 }
 let refreshRequest = 0;
@@ -1326,10 +1382,16 @@ fileReader.addEventListener("keydown", (e) => {
 });
 // A click outside the card about an agent closes it.
 document.addEventListener("click", (e) => { const m = document.getElementById("menu"); if (m?.open && !m.contains(e.target)) m.open = false; });
-document.getElementById("inboxBtn").onclick = () => { view = { kind: "inbox" }; render(); };
-document.getElementById("boardsBtn").onclick = () => { view = { kind: "boards" }; render(); };
-document.getElementById("charterBtn").onclick = () => { view = { kind: "charter" }; render(); };
-document.getElementById("phoneBtn").onclick = () => { view = { kind: "phone" }; render(); };
+function openUtility(kind) {
+  view = { kind };
+  renderTree();
+  showViewLoading();
+  render();
+}
+document.getElementById("inboxBtn").onclick = () => openUtility("inbox");
+document.getElementById("boardsBtn").onclick = () => openUtility("boards");
+document.getElementById("charterBtn").onclick = () => openUtility("charter");
+document.getElementById("phoneBtn").onclick = () => openUtility("phone");
 refresh();
 setInterval(() => { if (!refreshing) refresh(); }, 3000);
 setInterval(pollLive, 1000);

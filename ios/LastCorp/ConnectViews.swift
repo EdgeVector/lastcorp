@@ -87,10 +87,7 @@ struct WelcomeView: View {
     private var intro: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
-                Text("LASTCORP")
-                    .font(.footnote.weight(.semibold))
-                    .kerning(2)
-                    .foregroundStyle(Palette.lime)
+                BrandLabel()
                 Text("Talk to your company.")
                     .font(.largeTitle.weight(.bold))
                     .foregroundStyle(Palette.paper)
@@ -177,7 +174,9 @@ private struct ScanView: View {
             switch camera {
             case .asking:
                 Spacer()
-                ProgressView().tint(Palette.paper)
+                ProgressView()
+                    .tint(Palette.paper)
+                    .accessibilityLabel("Checking camera access")
                 Spacer()
             case .allowed:
                 ZStack {
@@ -457,17 +456,16 @@ struct FailedView: View {
         InkScreen {
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
-                    Text("LASTCORP")
-                        .font(.footnote.weight(.semibold))
-                        .kerning(2)
-                        .foregroundStyle(Palette.lime)
+                    BrandLabel()
                     Text("LastCorp could not start")
                         .font(.largeTitle.weight(.bold))
                         .foregroundStyle(Palette.paper)
                         .accessibilityAddTraits(.isHeader)
-                    Text(verbatim: message)
-                        .font(.callout)
-                        .foregroundStyle(Palette.paper)
+                    ErrorNotice(
+                        title: "Could not open LastCorp",
+                        message: message,
+                        onCharcoal: true
+                    )
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 24)
@@ -503,10 +501,7 @@ struct ConnectingView: View {
         InkScreen {
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
-                    Text("LASTCORP")
-                        .font(.footnote.weight(.semibold))
-                        .kerning(2)
-                        .foregroundStyle(Palette.lime)
+                    BrandLabel()
                     Text(model.connectError.isEmpty ? "Connecting" : "Could not connect")
                         .font(.largeTitle.weight(.bold))
                         .foregroundStyle(Palette.paper)
@@ -522,10 +517,12 @@ struct ConnectingView: View {
                     }
                     .padding(.top, 8)
                     if !model.connectError.isEmpty {
-                        Text(verbatim: model.connectError)
-                            .font(.callout)
-                            .foregroundStyle(Palette.paper)
-                            .padding(.top, 8)
+                        ErrorNotice(
+                            title: "Connection stopped",
+                            message: model.connectError,
+                            onCharcoal: true
+                        )
+                        .padding(.top, 8)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
