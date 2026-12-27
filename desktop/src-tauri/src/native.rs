@@ -16,7 +16,7 @@ use serde_json::Value;
 use tauri::image::Image;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
-use tauri::webview::{DownloadEvent, WebviewWindowBuilder};
+use tauri::webview::{DownloadEvent, PageLoadEvent, WebviewWindowBuilder};
 use tauri::{AppHandle, Manager, Url, Wry};
 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 use tauri_plugin_notification::NotificationExt;
@@ -59,6 +59,11 @@ pub struct Native {
 #[derive(Default)]
 struct Closed(AtomicBool);
 
+/// The Inbox menu command navigated from another page and is waiting for the owner's page to
+/// finish loading before it presses that page's Inbox button.
+#[derive(Default)]
+struct PendingInbox(AtomicBool);
+
 /// The menu lines that change.
 struct Lines {
     working: MenuItem<Wry>,
@@ -96,8 +101,21 @@ struct Saving(AtomicBool);
 /// from the page's Download links in place of the page.
 fn make_window(app: &AppHandle) -> tauri::Result<()> {
     app.manage(Saving::default());
+    app.manage(PendingInbox::default());
     for config in &app.config().app.windows {
         WebviewWindowBuilder::from_config(app, config)?
+            .on_page_load(|window, payload| {
+                if payload.event() == PageLoadEvent::Finished
+                    && payload.url().path() == "/"
+                    && window
+                        .app_handle()
+                        .state::<PendingInbox>()
+                        .0
+                        .swap(false, Ordering::Relaxed)
+                {
+                    let _ = window.eval(OPEN_INBOX);
+                }
+            })
             .on_download(|webview, event| {
                 if let DownloadEvent::Requested { url, destination } = event {
                     let name = destination
@@ -183,6 +201,7 @@ pub fn begin(app: &AppHandle) -> tauri::Result<()> {
     let working = MenuItem::with_id(app, "working", "Looking for LastCorp", false, None::<&str>)?;
     let inbox = MenuItem::with_id(app, "inbox", "Inbox", true, None::<&str>)?;
     let open = MenuItem::with_id(app, "open", "Open LastCorp", true, None::<&str>)?;
+    let ai_settings = MenuItem::with_id(app, "ai-settings", "AI Settings…", true, None::<&str>)?;
     // The updater sets these four lines (`set_update_menu`). The first can be chosen only
     // while a newer build is ready.
     let update = MenuItem::with_id(app, "update", "Checking for updates", false, None::<&str>)?;
@@ -205,8 +224,18 @@ pub fn begin(app: &AppHandle) -> tauri::Result<()> {
     let menu = Menu::with_items(
         app,
         &[
-            &working, &inbox, &rules[0], &open, &rules[1], &update, &notes, &skip, &automatic,
-            &rules[2], &quit,
+            &working,
+            &inbox,
+            &rules[0],
+            &open,
+            &ai_settings,
+            &rules[1],
+            &update,
+            &notes,
+            &skip,
+            &automatic,
+            &rules[2],
+            &quit,
         ],
     )?;
     TrayIconBuilder::with_id(TRAY_ID)
@@ -216,6 +245,7 @@ pub fn begin(app: &AppHandle) -> tauri::Result<()> {
         .on_menu_event(|app, event| match event.id().as_ref() {
             "open" => show_window(app, false),
             "inbox" => show_window(app, true),
+            "ai-settings" => show_settings(app),
             "update" => update::restart(app),
             "notes" => update::whats_new(app),
             "skip" => update::skip(app),
@@ -289,14 +319,56 @@ pub fn show_window(app: &AppHandle, inbox: bool) {
     let Some(window) = app.get_webview_window(WINDOW) else {
         return;
     };
+    let at_root = window.url().is_ok_and(|url| url.path() == "/");
+    let at_settings = window.url().is_ok_and(|url| url.path() == "/settings");
+    app.state::<PendingInbox>()
+        .0
+        .store(inbox && !at_root, Ordering::Relaxed);
+    if let Some(mut url) = flow::page(app)
+        .and_then(|(page, _)| Url::parse(&page).ok())
+        .filter(|_| !at_settings || inbox)
+    {
+        url.set_path("/");
+        url.set_query(None);
+        url.set_fragment(None);
+        if !at_root {
+            let _ = window.navigate(url);
+        } else if inbox {
+            let _ = window.eval(OPEN_INBOX);
+        }
+    }
     let _ = window.unminimize();
     let _ = window.show();
     let _ = window.set_focus();
     if let Some(closed) = app.try_state::<Closed>() {
         closed.0.store(false, Ordering::Relaxed);
     }
-    if inbox {
-        let _ = window.eval(OPEN_INBOX);
+}
+
+/// Open the standalone settings page on LastCorp's own loopback server. When the server is not
+/// ready, leave the setup or unavailable page in place instead of opening a browser or claiming
+/// that settings can be loaded.
+fn show_settings(app: &AppHandle) {
+    let Some(window) = app.get_webview_window(WINDOW) else {
+        return;
+    };
+    let at_settings = window.url().is_ok_and(|url| url.path() == "/settings");
+    app.state::<PendingInbox>()
+        .0
+        .store(false, Ordering::Relaxed);
+    if !at_settings {
+        if let Some(mut url) = flow::page(app).and_then(|(page, _)| Url::parse(&page).ok()) {
+            url.set_path("/settings");
+            url.set_query(None);
+            url.set_fragment(None);
+            let _ = window.navigate(url);
+        }
+    }
+    let _ = window.unminimize();
+    let _ = window.show();
+    let _ = window.set_focus();
+    if let Some(closed) = app.try_state::<Closed>() {
+        closed.0.store(false, Ordering::Relaxed);
     }
 }
 

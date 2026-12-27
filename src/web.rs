@@ -9,7 +9,7 @@ use axum::extract::{Path, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -17,6 +17,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 const UI: &str = include_str!("ui.html");
+const SETTINGS: &str = include_str!("settings.html");
 
 /// Messages between the owner and an agent that its page shows.
 const TALK: usize = 60;
@@ -27,8 +28,12 @@ type App = State<Arc<Runtime>>;
 pub fn build_router(rt: Arc<Runtime>, port: u16) -> Router {
     Router::new()
         .route("/", get(|| async { Html(UI) }))
+        .route("/settings", get(|| async { Html(SETTINGS) }))
         .route("/api/company", get(company_view))
         .route("/api/models", get(models_view))
+        .route("/api/settings/ai", get(ai_settings))
+        .route("/api/settings/ai/providers/{id}", patch(update_ai_provider))
+        .route("/api/settings/ai/order", post(update_ai_order))
         .route("/api/agents/{id}", get(agent_view))
         .route("/api/agents/{id}/live", get(live_view))
         .route("/api/agents/{id}/send", post(send))
@@ -146,6 +151,81 @@ async fn company_view(State(rt): App) -> Response {
 /// memory-only: configured defaults and completed route logs are not current identities.
 async fn models_view(State(rt): App) -> Response {
     ok(rt.router.models_view())
+}
+
+async fn ai_settings(State(rt): App) -> Response {
+    rt.router.settings_view().await.map(ok).unwrap_or_else(fail)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModelChanges {
+    #[serde(default)]
+    fast: Option<String>,
+    #[serde(default)]
+    normal: Option<String>,
+    #[serde(default)]
+    hard: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProviderSettingsBody {
+    revision: String,
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    models: Option<ModelChanges>,
+}
+
+async fn update_ai_provider(
+    State(rt): App,
+    Path(id): Path<String>,
+    Json(body): Json<ProviderSettingsBody>,
+) -> Response {
+    let mut models = Vec::new();
+    if let Some(changes) = &body.models {
+        if let Some(value) = &changes.fast {
+            models.push(("fast", value.as_str()));
+        }
+        if let Some(value) = &changes.normal {
+            models.push(("normal", value.as_str()));
+        }
+        if let Some(value) = &changes.hard {
+            models.push(("hard", value.as_str()));
+        }
+    }
+    rt.router
+        .update_provider_settings(&id, &body.revision, body.enabled, &models)
+        .await
+        .map(ok)
+        .unwrap_or_else(fail)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProviderOrderEntry {
+    provider_id: String,
+    revision: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProviderOrderBody {
+    providers: Vec<ProviderOrderEntry>,
+}
+
+async fn update_ai_order(State(rt): App, Json(body): Json<ProviderOrderBody>) -> Response {
+    let requested: Vec<_> = body
+        .providers
+        .iter()
+        .map(|provider| (provider.provider_id.as_str(), provider.revision.as_str()))
+        .collect();
+    rt.router
+        .update_provider_order(&requested)
+        .await
+        .map(ok)
+        .unwrap_or_else(fail)
 }
 
 async fn agent_view(State(rt): App, Path(id): Path<String>) -> Response {

@@ -1,0 +1,265 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'">
+<title>AI Settings · LastCorp</title>
+<style>
+:root { color-scheme: light dark; font: 15px/1.45 -apple-system, BlinkMacSystemFont, sans-serif; background: Canvas; color: CanvasText; }
+body { margin: 0; }
+main { max-width: 780px; margin: 0 auto; padding: 36px 24px 64px; }
+header { display: flex; align-items: baseline; justify-content: space-between; gap: 20px; }
+h1 { margin: 0; font-size: 28px; }
+h2 { margin: 0; font-size: 18px; }
+p { margin: 8px 0; }
+.subtle, dt { color: color-mix(in srgb, CanvasText 62%, transparent); }
+.notice { padding: 12px 14px; border-radius: 10px; background: color-mix(in srgb, #e7a400 14%, Canvas); margin: 22px 0; }
+.provider { border: 1px solid color-mix(in srgb, CanvasText 18%, transparent); border-radius: 14px; padding: 18px; margin: 14px 0; }
+.provider-head { display: flex; justify-content: space-between; align-items: start; gap: 16px; }
+.facts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px 18px; margin: 16px 0; }
+dl, dt, dd { margin: 0; }
+dd { overflow-wrap: anywhere; }
+.models { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-top: 16px; }
+label { display: grid; gap: 5px; }
+select, button { font: inherit; }
+select { width: 100%; padding: 7px; }
+button { padding: 7px 12px; border-radius: 8px; border: 1px solid color-mix(in srgb, CanvasText 24%, transparent); background: ButtonFace; color: ButtonText; }
+button.primary { background: #2768d8; border-color: #2768d8; color: white; }
+button:disabled, select:disabled { opacity: .55; }
+.actions { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-top: 16px; }
+.order { display: flex; gap: 6px; }
+.error { color: #c52b2b; min-height: 1.4em; }
+.saved { color: #277a3d; }
+@media (max-width: 640px) { .facts, .models { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<main>
+  <header><div><h1>AI Settings</h1><p class="subtle">Choose LastCorp’s global provider intent and supported model defaults.</p></div><a href="/">Back to LastCorp</a></header>
+  <p class="notice">Enabled means LastCorp may choose a provider. It does not mean the provider is installed, signed in, healthy, or ready. Installation and authentication are shown as unknown because this page has no fresh, provenance-backed observation.</p>
+  <div id="status" class="error" role="status"></div>
+  <section id="providers" aria-live="polite"></section>
+</main>
+<script>
+const tiers = [["fast", "Fast"], ["normal", "Standard"], ["hard", "Deep reasoning"]];
+const container = document.getElementById("providers");
+const statusLine = document.getElementById("status");
+let view;
+
+function text(tag, value, className) {
+  const node = document.createElement(tag);
+  node.textContent = value;
+  if (className) node.className = className;
+  return node;
+}
+
+function fact(list, name, value) {
+  const box = document.createElement("dl");
+  box.append(text("dt", name), text("dd", value));
+  list.append(box);
+}
+
+function healthLabel(value) {
+  return ({last_known_ready: "Last known ready", last_known_cooldown: "Last known cooling down", last_known_unavailable: "Last known unavailable", unknown: "Unknown"})[value] || value;
+}
+
+function render() {
+  container.replaceChildren();
+  view.providers.forEach((provider, index) => container.append(providerCard(provider, index)));
+}
+
+function captureDrafts(savedProviderId, savedFields = {}) {
+  const drafts = new Map();
+  container.querySelectorAll("[data-provider]").forEach(card => {
+    const provider = view.providers.find(item => item.provider_id === card.dataset.provider);
+    if (!provider) return;
+    const savedProvider = provider.provider_id === savedProviderId;
+    const savedModels = savedProvider ? savedFields.models || {} : {};
+    const draft = {models: {}};
+    const enabled = card.querySelector('[data-role="enabled"]');
+    if (enabled && (!savedProvider || savedFields.enabled === undefined) && enabled.checked !== provider.enabled) draft.enabled = enabled.checked;
+    card.querySelectorAll("select[data-tier]").forEach(select => {
+      if (savedProvider && Object.prototype.hasOwnProperty.call(savedModels, select.dataset.tier)) return;
+      const selected = select.selectedOptions[0];
+      if (select.dataset.unsavedDraft !== undefined && (select.disabled || selected?.disabled)) {
+        draft.models[select.dataset.tier] = select.dataset.unsavedDraft;
+      } else if (!select.disabled && select.value !== select.dataset.original) {
+        draft.models[select.dataset.tier] = select.value;
+      }
+    });
+    if (draft.enabled !== undefined || Object.keys(draft.models).length) {
+      drafts.set(provider.provider_id, draft);
+    }
+  });
+  return drafts;
+}
+
+function restoreDrafts(drafts) {
+  drafts.forEach((draft, providerId) => {
+    const card = [...container.querySelectorAll("[data-provider]")]
+      .find(item => item.dataset.provider === providerId);
+    if (!card) return;
+    const enabled = card.querySelector('[data-role="enabled"]');
+    if (enabled && draft.enabled !== undefined) enabled.checked = draft.enabled;
+    Object.entries(draft.models).forEach(([tier, value]) => {
+      const select = [...card.querySelectorAll("select[data-tier]")]
+        .find(item => item.dataset.tier === tier);
+      if (!select) return;
+      if (![...select.options].some(option => option.value === value && !option.disabled)) {
+        const preserved = new Option(`Unsaved draft (not saved or used by the backend): ${value}`, value, true, true);
+        preserved.disabled = true;
+        select.add(preserved, 0);
+        select.dataset.unsavedDraft = value;
+        if (select.disabled) {
+          select.nextElementSibling.textContent = `Unsaved draft retained; not saved or used by the backend. ${select.nextElementSibling.textContent}`;
+        }
+      }
+      select.value = value;
+    });
+  });
+}
+
+function freezeControls() {
+  const controls = [...container.querySelectorAll("input, select, button")]
+    .map(control => [control, control.disabled]);
+  controls.forEach(([control]) => { control.disabled = true; });
+  return () => controls.forEach(([control, disabled]) => {
+    if (control.isConnected) control.disabled = disabled;
+  });
+}
+
+function providerCard(provider, index) {
+  const card = document.createElement("article");
+  card.className = "provider";
+  card.dataset.provider = provider.provider_id;
+  const head = document.createElement("div");
+  head.className = "provider-head";
+  const title = document.createElement("div");
+  const availability = provider.planned
+    ? "Planned; controls are unavailable."
+    : !provider.configured
+      ? provider.unavailable || "Configuration record is missing."
+      : !provider.enabled
+        ? "Disabled by owner intent."
+        : provider.unavailable || "No last-known dispatch blocker.";
+  title.append(text("h2", provider.display_name), text("p", availability, "subtle"));
+  const enabledLabel = document.createElement("label");
+  const enabled = document.createElement("input");
+  enabled.type = "checkbox";
+  enabled.checked = provider.enabled;
+  enabled.disabled = !provider.configurable;
+  enabled.dataset.role = "enabled";
+  enabledLabel.append(enabled, document.createTextNode(" Enabled intent"));
+  head.append(title, enabledLabel);
+  card.append(head);
+
+  const facts = document.createElement("div");
+  facts.className = "facts";
+  fact(facts, "Installed", provider.installed === "unknown" ? "Unknown" : provider.installed);
+  fact(facts, "Authenticated", provider.authenticated === "unknown" ? "Unknown" : provider.authenticated);
+  fact(facts, "Adapter", provider.adapter_supported ? "Supported" : "Not supported");
+  fact(facts, "Health", healthLabel(provider.healthy));
+  fact(facts, "Dispatch eligibility", provider.dispatch_eligible === true ? "Last known eligible" : provider.dispatch_eligible === false ? "Not eligible from last-known state" : "Unknown");
+  fact(facts, "Configured", provider.configured ? "Yes" : "No");
+  card.append(facts);
+
+  if (provider.selected) {
+    const models = document.createElement("div");
+    models.className = "models";
+    tiers.forEach(([tier, label]) => {
+      const field = document.createElement("label");
+      field.append(text("span", `${label} model`));
+      const select = document.createElement("select");
+      select.dataset.tier = tier;
+      select.dataset.original = provider.selected[tier].value;
+      if (provider.model_editable) {
+        const choices = ["auto", ...provider.catalog];
+        if (!choices.includes(provider.selected[tier].value)) {
+          const preserved = new Option(`Preserved choice: ${provider.selected[tier].value}`, provider.selected[tier].value, true, true);
+          preserved.disabled = true;
+          select.add(preserved);
+        }
+        choices.forEach(choice => select.add(new Option(choice === "auto" ? "Newest supported model" : choice, choice, false, choice === provider.selected[tier].value)));
+      } else {
+        select.add(new Option(provider.selected[tier].value || "No saved choice", provider.selected[tier].value, true, true));
+        select.disabled = true;
+      }
+      field.append(select, text("small", `Effective: ${provider.effective[tier]}`, "subtle"));
+      models.append(field);
+    });
+    card.append(models);
+  }
+
+  const actions = document.createElement("div");
+  actions.className = "actions";
+  const order = document.createElement("div");
+  order.className = "order";
+  if (provider.configurable) {
+    const up = text("button", "Move up");
+    const down = text("button", "Move down");
+    up.disabled = index === 0;
+    down.disabled = index === view.providers.filter(item => item.configurable).length - 1;
+    up.addEventListener("click", () => move(provider.provider_id, -1));
+    down.addEventListener("click", () => move(provider.provider_id, 1));
+    order.append(up, down);
+    const save = text("button", "Save provider", "primary");
+    save.addEventListener("click", () => saveProvider(provider, card));
+    actions.append(order, save);
+  }
+  card.append(actions);
+  return card;
+}
+
+async function request(path, options = {}) {
+  const response = await fetch(path, {cache: "no-store", ...options, headers: {"Content-Type": "application/json", ...(options.headers || {})}});
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(body.error || "LastCorp could not save this setting");
+  return body;
+}
+
+async function saveProvider(provider, card) {
+  const payload = {revision: provider.revision};
+  const enabled = card.querySelector('[data-role="enabled"]').checked;
+  if (enabled !== provider.enabled) payload.enabled = enabled;
+  const models = {};
+  card.querySelectorAll("select[data-tier]").forEach(select => {
+    if (!select.disabled && !select.selectedOptions[0]?.disabled && select.value !== select.dataset.original) models[select.dataset.tier] = select.value;
+  });
+  if (Object.keys(models).length) payload.models = models;
+  if (payload.enabled === undefined && !payload.models) return showStatus("Nothing changed.", false);
+  const drafts = captureDrafts(provider.provider_id, payload);
+  const restoreControls = freezeControls();
+  try {
+    view = await request(`/api/settings/ai/providers/${encodeURIComponent(provider.provider_id)}`, {method: "PATCH", body: JSON.stringify(payload)});
+    showStatus("Provider setting saved.", true);
+    render();
+    restoreDrafts(drafts);
+  } catch (error) { showStatus(error.message, false); restoreControls(); }
+}
+
+async function move(id, offset) {
+  const configurable = view.providers.filter(provider => provider.configurable);
+  const at = configurable.findIndex(provider => provider.provider_id === id);
+  const other = at + offset;
+  if (at < 0 || other < 0 || other >= configurable.length) return;
+  const drafts = captureDrafts();
+  [configurable[at], configurable[other]] = [configurable[other], configurable[at]];
+  const restoreControls = freezeControls();
+  try {
+    view = await request("/api/settings/ai/order", {method: "POST", body: JSON.stringify({providers: configurable.map(provider => ({provider_id: provider.provider_id, revision: provider.revision}))})});
+    showStatus("Provider order saved.", true);
+    render();
+    restoreDrafts(drafts);
+  } catch (error) { showStatus(error.message, false); restoreControls(); }
+}
+
+function showStatus(message, saved) {
+  statusLine.textContent = message;
+  statusLine.className = saved ? "saved" : "error";
+}
+
+request("/api/settings/ai").then(answer => { view = answer; render(); }).catch(error => showStatus(error.message, false));
+</script>
+</body>
+</html>
