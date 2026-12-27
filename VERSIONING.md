@@ -307,3 +307,7 @@ A phone is connected through the Devices app, a new dependency that LastDB insta
 An employee has two tabs on the page, **Chat** and **Board**. **Boards** is now **Work**: what needs the owner, then one line for each project of the company with its progress. The owner gives work in the conversation, so the fields for a project and for a piece of work are gone from the page, with the routes `POST /api/projects` and `POST /api/boards/{id}` that only they used; the commands `lastcorp project` and `lastcorp card` stay. `GET /api/boards` returns open cards only, and each project says how many of its cards are finished (`cards_done`).
 
 `waiting_on` of a card has at most 100 characters when an employee sets it (500 before): who or what the card waits for, with the rest in `detail`. Stored cards with a longer text stay as they are. A finished card can become part of a project only when it was finished after the project started and is on its driver's board. Schemas, dependencies and stored records are unchanged.
+
+## 0.22.1
+
+The repository-generic GitHub merge operation is disabled and always refuses without a merge, update or delete write, routing accepted delivery to the native integration owner. Schemas, dependencies and stored records are unchanged.
