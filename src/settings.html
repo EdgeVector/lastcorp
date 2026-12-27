@@ -69,15 +69,18 @@ function render() {
   view.providers.forEach((provider, index) => container.append(providerCard(provider, index)));
 }
 
-function captureDrafts(exceptProviderId) {
+function captureDrafts(savedProviderId, savedFields = {}) {
   const drafts = new Map();
   container.querySelectorAll("[data-provider]").forEach(card => {
     const provider = view.providers.find(item => item.provider_id === card.dataset.provider);
-    if (!provider || provider.provider_id === exceptProviderId) return;
+    if (!provider) return;
+    const savedProvider = provider.provider_id === savedProviderId;
+    const savedModels = savedProvider ? savedFields.models || {} : {};
     const draft = {models: {}};
     const enabled = card.querySelector('[data-role="enabled"]');
-    if (enabled && enabled.checked !== provider.enabled) draft.enabled = enabled.checked;
+    if (enabled && (!savedProvider || savedFields.enabled === undefined) && enabled.checked !== provider.enabled) draft.enabled = enabled.checked;
     card.querySelectorAll("select[data-tier]").forEach(select => {
+      if (savedProvider && Object.prototype.hasOwnProperty.call(savedModels, select.dataset.tier)) return;
       const selected = select.selectedOptions[0];
       if (select.dataset.unsavedDraft !== undefined && (select.disabled || selected?.disabled)) {
         draft.models[select.dataset.tier] = select.dataset.unsavedDraft;
@@ -214,7 +217,7 @@ async function saveProvider(provider, card, button) {
   });
   if (Object.keys(models).length) payload.models = models;
   if (payload.enabled === undefined && !payload.models) return showStatus("Nothing changed.", false);
-  const drafts = captureDrafts(provider.provider_id);
+  const drafts = captureDrafts(provider.provider_id, payload);
   button.disabled = true;
   try {
     view = await request(`/api/settings/ai/providers/${encodeURIComponent(provider.provider_id)}`, {method: "PATCH", body: JSON.stringify(payload)});
