@@ -311,3 +311,7 @@ An employee has two tabs on the page, **Chat** and **Board**. **Boards** is now 
 ## 0.22.1
 
 The repository-generic GitHub merge operation is disabled and always refuses without a merge, update or delete write, routing accepted delivery to the native integration owner. Schemas, dependencies and stored records are unchanged.
+
+## 0.22.2
+
+The provider host finishes a run receipt that its turn left unfinished because the provider's stop could not be confirmed, once that provider's process and process group are provably gone. Before, one such receipt stopped every agent until someone repaired the file by hand. A receipt that a live turn holds, one whose provider never started and one whose provider may still run stay as they are. Schemas, dependencies and stored records are unchanged.

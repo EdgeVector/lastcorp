@@ -878,6 +878,32 @@ fn refresh_provider_outcomes_locked(
     Ok(())
 }
 
+/// A turn that could not confirm its provider's stop leaves an unfinished receipt and never
+/// returns to it, and one such receipt closes admission for every agent. Each readiness check
+/// that still counts one looks again, and finishes those whose provider is provably gone.
+async fn reconcile_abandoned_outcomes(
+    lifecycle: &Mutex<Lifecycle>,
+    owned_receipts: &AtomicUsize,
+) -> Result<(), String> {
+    let waiting = lifecycle
+        .lock()
+        .map_err(|_| "Provider lifecycle lock failed")?
+        .unfinished_provider_outcomes;
+    if waiting == 0 {
+        return Ok(());
+    }
+    let data = private_app_data().ok_or("Native host has no app state binding")?;
+    match provider_outcome::reconcile(data).await {
+        Ok(0) | Err(_) => Ok(()),
+        Ok(finished) => {
+            eprintln!(
+                "lastcorp: provider host: finished {finished} abandoned provider outcome(s); their providers are gone"
+            );
+            refresh_provider_outcomes(lifecycle, owned_receipts)
+        }
+    }
+}
+
 async fn write_frame<T: Serialize>(
     stream: &mut (impl AsyncWriteExt + Unpin),
     value: &T,
@@ -2004,6 +2030,7 @@ async fn connection(
     }
     if matches!(request.operation.as_str(), "ping" | "drain") {
         refresh_provider_outcomes(&lifecycle, &owned_receipts)?;
+        reconcile_abandoned_outcomes(&lifecycle, &owned_receipts).await?;
         if request.operation == "drain" {
             let mut admission = accepting
                 .lock()

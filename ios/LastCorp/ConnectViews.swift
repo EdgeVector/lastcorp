@@ -53,8 +53,17 @@ extension View {
     }
 }
 
+/// True when the app runs on Apple Vision Pro, as the iPad app. An app there gets no view
+/// of the room, so it cannot read the code on the Mac's screen.
+private let onVisionPro: Bool = {
+    if #available(iOS 26.1, *) {
+        return ProcessInfo.processInfo.isiOSAppOnVision
+    }
+    return NSClassFromString("UIWindowSceneGeometryPreferencesVision") != nil
+}()
+
 /// The first screen of a phone that is not connected: what the app is, and the two ways
-/// to give it the Mac's code.
+/// to give it the Mac's code. On Apple Vision Pro there is one way: paste.
 struct WelcomeView: View {
     @EnvironmentObject private var model: AppModel
     @State private var scanning = false
@@ -101,11 +110,19 @@ struct WelcomeView: View {
                         title: "Open LastCorp on your Mac",
                         detail: "Choose Connect a phone."
                     )
-                    WelcomeStep(
-                        number: 2,
-                        title: "Scan the code",
-                        detail: "Point this phone at the screen."
-                    )
+                    if onVisionPro {
+                        WelcomeStep(
+                            number: 2,
+                            title: "Paste the code",
+                            detail: "Choose Copy code on your Mac, then paste it here."
+                        )
+                    } else {
+                        WelcomeStep(
+                            number: 2,
+                            title: "Scan the code",
+                            detail: "Point this phone at the screen."
+                        )
+                    }
                 }
                 .padding(.top, 12)
             }
@@ -116,10 +133,15 @@ struct WelcomeView: View {
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: 6) {
-                Button("Scan the code") { scanning = true }
-                    .buttonStyle(LimeButtonStyle())
-                Button("Paste a code instead") { pasting = true }
-                    .buttonStyle(PlainInkButtonStyle())
+                if onVisionPro {
+                    Button("Paste a code") { pasting = true }
+                        .buttonStyle(LimeButtonStyle())
+                } else {
+                    Button("Scan the code") { scanning = true }
+                        .buttonStyle(LimeButtonStyle())
+                    Button("Paste a code instead") { pasting = true }
+                        .buttonStyle(PlainInkButtonStyle())
+                }
             }
             .padding(.horizontal, 24)
             .padding(.vertical, 12)
