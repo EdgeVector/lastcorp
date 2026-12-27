@@ -1655,6 +1655,7 @@ fn screen_action_reply(reply: ScreenReply, receipt: &str) -> Result<(), String> 
     screen_reply(reply, "the bounded action")
 }
 
+#[cfg(target_os = "macos")]
 fn validate_screen_action(action: &ScreenAction) -> Result<(), String> {
     let coordinate = |value: i32| (-32_768..=32_768).contains(&value);
     match action {
@@ -1688,6 +1689,7 @@ async fn open_screen(state: &ScreenState) -> Result<UnixStream, String> {
     Ok(stream)
 }
 
+#[cfg(target_os = "macos")]
 fn screen_outcome(receipt: &str, outcome: &str, cleanup: &str) -> Value {
     json!({
         "screen_control": outcome,
@@ -1811,7 +1813,10 @@ async fn relay_screen_action(_operation: &ScreenOperation) -> Result<Value, Stri
 
 pub async fn screen_control(payload: Value) -> Result<Value, String> {
     #[cfg(not(target_os = "macos"))]
-    return Err("Screen control is available only in signed LastCorp for macOS".into());
+    {
+        let _ = &payload;
+        Err("Screen control is available only in signed LastCorp for macOS".into())
+    }
 
     #[cfg(target_os = "macos")]
     {
