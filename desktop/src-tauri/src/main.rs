@@ -44,10 +44,12 @@ fn main() {
         .setup(|app| {
             flow::begin(app.handle().clone());
             native::begin(app.handle())?;
-            let observer =
-                screen_indicator::observer(app.handle()).map_err(std::io::Error::other)?;
-            let screen_control = screen_control::begin(observer).map_err(std::io::Error::other)?;
-            app.manage(screen_control);
+            if let Some(screen_control) =
+                screen_control::begin(|| screen_indicator::observer(app.handle()))
+                    .map_err(std::io::Error::other)?
+            {
+                app.manage(screen_control);
+            }
             update::begin(app.handle());
             Ok(())
         })

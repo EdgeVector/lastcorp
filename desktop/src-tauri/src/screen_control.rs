@@ -78,13 +78,15 @@ impl ScreenControl {
     }
 }
 
-pub fn begin(observer: Arc<dyn LeaseObserver>) -> Result<ScreenControl, String> {
-    Ok(ScreenControl {
+pub fn begin(
+    observer: impl FnOnce() -> Result<Arc<dyn LeaseObserver>, String>,
+) -> Result<Option<ScreenControl>, String> {
+    Ok(platform::begin(observer)?.map(|controller| ScreenControl {
         inner: Arc::new(Mutex::new(Lifecycle {
-            controller: Some(platform::begin(observer)?),
+            controller: Some(controller),
             stopping: false,
         })),
-    })
+    }))
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -94,8 +96,10 @@ mod platform {
 
     pub struct Controller;
 
-    pub fn begin(_observer: Arc<dyn LeaseObserver>) -> Result<Controller, String> {
-        Err("Screen control is available only in signed LastCorp for macOS".into())
+    pub fn begin(
+        _observer: impl FnOnce() -> Result<Arc<dyn LeaseObserver>, String>,
+    ) -> Result<Option<Controller>, String> {
+        Ok(None)
     }
 
     impl Controller {
@@ -523,9 +527,14 @@ mod platform {
         }
     }
 
-    pub fn begin(observer: Arc<dyn LeaseObserver>) -> Result<Controller, String> {
-        signed_process(std::process::id() as libc::pid_t, DESKTOP_REQUIREMENT)?;
+    pub fn begin(
+        observer: impl FnOnce() -> Result<Arc<dyn LeaseObserver>, String>,
+    ) -> Result<Option<Controller>, String> {
+        if !signed_process_matches(std::process::id() as libc::pid_t, DESKTOP_REQUIREMENT)? {
+            return Ok(None);
+        }
         request_screen_control_access()?;
+        let observer = observer()?;
         let data = app_data()?;
         let state_path = data.join("screen-control.json");
         let socket_dir =
@@ -598,12 +607,12 @@ mod platform {
                 run_shared.stop();
             })
             .map_err(|_| "Cannot start screen-control endpoint")?;
-        Ok(Controller {
+        Ok(Some(Controller {
             shutdown,
             socket,
             shared,
             thread,
-        })
+        }))
     }
 
     struct Cleanup {
@@ -882,6 +891,14 @@ mod platform {
     }
 
     fn signed_process(pid: libc::pid_t, requirement: &str) -> Result<(), String> {
+        if signed_process_matches(pid, requirement)? {
+            Ok(())
+        } else {
+            Err("Screen control refused an unsigned or unexpected process identity".into())
+        }
+    }
+
+    fn signed_process_matches(pid: libc::pid_t, requirement: &str) -> Result<bool, String> {
         type Cf = *const c_void;
         type MutableCf = *mut c_void;
         #[link(name = "CoreFoundation", kind = "framework")]
@@ -949,12 +966,23 @@ mod platform {
             );
             let mut code: MutableCf = std::ptr::null_mut();
             let mut rule: MutableCf = std::ptr::null_mut();
-            let copied = !attributes.is_null()
-                && SecCodeCopyGuestWithAttributes(std::ptr::null(), attributes, 0, &mut code) == 0;
-            let parsed = SecRequirementCreateWithString(text, 0, &mut rule) == 0;
-            let valid = copied
-                && parsed
-                && SecCodeCheckValidity(code.cast_const(), 0, rule.cast_const()) == 0;
+            if attributes.is_null() {
+                CFRelease(number);
+                CFRelease(text);
+                return Err("Cannot construct screen-control identity attributes".into());
+            }
+            let copy_status =
+                SecCodeCopyGuestWithAttributes(std::ptr::null(), attributes, 0, &mut code);
+            let requirement_status = SecRequirementCreateWithString(text, 0, &mut rule);
+            let validity_status = if copy_status == 0 && requirement_status == 0 {
+                Some(SecCodeCheckValidity(
+                    code.cast_const(),
+                    0,
+                    rule.cast_const(),
+                ))
+            } else {
+                None
+            };
             if !attributes.is_null() {
                 CFRelease(attributes);
             }
@@ -966,10 +994,21 @@ mod platform {
             }
             CFRelease(number);
             CFRelease(text);
-            if valid {
-                Ok(())
+            if copy_status != 0 {
+                Err("Cannot inspect screen-control process identity".into())
+            } else if requirement_status != 0 {
+                Err("Cannot construct screen-control identity requirement".into())
             } else {
-                Err("Screen control refused an unsigned or unexpected process identity".into())
+                // An unsigned/ad-hoc process, or a signed process with a different identity,
+                // leaves the rest of the desktop usable but does not get screen control. Other
+                // Security.framework failures remain startup failures for a matching build.
+                const REQUIREMENT_FAILED: i32 = -67050;
+                const UNSIGNED: i32 = -67062;
+                match validity_status {
+                    Some(0) => Ok(true),
+                    Some(REQUIREMENT_FAILED) | Some(UNSIGNED) => Ok(false),
+                    _ => Err("Cannot validate screen-control process identity".into()),
+                }
             }
         }
     }
