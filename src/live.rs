@@ -22,16 +22,22 @@ pub struct CurrentModel {
     pub model: String,
     pub selected_at: u64,
     #[serde(skip)]
-    selection_id: String,
+    selection_order: u64,
 }
 
 /// The model identities that are authoritative right now. Finished route logs and configured
 /// defaults do not enter this snapshot.
 #[derive(Default)]
-pub struct Models(Mutex<HashMap<String, CurrentModel>>);
+struct ActiveModelSelections {
+    next_order: u64,
+    by_selection_id: HashMap<String, CurrentModel>,
+}
+
+#[derive(Default)]
+pub struct Models(Mutex<ActiveModelSelections>);
 
 impl Models {
-    fn with<T>(&self, f: impl FnOnce(&mut HashMap<String, CurrentModel>) -> T) -> T {
+    fn with<T>(&self, f: impl FnOnce(&mut ActiveModelSelections) -> T) -> T {
         f(&mut self.0.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
@@ -39,20 +45,24 @@ impl Models {
     pub fn activate(self: &Arc<Self>, agent_id: &str, provider: &str, model: &str) -> ModelLease {
         let selection_id = Uuid::new_v4().to_string();
         self.with(|models| {
-            models.insert(
-                agent_id.into(),
+            let selection_order = models.next_order;
+            models.next_order = models
+                .next_order
+                .checked_add(1)
+                .expect("active model selection order overflowed");
+            models.by_selection_id.insert(
+                selection_id.clone(),
                 CurrentModel {
                     agent_id: agent_id.into(),
                     provider: provider.into(),
                     model: model.into(),
                     selected_at: crate::time_util::now_epoch_secs(),
-                    selection_id: selection_id.clone(),
+                    selection_order,
                 },
             );
         });
         ModelLease {
             models: self.clone(),
-            agent_id: agent_id.into(),
             selection_id,
         }
     }
@@ -60,32 +70,33 @@ impl Models {
     /// An on-demand view of active authoritative selections. Empty is explicitly unknown.
     pub fn view(&self) -> Value {
         self.with(|models| {
-            let mut models: Vec<_> = models.values().cloned().collect();
-            models.sort_by(|a, b| a.agent_id.cmp(&b.agent_id));
+            let mut newest_by_agent: HashMap<&str, &CurrentModel> = HashMap::new();
+            for model in models.by_selection_id.values() {
+                let newest = newest_by_agent.entry(&model.agent_id).or_insert(model);
+                if model.selection_order > newest.selection_order {
+                    *newest = model;
+                }
+            }
+            let mut snapshot: Vec<_> = newest_by_agent.into_values().cloned().collect();
+            snapshot.sort_by(|a, b| a.agent_id.cmp(&b.agent_id));
             json!({
-                "status": if models.is_empty() { "unknown" } else { "known" },
-                "models": models,
+                "status": if snapshot.is_empty() { "unknown" } else { "known" },
+                "models": snapshot,
             })
         })
     }
 }
 
-/// Removes only the selection it installed, so a later call for the same agent wins safely.
+/// Removes exactly the selection it installed, leaving every overlapping lease intact.
 pub struct ModelLease {
     models: Arc<Models>,
-    agent_id: String,
     selection_id: String,
 }
 
 impl Drop for ModelLease {
     fn drop(&mut self) {
         self.models.with(|models| {
-            if models
-                .get(&self.agent_id)
-                .is_some_and(|model| model.selection_id == self.selection_id)
-            {
-                models.remove(&self.agent_id);
-            }
+            models.by_selection_id.remove(&self.selection_id);
         });
     }
 }
