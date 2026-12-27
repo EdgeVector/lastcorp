@@ -27,6 +27,7 @@ pub fn build_router(rt: Arc<Runtime>, port: u16) -> Router {
     Router::new()
         .route("/", get(|| async { Html(UI) }))
         .route("/api/company", get(company_view))
+        .route("/api/models", get(models_view))
         .route("/api/agents/{id}", get(agent_view))
         .route("/api/agents/{id}/live", get(live_view))
         .route("/api/agents/{id}/send", post(send))
@@ -139,6 +140,12 @@ async fn company_view(State(rt): App) -> Response {
     }
     .await;
     result.map(ok).unwrap_or_else(fail)
+}
+
+/// Model identities selected for provider calls that are active right now. This is deliberately
+/// memory-only: configured defaults and completed route logs are not current identities.
+async fn models_view(State(rt): App) -> Response {
+    ok(rt.router.models_view())
 }
 
 async fn agent_view(State(rt): App, Path(id): Path<String>) -> Response {
