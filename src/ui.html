@@ -240,8 +240,21 @@
   .review { display:flex; flex-wrap:wrap; gap:8px; margin-top:10px; }
   .review textarea { flex:1 1 100%; min-height:64px; font-size:14px; }
   .review button { padding:5px 16px; font-size:13px; }
+  .boardReply { margin-top:12px; padding-top:12px; border-top:1px solid var(--line); }
+  .boardReply h4 { margin:0 0 6px; font-size:13px; }
+  .boardThread { max-height:280px; overflow:auto; margin:12px 0; padding:10px; border-radius:12px; background:var(--wash); }
+  .boardSay { padding:7px 10px; border-radius:10px; background:var(--card); white-space:pre-wrap; overflow-wrap:anywhere; }
+  .boardSay + .boardSay { margin-top:7px; }
+  .boardSay.mine { margin-left:32px; background:var(--charcoal); color:var(--paper); }
+  .boardSay b, .boardSay .at { display:block; }
+  .boardSay .at { margin-top:3px; font-size:11px; color:var(--muted); }
+  .boardSay.mine .at { color:var(--dim); }
+  .boardReply form textarea { margin:8px 0; min-height:82px; }
+  #chatContext { margin:0 max(34px, calc((100% - 860px) / 2)); padding:10px 14px; border:1px solid var(--line); border-bottom:0; border-radius:12px 12px 0 0; background:var(--wash); font-size:13px; }
+  #chatContext .row { justify-content:space-between; }
+  #chatContext button { padding:3px 10px; font-size:12px; }
   @media (max-width: 900px) { .line1 { grid-template-columns:auto minmax(0,1fr); } .line1 .state { grid-column:2; } #boardPane { padding:16px; } }
-  @media (max-width: 900px) { main { grid-template-columns:minmax(0,1fr); grid-template-rows:auto minmax(0,1fr); } #side { max-height:44vh; } #sideHead { padding:12px 14px 8px; } #side h1 { font-size:22px; margin-bottom:8px; } #tools { grid-template-columns:repeat(5, minmax(74px,1fr)); padding:6px 8px; overflow-x:auto; } #tools button, #tools a { min-width:0; white-space:nowrap; } #detail { padding:20px; } #talk, #write { padding-left:16px; padding-right:16px; } }
+  @media (max-width: 900px) { main { grid-template-columns:minmax(0,1fr); grid-template-rows:auto minmax(0,1fr); } #side { max-height:44vh; } #sideHead { padding:12px 14px 8px; } #side h1 { font-size:22px; margin-bottom:8px; } #tools { grid-template-columns:repeat(5, minmax(74px,1fr)); padding:6px 8px; overflow-x:auto; } #tools button, #tools a { min-width:0; white-space:nowrap; } #detail { padding:20px; } #talk, #write { padding-left:16px; padding-right:16px; } #chatContext { margin-left:16px; margin-right:16px; } }
 </style>
 </head>
 <body>
@@ -295,14 +308,32 @@ let lastTab = "chat";
 try { if (localStorage.getItem("tab") === "board") lastTab = "board"; } catch (e) { /* no storage: start with the conversation */ }
 function openAgent(id, tab) {
   const a = company.agents.find((x) => x.id === id);
-  view = { kind: "agent", id, tab: tab || (a?.unread ? "chat" : lastTab) };
+  const nextTab = tab || (a?.unread ? "chat" : lastTab);
+  if (nextTab === "chat") installOpenBoardReplyContext(id);
+  view = { kind: "agent", id, tab: nextTab };
   renderTree();
   showViewLoading();
   render();
 }
-// Unsent text survives the 3-second refresh, keyed by box.
+// Unsent text survives the 3-second refresh, keyed by its exact conversation context.
 const drafts = {};
 function keepDraft(el, key) { el.value = drafts[key] ?? el.value; el.oninput = () => { drafts[key] = el.value; }; }
+// Opening a Board card in Chat keeps its identity and task prompt attached until the owner closes it.
+const chatContexts = new Map();
+const chatSends = new Map();
+const boardDraftKey = (context) => `msg:${context.board}:board:${context.card_id}`;
+const chatDraftKey = (id, context) => context ? boardDraftKey(context) : `msg:${id}`;
+function chatSendState(id, context) {
+  const key = chatDraftKey(id, context);
+  if (context) {
+    const reply = boardReplies.get(context.card_id);
+    if (reply?.context?.board === id) return reply;
+  }
+  if (!chatSends.has(key)) chatSends.set(key, { text: drafts[key] || "", sending: false, error: "", sent: "", context: context ? { ...context } : null });
+  const state = chatSends.get(key);
+  if (!state.sending) state.context = context ? { ...context } : null;
+  return state;
+}
 
 function esc(s) {
   return String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -742,28 +773,12 @@ function buildAgent(id) {
     <div id="tabs" role="tablist" aria-label="Conversation and board" hidden><button type="button" role="tab" id="chatTab" aria-controls="chatPane" data-tab="chat">Chat</button><button type="button" role="tab" id="boardTab" aria-controls="boardPane" data-tab="board">Board</button></div>
     <div id="chatPane"><div id="talkWrap"><div id="talk" tabindex="0" role="log"></div>
       <button id="newest" type="button" title="Move to the end of this conversation" hidden></button></div>
+    <div id="chatContext" hidden></div>
     <form id="write"><textarea id="msg" rows="1"></textarea><button id="send" type="submit" aria-label="Send" title="Send"><svg viewBox="0 0 18 18" aria-hidden="true"><path d="M9 15V3.5M4 8.2l5-5 5 5"/></svg></button><span class="err" role="alert"></span></form></div>
     <div id="boardPane" role="tabpanel" aria-labelledby="boardTab" tabindex="0" hidden><div class="row">Opening the board…</div></div></div>`;
-  const box = document.getElementById("msg"), form = document.getElementById("write"), key = "msg:" + id;
+  const box = document.getElementById("msg");
   const talk = document.getElementById("talk"), newest = document.getElementById("newest");
-  const grow = () => { box.style.height = "auto"; box.style.height = Math.min(box.scrollHeight + 2, 220) + "px"; };
-  box.value = drafts[key] ?? "";
-  box.oninput = () => { drafts[key] = box.value; grow(); };
-  box.onkeydown = (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); form.requestSubmit(); } };
-  form.onsubmit = async (e) => {
-    e.preventDefault();
-    const body = box.value.trim(), error = form.querySelector(".err");
-    if (!body || form.dataset.busy) return;
-    error.textContent = "";
-    form.dataset.busy = "1";
-    try {
-      await api(`/api/agents/${encodeURIComponent(id)}/send`, { body });
-      if (box.value.trim() === body) { box.value = ""; delete drafts[key]; grow(); }
-      if (page.id === id) page.fresh = true;
-      await refresh();
-    } catch (err) { error.textContent = "Not sent: " + err.message; }
-    delete form.dataset.busy;
-  };
+  connectChatComposer(id);
   document.getElementById("talk").addEventListener("toggle", (e) => {
     const k = e.target.dataset?.key;
     if (k) { if (e.target.open) opened.add(k); else opened.delete(k); }
@@ -786,9 +801,11 @@ function buildAgent(id) {
   const tabs = document.getElementById("tabs");
   const choose = (tab) => {
     if (view.tab === tab) return;
+    if (tab === "chat") installOpenBoardReplyContext(id);
     view = { kind: "agent", id, tab };
     lastTab = tab;
     try { localStorage.setItem("tab", tab); } catch (e) { /* no storage: only until the page closes */ }
+    if (tab === "chat") renderChatContext(id);
     showTab();
     render();
   };
@@ -804,8 +821,80 @@ function buildAgent(id) {
     await api(`/api/agents/${encodeURIComponent(id)}/stop`, {});
     refresh();
   };
-  grow();
   box.focus({ preventScroll: true });
+}
+function connectChatComposer(id) {
+  const box = document.getElementById("msg"), form = document.getElementById("write");
+  if (!box || !form || view.kind !== "agent" || view.id !== id) return;
+  const context = chatContexts.get(id), key = chatDraftKey(id, context), state = chatSendState(id, context);
+  const send = form.querySelector("#send"), error = form.querySelector(".err");
+  const grow = () => { box.style.height = "auto"; box.style.height = Math.min(box.scrollHeight + 2, 220) + "px"; };
+  const paint = () => {
+    if (context) paintBoardReplyState(context, state);
+    if (!form.isConnected || form.dataset.draftKey !== key) return;
+    box.disabled = send.disabled = !!state.sending;
+    const close = context && document.querySelector("#chatContext button");
+    if (close) close.disabled = !!state.sending;
+    send.setAttribute("aria-label", state.sending ? "Sending…" : "Send");
+    send.title = state.sending ? "Sending…" : "Send";
+    error.textContent = state.error || "";
+    if (document.activeElement !== box && box.value !== state.text) box.value = state.text;
+    grow();
+  };
+  const changed = form.dataset.draftKey !== key;
+  form.dataset.draftKey = key;
+  if (changed) {
+    box.value = drafts[key] ?? state.text ?? "";
+    state.text = box.value;
+  }
+  box.oninput = () => {
+    drafts[key] = state.text = box.value;
+    if (context) {
+      const reply = boardReplies.get(context.card_id);
+      if (reply?.context?.board === id) reply.text = box.value;
+    }
+    grow();
+  };
+  box.onkeydown = (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); form.requestSubmit(); } };
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    const body = state.text.trim();
+    if (!body || state.sending) return;
+    const submittedContext = state.context ? { ...state.context } : null;
+    const submittedFocus = captureSubmitFocus(form);
+    const submittedForm = () => {
+      if (view.kind !== "agent" || view.id !== id || chatDraftKey(id, chatContexts.get(id)) !== key) return null;
+      if (submittedContext ? boardReplies.get(submittedContext.card_id) !== state : chatSends.get(key) !== state) return null;
+      const current = document.getElementById("write");
+      return current?.dataset.draftKey === key ? current : null;
+    };
+    state.sending = true;
+    state.error = "";
+    state.sent = "";
+    paint();
+    try {
+      await api(`/api/agents/${encodeURIComponent(id)}/send`, {
+        subject: submittedContext ? `Board ${submittedContext.card_id}: ${submittedContext.title}` : undefined,
+        body: submittedContext ? body + "\n\n" + boardContextText(submittedContext) : body
+      });
+    } catch (err) {
+      state.sending = false;
+      state.error = "Not sent: " + err.message;
+      paint();
+      restoreSubmitFocus(submittedFocus, submittedForm());
+      return;
+    }
+    state.sending = false;
+    state.error = "";
+    state.sent = submittedContext ? "Sent. You can keep talking here." : "";
+    state.text = "";
+    delete drafts[key];
+    paint();
+    if (page.id === id) page.fresh = true;
+    try { await refresh(); } catch (e) { /* the send settled; normal polling reconnects the view */ }
+    restoreSubmitFocus(submittedFocus, submittedForm());
+  };
+  paint();
 }
 // Show the chosen side. An agent that is not an employee has no board and no tabs.
 function showTab() {
@@ -823,6 +912,28 @@ function showTab() {
   if (shown) { page.fresh = true; renderTalk(); }
   return board;
 }
+function renderChatContext(id) {
+  const box = document.getElementById("chatContext"), card = chatContexts.get(id);
+  if (!box) return;
+  box.hidden = !card;
+  if (!card) { box.replaceChildren(); connectChatComposer(id); return; }
+  box.innerHTML = `<div class="row"><span><b>Continuing Board card ${esc(card.card_id)}</b> · ${esc(card.title)}</span><button type="button" aria-label="Stop attaching this Board card">Close context</button></div>`;
+  const state = chatSendState(id, card), close = box.querySelector("button");
+  close.disabled = !!state.sending;
+  close.onclick = () => {
+    if (state.sending) return;
+    chatContexts.delete(id);
+    const reply = boardReplies.get(card.card_id);
+    if (reply?.open && reply.context?.board === id) {
+      reply.open = false;
+      retireBoardReplyState(card.card_id, reply);
+    }
+    installOpenBoardReplyContext(id);
+    renderChatContext(id);
+    document.getElementById("msg")?.focus();
+  };
+  connectChatComposer(id);
+}
 async function renderAgent(id) {
   const path = `/api/agents/${encodeURIComponent(id)}`;
   const [d, live] = await Promise.all([api(path), api(path + "/live")]);
@@ -833,6 +944,7 @@ async function renderAgent(id) {
   const a = d.agent, wake = (a.alarms || []).find((x) => x.id === "wake");
   document.getElementById("msg").placeholder = "Message " + a.name;
   document.getElementById("msg").setAttribute("aria-label", "Message " + a.name);
+  renderChatContext(id);
   setHtml(document.getElementById("job"), `<b>${a.employee ? "Responsibilities" : "Job"}</b><pre>${prose(a.instructions)}</pre>${wake ? `<div class="row">Wakes up ${esc(wake.when)}</div>` : ""}`);
   const b = d.board || {}, unread = (d.talk || []).filter((m) => m.from !== "owner" && m.unread).length;
   const board = showTab();
@@ -944,6 +1056,125 @@ const openCards = new Set();
 const cardErrors = {};
 // The projects for which the owner is writing what must change.
 const asking = new Set();
+// One real agent conversation backs both Chat and the in-place Board reply. This map holds only
+// transient UI state (draft, error and sending state), never a second thread.
+const boardReplies = new Map();
+function retireBoardReplyState(id, state) {
+  if (!state.open && !state.sending && boardReplies.get(id) === state) boardReplies.delete(id);
+}
+// Several cards for one agent can stay open. chatContexts selects the exact card carried into
+// Chat; choosing another moves it to the end so a later Close can reveal the prior open card.
+function activateBoardReplyContext(context) {
+  const reply = boardReplies.get(context.card_id);
+  if (reply) {
+    boardReplies.delete(context.card_id);
+    boardReplies.set(context.card_id, reply);
+  }
+  chatContexts.set(context.board, { ...context });
+}
+function installOpenBoardReplyContext(id) {
+  const selected = chatContexts.get(id);
+  const reply = selected && boardReplies.get(selected.card_id);
+  if (reply?.open && reply.context?.board === id) {
+    chatContexts.set(id, { ...reply.context });
+    return;
+  }
+  const fallback = [...boardReplies.values()].findLast((state) => state.open && state.context?.board === id);
+  if (fallback) activateBoardReplyContext(fallback.context);
+  else chatContexts.delete(id);
+}
+function captureSubmitFocus(form) {
+  const control = document.activeElement, input = form.querySelector("textarea"), send = form.querySelector('[type="submit"]');
+  if (control !== input && control !== send) return null;
+  const saved = {
+    control,
+    selector: control === input ? "textarea" : '[type="submit"]',
+    selection: control === input ? [control.selectionStart, control.selectionEnd, control.selectionDirection] : null,
+    moved: false
+  };
+  saved.onfocus = (event) => { if (event.target !== saved.control) saved.moved = true; };
+  saved.onblur = (event) => { if (event.target === window) saved.moved = true; };
+  document.addEventListener("focusin", saved.onfocus, true);
+  window.addEventListener("blur", saved.onblur, true);
+  return saved;
+}
+function releaseSubmitFocus(saved) {
+  if (!saved) return;
+  document.removeEventListener("focusin", saved.onfocus, true);
+  window.removeEventListener("blur", saved.onblur, true);
+}
+function restoreSubmitFocus(saved, currentForm) {
+  releaseSubmitFocus(saved);
+  if (!saved || saved.moved || !document.hasFocus()) return;
+  const control = saved.control.isConnected ? saved.control : currentForm?.querySelector(saved.selector);
+  if (!control || control.disabled) return;
+  control.focus({ preventScroll: true });
+  if (saved.selection) control.setSelectionRange(...saved.selection);
+}
+function paintBoardReplyState(context, state) {
+  const form = [...document.querySelectorAll("form[data-board-reply]")]
+    .find((item) => item.isConnected && item.dataset.boardAgent === context.board && item.dataset.boardReply === context.card_id);
+  if (!form) return;
+  const input = form.querySelector("textarea"), send = form.querySelector('[type="submit"]'), close = form.querySelector("[data-close-reply]");
+  input.disabled = send.disabled = !!state.sending;
+  close.disabled = !!state.sending;
+  send.textContent = state.sending ? "Sending…" : "Send reply";
+  if (!state.sending && input.value !== state.text) input.value = state.text;
+  form.querySelector(".err").textContent = state.error || "";
+  form.querySelector('[role="status"]').textContent = state.sent || "";
+}
+function boardReplyFocus(pane) {
+  const control = document.activeElement, form = control?.closest("form[data-board-reply]");
+  if (!form || !pane.contains(form)) return null;
+  const selector = control.matches("textarea") ? "textarea" :
+    control.matches('[type="submit"]') ? '[type="submit"]' :
+    control.matches("[data-open-chat]") ? "[data-open-chat]" :
+    control.matches("[data-close-reply]") ? "[data-close-reply]" : "";
+  if (!selector) return null;
+  return { id: form.dataset.boardReply, selector,
+    selection: selector === "textarea" ? [control.selectionStart, control.selectionEnd, control.selectionDirection] : null };
+}
+function restoreBoardReplyFocus(pane, saved) {
+  if (!saved) return;
+  const form = [...pane.querySelectorAll("form[data-board-reply]")]
+    .find((item) => item.dataset.boardReply === saved.id);
+  const control = form?.querySelector(saved.selector);
+  if (!control) return;
+  control.focus({ preventScroll: true });
+  if (saved.selection) control.setSelectionRange(...saved.selection);
+}
+function boardThreadScrolls(pane) {
+  const saved = new Map();
+  for (const thread of pane.querySelectorAll(".boardThread")) {
+    const id = thread.closest("[data-reply-card]")?.dataset.replyCard;
+    if (id) saved.set(id, {
+      top: thread.scrollTop,
+      pinned: thread.scrollTop + thread.clientHeight >= thread.scrollHeight - 1
+    });
+  }
+  return saved;
+}
+function restoreBoardThreadScrolls(pane, saved) {
+  for (const thread of pane.querySelectorAll(".boardThread")) {
+    const id = thread.closest("[data-reply-card]")?.dataset.replyCard, scroll = saved.get(id);
+    if (scroll) thread.scrollTop = scroll.pinned ? thread.scrollHeight : scroll.top;
+  }
+}
+function projectReviewFocus(pane) {
+  const control = document.activeElement, form = control?.closest("form.review[data-project]");
+  if (!form || !pane.contains(form) || !control.matches("textarea")) return null;
+  return { id: form.dataset.project,
+    selection: [control.selectionStart, control.selectionEnd, control.selectionDirection] };
+}
+function restoreProjectReviewFocus(pane, saved) {
+  if (!saved) return;
+  const form = [...pane.querySelectorAll("form.review[data-project]")]
+    .find((item) => item.dataset.project === saved.id);
+  const control = form?.querySelector("textarea");
+  if (!control) return;
+  control.focus({ preventScroll: true });
+  control.setSelectionRange(...saved.selection);
+}
 const nameOf = (id) => { const a = company.agents.find((x) => x.id === id); return id === "owner" ? "you" : a ? face(a).label : id; };
 const many = (n, one) => `${n} ${one}${n === 1 ? "" : "s"}`;
 // A pull request and a saved file open; every other link stays text, as in the conversations.
@@ -980,6 +1211,30 @@ function ageOf(c) {
   return age >= 3600 ? `${Math.floor(age / 3600)} h` : `${Math.floor(age / 60)} min`;
 }
 const cardFacts = (c) => [["Done when", c.done_when], ["Result", c.result], ["Worker's result", c.result_in?.says], ["Link", c.link], ["Asked by", c.asked_by && nameOf(c.asked_by)], ["Serves", c.serves], ["Detail", c.detail]];
+const boardContextFacts = (c) => [["Card", c.card_id], ["Title", c.title], ["State", c.state], ["Waits for", c.waiting_on], ...cardFacts(c)];
+function boardContextText(c) {
+  return "Board context\n" + boardContextFacts(c).filter(([, value]) => value).map(([name, value]) => `${name}: ${value}`).join("\n");
+}
+function boardTalk(c) {
+  if (page.id !== c.board || !page.d) return `<div class="muted">Opening the real conversation…</div>`;
+  if (page.d.talk_error) return `<div class="did err" role="alert"><b>The conversation cannot be read.</b> Reason: ${esc(page.d.talk_error)}</div>`;
+  const talk = page.d.talk || [];
+  if (!talk.length) return `<div class="muted">No messages yet. This reply starts the conversation.</div>`;
+  return talk.map((m) => {
+    const mine = m.from === "owner", at = Date.parse(m.sent_at) / 1000 || 0;
+    const subject = m.subject && !m.body.startsWith(m.subject) ? `<b>${esc(m.subject)}</b>` : "";
+    return `<div class="boardSay${mine ? " mine" : ""}"><b>${mine ? "You" : esc(nameOf(c.board))}</b>${subject}<span>${prose(m.body)}</span>${at ? `<span class="at">${esc(day(at) + clock(at))}</span>` : ""}</div>`;
+  }).join("");
+}
+function boardReplyCard(c) {
+  const state = boardReplies.get(c.card_id);
+  // The company-wide Work page can start this flow, but the composer belongs to the agent's
+  // Board, where page.d supplies that agent's real conversation.
+  const open = state?.open && view.kind === "agent" && view.id === c.board && view.tab === "board";
+  const task = open ? `<div class="boardReply"><h4>Full task context</h4>${factList(boardContextFacts(c))}<h4>Full conversation</h4><div class="boardThread" role="log" aria-label="Full conversation with ${esc(nameOf(c.board))}">${boardTalk(c)}</div><form data-board-agent="${esc(c.board)}" data-board-reply="${esc(c.card_id)}"><label for="reply-${esc(c.card_id)}"><b>Your reply</b></label><textarea id="reply-${esc(c.card_id)}" required aria-label="Reply about ${esc(c.title)}" placeholder="Write your answer…"></textarea><div class="review"><button type="submit" class="primary">Send reply</button><button type="button" data-open-chat>Open full Chat</button><button type="button" data-close-reply>Close</button></div><span role="status">${esc(state.sent)}</span><span class="err" role="alert">${esc(state.error)}</span></form></div>` : `<div class="review"><button type="button" class="primary" data-open-reply="${esc(c.card_id)}">Reply</button></div>${foldOf("for:" + c.card_id, "about", "About this card", factList(cardFacts(c)))}`;
+  const sub = open ? `Reply open with ${nameOf(c.board)} until you close it` : `${nameOf(c.board)} waits for your answer`;
+  return `<section class="card waits" data-reply-card="${esc(c.card_id)}"><b>${esc(c.title)}</b><span class="sub">${esc(sub)}</span>${task}</section>`;
+}
 function workCard(c, d) {
   const subs = [], age = c.state === "done" ? when(stamp(c.moved_at)) : ageOf(c), since = age ? ", " + age : "";
   const said = c.state === "waiting" ? waiting(c, d) : "";
@@ -1019,12 +1274,110 @@ function reviewCard(p) {
 }
 function forYou(reviews, waits) {
   if (!reviews.length && !waits.length) return "";
-  return `<h3>Needs you · ${reviews.length + waits.length}</h3>${reviews.map(reviewCard).join("")}${waits.map((c) => `<section class="card waits"><b>${esc(c.title)}</b><span class="sub">${esc(nameOf(c.board))} waits for your answer</span><div class="review"><button type="button" class="primary" data-talk="${esc(c.board)}">Answer in the chat</button></div>${foldOf("for:" + c.card_id, "about", "About this card", factList(cardFacts(c)))}</section>`).join("")}`;
+  return `<h3>Needs you · ${reviews.length + waits.length}</h3>${reviews.map(reviewCard).join("")}${waits.map(boardReplyCard).join("")}`;
 }
 function bindWork(box) {
   for (const el of box.querySelectorAll("details")) el.ontoggle = () => { if (el.open) openCards.add(el.dataset.card); else openCards.delete(el.dataset.card); };
   for (const b of box.querySelectorAll("[data-talk]")) b.onclick = () => openAgent(b.dataset.talk, "chat");
   for (const b of box.querySelectorAll("[data-board]")) b.onclick = () => openAgent(b.dataset.board, "board");
+  for (const button of box.querySelectorAll("[data-open-reply]")) button.onclick = () => {
+    const card = button.closest("[data-reply-card]"), id = card.dataset.replyCard;
+    const context = [...(box._boardWaits || [])].find((c) => c.card_id === id);
+    if (!context) return;
+    const key = boardDraftKey(context);
+    let state = boardReplies.get(id);
+    if (!state) {
+      state = { open: true, focus: true, context: { ...context }, text: drafts[key] || "", error: "", sent: "" };
+      boardReplies.set(id, state);
+    } else {
+      state.open = true;
+      state.focus = true;
+      if (!state.sending) state.context = { ...context };
+    }
+    activateBoardReplyContext(state.context);
+    openAgent(state.context.board, "board");
+  };
+  for (const form of box.querySelectorAll("form[data-board-reply]")) {
+    const id = form.dataset.boardReply, context = [...(box._boardWaits || [])].find((c) => c.card_id === id);
+    if (!context) continue;
+    const state = boardReplies.get(id), input = form.querySelector("textarea"), send = form.querySelector('[type="submit"]'), close = form.querySelector("[data-close-reply]"), key = boardDraftKey(context);
+    if (!state.sending) state.context = { ...context };
+    if (chatContexts.get(context.board)?.card_id === id) chatContexts.set(context.board, { ...context });
+    input.value = drafts[key] ?? state.text ?? "";
+    input.onfocus = () => activateBoardReplyContext(context);
+    input.oninput = () => {
+      activateBoardReplyContext(context);
+      drafts[key] = state.text = input.value;
+    };
+    if (state.sending) {
+      send.disabled = input.disabled = true;
+      close.disabled = true;
+      send.textContent = "Sending…";
+    }
+    if (state.focus) { state.focus = false; input.focus({ preventScroll: true }); }
+    close.onclick = () => {
+      if (state.sending) return;
+      const chatContext = chatContexts.get(context.board);
+      state.open = false;
+      if (chatContext?.card_id === id) {
+        chatContexts.delete(context.board);
+        installOpenBoardReplyContext(context.board);
+      }
+      retireBoardReplyState(id, state);
+      input.blur();
+      render();
+    };
+    form.querySelector("[data-open-chat]").onclick = () => {
+      activateBoardReplyContext(context);
+      view = { kind: "agent", id: context.board, tab: "chat" };
+      lastTab = "chat";
+      try { localStorage.setItem("tab", "chat"); } catch (e) { /* context still lasts for this page */ }
+      showTab();
+      renderChatContext(context.board);
+      document.getElementById("msg")?.focus();
+    };
+    form.onsubmit = async (event) => {
+      event.preventDefault();
+      const text = input.value.trim();
+      if (!text || state.sending) return;
+      const submittedFocus = captureSubmitFocus(form);
+      const submittedForm = () => {
+        if (boardReplies.get(id) !== state) return null;
+        return [...document.querySelectorAll("form[data-board-reply]")]
+          .find((item) => item.dataset.boardAgent === context.board && item.dataset.boardReply === id) || null;
+      };
+      state.sending = true;
+      state.error = "";
+      state.sent = "";
+      form.querySelector(".err").textContent = "";
+      form.querySelector('[role="status"]').textContent = "";
+      send.disabled = input.disabled = true;
+      close.disabled = true;
+      send.textContent = "Sending…";
+      try {
+        await api(`/api/agents/${encodeURIComponent(context.board)}/send`, { subject: `Board ${context.card_id}: ${context.title}`, body: text + "\n\n" + boardContextText(context) });
+      } catch (e) {
+        if (boardReplies.get(id) !== state) { releaseSubmitFocus(submittedFocus); return; }
+        state.error = "Not sent: " + e.message;
+        state.sending = false;
+        paintBoardReplyState(context, state);
+        connectChatComposer(context.board);
+        restoreSubmitFocus(submittedFocus, submittedForm());
+        return;
+      }
+      if (boardReplies.get(id) !== state) { releaseSubmitFocus(submittedFocus); return; }
+      input.value = state.text = "";
+      delete drafts[key];
+      state.sending = false;
+      state.error = "";
+      state.sent = "Sent. You can keep talking here.";
+      paintBoardReplyState(context, state);
+      connectChatComposer(context.board);
+      if (page.id === context.board) page.fresh = true;
+      try { await refresh(); } catch (e) { /* the send settled; normal polling reconnects the board */ }
+      restoreSubmitFocus(submittedFocus, submittedForm());
+    };
+  }
   for (const f of box.querySelectorAll("form.review")) {
     const id = f.dataset.project, input = f.querySelector("textarea"), key = "project:" + id;
     if (input) keepDraft(input, key);
@@ -1073,19 +1426,42 @@ async function renderBoard(id) {
     }
     return;
   }
-  // What the owner writes here stays while it is written.
-  if (!here() || (document.activeElement?.tagName === "TEXTAREA" && pane.contains(document.activeElement))) return;
+  // What the owner writes or sends here stays until that interaction settles.
+  const sending = [...pane.querySelectorAll("form[data-board-reply]")]
+    .some((form) => boardReplies.get(form.dataset.boardReply)?.sending);
+  if (!here() || sending) return;
+  const savedThreadScrolls = boardThreadScrolls(pane);
+  const savedReplyFocus = boardReplyFocus(pane);
+  const savedReviewFocus = savedReplyFocus ? null : projectReviewFocus(pane);
   const reviews = d.projects.filter((p) => p.reviewer === "owner"), projects = d.projects.filter((p) => isOpen(p) && p.reviewer !== "owner");
   const waits = d.cards.filter((c) => c.state === "waiting" && c.waiting_on === "owner");
+  // Once the owner explicitly opens a reply, its saved card context remains available until
+  // Close even if a poll moves the real card out of the owner-waiting set (or out of this page).
+  // Prefer the newest card facts when they are still available, without reopening closed replies.
+  const replyCards = waits.slice(), replyIds = new Set(waits.map((c) => c.card_id));
+  for (const state of boardReplies.values()) {
+    if (!state.open || state.context?.board !== id || replyIds.has(state.context.card_id)) continue;
+    const current = d.cards.find((c) => c.card_id === state.context.card_id);
+    const context = current || state.context;
+    state.context = { ...context };
+    replyCards.push(context);
+    replyIds.add(context.card_id);
+  }
   const shown = new Set(projects.map((p) => p.project_id));
-  const others = d.cards.filter((c) => !shown.has(c.project)), open = others.filter((c) => c.state !== "done" && !waits.includes(c)), done = others.filter((c) => c.state === "done");
+  const others = d.cards.filter((c) => !shown.has(c.project)), open = others.filter((c) => c.state !== "done" && !replyIds.has(c.card_id)), done = others.filter((c) => c.state === "done" && !replyIds.has(c.card_id));
   const over = d.projects.filter((p) => !isOpen(p));
-  const html = forYou(reviews, waits) +
+  const html = forYou(reviews, replyCards) +
     (projects.length ? `<h3>Projects · ${projects.length}</h3>${projects.map((p) => projectCard(p, d)).join("")}` : "") +
     (open.length ? `<h3>${projects.length ? "Other work" : "Work"} · ${open.length}</h3><section class="card">${cardGroups("open", open, 0, d)}</section>` : "") +
-    (projects.length || open.length || reviews.length || waits.length ? "" : emptyState("No open work", `${nameOf(id)} has no open work. Write in the chat to give it some.`)) +
+    (projects.length || open.length || reviews.length || replyCards.length ? "" : emptyState("No open work", `${nameOf(id)} has no open work. Write in the chat to give it some.`)) +
     (over.length || done.length ? foldOf("over:" + id, "fold", "Finished", `<section class="card">${over.length ? `<div class="group"><span>Projects</span><div>${over.map((p) => foldOf(p.project_id, "work", `${esc(p.title)}<span class="sub">${p.state === "dropped" ? "Dropped, " : ""}${esc(when(stamp(p.moved_at)))}</span>`, factList(projectFacts(p)))).join("")}</div></div>` : ""}${done.length ? `<div class="group"><span>Cards</span><div>${done.map((c) => workCard(c, d)).join("")}</div></div>` : ""}</section>`) : "");
-  if (setHtml(pane, html)) bindWork(pane);
+  pane._boardWaits = replyCards;
+  if (setHtml(pane, html)) {
+    bindWork(pane);
+    restoreBoardThreadScrolls(pane, savedThreadScrolls);
+    restoreBoardReplyFocus(pane, savedReplyFocus);
+    restoreProjectReviewFocus(pane, savedReviewFocus);
+  }
 }
 // What happens in a project now, in one line.
 function nowOf(p, d) {
@@ -1119,6 +1495,7 @@ async function renderBoards() {
   // Another view may have replaced the content since: then the kept text says nothing.
   if (!detail.querySelector("#boards")) detail.innerHTML = `<div id="boards"></div>`;
   const box = document.getElementById("boards");
+  box._boardWaits = d.waiting_for_owner;
   if (setHtml(box, html)) bindWork(box);
 }
 
