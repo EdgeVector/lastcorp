@@ -24,7 +24,8 @@ enum Palette {
         Color(hex: 0x98CDE8), Color(hex: 0xED49C5), Color(hex: 0xE77578),
     ]
 
-    /// Agents take the fills in roster order, so the first seven all differ.
+    /// Agents take the fills in roster order, so the first seven all differ. With the four
+    /// shapes there are 28 different avatars.
     static func avatar(tint: Int) -> Color {
         avatars[max(0, tint) % avatars.count]
     }
@@ -120,47 +121,178 @@ enum ChatFormat {
     }
 }
 
-/// An agent's rounded square with its initials. A working agent gets a lime ring and a lime
-/// dot; `surface` is the color behind the avatar, which the dot's border repeats.
+/// The shapes of the agents, drawn in a square of 40 as on the Mac's page (`SHAPES` in
+/// `src/ui.html`). Agents take them in roster order, so an agent has one shape on both.
+enum AgentShape: Int, CaseIterable, Shape {
+    case circle, triangle, star, cloud
+
+    init(tint: Int) {
+        self = Self.allCases[max(0, tint) % Self.allCases.count]
+    }
+
+    /// The point that the shape turns about.
+    var anchor: UnitPoint {
+        self == .triangle ? UnitPoint(x: 0.5, y: 0.6) : .center
+    }
+
+    /// How far below the center the initials sit, as a part of the size.
+    var initialsDrop: CGFloat {
+        switch self {
+        case .circle, .star: 0
+        case .triangle: 0.12
+        case .cloud: 0.06
+        }
+    }
+
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        func arc(_ x: CGFloat, _ y: CGFloat, _ radius: CGFloat, _ from: Double, _ to: Double) {
+            path.addArc(
+                center: CGPoint(x: x, y: y), radius: radius,
+                startAngle: .degrees(from), endAngle: .degrees(to), clockwise: false
+            )
+        }
+        switch self {
+        case .circle:
+            arc(20, 20, 18, 0, 360)
+        case .triangle:
+            path.addLines([CGPoint(x: 20, y: 4), CGPoint(x: 37.5, y: 35), CGPoint(x: 2.5, y: 35)])
+        case .star:
+            path.addLines((0..<10).map { corner in
+                let radius = corner.isMultiple(of: 2) ? 19.5 : 13
+                let angle = Double(corner) * .pi / 5 - .pi / 2
+                return CGPoint(x: 20 + radius * cos(angle), y: 20 + radius * sin(angle))
+            })
+        case .cloud:
+            arc(10.72, 25.5, 8.5, 91.5, 257.6)
+            arc(20.16, 19.98, 11.6, -166.1, -22.2)
+            arc(29.04, 24.71, 9.3, -78.4, 87.1)
+        }
+        path.closeSubpath()
+        return path.applying(
+            CGAffineTransform(translationX: rect.minX, y: rect.minY)
+                .scaledBy(x: rect.width / 40, y: rect.height / 40)
+        )
+    }
+}
+
+/// Where the shape of a working agent is at one moment. It follows the clock, so it does not
+/// jump when the list is drawn again.
+private struct AgentMotion {
+    var turn = 0.0
+    var shift: CGFloat = 0
+    var scale: CGFloat = 1
+
+    static let still = AgentMotion()
+
+    /// A slow movement for each shape. A turning circle would show nothing, so it breathes.
+    static func slow(_ shape: AgentShape, at time: TimeInterval) -> AgentMotion {
+        func wave(_ seconds: Double) -> Double {
+            -cos(time.truncatingRemainder(dividingBy: seconds) / seconds * 2 * .pi)
+        }
+        switch shape {
+        case .circle: return AgentMotion(scale: 0.995 + 0.045 * wave(4))
+        case .triangle: return AgentMotion(turn: 7 * wave(6))
+        // A fifth of a turn brings a star back to where it was.
+        case .star: return AgentMotion(turn: time.truncatingRemainder(dividingBy: 12) * 6)
+        case .cloud: return AgentMotion(shift: 1.8 * wave(5))
+        }
+    }
+
+    /// A short shake every 11 seconds, for each agent at its own time.
+    static func shake(tint: Int, at time: TimeInterval) -> AgentMotion {
+        let part = (time + Double(tint) * 2.3).truncatingRemainder(dividingBy: 11) / 11
+        let marks: [(at: Double, side: Double)] = [
+            (0.93, 0), (0.94, -1), (0.955, 1), (0.97, -1), (0.985, 1), (1, 0),
+        ]
+        guard let next = marks.firstIndex(where: { $0.at > part }), next > 0 else { return still }
+        let (from, to) = (marks[next - 1], marks[next])
+        let side = from.side + (to.side - from.side) * (part - from.at) / (to.at - from.at)
+        return AgentMotion(turn: 5 * side, shift: 1.6 * side)
+    }
+}
+
+/// An agent's shape with its initials. The shape of a working agent moves slowly and gets a
+/// lime ring and a lime dot; `surface` is the color behind the avatar, which the ring's gap
+/// and the dot's border repeat. The initials stay upright.
 struct Avatar: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let agent: ChatAgent
     let size: CGFloat
     var working = false
     var surface = Palette.paper
 
-    private static let ringGap: CGFloat = 3
-    private static let ringWidth: CGFloat = 2.5
-
-    private var radius: CGFloat { size * 0.32 }
+    private var shape: AgentShape { AgentShape(tint: agent.tint) }
 
     var body: some View {
-        RoundedRectangle(cornerRadius: radius, style: .continuous)
-            .fill(Palette.avatar(tint: agent.tint))
-            .frame(width: size, height: size)
-            .overlay(
-                Text(verbatim: agent.initials)
-                    .font(.system(size: size * 0.37, weight: .heavy))
-                    .foregroundStyle(Palette.ink)
-            )
-            .overlay {
-                if working {
-                    let outset = Self.ringGap + Self.ringWidth / 2
-                    RoundedRectangle(cornerRadius: radius + outset, style: .continuous)
-                        .stroke(Palette.lime, lineWidth: Self.ringWidth)
-                        .padding(-outset)
+        Group {
+            if working && !reduceMotion {
+                TimelineView(.animation(minimumInterval: 1 / 30)) { timeline in
+                    let time = timeline.date.timeIntervalSinceReferenceDate
+                    figure
+                        .modifier(Moved(by: .shake(tint: agent.tint, at: time), shape: shape, size: size))
+                        .modifier(Moved(by: .slow(shape, at: time), shape: shape, size: size))
                 }
+            } else {
+                figure
             }
-            .overlay(alignment: .bottomTrailing) {
-                if working {
-                    Circle()
-                        .fill(Palette.lime)
-                        .frame(width: 10, height: 10)
-                        .padding(3)
-                        .background(surface, in: Circle())
-                        .offset(x: 4, y: 4)
-                }
+        }
+        .frame(width: size, height: size)
+        .overlay(
+            Text(verbatim: agent.initials)
+                .font(.system(size: size * 0.33, weight: .heavy))
+                .foregroundStyle(Palette.ink)
+                .offset(y: size * shape.initialsDrop)
+        )
+        .overlay(alignment: .bottomTrailing) {
+            if working {
+                Circle()
+                    .fill(Palette.lime)
+                    .frame(width: 10, height: 10)
+                    .padding(3)
+                    .background(surface, in: Circle())
+                    .offset(x: 4, y: 4)
             }
-            .accessibilityHidden(true)
+        }
+        .accessibilityHidden(true)
+    }
+
+    /// The outlines lie under the fill, the widest first. The fill's own outline rounds its corners.
+    private var figure: some View {
+        ZStack {
+            if working {
+                shape.stroke(Palette.lime, style: outline(14))
+                shape.stroke(surface, style: outline(9))
+            }
+            shape.fill(Palette.avatar(tint: agent.tint))
+            shape.stroke(Palette.avatar(tint: agent.tint), style: outline(4))
+        }
+        .frame(width: size, height: size)
+        // One layer, so a faded row does not show where the outline and the fill overlap.
+        .compositingGroup()
+    }
+
+    private func outline(_ width: CGFloat) -> StrokeStyle {
+        StrokeStyle(lineWidth: width * size / 40, lineJoin: .round)
+    }
+
+    private struct Moved: ViewModifier {
+        let motion: AgentMotion
+        let shape: AgentShape
+        let size: CGFloat
+
+        init(by motion: AgentMotion, shape: AgentShape, size: CGFloat) {
+            self.motion = motion
+            self.shape = shape
+            self.size = size
+        }
+
+        func body(content: Content) -> some View {
+            content
+                .rotationEffect(.degrees(motion.turn), anchor: shape.anchor)
+                .scaleEffect(motion.scale)
+                .offset(x: motion.shift * size / 40)
+        }
     }
 }
 
