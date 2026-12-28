@@ -54,10 +54,32 @@
   .badge { background:var(--lime); color:var(--ink); font-size:11px; font-weight:800; border-radius:10px; padding:1px 7px; flex:none; }
   #tree .row { color:var(--dim); }
   .ghost { height:52px; border-radius:7px; background:var(--charcoal2); opacity:.45; margin:4px 0; }
-  /* An agent's rounded square with its initials. A working agent gets a lime ring and a
-     lime dot; --surface is the color behind the avatar, which the ring's gap repeats. */
+  /* An agent's shape with its initials (a provider has a square). A working agent gets a lime
+     ring and a lime dot; --surface is the color behind the avatar, which the ring's gap repeats. */
   .av { width:var(--size, 36px); height:var(--size, 36px); border-radius:calc(var(--size, 36px) * .16); display:grid; place-items:center; font-size:calc(var(--size, 36px) * .37); font-weight:800; color:var(--ink); flex:none; position:relative; letter-spacing:0; }
-  .av.working { box-shadow:0 0 0 2.5px var(--surface), 0 0 0 5px var(--lime); }
+  .av.shape { border-radius:0; font-size:calc(var(--size, 36px) * .33); }
+  .shape svg { position:absolute; inset:0; width:100%; height:100%; overflow:visible; }
+  .shape path { stroke-width:4; stroke-linejoin:round; }
+  .shape .ring, .shape .gap { display:none; fill:none; }
+  .shape.working .ring { display:inline; stroke:var(--lime); stroke-width:14; }
+  .shape.working .gap { display:inline; stroke:var(--surface); stroke-width:9; }
+  .shape > span { position:relative; }
+  .shape.triangle > span { top:12%; }
+  .shape.cloud > span { top:6%; }
+  /* Only a working agent moves: its shape turns, rocks, drifts or breathes, and shakes now and
+     then. The initials stay upright. setHtml keeps the movement going when the list is drawn again. */
+  .shape g { transform-origin:20px 20px; }
+  .shape.triangle g { transform-origin:20px 24px; }
+  .working.star .move { animation:turn 12s linear infinite; }
+  .working.triangle .move { animation:rock 6s ease-in-out infinite; }
+  .working.cloud .move { animation:drift 5s ease-in-out infinite; }
+  .working.circle .move { animation:breathe 4s ease-in-out infinite; }
+  .shape.working .shake { animation:shake 11s linear infinite; }
+  @keyframes turn { to { transform:rotate(72deg); } }
+  @keyframes rock { 0%, 100% { transform:rotate(-7deg); } 50% { transform:rotate(7deg); } }
+  @keyframes drift { 0%, 100% { transform:translateX(-1.8px); } 50% { transform:translateX(1.8px); } }
+  @keyframes breathe { 0%, 100% { transform:scale(.95); } 50% { transform:scale(1.04); } }
+  @keyframes shake { 0%, 93%, 100% { transform:none; } 94%, 97% { transform:translateX(-1.6px) rotate(-5deg); } 95.5%, 98.5% { transform:translateX(1.6px) rotate(5deg); } }
   .av.working::after, .av.failed::after { content:""; position:absolute; right:-6px; bottom:-6px; width:9px; height:9px; border-radius:50%; background:var(--lime); border:3px solid var(--surface); box-sizing:content-box; }
   .av.failed::after { background:var(--pink); }
   .av.turn::after { animation:beat 1.6s ease-in-out infinite; }
@@ -125,7 +147,7 @@
   .dot.turn { background:var(--lime); box-shadow:0 0 0 1px var(--ink); }
   .pulse { animation:beat 1.6s ease-in-out infinite; }
   @media (prefers-reduced-motion: reduce) {
-    .pulse, .av.turn::after { animation:none; }
+    .pulse, .av.turn::after, .shape.working g { animation:none; }
     button, .did details > summary::before, .switch i { transition:none; }
     button.primary:hover, #send:hover { transform:none; }
   }
@@ -537,7 +559,14 @@ async function renderModels(id) {
 }
 // The avatar colors of LastCorp for iPhone, by the agent's place among the agents that are here.
 const FILLS = ["#d3ff68", "#28dfc5", "#e8b96b", "#b58bf0", "#98cde8", "#ed49c5", "#e77578"];
-// What the lists call each agent and its color. Two agents never show the same short name:
+// The shapes, drawn in a square of 40. Four shapes and seven colors give 28 different avatars.
+const SHAPES = [
+  ["circle", "M20 2a18 18 0 1 1 0 36a18 18 0 1 1 0-36z"],
+  ["triangle", "M20 4L37.5 35H2.5z"],
+  ["star", "M20.0 0.5L27.6 9.5L38.5 14.0L32.4 24.0L31.5 35.8L20.0 33.0L8.5 35.8L7.6 24.0L1.5 14.0L12.4 9.5z"],
+  ["cloud", "M10.5 34a8.5 8.5 0 0 1-1.6-16.8a11.6 11.6 0 0 1 22-1.6a9.3 9.3 0 0 1-1.4 18.4z"],
+];
+// What the lists call each agent, its color and its shape. Two agents never show the same short name:
 // the later one goes by its full name, as on the phone.
 let faces = new Map();
 function setFaces() {
@@ -549,10 +578,11 @@ function setFaces() {
     const short = String(a.short_name || "");
     const free = here && short && !taken.has(short.toLowerCase());
     if (free) taken.add(short.toLowerCase());
-    faces.set(a.id, { label: free ? short : a.name, fill: here ? FILLS[place++ % FILLS.length] : "#b9bfb6" });
+    faces.set(a.id, { label: free ? short : a.name, fill: here ? FILLS[place % FILLS.length] : "#b9bfb6", place });
+    if (here) place++;
   }
 }
-const face = (a) => faces.get(a.id) || { label: a.name, fill: "#b9bfb6" };
+const face = (a) => faces.get(a.id) || { label: a.name, fill: "#b9bfb6", place: 0 };
 // The first letters of the first two words, or the first two letters of the only word.
 function initials(label, id) {
   const words = String(label).split(/[\s\-\/_]+/).map((w) => w.replace(/[^\p{L}]/gu, "")).filter(Boolean);
@@ -562,7 +592,10 @@ const working = (a) => !a.failure && (a.in_turn || a.state === "working");
 function avatar(a) {
   const f = face(a);
   const mark = a.failure ? " failed" : working(a) ? " working" + (a.in_turn ? " turn" : "") : "";
-  return `<span class="av${mark}" style="background:${f.fill}" aria-hidden="true">${esc(initials(f.label, a.id))}</span>`;
+  const [shape, d] = SHAPES[f.place % SHAPES.length];
+  // Each one shakes at its own time.
+  const later = mark.startsWith(" working") ? ` style="animation-delay:-${(f.place * 2.3 % 11).toFixed(1)}s"` : "";
+  return `<span class="av shape ${shape}${mark}" aria-hidden="true"><svg viewBox="0 0 40 40"><g class="move"><g class="shake"${later}><path class="ring" d="${d}"/><path class="gap" d="${d}"/><path d="${d}" fill="${f.fill}" stroke="${f.fill}"/></g></g></svg><span>${esc(initials(f.label, a.id))}</span></span>`;
 }
 const firstLine = (s) => String(s || "").split("\n").find((x) => x.trim()) || "";
 const stamp = (text) => Date.parse(text) / 1000 || 0;
@@ -664,6 +697,8 @@ function dayName(secs) {
 function setHtml(el, html) {
   if (!el || el.dataset.html === html) return false;
   el.innerHTML = el.dataset.html = html;
+  // New elements start their movement at the beginning. One common start keeps it smooth.
+  for (const part of el.querySelectorAll(".shape.working g")) for (const a of part.getAnimations()) a.startTime = 0;
   return true;
 }
 
