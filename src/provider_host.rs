@@ -1707,11 +1707,10 @@ fn validate_screen_action(action: &ScreenAction) -> Result<(), String> {
 
 #[cfg(target_os = "macos")]
 async fn open_screen(state: &ScreenState) -> Result<UnixStream, String> {
-    let mut stream =
-        tokio::time::timeout(Duration::from_secs(2), UnixStream::connect(&state.socket))
-            .await
-            .map_err(|_| "LastCorp screen control is unavailable")?
-            .map_err(|_| "LastCorp screen control is unavailable")?;
+    let stream = tokio::time::timeout(Duration::from_secs(2), UnixStream::connect(&state.socket))
+        .await
+        .map_err(|_| "LastCorp screen control is unavailable")?
+        .map_err(|_| "LastCorp screen control is unavailable")?;
     peer(&stream)?;
     let pid = peer_pid(&stream)?;
     if pid as u32 != state.pid {

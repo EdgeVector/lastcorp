@@ -39,6 +39,10 @@ pub fn build_router(rt: Arc<Runtime>, port: u16) -> Router {
             "/api/settings/ai/providers/{id}/sign-in",
             get(ai_sign_in).post(start_ai_sign_in),
         )
+        .route(
+            "/api/settings/reports",
+            get(crate::feedback::settings).post(crate::feedback::save_settings),
+        )
         .route("/api/agents/{id}", get(agent_view))
         .route("/api/agents/{id}/live", get(live_view))
         .route("/api/agents/{id}/send", post(send))
