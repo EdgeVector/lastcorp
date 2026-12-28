@@ -93,6 +93,9 @@ final class AppModel: ObservableObject {
     private var openAgent: String?
     private var nextConversationOpenGeneration = 0
     private var conversationOpenGenerations: [String: Int] = [:]
+    private var nextConversationLoadRequestGeneration = 0
+    /// Agent id -> the newest conversation read that may publish into its cache.
+    private var conversationLoadRequestGenerations: [String: Int] = [:]
     private var nextConversationLoadGeneration = 0
     /// Agent id -> the agent count represented by its latest successful open load.
     private var loadedAgentCounts: [String: Int] = [:]
@@ -293,6 +296,7 @@ final class AppModel: ObservableObject {
         fileFetches = [:]
         FileCache.removeAll()
         openAgent = nil
+        conversationLoadRequestGenerations = [:]
         registrationError = ""
         helloPresent = false
         reloadOwed = false
@@ -622,21 +626,48 @@ final class AppModel: ObservableObject {
     private func loadConversation(_ agentID: String) async -> Bool {
         guard let database, let thread = chat.thread(agentID) else { return true }
         let openGeneration = openAgent == agentID ? conversationOpenGenerations[agentID] : nil
+        nextConversationLoadRequestGeneration += 1
+        let requestGeneration = nextConversationLoadRequestGeneration
+        conversationLoadRequestGenerations[agentID] = requestGeneration
         do {
             let messages = try await ChatStore.conversation(session: session, database: database, thread: thread)
-            guard self.database == database else { return false }
+            guard self.database == database else { return true }
+            // A newer request is already the required follow-up. Its completion, successful
+            // or failed, owns both cache publication and retry accounting.
+            guard conversationLoadRequestGenerations[agentID] == requestGeneration else { return true }
+            guard chat.thread(agentID)?.sides == thread.sides else {
+                reloadOwed = true
+                return false
+            }
+            if let openGeneration {
+                guard openAgent == agentID,
+                      conversationOpenGenerations[agentID] == openGeneration else { return true }
+            } else {
+                guard openAgent != agentID else {
+                    reloadOwed = true
+                    return false
+                }
+            }
             if conversations[agentID] != messages {
                 conversations[agentID] = messages
             }
-            guard let openGeneration, openAgent == agentID,
-                  conversationOpenGenerations[agentID] == openGeneration,
-                  chat.thread(agentID)?.sides == thread.sides else { return true }
+            guard openGeneration != nil else { return true }
             nextConversationLoadGeneration += 1
             loadedAgentCounts[agentID] = thread.agentCount
             conversationLoadGenerations[agentID] = nextConversationLoadGeneration
             return true
         } catch {
+            guard self.database == database else { return true }
+            guard conversationLoadRequestGenerations[agentID] == requestGeneration else { return true }
+            if let openGeneration {
+                guard openAgent == agentID,
+                      conversationOpenGenerations[agentID] == openGeneration else { return true }
+            } else if openAgent == agentID {
+                reloadOwed = true
+                return false
+            }
             lastError = error.localizedDescription
+            reloadOwed = true
             return false
         }
     }
