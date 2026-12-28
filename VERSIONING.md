@@ -319,3 +319,7 @@ The provider host finishes a run receipt that its turn left unfinished because t
 ## 0.22.3
 
 When the provider host takes no turns, the notice now gives the host's actual reason: another version is changing over, an earlier turn could not confirm that its model program stopped, an earlier action or the starting LastCorp cannot be accounted for, or it is finishing its turns before it stops. Before, every such case read "draining or changing versions". Schemas, dependencies and stored records are unchanged.
+
+## 0.22.4
+
+Isolated Anti Gravity turns reuse the host's existing authentication while keeping their per-turn Gemini directory. Provider order, model selection, employee responsibilities, ownership, schedules, short names, fallbacks and safety boundaries are unchanged. Schemas, dependencies and stored records are unchanged.
