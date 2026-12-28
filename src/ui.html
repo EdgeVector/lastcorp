@@ -84,11 +84,23 @@
   .av.failed::after { background:var(--pink); }
   .av.turn::after { animation:beat 1.6s ease-in-out infinite; }
   @keyframes beat { 50% { transform:scale(.72); } }
-  #tools { display:grid; grid-template-columns:1fr 1fr; gap:2px; padding:8px 10px 12px; border-top:1px solid var(--charcoal3); }
-  #tools button, #tools a { display:flex; align-items:center; gap:9px; border:0; border-radius:5px; padding:8px 10px; background:transparent; color:var(--dim); font-size:13px; text-decoration:none; text-align:left; transition:none; }
+  /* One small row: the company's pages at the left, the AI providers at the right. */
+  #tools { display:flex; align-items:center; gap:1px; padding:3px 8px; border-top:1px solid var(--charcoal3); }
+  #tools button, #tools a { position:relative; display:grid; place-items:center; flex:none; width:22px; height:22px; border:0; border-radius:5px; padding:0; background:transparent; color:var(--dim); transition:none; }
   #tools button:hover, #tools a:hover, #tools .sel { background:var(--charcoal2); color:var(--paper); }
-  #tools svg { width:16px; height:16px; flex:none; fill:none; stroke:currentColor; stroke-width:1.6; stroke-linecap:round; stroke-linejoin:round; }
-  #tools .badge { margin-left:auto; }
+  #tools svg { width:14px; height:14px; fill:none; stroke:currentColor; stroke-width:1.6; stroke-linecap:round; stroke-linejoin:round; }
+  #tools .label { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); white-space:nowrap; }
+  #tools .badge { position:absolute; top:-2px; right:-3px; min-width:12px; padding:0 3px; border-radius:6px; font-size:9px; line-height:12px; text-align:center; pointer-events:none; }
+  /* The light of a provider: green is available, a check on the green is in use, red is
+     signed out or out of credits, and a gray ring is not connected. */
+  #aiLights { display:flex; gap:1px; margin-left:auto; }
+  #aiLights i { position:absolute; right:1px; bottom:1px; width:7px; height:7px; border-radius:50%; background:var(--charcoal); border:1.5px solid #8b938d; box-shadow:0 0 0 1.5px var(--charcoal); }
+  #aiLights .available i { background:#35d07f; border-color:#35d07f; }
+  #aiLights .down i { background:#ff5148; border-color:#ff5148; }
+  #aiLights .off svg { opacity:.5; }
+  #aiLights .active i { right:-1px; bottom:-1px; width:11px; height:11px; border:0; display:grid; place-items:center; }
+  #aiLights .active { color:var(--paper); }
+  #aiLights i svg { width:9px; height:9px; stroke:var(--ink); stroke-width:2.6; }
   #side :focus-visible { outline:2px solid var(--lime); outline-offset:1px; }
 
   #pane { display:flex; flex-direction:column; min-width:0; min-height:0; }
@@ -306,7 +318,6 @@
   #chatContext .row { justify-content:space-between; }
   #chatContext button { padding:3px 10px; font-size:12px; }
   #tools button[aria-expanded="true"] { background:var(--charcoal2); color:var(--paper); }
-  @media (min-width: 901px) { #bugBtn { grid-column:1 / -1; } }
   #feedback { position:fixed; inset:0; z-index:20; display:grid; place-items:center; padding:24px; background:#181b1966; }
   #feedback[hidden], #feedback [hidden] { display:none !important; }
   #fb-panel { width:min(520px, 100%); max-height:min(88vh, 840px); overflow:auto; background:var(--card); border:1px solid var(--line); border-radius:9px; padding:20px 22px; box-shadow:0 18px 60px #181b1955; }
@@ -331,7 +342,7 @@
   #fb-send:disabled { opacity:.6; cursor:progress; transform:none; }
   .fbTrap { position:absolute; left:-9999px; width:1px; height:1px; opacity:0; pointer-events:none; }
   @media (max-width: 900px) { .line1 { grid-template-columns:auto minmax(0,1fr); } .line1 .state { grid-column:2; } #boardPane { padding:16px; } }
-  @media (max-width: 900px) { main { grid-template-columns:minmax(0,1fr); grid-template-rows:auto minmax(0,1fr); } #side { max-height:44vh; } #sideHead { padding:12px 14px 8px; } #side h1 { font-size:22px; margin-bottom:8px; } .models { grid-template-columns:minmax(0,1fr); gap:8px; } #tools { grid-template-columns:repeat(7, minmax(max-content,1fr)); padding:6px 8px; overflow-x:auto; } #tools button, #tools a { min-width:0; white-space:nowrap; } #detail { padding:20px; } #talk, #write { padding-left:16px; padding-right:16px; } #chatContext { margin-left:16px; margin-right:16px; } #feedback { padding:14px; } }
+  @media (max-width: 900px) { main { grid-template-columns:minmax(0,1fr); grid-template-rows:auto minmax(0,1fr); } #side { max-height:44vh; } #sideHead { padding:12px 14px 8px; } #side h1 { font-size:22px; margin-bottom:8px; } .models { grid-template-columns:minmax(0,1fr); gap:8px; } #detail { padding:20px; } #talk, #write { padding-left:16px; padding-right:16px; } #chatContext { margin-left:16px; margin-right:16px; } #feedback { padding:14px; } }
 </style>
 </head>
 <body>
@@ -344,13 +355,14 @@
     </header>
     <div id="tree"><div class="ghost"></div><div class="ghost"></div><div class="ghost"></div><div class="ghost"></div></div>
     <nav id="tools" aria-label="The company's pages">
-      <button id="inboxBtn" type="button"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="3" width="13" height="10" rx="2"/><path d="m2 4.5 6 4.5 6-4.5"/></svg><span>Inbox</span><span class="badge" id="inboxCount" hidden></span></button>
-      <button id="boardsBtn" type="button"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="2.5" width="3.6" height="11" rx="1"/><rect x="6.2" y="2.5" width="3.6" height="7" rx="1"/><rect x="10.9" y="2.5" width="3.6" height="9" rx="1"/></svg><span>Work</span></button>
-      <a href="/files" target="_blank" rel="noopener"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 4.5a1 1 0 0 1 1-1h3l1.5 1.7h6.5a1 1 0 0 1 1 1v6.3a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1z"/></svg><span>Files</span></a>
-      <button id="charterBtn" type="button"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 1.5h5.5L12.5 4.5v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-11a1 1 0 0 1 1-1z"/><path d="M5.5 7.5h5M5.5 10.5h5"/></svg><span>Charter</span></button>
-      <button id="phoneBtn" type="button"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="4" y="1.5" width="8" height="13" rx="2"/><path d="M7.2 12.2h1.6"/></svg><span>Phone</span></button>
-      <button id="settingsBtn" type="button"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 4.5h6M11.5 4.5h3M1.5 11.5h3M8.5 11.5h6"/><circle cx="9.5" cy="4.5" r="2"/><circle cx="6.5" cy="11.5" r="2"/></svg><span>AI Settings</span></button>
-      <button id="bugBtn" type="button" aria-label="Report a bug" aria-expanded="false" aria-controls="feedback" title="Report a bug, with a snapshot of LastCorp's state"><svg viewBox="0 0 18 18" aria-hidden="true"><path d="M6.6 5.2a2.4 2.4 0 0 1 4.8 0"/><rect x="5.4" y="5.2" width="7.2" height="9.3" rx="3.6"/><path d="M9 8v6.5M5.4 8.4 2.8 7M5.4 10.6H2.4M5.6 12.8 3 14.4M12.6 8.4 15.2 7M12.6 10.6h3M12.4 12.8 15 14.4M6.8 3.4 5.8 2.2M11.2 3.4l1-1.2"/></svg><span>Bug Report</span></button>
+      <button id="inboxBtn" type="button" title="Inbox"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="3" width="13" height="10" rx="2"/><path d="m2 4.5 6 4.5 6-4.5"/></svg><span class="label">Inbox</span><span class="badge" id="inboxCount" hidden></span></button>
+      <button id="boardsBtn" type="button" title="Work"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="2.5" width="3.6" height="11" rx="1"/><rect x="6.2" y="2.5" width="3.6" height="7" rx="1"/><rect x="10.9" y="2.5" width="3.6" height="9" rx="1"/></svg><span class="label">Work</span></button>
+      <a href="/files" title="Files" target="_blank" rel="noopener"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 4.5a1 1 0 0 1 1-1h3l1.5 1.7h6.5a1 1 0 0 1 1 1v6.3a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1z"/></svg><span class="label">Files</span></a>
+      <button id="charterBtn" type="button" title="Charter"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 1.5h5.5L12.5 4.5v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-11a1 1 0 0 1 1-1z"/><path d="M5.5 7.5h5M5.5 10.5h5"/></svg><span class="label">Charter</span></button>
+      <button id="phoneBtn" type="button" title="Phone"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="4" y="1.5" width="8" height="13" rx="2"/><path d="M7.2 12.2h1.6"/></svg><span class="label">Phone</span></button>
+      <button id="settingsBtn" type="button" title="AI Settings"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 4.5h6M11.5 4.5h3M1.5 11.5h3M8.5 11.5h6"/><circle cx="9.5" cy="4.5" r="2"/><circle cx="6.5" cy="11.5" r="2"/></svg><span class="label">AI Settings</span></button>
+      <button id="bugBtn" type="button" aria-label="Report a bug" aria-expanded="false" aria-controls="feedback" title="Report a bug, with a snapshot of LastCorp's state"><svg viewBox="0 0 18 18" aria-hidden="true"><path d="M6.6 5.2a2.4 2.4 0 0 1 4.8 0"/><rect x="5.4" y="5.2" width="7.2" height="9.3" rx="3.6"/><path d="M9 8v6.5M5.4 8.4 2.8 7M5.4 10.6H2.4M5.6 12.8 3 14.4M12.6 8.4 15.2 7M12.6 10.6h3M12.4 12.8 15 14.4M6.8 3.4 5.8 2.2M11.2 3.4l1-1.2"/></svg><span class="label">Bug Report</span></button>
+      <div id="aiLights" role="group" aria-label="AI providers"></div>
     </nav>
   </div>
   <div id="pane">
@@ -1936,6 +1948,38 @@ const AI_TIERS = [["fast", "Fast"], ["normal", "Standard"], ["hard", "Deep reaso
 const aiName = (p) => AI_NAMES[p.provider_id]?.[0] || p.display_name;
 const aiPath = (p, rest = "") => `/api/settings/ai/providers/${encodeURIComponent(p.provider_id)}${rest}`;
 const aiReady = (p) => p.configurable && p.enabled && p.authenticated !== "no" && !p.unavailable && p.healthy === "last_known_ready";
+// The provider lights beside the page icons. The server reads them from its last known state.
+const AI_MARKS = {
+  codex: '<path d="M8 1.6 13.6 4.8v6.4L8 14.4 2.4 11.2V4.8z"/><path d="m5.6 6.2 2 1.8-2 1.8M8.8 10h2"/>',
+  claude: '<path d="M8 1.8v12.4M1.8 8h12.4M3.6 3.6l8.8 8.8M12.4 3.6l-8.8 8.8"/>',
+  agy: '<path d="M2.2 13.4C5 13.4 5.4 2.6 8 2.6s3 10.8 5.8 10.8"/><path d="M5.6 9.6h4.8"/>',
+  grok: '<path d="M11.2 3.6A5.4 5.4 0 0 0 3.8 11.2M4.8 12.4A5.4 5.4 0 0 0 12.2 4.8M2.4 13.8 13.6 2.2"/>',
+};
+const AI_WHY = {
+  off: "Off", not_set_up: "Not set up", missing_binary: "Not installed", needs_full_access: "Needs full access to this computer",
+  auth_error: "Not signed in", exhausted: "Out of credits", rate_limited: "At its rate limit", transient_errors: "Not answering",
+};
+let lights = null, lightsRequest = 0;
+function paintLights() {
+  setHtml(document.getElementById("aiLights"), (lights || []).map((p) => {
+    const name = aiName(p), until = p.until && Date.parse(p.until) / 1000;
+    const what = p.state === "available" ? (p.active ? "In use" : "Available") : AI_WHY[p.reason] || "Not known to be ready";
+    const text = `${name}: ${what}${until ? `, until ${day(until)}${clock(until)}` : ""}`;
+    return `<button type="button" class="${p.state === "available" ? "available" : p.state === "down" ? "down" : "off"}${p.active ? " active" : ""}" title="${esc(text)}" aria-label="${esc(text)}"><svg viewBox="0 0 16 16" aria-hidden="true">${AI_MARKS[p.provider_id] || '<circle cx="8" cy="8" r="5.5"/>'}</svg><i aria-hidden="true">${p.active ? '<svg viewBox="0 0 16 16"><path d="m3.5 8.5 3 3 6-7"/></svg>' : ""}</i></button>`;
+  }).join(""));
+}
+async function pollLights() {
+  if (document.hidden) return;
+  const request = ++lightsRequest;
+  try {
+    const data = await api("/api/ai/status");
+    if (request === lightsRequest) lights = data.providers;
+  } catch (e) {
+    // An old light must not pass for a current one.
+    if (request === lightsRequest) lights = lights?.map((p) => ({ ...p, state: "off", active: false, reason: "", until: "" })) || null;
+  }
+  paintLights();
+}
 function aiState(p, inUse) {
   if (!p.configured) return ["alert", p.unavailable || "Not set up"];
   if (!p.enabled) return ["", "Off · employees do not use it"];
@@ -2029,6 +2073,7 @@ async function aiSave(send, done) {
   }
   ai.busy = false;
   paintSettings();
+  pollLights();
 }
 function aiAct(id, act) {
   const p = ai.data.providers.find((x) => x.provider_id === id), name = aiName(p);
@@ -2057,6 +2102,7 @@ async function aiSignIn(p) {
   ai.signing.delete(id);
   ai.at = 0;
   if (view.kind === "settings") await render();
+  pollLights();
 }
 async function render() {
   // Leaving the Phone view drops the code.
@@ -2160,7 +2206,9 @@ document.getElementById("inboxBtn").onclick = () => openUtility("inbox");
 document.getElementById("boardsBtn").onclick = () => openUtility("boards");
 document.getElementById("charterBtn").onclick = () => openUtility("charter");
 document.getElementById("phoneBtn").onclick = () => openUtility("phone");
-document.getElementById("settingsBtn").onclick = () => { ai.at = 0; ai.note = ""; openUtility("settings"); };
+const openSettings = () => { ai.at = 0; ai.note = ""; openUtility("settings"); };
+document.getElementById("settingsBtn").onclick = openSettings;
+document.getElementById("aiLights").onclick = (e) => { if (e.target.closest("button")) openSettings(); };
 
 // Sanitized state snapshot and two-part bug reporting (automatic self-watch + Bug Report button).
 function feedbackWhere() {
@@ -2692,6 +2740,9 @@ const captureWatchState = () => captureState();
 
 refresh();
 setInterval(() => { if (!refreshing) refresh(); }, 3000);
+pollLights();
+setInterval(pollLights, 10000);
+document.addEventListener("visibilitychange", pollLights);
 setInterval(pollLive, 1000);
 setInterval(pollPhone, 2000);
 setInterval(phoneLeft, 1000);
