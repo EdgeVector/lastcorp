@@ -8,6 +8,7 @@ use crate::time_util::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::env;
 use std::path::Path;
 use std::process::Stdio;
@@ -140,6 +141,10 @@ pub struct CodexModel {
 static CODEX_CATALOG: std::sync::Mutex<Option<(Instant, Vec<CodexModel>)>> =
     std::sync::Mutex::new(None);
 
+/// The page starts the sign-in through the provider host. An agent must not start one: the
+/// listener that takes the browser's answer would end with the agent's turn.
+const NOT_SIGNED_IN: &str = "Not signed in · the owner signs in on the AI Settings page";
+
 const AUTH_CHECK_CACHE_TTL: Duration = Duration::from_secs(15);
 const UNKNOWN_AUTH_CHECK_CACHE_TTL: Duration = Duration::from_secs(2);
 static AGY_AUTH_CHECK_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -161,10 +166,19 @@ fn cached_agy_sign_in() -> Option<SignIn> {
         .map(|(_, sign_in)| sign_in)
 }
 
+/// The owner has just finished a sign-in: the next check must not reuse the answer before it.
+/// A check that is still running stores its answer first, so this waits for it.
+pub(crate) async fn forget_sign_in_answers() {
+    let _running = AGY_AUTH_CHECK_LOCK.lock().await;
+    if let Ok(mut cache) = AGY_AUTH_CHECK_CACHE.lock() {
+        *cache = None;
+    }
+}
+
 fn agy_sign_in_note(sign_in: SignIn) -> &'static str {
     match sign_in {
         SignIn::Yes => "Antigravity sign-in found",
-        SignIn::No => "Not signed in · run `agy login`",
+        SignIn::No => NOT_SIGNED_IN,
         SignIn::Unknown => "Antigravity did not answer its sign-in check",
     }
 }
@@ -580,11 +594,11 @@ impl AgentRouter {
     /// Owner-facing configuration. This is deliberately separate from `/api/models`, whose
     /// answer is only the identity selected by calls that are active right now.
     ///
-    /// ProviderCredit does not prove where an executable came from, and an unknown zero-token
-    /// authentication check preserves the last known dispatch state. Those two facts are
-    /// therefore reported as unknown here instead of being inferred from `binary_path` or
-    /// `credit_status`.
+    /// The sign-in of each provider is asked now. ProviderCredit does not prove where an
+    /// executable came from, so that is reported as unknown instead of being inferred from
+    /// `binary_path`.
     pub async fn settings_view(&self) -> Result<Value, LastDbError> {
+        let sign_ins = self.refresh_zero_token_auth_inner(false).await?;
         let rows = self.db.read_all_in_schema(SCHEMA_PROVIDER_CREDIT).await?;
         let catalog = codex_catalog().await;
         let catalog_choices: Vec<String> = catalog
@@ -666,8 +680,7 @@ impl AgentRouter {
                 "display_name": seed.display_name,
                 "configured": true,
                 "installed": "unknown",
-                "authenticated": "unknown",
-                "authentication_note": "No fresh authentication result is available in this view",
+                "authenticated": sign_ins.get(seed.id).map_or("unknown", |answer| answer.word()),
                 "adapter_supported": adapter_supported,
                 "healthy": healthy,
                 "health_basis": "last_known_dispatch_state",
@@ -716,7 +729,7 @@ impl AgentRouter {
 
         Ok(json!({
             "providers": providers,
-            "authentication_fresh": false,
+            "authentication_fresh": true,
             "installation_provenance_available": false,
         }))
     }
@@ -988,9 +1001,28 @@ impl AgentRouter {
     async fn refresh_zero_token_auth_inner(
         &self,
         stop_after_first_ready: bool,
-    ) -> Result<(), LastDbError> {
+    ) -> Result<HashMap<String, SignIn>, LastDbError> {
         let rows = self.list_providers().await?;
         let now = now_rfc3339();
+        let mut answers = HashMap::new();
+        // A check of every provider asks them side by side; the page waits for this.
+        let mut checks = tokio::task::JoinSet::new();
+        let mut checked = HashMap::new();
+        if !stop_after_first_ready {
+            for row in &rows {
+                if let Some(id) = row["provider_id"].as_str().map(str::to_string) {
+                    checks.spawn(async move {
+                        let answer = check_provider_auth_zero_token(&id).await;
+                        (id, answer)
+                    });
+                }
+            }
+            while let Some(done) = checks.join_next().await {
+                if let Ok((id, answer)) = done {
+                    checked.insert(id, answer);
+                }
+            }
+        }
 
         for row in rows {
             let pid = row
@@ -1001,7 +1033,11 @@ impl AgentRouter {
             if pid.is_empty() {
                 continue;
             }
-            let (bin_path, sign_in, auth_note) = check_provider_auth_zero_token(&pid).await;
+            let (bin_path, sign_in, auth_note) = match checked.remove(&pid) {
+                Some(answer) => answer,
+                None => check_provider_auth_zero_token(&pid).await,
+            };
+            answers.insert(pid.clone(), sign_in);
             if sign_in == SignIn::Unknown {
                 // Keep the last known state. A turn that then starts without a sign-in fails
                 // with the program's own answer, and that is what gets recorded.
@@ -1011,74 +1047,112 @@ impl AgentRouter {
             let auth_ok = sign_in == SignIn::Yes;
             let has_bin = !bin_path.is_empty();
 
-            self.db
-                .upsert_with(SCHEMA_PROVIDER_CREDIT, &pid, None, |existing| {
-                    let mut rec = existing
-                        .map(|e| e.record.clone())
-                        .unwrap_or_else(|| json!({}));
-                    let cur_status = rec["credit_status"]
-                        .as_str()
-                        .unwrap_or("auth_ready")
-                        .to_string();
-                    let cooldown = rec["cooldown_until"].as_str().unwrap_or("");
-                    let cooldown_expired =
-                        parse_rfc3339_secs(cooldown).is_some() && cooldown <= now.as_str();
-                    let manual_disabled = is_manually_disabled(&rec);
-                    let preserved_note = |msg: &str| {
-                        if manual_disabled {
-                            stamp_manual_disabled_tag("", Some(msg))
-                        } else {
-                            msg.to_string()
-                        }
-                    };
-                    rec["binary_path"] = json!(bin_path);
-                    if !has_bin {
-                        rec["credit_status"] = json!("missing_binary");
-                        rec["remaining_note"] = json!(preserved_note("Binary not found"));
-                    } else if !auth_ok {
-                        rec["credit_status"] = json!("auth_error");
-                        rec["last_error"] = json!(auth_note);
-                        rec["remaining_note"] = json!(preserved_note(&auth_note));
-                    } else if (has_health_backoff(&cur_status) && cooldown_expired)
-                        || cur_status == "missing_binary"
-                        || cur_status == "auth_error"
-                    {
-                        rec["credit_status"] = json!("auth_ready");
-                        rec["last_error"] = json!("");
-                        rec["remaining_note"] = json!(preserved_note(&auth_note));
+            let observed = |existing: Option<&Value>| {
+                let mut rec = existing.cloned().unwrap_or_else(|| json!({}));
+                let cur_status = rec["credit_status"]
+                    .as_str()
+                    .unwrap_or("auth_ready")
+                    .to_string();
+                let cooldown = rec["cooldown_until"].as_str().unwrap_or("");
+                let cooldown_expired =
+                    parse_rfc3339_secs(cooldown).is_some() && cooldown <= now.as_str();
+                let manual_disabled = is_manually_disabled(&rec);
+                let preserved_note = |msg: &str| {
+                    if manual_disabled {
+                        stamp_manual_disabled_tag("", Some(msg))
+                    } else {
+                        msg.to_string()
                     }
-                    // Signing back in does not end an outstanding provider cooldown.
-                    if has_bin && auth_ok && cooldown_expired {
-                        rec["cooldown_until"] = json!("");
-                    }
-                    if pid == "agy" && should_auto_enable_agy(&rec, has_bin && auth_ok) {
-                        rec["enabled"] = json!("true");
-                    }
-                    rec
-                })
-                .await?;
-            if stop_after_first_ready {
-                let refreshed = self
-                    .db
-                    .read_one(SCHEMA_PROVIDER_CREDIT, &pid, None)
-                    .await?
-                    .map(|row| row.record)
-                    .unwrap_or_default();
-                if agent_cli_refusal(&pid).is_none()
-                    && matches!(
-                        provider_readiness(&refreshed, &now),
-                        OperationalReadiness::Ready
-                    )
+                };
+                rec["binary_path"] = json!(bin_path);
+                if !has_bin {
+                    rec["credit_status"] = json!("missing_binary");
+                    rec["remaining_note"] = json!(preserved_note("Binary not found"));
+                } else if !auth_ok {
+                    rec["credit_status"] = json!("auth_error");
+                    rec["last_error"] = json!(auth_note);
+                    rec["remaining_note"] = json!(preserved_note(&auth_note));
+                } else if (has_health_backoff(&cur_status) && cooldown_expired)
+                    || cur_status == "missing_binary"
+                    || cur_status == "auth_error"
                 {
-                    return Ok(());
+                    rec["credit_status"] = json!("auth_ready");
+                    rec["last_error"] = json!("");
+                    rec["remaining_note"] = json!(preserved_note(&auth_note));
                 }
+                // Signing back in does not end an outstanding provider cooldown.
+                if has_bin && auth_ok && cooldown_expired {
+                    rec["cooldown_until"] = json!("");
+                }
+                if pid == "agy" && should_auto_enable_agy(&rec, has_bin && auth_ok) {
+                    rec["enabled"] = json!("true");
+                }
+                rec
+            };
+            // Write only a change. A rewrite of the same record gives it a new revision, and
+            // the settings page then cannot save what the owner chose.
+            let stored = self.db.read_one(SCHEMA_PROVIDER_CREDIT, &pid, None).await?;
+            let mut refreshed = stored.map(|row| row.record).unwrap_or_default();
+            if refreshed.is_null() || observed(Some(&refreshed)) != refreshed {
+                refreshed = self
+                    .db
+                    .upsert_with(SCHEMA_PROVIDER_CREDIT, &pid, None, |existing| {
+                        observed(existing.map(|row| &row.record))
+                    })
+                    .await?
+                    .0
+                    .record;
+            }
+            if stop_after_first_ready
+                && agent_cli_refusal(&pid).is_none()
+                && matches!(
+                    provider_readiness(&refreshed, &now),
+                    OperationalReadiness::Ready
+                )
+            {
+                return Ok(answers);
             }
         }
-        Ok(())
+        Ok(answers)
     }
 
     pub async fn refresh_zero_token_auth(&self) -> Result<(), LastDbError> {
-        self.refresh_zero_token_auth_inner(false).await
+        self.refresh_zero_token_auth_inner(false).await.map(|_| ())
+    }
+
+    /// Put one provider first, whatever else changes its record at the same time.
+    pub async fn use_first(&self, provider_id: &str) -> Result<Value, LastDbError> {
+        let first = [provider_id.to_string()];
+        let mut tries = 0;
+        loop {
+            match self.set_order(&first).await {
+                Ok(_) => return self.settings_view().await,
+                // A turn that ends writes its provider's counters. Read again and repeat.
+                Err(error) if error.code == "provider_order_changed" && tries < 4 => tries += 1,
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// Start the owner's sign-in to a provider, or read how it goes.
+    pub async fn sign_in(&self, action: &str, provider_id: &str) -> Result<Value, LastDbError> {
+        let refuse = |status, code: &str, message: String| LastDbError {
+            status,
+            code: code.into(),
+            message,
+            index: None,
+            reason: None,
+        };
+        if !DEFAULT_PROVIDERS.iter().any(|seed| seed.id == provider_id) {
+            return Err(refuse(
+                404,
+                "provider_not_configured",
+                format!("{provider_id} is not an AI provider that LastCorp knows"),
+            ));
+        }
+        crate::provider_host::sign_in(action, provider_id)
+            .await
+            .map_err(|why| refuse(503, "provider_sign_in_unavailable", why))
     }
 
     pub async fn sync_from_db(&self) -> Result<Vec<Value>, LastDbError> {
@@ -1926,13 +2000,55 @@ pub(crate) async fn resolve_claude_oauth_token() -> Option<String> {
 /// What a program says about its sign-in. A check that gives no answer in time says nothing
 /// about the account: a busy computer is enough to cause it.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum SignIn {
+pub(crate) enum SignIn {
     Yes,
     No,
     Unknown,
 }
 
+impl SignIn {
+    pub(crate) fn word(self) -> &'static str {
+        match self {
+            SignIn::Yes => "yes",
+            SignIn::No => "no",
+            SignIn::Unknown => "unknown",
+        }
+    }
+}
+
+/// Whether a provider has a sign-in, asked where its turns run.
+///
+/// Antigravity and Claude Code keep their sign-in in the keychain, which LastDB's app sandbox
+/// does not let this process or its children read. Asked from inside the sandbox, a signed-in
+/// program answers "not signed in". So the provider host, which starts the turns outside the
+/// sandbox, asks. Without its answer the state is unknown, never "not signed in".
 async fn check_provider_auth_zero_token(provider_id: &str) -> (String, SignIn, String) {
+    let Some(bin) = resolve_binary_path(provider_id) else {
+        return (String::new(), SignIn::No, "CLI binary missing".to_string());
+    };
+    if !crate::provider_host::actually_sandboxed().unwrap_or(false) {
+        return check_sign_in_here(provider_id).await;
+    }
+    match crate::provider_host::sign_in("check", provider_id).await {
+        Ok(answer) => {
+            let sign_in = match answer["sign_in"].as_str() {
+                Some("yes") => SignIn::Yes,
+                Some("no") => SignIn::No,
+                _ => SignIn::Unknown,
+            };
+            let note = answer["note"].as_str().unwrap_or("").to_string();
+            (bin, sign_in, note)
+        }
+        Err(why) => (
+            bin,
+            SignIn::Unknown,
+            format!("The provider host did not check the sign-in of {provider_id}: {why}"),
+        ),
+    }
+}
+
+/// Ask the program itself, in this process's own surroundings.
+pub(crate) async fn check_sign_in_here(provider_id: &str) -> (String, SignIn, String) {
     let Some(bin) = resolve_binary_path(provider_id) else {
         return (String::new(), SignIn::No, "CLI binary missing".to_string());
     };
@@ -2029,7 +2145,7 @@ async fn check_provider_auth_zero_token(provider_id: &str) -> (String, SignIn, S
                     Ok(Ok(out)) if out.status.success() => {
                         (SignIn::Yes, "Antigravity sign-in found")
                     }
-                    Ok(Ok(_)) => (SignIn::No, "Not signed in · run `agy login`"),
+                    Ok(Ok(_)) => (SignIn::No, NOT_SIGNED_IN),
                     _ => (
                         SignIn::Unknown,
                         "Antigravity did not answer its sign-in check",
@@ -2053,11 +2169,7 @@ async fn check_provider_auth_zero_token(provider_id: &str) -> (String, SignIn, S
                     if said["isAuthenticated"] == true {
                         (bin, SignIn::Yes, "Grok Build sign-in found".to_string())
                     } else {
-                        (
-                            bin,
-                            SignIn::No,
-                            "Not signed in · run `grok login`".to_string(),
-                        )
+                        (bin, SignIn::No, NOT_SIGNED_IN.to_string())
                     }
                 }
                 _ => (

@@ -42,6 +42,9 @@ const LABEL: &str = "com.lastdb.lastcorp.provider-host";
 const MAX_COORDINATORS: usize = 256;
 /// The kind of a frame that carries one step of a turn that is still running.
 const PROGRESS: &str = "progress";
+const SIGN_IN: &str = "sign_in";
+/// How long the owner has to finish a sign-in in the browser.
+const SIGN_IN_PATIENCE: Duration = Duration::from_secs(600);
 #[cfg(target_os = "macos")]
 const SCREEN_PROTOCOL: u32 = 1;
 #[cfg(target_os = "macos")]
@@ -1921,10 +1924,10 @@ async fn native_call(operation: &str, payload: Value) -> Result<Value, String> {
     };
     write_frame(&mut stream, &request).await?;
     let response: Reply = tokio::time::timeout(
-        Duration::from_secs(if operation == "provider_outcome" {
-            5
-        } else {
-            1800
+        Duration::from_secs(match operation {
+            "provider_outcome" => 5,
+            SIGN_IN => 12,
+            _ => 1800,
         }),
         read_frame(&mut stream),
     )
@@ -1936,6 +1939,118 @@ async fn native_call(operation: &str, payload: Value) -> Result<Value, String> {
         "native_error" => Err(response.text),
         _ => Err("Native effect outcome is unknown; observe its durable receipt".into()),
     }
+}
+
+/// Ask the host about the owner's sign-in to one provider (`check`), or start it (`start`).
+pub async fn sign_in(action: &str, provider: &str) -> Result<Value, String> {
+    native_call(SIGN_IN, json!({"action": action, "provider": provider})).await
+}
+
+/// The maker's own sign-in command. It opens the maker's page in the browser, waits on this
+/// computer for the browser's answer, and ends by itself.
+fn sign_in_command(provider: &str) -> Option<&'static [&'static str]> {
+    match provider {
+        "codex" | "agy" | "grok" => Some(&["login"]),
+        "claude" => Some(&["auth", "login"]),
+        _ => None,
+    }
+}
+
+/// How the last sign-in of each provider goes. The host owns the command, so it outlives the
+/// page and every agent's turn, and a second request joins the one that is open.
+#[derive(Clone)]
+enum SignInRun {
+    Open,
+    Ended(String),
+}
+static SIGN_INS: Mutex<BTreeMap<String, SignInRun>> = Mutex::new(BTreeMap::new());
+
+fn sign_in_run(provider: &str) -> Option<SignInRun> {
+    SIGN_INS.lock().ok()?.get(provider).cloned()
+}
+
+async fn owner_sign_in(
+    payload: &Value,
+    accepting: &Mutex<bool>,
+    active: &Arc<AtomicUsize>,
+) -> Result<Value, String> {
+    let provider = payload["provider"].as_str().unwrap_or("");
+    let command = sign_in_command(provider).ok_or("LastCorp does not know this AI provider")?;
+    // Read before the check: a sign-in that ends during it is then still reported as open, and
+    // the next request gets the answer after it.
+    let was_open = matches!(sign_in_run(provider), Some(SignInRun::Open));
+    let (binary, answer, note) = crate::router::check_sign_in_here(provider).await;
+    let signed_in = answer == crate::router::SignIn::Yes;
+    match payload["action"].as_str() {
+        Some("check") => {}
+        // With a sign-in there is nothing to open.
+        Some("start") if signed_in => {}
+        Some("start") if binary.is_empty() => {
+            return Err("This program is not installed on this Mac".into())
+        }
+        Some("start") => start_sign_in(provider, &binary, command, accepting, active)?,
+        _ => return Err("Unknown sign-in action".into()),
+    }
+    let run = sign_in_run(provider);
+    Ok(json!({
+        "sign_in": answer.word(),
+        "note": note,
+        "open": !signed_in && (was_open || matches!(run, Some(SignInRun::Open))),
+        "problem": match run {
+            Some(SignInRun::Ended(why)) if !signed_in => why,
+            _ => String::new(),
+        },
+    }))
+}
+
+fn start_sign_in(
+    provider: &str,
+    binary: &str,
+    command: &[&str],
+    accepting: &Mutex<bool>,
+    active: &Arc<AtomicUsize>,
+) -> Result<(), String> {
+    let admission = accepting
+        .lock()
+        .map_err(|_| "Provider admission lock failed")?;
+    if !*admission {
+        return Err("LastCorp is changing to a new version. Try again in a minute".into());
+    }
+    let mut runs = SIGN_INS.lock().map_err(|_| "Sign-in state lock failed")?;
+    if matches!(runs.get(provider), Some(SignInRun::Open)) {
+        return Ok(());
+    }
+    // What it prints can hold the address of the open sign-in, so nothing keeps it.
+    let mut child = tokio::process::Command::new(binary)
+        .args(command)
+        .env("PATH", crate::router::standard_path_env())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|error| format!("The sign-in did not start: {error}"))?;
+    runs.insert(provider.into(), SignInRun::Open);
+    // The host does not change to a new version while the browser may still answer.
+    active.fetch_add(1, Ordering::SeqCst);
+    let open = Active(active.clone());
+    let provider = provider.to_string();
+    tokio::spawn(async move {
+        let _open = open;
+        let why = match tokio::time::timeout(SIGN_IN_PATIENCE, child.wait()).await {
+            Ok(Ok(status)) if status.success() => String::new(),
+            Ok(_) => "The sign-in ended before it was complete".into(),
+            Err(_) => {
+                let _ = child.kill().await;
+                "The sign-in was not completed in ten minutes".into()
+            }
+        };
+        crate::router::forget_sign_in_answers().await;
+        if let Ok(mut runs) = SIGN_INS.lock() {
+            runs.insert(provider, SignInRun::Ended(why));
+        }
+    });
+    Ok(())
 }
 
 /// Native owner/client point read. Absence is unknown, never proof of no start.
@@ -2025,6 +2140,14 @@ async fn connection(
                 "",
                 "Provider outcome requires a native run UUID".into(),
             ),
+        };
+        return write_frame(&mut stream, &response).await;
+    }
+    if request.operation == SIGN_IN {
+        let payload = request.native.as_ref().unwrap_or(&Value::Null);
+        let response = match owner_sign_in(payload, &accepting, &active).await {
+            Ok(value) => reply("native_result", "", value.to_string()),
+            Err(why) => reply("native_error", "", why),
         };
         return write_frame(&mut stream, &response).await;
     }

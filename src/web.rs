@@ -34,6 +34,11 @@ pub fn build_router(rt: Arc<Runtime>, port: u16) -> Router {
         .route("/api/settings/ai", get(ai_settings))
         .route("/api/settings/ai/providers/{id}", patch(update_ai_provider))
         .route("/api/settings/ai/order", post(update_ai_order))
+        .route("/api/settings/ai/providers/{id}/first", post(use_ai_first))
+        .route(
+            "/api/settings/ai/providers/{id}/sign-in",
+            get(ai_sign_in).post(start_ai_sign_in),
+        )
         .route("/api/agents/{id}", get(agent_view))
         .route("/api/agents/{id}/live", get(live_view))
         .route("/api/agents/{id}/send", post(send))
@@ -226,6 +231,20 @@ async fn update_ai_order(State(rt): App, Json(body): Json<ProviderOrderBody>) ->
         .await
         .map(ok)
         .unwrap_or_else(fail)
+}
+
+async fn use_ai_first(State(rt): App, Path(id): Path<String>) -> Response {
+    rt.router.use_first(&id).await.map(ok).unwrap_or_else(fail)
+}
+
+async fn ai_sign_in(State(rt): App, Path(id): Path<String>) -> Response {
+    let answer = rt.router.sign_in("check", &id).await;
+    answer.map(ok).unwrap_or_else(fail)
+}
+
+async fn start_ai_sign_in(State(rt): App, Path(id): Path<String>) -> Response {
+    let answer = rt.router.sign_in("start", &id).await;
+    answer.map(ok).unwrap_or_else(fail)
 }
 
 async fn agent_view(State(rt): App, Path(id): Path<String>) -> Response {
