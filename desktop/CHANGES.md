@@ -5,6 +5,11 @@ an update that is ready, else the notes of the version that runs. Write for the 
 company, one line for each thing they can see. The top section is the version in
 `src-tauri/tauri.conf.json`; the desktop workflow checks that.
 
+## 0.8.3
+
+- Settings… is in the LastCorp menu at the top of the screen, and Command-comma opens it.
+- AI Settings opens inside the LastCorp window, in its own style (with LastCorp 0.23.1 or newer), and what you were writing stays.
+
 ## 0.8.2
 
 - Download asks where to save the file. LastCorp no longer needs access to your Downloads folder, so you can turn that off in System Settings.

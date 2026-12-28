@@ -126,7 +126,7 @@
   .pulse { animation:beat 1.6s ease-in-out infinite; }
   @media (prefers-reduced-motion: reduce) {
     .pulse, .av.turn::after { animation:none; }
-    button, .did details > summary::before { transition:none; }
+    button, .did details > summary::before, .switch i { transition:none; }
     button.primary:hover, #send:hover { transform:none; }
   }
 
@@ -193,6 +193,34 @@
   #trouble { margin:0; padding:10px 24px; background:var(--pink); color:var(--ink); font-weight:600; }
   #qr svg { display:block; width:min(340px, 100%); height:auto; border:1px solid var(--line); border-radius:14px; margin:14px 0; }
   #phoneBox p { max-width:560px; margin:0 0 10px; }
+  /* AI Settings: one card for each provider, in the order employees use them. */
+  #ai { max-width:860px; }
+  .lead { max-width:620px; margin:0 0 6px; color:var(--muted); }
+  .ai { padding:16px 18px; }
+  .aiHead { --size:40px; --surface:var(--card); display:flex; flex-wrap:wrap; align-items:center; gap:10px 14px; }
+  .aiHead .who { flex:1 1 180px; }
+  .aiHead .who b { display:block; font-size:16px; letter-spacing:-.01em; }
+  .ai.off .av { background:var(--wash); color:var(--muted); }
+  .inUse { background:var(--lime); color:var(--ink); font-size:12px; font-weight:700; border-radius:20px; padding:4px 12px; }
+  .aiHead button { padding:5px 15px; font-size:13px; }
+  .aiHead .step2 { display:flex; }
+  .aiHead .step2 button { width:28px; height:28px; padding:0; border:0; display:grid; place-items:center; color:var(--muted); }
+  .aiHead .step2 button:hover { background:var(--wash); color:var(--ink); }
+  .step2 svg { width:14px; height:14px; fill:none; stroke:currentColor; stroke-width:2; stroke-linecap:round; stroke-linejoin:round; }
+  #ai button:disabled { cursor:default; opacity:.35; pointer-events:none; }
+  #ai button:focus-visible, #ai select:focus-visible { outline:2px solid var(--teal); outline-offset:2px; }
+  .aiHead .switch { width:42px; height:26px; padding:3px; border:0; border-radius:13px; background:#b7bcb4; flex:none; }
+  .aiHead .switch:hover { background:#a3a99f; }
+  .switch i { display:block; width:20px; height:20px; border-radius:50%; background:#fff; transition:transform .15s; }
+  .aiHead .switch[aria-checked=true] { background:var(--charcoal); }
+  .switch[aria-checked=true] i { background:var(--lime); transform:translateX(16px); }
+  .models { display:grid; grid-template-columns:repeat(3, minmax(0,1fr)); gap:14px; margin-top:14px; padding-top:12px; border-top:1px solid var(--line); font-size:13px; }
+  .models > * { min-width:0; }
+  .models span { display:block; font-size:12px; color:var(--muted); }
+  .models b { font-weight:600; overflow-wrap:anywhere; }
+  .models select { width:100%; margin-top:3px; font:inherit; font-weight:600; color:var(--ink); background:var(--wash); border:0; border-radius:10px; padding:6px 8px; }
+  #aiNote { min-height:22px; margin:0 0 10px; font-size:13px; color:var(--muted); }
+  #aiNote.err { color:#b0168f; font-weight:600; }
   /* The two sides of an employee: the conversation and its board. */
   #tabs { display:flex; gap:24px; padding:0 22px; border-bottom:1px solid var(--line); }
   #tabs button { border:0; border-bottom:2px solid transparent; border-radius:0; padding:9px 2px; color:var(--muted); font-size:14px; }
@@ -254,7 +282,7 @@
   #chatContext .row { justify-content:space-between; }
   #chatContext button { padding:3px 10px; font-size:12px; }
   @media (max-width: 900px) { .line1 { grid-template-columns:auto minmax(0,1fr); } .line1 .state { grid-column:2; } #boardPane { padding:16px; } }
-  @media (max-width: 900px) { main { grid-template-columns:minmax(0,1fr); grid-template-rows:auto minmax(0,1fr); } #side { max-height:44vh; } #sideHead { padding:12px 14px 8px; } #side h1 { font-size:22px; margin-bottom:8px; } #tools { grid-template-columns:repeat(5, minmax(74px,1fr)); padding:6px 8px; overflow-x:auto; } #tools button, #tools a { min-width:0; white-space:nowrap; } #detail { padding:20px; } #talk, #write { padding-left:16px; padding-right:16px; } #chatContext { margin-left:16px; margin-right:16px; } }
+  @media (max-width: 900px) { main { grid-template-columns:minmax(0,1fr); grid-template-rows:auto minmax(0,1fr); } #side { max-height:44vh; } #sideHead { padding:12px 14px 8px; } #side h1 { font-size:22px; margin-bottom:8px; } .models { grid-template-columns:minmax(0,1fr); gap:8px; } #tools { grid-template-columns:repeat(6, minmax(max-content,1fr)); padding:6px 8px; overflow-x:auto; } #tools button, #tools a { min-width:0; white-space:nowrap; } #detail { padding:20px; } #talk, #write { padding-left:16px; padding-right:16px; } #chatContext { margin-left:16px; margin-right:16px; } }
 </style>
 </head>
 <body>
@@ -272,6 +300,7 @@
       <a href="/files" target="_blank" rel="noopener"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 4.5a1 1 0 0 1 1-1h3l1.5 1.7h6.5a1 1 0 0 1 1 1v6.3a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1z"/></svg><span>Files</span></a>
       <button id="charterBtn" type="button"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 1.5h5.5L12.5 4.5v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-11a1 1 0 0 1 1-1z"/><path d="M5.5 7.5h5M5.5 10.5h5"/></svg><span>Charter</span></button>
       <button id="phoneBtn" type="button"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="4" y="1.5" width="8" height="13" rx="2"/><path d="M7.2 12.2h1.6"/></svg><span>Phone</span></button>
+      <button id="settingsBtn" type="button"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 4.5h6M11.5 4.5h3M1.5 11.5h3M8.5 11.5h6"/><circle cx="9.5" cy="4.5" r="2"/><circle cx="6.5" cy="11.5" r="2"/></svg><span>AI Settings</span></button>
     </nav>
   </div>
   <div id="pane">
@@ -303,6 +332,11 @@ if (shell?.invoke) {
 }
 let company = { agents: [] };
 let view = { kind: "agent", id: "ceo", tab: "chat" };
+// The address /settings opens this same window on AI Settings.
+if (location.pathname === "/settings") {
+  view = { kind: "settings" };
+  history.replaceState(null, "", "/");
+}
 // An employee opens on the tab that the owner used last, but new messages open the conversation.
 let lastTab = "chat";
 try { if (localStorage.getItem("tab") === "board") lastTab = "board"; } catch (e) { /* no storage: start with the conversation */ }
@@ -344,6 +378,7 @@ function viewTitle(target = view) {
   if (target.kind === "boards") return "Work";
   if (target.kind === "charter") return "Company charter";
   if (target.kind === "phone") return "Connect a phone";
+  if (target.kind === "settings") return "AI Settings";
   return company.agents.find((a) => a.id === target.id)?.name || "Conversation";
 }
 const infoState = (title, detail, cls = "", action = "") => `<div class="infoState${cls ? " " + cls : ""}"><b>${esc(title)}</b><span>${esc(detail)}</span>${action}</div>`;
@@ -464,8 +499,8 @@ async function openFileReader(link) {
     if (fileReaderRequest === request) fileReaderRequest = null;
   }
 }
-async function api(path, body) {
-  const init = body === undefined ? {} : { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) };
+async function api(path, body, method = "POST") {
+  const init = body === undefined ? {} : { method, headers: { "content-type": "application/json" }, body: JSON.stringify(body) };
   const res = await fetch(path, init);
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || res.statusText);
@@ -1710,6 +1745,125 @@ async function renderPhone() {
     renderPhone();
   };
 }
+// AI Settings. Every change is saved as it is made. `ai.data` is the last answer of the server.
+const ai = { data: null, at: 0, saves: 0, busy: false, note: "", failed: false, signing: new Set() };
+const AI_NAMES = { agy: ["Antigravity", "Google", "AG"], codex: ["Codex", "OpenAI", "CX"], claude: ["Claude", "Anthropic", "CL"], grok: ["Grok", "xAI", "GR"] };
+const AI_TIERS = [["fast", "Fast"], ["normal", "Standard"], ["hard", "Deep reasoning"]];
+const aiName = (p) => AI_NAMES[p.provider_id]?.[0] || p.display_name;
+const aiPath = (p, rest = "") => `/api/settings/ai/providers/${encodeURIComponent(p.provider_id)}${rest}`;
+const aiReady = (p) => p.configurable && p.enabled && p.authenticated !== "no" && !p.unavailable && p.healthy === "last_known_ready";
+function aiState(p, inUse) {
+  if (!p.configured) return ["alert", p.unavailable || "Not set up"];
+  if (!p.enabled) return ["", "Off · employees do not use it"];
+  if (ai.signing.has(p.provider_id)) return ["", "Finish the sign-in in your browser"];
+  if (p.authenticated === "no") return ["alert", "Not signed in"];
+  if (p.unavailable) return ["alert", p.unavailable];
+  if (!aiReady(p)) return ["", "Not known to be ready"];
+  return ["", (p.authenticated === "yes" ? "Signed in" : "Sign-in not checked") + (inUse ? " · new work goes here" : " · ready as a backup")];
+}
+function aiModel(p, [tier, label]) {
+  const chosen = p.selected[tier].value, now = p.effective?.[tier] || chosen;
+  if (!p.model_editable) return `<div><span>${label}</span><b>${esc(now || "No choice")}</b></div>`;
+  const known = chosen === "auto" || p.catalog.includes(chosen);
+  const option = (value, text, off) => `<option value="${esc(value)}"${value === chosen ? " selected" : ""}${off ? " disabled" : ""}>${esc(text)}</option>`;
+  return `<label><span>${label}</span><select data-ai="${esc(p.provider_id)}" data-tier="${tier}"${ai.busy ? " disabled" : ""}>${known ? "" : option(chosen, chosen, true)}${option("auto", chosen === "auto" ? `Newest (${now})` : "Newest")}${p.catalog.map((m) => option(m, m)).join("")}</select></label>`;
+}
+function aiCards() {
+  const mine = ai.data.providers.filter((p) => p.configurable);
+  const inUse = mine.find(aiReady);
+  const rest = ai.data.providers.filter((p) => !p.configurable);
+  return mine.map((p, i) => {
+    const color = Object.keys(AI_NAMES).indexOf(p.provider_id);
+    const [name, maker, short] = AI_NAMES[p.provider_id] || [p.display_name, "", p.display_name.slice(0, 2).toUpperCase()];
+    const [cls, state] = aiState(p, p === inUse);
+    const button = (act, inner, more = "") => `<button type="button" data-ai="${esc(p.provider_id)}" data-act="${act}"${more}>${inner}</button>`;
+    const off = (no) => no || ai.busy ? " disabled" : "";
+    const arrow = (d) => `<svg viewBox="0 0 16 16" aria-hidden="true"><path d="${d}"/></svg>`;
+    return `<article class="card ai${p.enabled ? "" : " off"}"><div class="aiHead"><span class="av" style="background:${p.enabled ? FILLS[color < 0 ? FILLS.length - 1 : color] : ""}" aria-hidden="true">${esc(short)}</span><span class="who"><b>${esc(name)}</b><span class="sub ${cls}">${maker ? esc(maker) + " · " : ""}${esc(state)}</span></span>` +
+      (p.enabled && p.authenticated === "no" ? button("sign-in", ai.signing.has(p.provider_id) ? "Waiting…" : "Sign in", ` class="primary"${off(ai.signing.has(p.provider_id))}`) : "") +
+      (p === inUse ? `<span class="inUse">In use</span>` : "") +
+      (i ? button("first", "Use first", off(false)) : "") +
+      `<span class="step2">${button("up", arrow("m4 10 4-4 4 4"), ` aria-label="Move ${esc(name)} up"${off(i === 0)}`)}${button("down", arrow("m4 6 4 4 4-4"), ` aria-label="Move ${esc(name)} down"${off(i === mine.length - 1)}`)}</span>` +
+      button("switch", "<i></i>", ` class="switch" role="switch" aria-checked="${p.enabled}" aria-label="Use ${esc(name)}"${off(false)}`) +
+      `</div>${p.selected && p.enabled ? `<div class="models">${AI_TIERS.map((t) => aiModel(p, t)).join("")}</div>` : ""}</article>`;
+  }).join("") + (rest.length ? `<p class="row">Not supported yet: ${esc(rest.map(aiName).join(", "))}</p>` : "");
+}
+function paintSettings() {
+  if (view.kind !== "settings" || !ai.data) return;
+  const detail = document.getElementById("detail");
+  if (!document.getElementById("ai")) {
+    detail.innerHTML = `<div id="ai"><h2>AI Settings</h2><p class="lead">Employees use the first provider here that is ready. If it stops being ready, their next turn uses the one below it.</p><p id="aiNote" role="status"></p><div id="aiList"></div></div>`;
+    // The key says which content setHtml wrote. This page wrote its own.
+    delete detail.dataset.html;
+  }
+  const note = document.getElementById("aiNote");
+  note.className = ai.failed ? "err" : "";
+  if (note.textContent !== ai.note) note.textContent = ai.note;
+  const list = document.getElementById("aiList"), had = document.activeElement?.dataset;
+  const at = had?.ai && [had.ai, had.act, had.tier];
+  if (!setHtml(list, aiCards())) return;
+  if (at) [...list.querySelectorAll("[data-ai]")].find((e) => e.dataset.ai === at[0] && e.dataset.act === at[1] && e.dataset.tier === at[2])?.focus({ preventScroll: true });
+  for (const b of list.querySelectorAll("button[data-ai]")) b.onclick = () => aiAct(b.dataset.ai, b.dataset.act);
+  for (const s of list.querySelectorAll("select[data-ai]")) s.onchange = () => {
+    const p = ai.data.providers.find((x) => x.provider_id === s.dataset.ai);
+    aiSave(() => api(aiPath(p), { revision: p.revision, models: { [s.dataset.tier]: s.value } }, "PATCH"), `${aiName(p)} uses this model from the next turn.`);
+  };
+}
+async function renderSettings() {
+  // A change that is being saved, or an open list of models, stays as it is.
+  if (!ai.busy && Date.now() - ai.at > 15000 && document.activeElement?.tagName !== "SELECT") {
+    ai.at = Date.now();
+    const saves = ai.saves;
+    try {
+      const data = await api("/api/settings/ai");
+      // An answer from before a change must not replace what that change saved.
+      if (saves === ai.saves) ai.data = data;
+    } catch (e) { ai.at = 0; if (!ai.data) throw e; ai.note = e.message; ai.failed = true; }
+  }
+  paintSettings();
+}
+async function aiSave(send, done) {
+  if (ai.busy) return;
+  ai.busy = true; ai.saves++; ai.note = "Saving…"; ai.failed = false;
+  paintSettings();
+  try { ai.data = await send(); ai.at = Date.now(); ai.note = done; }
+  catch (e) {
+    ai.note = "Not saved: " + e.message; ai.failed = true;
+    // Show what is saved now, not the choice that was refused.
+    try { ai.data = await api("/api/settings/ai"); } catch (again) { /* the note already says what failed */ }
+    delete document.getElementById("aiList")?.dataset.html;
+  }
+  ai.busy = false;
+  paintSettings();
+}
+function aiAct(id, act) {
+  const p = ai.data.providers.find((x) => x.provider_id === id), name = aiName(p);
+  if (act === "sign-in") return aiSignIn(p);
+  if (act === "first") return aiSave(() => api(aiPath(p, "/first"), {}), `${name} is first now. Each employee uses it from their next turn.`);
+  if (act === "switch") return aiSave(() => api(aiPath(p), { revision: p.revision, enabled: !p.enabled }, "PATCH"), p.enabled ? `${name} is off.` : `${name} is on.`);
+  const order = ai.data.providers.filter((x) => x.configurable), i = order.indexOf(p), j = i + (act === "up" ? -1 : 1);
+  if (!order[j]) return;
+  [order[i], order[j]] = [order[j], order[i]];
+  aiSave(() => api("/api/settings/ai/order", { providers: order.map((x) => ({ provider_id: x.provider_id, revision: x.revision })) }), "Order saved.");
+}
+async function aiSignIn(p) {
+  const id = p.provider_id, path = aiPath(p, "/sign-in");
+  if (ai.signing.has(id)) return;
+  ai.signing.add(id); ai.note = ""; ai.failed = false;
+  paintSettings();
+  try {
+    let answer = await api(path, {});
+    while (answer.open) {
+      await new Promise((done) => setTimeout(done, 2000));
+      answer = await api(path);
+    }
+    if (answer.sign_in !== "yes") throw new Error(answer.problem || "The sign-in was not completed. Try again.");
+    ai.note = `Signed in to ${aiName(p)}.`;
+  } catch (e) { ai.note = e.message; ai.failed = true; }
+  ai.signing.delete(id);
+  ai.at = 0;
+  if (view.kind === "settings") await render();
+}
 async function render() {
   // Leaving the Phone view drops the code.
   phoneLeft();
@@ -1720,6 +1874,7 @@ async function render() {
     else if (view.kind === "boards") await renderBoards();
     else if (view.kind === "charter") await renderCharter();
     else if (view.kind === "phone") await renderPhone();
+    else if (view.kind === "settings") await renderSettings();
     else await renderAgent(view.id);
   } catch (e) {
     showViewError(e, target);
@@ -1794,6 +1949,7 @@ document.getElementById("inboxBtn").onclick = () => openUtility("inbox");
 document.getElementById("boardsBtn").onclick = () => openUtility("boards");
 document.getElementById("charterBtn").onclick = () => openUtility("charter");
 document.getElementById("phoneBtn").onclick = () => openUtility("phone");
+document.getElementById("settingsBtn").onclick = () => { ai.at = 0; ai.note = ""; openUtility("settings"); };
 refresh();
 setInterval(() => { if (!refreshing) refresh(); }, 3000);
 setInterval(pollLive, 1000);
