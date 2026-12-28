@@ -141,8 +141,33 @@ static CODEX_CATALOG: std::sync::Mutex<Option<(Instant, Vec<CodexModel>)>> =
     std::sync::Mutex::new(None);
 
 const AUTH_CHECK_CACHE_TTL: Duration = Duration::from_secs(15);
+const UNKNOWN_AUTH_CHECK_CACHE_TTL: Duration = Duration::from_secs(2);
 static AGY_AUTH_CHECK_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static AGY_AUTH_CHECK_CACHE: Mutex<Option<(Instant, SignIn)>> = Mutex::new(None);
+
+fn cached_agy_sign_in() -> Option<SignIn> {
+    AGY_AUTH_CHECK_CACHE
+        .lock()
+        .ok()
+        .and_then(|cache| *cache)
+        .filter(|(checked, sign_in)| {
+            let ttl = if *sign_in == SignIn::Unknown {
+                UNKNOWN_AUTH_CHECK_CACHE_TTL
+            } else {
+                AUTH_CHECK_CACHE_TTL
+            };
+            checked.elapsed() < ttl
+        })
+        .map(|(_, sign_in)| sign_in)
+}
+
+fn agy_sign_in_note(sign_in: SignIn) -> &'static str {
+    match sign_in {
+        SignIn::Yes => "Antigravity sign-in found",
+        SignIn::No => "Not signed in · run `agy login`",
+        SignIn::Unknown => "Antigravity did not answer its sign-in check",
+    }
+}
 
 fn seed_model(seed: &ProviderSeed, fallback: &'static str) -> &'static str {
     if seed.id == "codex" {
@@ -1983,34 +2008,12 @@ async fn check_provider_auth_zero_token(provider_id: &str) -> (String, SignIn, S
             )
         }
         "agy" => {
-            if let Some(sign_in) = AGY_AUTH_CHECK_CACHE
-                .lock()
-                .ok()
-                .and_then(|cache| *cache)
-                .filter(|(checked, _)| checked.elapsed() < AUTH_CHECK_CACHE_TTL)
-                .map(|(_, sign_in)| sign_in)
-            {
-                let note = if sign_in == SignIn::Yes {
-                    "Antigravity sign-in found"
-                } else {
-                    "Not signed in · run `agy login`"
-                };
-                return (bin, sign_in, note.to_string());
+            if let Some(sign_in) = cached_agy_sign_in() {
+                return (bin, sign_in, agy_sign_in_note(sign_in).to_string());
             }
             let _singleflight = AGY_AUTH_CHECK_LOCK.lock().await;
-            if let Some(sign_in) = AGY_AUTH_CHECK_CACHE
-                .lock()
-                .ok()
-                .and_then(|cache| *cache)
-                .filter(|(checked, _)| checked.elapsed() < AUTH_CHECK_CACHE_TTL)
-                .map(|(_, sign_in)| sign_in)
-            {
-                let note = if sign_in == SignIn::Yes {
-                    "Antigravity sign-in found"
-                } else {
-                    "Not signed in · run `agy login`"
-                };
-                return (bin, sign_in, note.to_string());
+            if let Some(sign_in) = cached_agy_sign_in() {
+                return (bin, sign_in, agy_sign_in_note(sign_in).to_string());
             }
             let mut cmd = Command::new(&bin);
             cmd.args(["login", "--status"]);
@@ -2029,10 +2032,8 @@ async fn check_provider_auth_zero_token(provider_id: &str) -> (String, SignIn, S
                         "Antigravity did not answer its sign-in check",
                     ),
                 };
-            if sign_in != SignIn::Unknown {
-                if let Ok(mut cache) = AGY_AUTH_CHECK_CACHE.lock() {
-                    *cache = Some((Instant::now(), sign_in));
-                }
+            if let Ok(mut cache) = AGY_AUTH_CHECK_CACHE.lock() {
+                *cache = Some((Instant::now(), sign_in));
             }
             (bin, sign_in, note.to_string())
         }
