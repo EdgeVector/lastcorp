@@ -31,6 +31,7 @@ pub fn build_router(rt: Arc<Runtime>, port: u16) -> Router {
         .route("/settings", get(|| async { Html(UI) }))
         .route("/api/company", get(company_view))
         .route("/api/models", get(models_view))
+        .route("/api/ai/status", get(ai_status))
         .route("/api/settings/ai", get(ai_settings))
         .route("/api/settings/ai/providers/{id}", patch(update_ai_provider))
         .route("/api/settings/ai/order", post(update_ai_order))
@@ -170,6 +171,22 @@ async fn company_view(State(rt): App) -> Response {
 /// memory-only: configured defaults and completed route logs are not current identities.
 async fn models_view(State(rt): App) -> Response {
     ok(rt.router.models_view())
+}
+
+/// The provider lights. A due check of the sign-ins runs behind the answer; the page asks again.
+async fn ai_status(State(rt): App) -> Response {
+    if rt.router.lights_check_due() {
+        let rt = rt.clone();
+        tokio::spawn(async move {
+            if let Err(error) = rt.router.refresh_zero_token_auth().await {
+                eprintln!(
+                    "lastcorp: router: the sign-in check failed: {}",
+                    error.message
+                );
+            }
+        });
+    }
+    rt.router.lights().await.map(ok).unwrap_or_else(fail)
 }
 
 async fn ai_settings(State(rt): App) -> Response {

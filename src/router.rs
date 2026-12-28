@@ -145,6 +145,8 @@ static CODEX_CATALOG: std::sync::Mutex<Option<(Instant, Vec<CodexModel>)>> =
 /// listener that takes the browser's answer would end with the agent's turn.
 const NOT_SIGNED_IN: &str = "Not signed in · the owner signs in on the AI Settings page";
 
+/// How often an open page has every sign-in checked again.
+const LIGHTS_CHECK_EVERY: Duration = Duration::from_secs(300);
 const AUTH_CHECK_CACHE_TTL: Duration = Duration::from_secs(15);
 const UNKNOWN_AUTH_CHECK_CACHE_TTL: Duration = Duration::from_secs(2);
 static AGY_AUTH_CHECK_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -469,6 +471,34 @@ fn agent_cli_refusal(provider_id: &str) -> Option<&'static str> {
     crate::agent_cli::refuses(provider_id, full)
 }
 
+/// The state, reason and end time that a provider's light shows.
+fn provider_light(id: &str, record: &Value, now: &str) -> (&'static str, String, String) {
+    let status = record["credit_status"].as_str().unwrap_or("auth_ready");
+    let off = |reason: &str| ("off", reason.to_string(), String::new());
+    if status == "missing_binary" {
+        return off(status);
+    }
+    if status == "disabled" || record["enabled"].as_str() == Some("false") {
+        return off("off");
+    }
+    // A sign-in that never worked is not a connection that was lost.
+    if status == "auth_error" && parse_u64_field(record, "success_calls") == 0 {
+        return off(status);
+    }
+    if agent_cli_refusal(id).is_some() {
+        return off("needs_full_access");
+    }
+    match provider_readiness(record, now) {
+        OperationalReadiness::Ready => ("available", String::new(), String::new()),
+        OperationalReadiness::Cooldown { wake_at, .. } => {
+            ("down", truncate_clean(status, 80), wake_at)
+        }
+        OperationalReadiness::Unavailable { .. } => {
+            ("down", truncate_clean(status, 80), String::new())
+        }
+    }
+}
+
 fn provider_readiness(provider: &Value, now: &str) -> OperationalReadiness {
     if provider["enabled"].as_str() == Some("false") {
         return OperationalReadiness::Unavailable {
@@ -589,6 +619,61 @@ impl AgentRouter {
     /// Active provider/model selections only. When no call owns a selection, identity is unknown.
     pub fn models_view(&self) -> Value {
         self.models.view()
+    }
+
+    /// One light for each provider, in the order employees use them, from the last known state.
+    /// `available` can take a turn, `down` worked before or is expected to and cannot now, and
+    /// `off` is not connected. The first available provider is the active one: new work goes
+    /// there. This starts no program, so a page may ask often.
+    pub async fn lights(&self) -> Result<Value, LastDbError> {
+        let rows = self.db.read_all_in_schema(SCHEMA_PROVIDER_CREDIT).await?;
+        let now = now_rfc3339();
+        let mut lights: Vec<(u32, Value)> = DEFAULT_PROVIDERS
+            .iter()
+            .map(|seed| {
+                let record = rows
+                    .iter()
+                    .map(|row| &row.record)
+                    .find(|record| record["provider_id"].as_str() == Some(seed.id));
+                let (state, reason, until) = record
+                    .map_or(("off", "not_set_up".to_string(), String::new()), |record| {
+                        provider_light(seed.id, record, &now)
+                    });
+                let rank = record
+                    .and_then(|record| record["priority_rank"].as_str())
+                    .and_then(|rank| rank.parse().ok())
+                    .unwrap_or(99);
+                (
+                    rank,
+                    json!({
+                        "provider_id": seed.id,
+                        "display_name": seed.display_name,
+                        "state": state,
+                        "reason": reason,
+                        "until": until,
+                        "active": false,
+                    }),
+                )
+            })
+            .collect();
+        lights.sort_by_key(|(rank, _)| *rank);
+        let mut providers: Vec<Value> = lights.into_iter().map(|(_, light)| light).collect();
+        if let Some(first) = providers.iter_mut().find(|p| p["state"] == "available") {
+            first["active"] = json!(true);
+        }
+        Ok(json!({ "providers": providers }))
+    }
+
+    /// Whether the sign-ins are due for a new check for the lights. A turn checks only the
+    /// providers up to the first ready one, so a backup would otherwise keep an old answer.
+    pub fn lights_check_due(&self) -> bool {
+        static CHECKED: Mutex<Option<Instant>> = Mutex::new(None);
+        let mut checked = CHECKED.lock().unwrap_or_else(|e| e.into_inner());
+        let due = checked.is_none_or(|at| at.elapsed() >= LIGHTS_CHECK_EVERY);
+        if due {
+            *checked = Some(Instant::now());
+        }
+        due
     }
 
     /// Owner-facing configuration. This is deliberately separate from `/api/models`, whose

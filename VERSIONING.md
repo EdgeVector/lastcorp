@@ -357,3 +357,7 @@ A busy Mac no longer stops turns on Antigravity. LastCorp checks once for each A
 ## 0.23.5
 
 The page has a Bug Report button, which posts what the owner writes, and a state snapshot unless they remove it, as a public GitHub issue from their GitHub account. LastCorp can also post problems it notices by itself; this is off until the owner turns it on in AI Settings. What LastCorp writes in a report names no agent. The choice is one file in the app data folder. Schemas and stored records are unchanged.
+
+## 0.23.6
+
+The buttons at the bottom of the sidebar are one small row of icons; each names itself when the pointer rests on it. At the right of that row is an icon for each AI provider with a light: green is available, a check on the green is the one new work goes to, red is signed out, out of credits or not answering, and a gray ring is not connected. The new route `GET /api/ai/status` gives the page these lights. Schemas and stored records are unchanged.
