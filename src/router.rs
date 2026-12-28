@@ -1021,9 +1021,8 @@ impl AgentRouter {
                         .unwrap_or("auth_ready")
                         .to_string();
                     let cooldown = rec["cooldown_until"].as_str().unwrap_or("");
-                    let cooldown_expired = has_health_backoff(&cur_status)
-                        && parse_rfc3339_secs(cooldown).is_some()
-                        && cooldown <= now.as_str();
+                    let cooldown_expired =
+                        parse_rfc3339_secs(cooldown).is_some() && cooldown <= now.as_str();
                     let manual_disabled = is_manually_disabled(&rec);
                     let preserved_note = |msg: &str| {
                         if manual_disabled {
@@ -1040,14 +1039,17 @@ impl AgentRouter {
                         rec["credit_status"] = json!("auth_error");
                         rec["last_error"] = json!(auth_note);
                         rec["remaining_note"] = json!(preserved_note(&auth_note));
-                    } else if cooldown_expired
+                    } else if (has_health_backoff(&cur_status) && cooldown_expired)
                         || cur_status == "missing_binary"
                         || cur_status == "auth_error"
                     {
                         rec["credit_status"] = json!("auth_ready");
-                        rec["cooldown_until"] = json!("");
                         rec["last_error"] = json!("");
                         rec["remaining_note"] = json!(preserved_note(&auth_note));
+                    }
+                    // Signing back in does not end an outstanding provider cooldown.
+                    if has_bin && auth_ok && cooldown_expired {
+                        rec["cooldown_until"] = json!("");
                     }
                     if pid == "agy" && should_auto_enable_agy(&rec, has_bin && auth_ok) {
                         rec["enabled"] = json!("true");
@@ -1231,11 +1233,14 @@ impl AgentRouter {
         Ok(order)
     }
 
-    /// `list_providers` plus `<tier>_model_effective` (the model a call would
-    /// use now) and `<tier>_model_auto` for each tier. Read-only: these extra
-    /// fields are not stored.
-    pub async fn list_providers_detailed(&self) -> Result<Vec<Value>, LastDbError> {
+    /// Status reports every provider, including those after the first ready one.
+    /// Use the same refreshed rows for the list and the admission decision.
+    pub async fn status(&self) -> Result<(Vec<Value>, OperationalReadiness), LastDbError> {
+        self.ensure_operational_providers().await?;
+        self.refresh_zero_token_auth().await?;
         let mut providers = self.list_providers().await?;
+        let (_, readiness) = Self::admission_for(&providers, Duration::ZERO).await;
+        // Effective models and automatic selection are display fields only.
         for p in providers.iter_mut() {
             let id = p
                 .get("provider_id")
@@ -1250,7 +1255,7 @@ impl AgentRouter {
                 p[format!("{}_auto", key)] = json!(automatic);
             }
         }
-        Ok(providers)
+        Ok((providers, readiness))
     }
 
     /// Live 1-word canary probe for a single provider (`codex`, `claude`, `agy`, `grok`).
@@ -1381,8 +1386,16 @@ impl AgentRouter {
         // Admission needs only the first ready provider in the owner's order. Do not
         // launch every provider's sign-in command for every simultaneous employee wake.
         self.refresh_zero_token_auth_inner(true).await?;
-        let chosen = self.first_ready_provider().await?;
-        let (provider, mut readiness) = chosen;
+        let providers = self.list_providers().await?;
+        let (provider, readiness) = Self::admission_for(&providers, patience).await;
+        Ok((provider.cloned(), readiness))
+    }
+
+    async fn admission_for(
+        providers: &[Value],
+        patience: Duration,
+    ) -> (Option<&Value>, OperationalReadiness) {
+        let (provider, mut readiness) = Self::first_ready_provider(providers);
         if matches!(&readiness, OperationalReadiness::Ready) {
             readiness = match host_readiness(patience).await {
                 Ok(host)
@@ -1411,18 +1424,16 @@ impl AgentRouter {
                 },
             };
         }
-        Ok((provider, readiness))
+        (provider, readiness)
     }
 
     /// Without a ready provider, the answer is the soonest cooldown, else why the first
     /// provider in the order cannot be used.
-    async fn first_ready_provider(
-        &self,
-    ) -> Result<(Option<Value>, OperationalReadiness), LastDbError> {
+    fn first_ready_provider(providers: &[Value]) -> (Option<&Value>, OperationalReadiness) {
         let now = now_rfc3339();
         let mut waits: Option<OperationalReadiness> = None;
         let mut refused: Option<OperationalReadiness> = None;
-        for provider in self.list_providers().await? {
+        for provider in providers {
             let id = provider["provider_id"].as_str().unwrap_or("");
             if !crate::agent_cli::runs_turns(id) {
                 continue;
@@ -1431,11 +1442,11 @@ impl AgentRouter {
                 Some(why) if provider["enabled"].as_str() != Some("false") => {
                     OperationalReadiness::Unavailable { reason: why.into() }
                 }
-                _ => provider_readiness(&provider, &now),
+                _ => provider_readiness(provider, &now),
             };
             match readiness {
                 OperationalReadiness::Ready => {
-                    return Ok((Some(provider), OperationalReadiness::Ready))
+                    return (Some(provider), OperationalReadiness::Ready)
                 }
                 OperationalReadiness::Cooldown { wake_at, reason } => {
                     let sooner = match &waits {
@@ -1456,22 +1467,14 @@ impl AgentRouter {
                 }
             }
         }
-        Ok((
+        (
             None,
             waits
                 .or(refused)
                 .unwrap_or(OperationalReadiness::Unavailable {
                     reason: "No AI program is set up to run an acting agent".into(),
                 }),
-        ))
-    }
-
-    /// Inspect admission before claiming a provider turn. Dispatch rechecks the
-    /// same policy, so a racing health update is a definitive not-started refusal.
-    pub async fn operational_readiness(&self) -> Result<OperationalReadiness, LastDbError> {
-        self.operational_provider_admission(Duration::ZERO)
-            .await
-            .map(|(_, readiness)| readiness)
+        )
     }
 
     /// Run one role-scoped management or worker shell/file turn. A started turn is

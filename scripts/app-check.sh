@@ -30,6 +30,9 @@ capture() {
 
 capture version "$bin" --version
 capture router-status "$bin" router status
+# Show the first status before serve starts. Keep paths and sign-in details in the capture.
+jq -r '"Router status before serve: \(.operational.status), \(.providers | length) providers (\([.providers[].provider_id] | join(", ")))"' \
+  "$evidence/router-status.stdout"
 
 "$bin" serve --port "$port" >"$evidence/serve.stdout" 2>"$evidence/serve.stderr" &
 serve_pid=$!

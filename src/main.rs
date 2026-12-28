@@ -85,7 +85,7 @@ fn command_help(command: &str) -> Option<&'static str> {
         "mail" => "usage: lastcorp mail [--limit N]\n\nThe newest messages in the owner's inbox (20), as JSON. Reads only; marks nothing read.",
         "stop" => "usage: lastcorp stop <id>\n\nStop an agent and everyone under it. Writes.",
         "charter" => "usage: lastcorp charter [--set <file>]\n\nPrint the company charter. With --set, replace it from a file (writes).",
-        "router" => "usage: lastcorp router [status|probe|order <program>...]\n\nstatus (the default) prints the model providers as JSON; on a new database it first adds the\ndefault records. order puts the named programs (codex, claude, agy, grok) first, in that order;\nan agent's turn runs on the first one that is signed in and ready (writes). probe calls every enabled provider's model, which uses its quota, and\nwrites the result.",
+        "router" => "usage: lastcorp router [status|probe|order <program>...]\n\nstatus (the default) adds missing providers, refreshes their saved sign-in state without\ncalling a model, and prints the providers and readiness as JSON.\norder puts the named programs (codex, claude, agy, grok) first, in that order (writes).\nAn agent's turn runs on the first one that is signed in and ready.\nprobe calls every enabled provider's model, uses its quota and writes the result.",
         "tool-mcp" => "usage: lastcorp tool-mcp\n\nThe scoped company tools over stdio, for an agent's turn.",
         "provider-host" => "usage: lastcorp provider-host serve|install|status [--data-dir <app-data>]\n\nManage the native helper that runs model turns.",
         "access" => "usage: lastcorp access [full|desk]\n\nWhat an agent may reach on this computer. Without an argument, print it.\n  desk  its own folder and the developer tools of the system (the default)\n  full  everything you can reach in a terminal: all files, your sign-ins, local services\nThe next turn of every agent uses it.",
@@ -412,8 +412,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             match args.get(1).map(String::as_str).unwrap_or("status") {
                 "probe" => print_json(json!({"probes": router.probe_all().await?})),
                 "order" => print_json(json!({"order": router.set_order(&args[2..]).await?})),
-                _ => print_json(json!({"providers": router.list_providers_detailed().await?,
-                    "operational": serde_json::to_value(router.operational_readiness().await?)?})),
+                _ => {
+                    let (providers, operational) = router.status().await?;
+                    print_json(json!({"providers": providers, "operational": operational}))
+                }
             }
         }
         other => {
