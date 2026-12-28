@@ -42,12 +42,16 @@ const RELOAD: &str = r#"(() => {
   const maps = [
     () => boardReplies, () => chatSends, () => replies,
   ].flatMap((get) => { try { return [...get().values()]; } catch { return []; } });
-  let texts = [];
-  try { texts = Object.values(drafts); } catch { /* no drafts on this page */ }
+  let texts = [], charter = false;
+  try {
+    texts = Object.values(drafts);
+    // An emptied charter is an edit too. The draft goes when the charter is saved.
+    charter = drafts.charter !== undefined;
+  } catch { /* no drafts on this page */ }
   const typed = [...document.querySelectorAll('textarea, input:not([type=checkbox]):not([type=radio])')]
-    .some((field) => field.value !== field.defaultValue && field.value.trim());
+    .some((field) => field.id !== 'charter' && field.value !== field.defaultValue && field.value.trim());
   const kept = texts.concat(maps.map((state) => state?.text)).some((text) => text?.trim());
-  if (!typed && !kept && !maps.some((state) => state?.sending)) location.reload();
+  if (!charter && !typed && !kept && !maps.some((state) => state?.sending)) location.reload();
 })()"#;
 /// The server's page is compared with the window's once in this many reads of the company.
 const COMPARE: u32 = 3;
