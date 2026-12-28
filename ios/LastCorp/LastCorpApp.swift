@@ -619,14 +619,18 @@ final class AppModel: ObservableObject {
             if conversations[agentID] != messages {
                 conversations[agentID] = messages
             }
-            if openAgent == agentID {
-                markShown(thread)
-            }
             return true
         } catch {
             lastError = error.localizedDescription
             return false
         }
+    }
+
+    /// Advance read state once the open conversation has confirmed that its latest edge is visible.
+    func markConversationShown(_ agentID: String) {
+        guard openAgent == agentID, conversations[agentID] != nil,
+              let thread = chat.thread(agentID) else { return }
+        markShown(thread)
     }
 
     private func markShown(_ thread: AgentThread) {

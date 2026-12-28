@@ -146,22 +146,18 @@ struct ConversationView: View {
                     let old = place
                     place = new
                     let onlyPositionMoved = old.content == new.content && old.visible.size == new.visible.size
+                    if new.isEnd {
+                        reachedLatestEdge()
+                        programmaticScroll = nil
+                        return
+                    }
                     if let programmaticScroll {
-                        if new.isEnd {
-                            atEnd = true
-                            self.programmaticScroll = nil
-                            if programmaticScroll == .jump {
-                                unseenMessageIDs = []
-                            }
-                        } else if !onlyPositionMoved {
+                        if !onlyPositionMoved {
                             scrollToEnd(proxy, animated: false, kind: programmaticScroll)
                         }
                     } else if onlyPositionMoved {
                         // Only the position moved: the owner scrolled.
-                        atEnd = new.isEnd
-                        if new.isEnd {
-                            unseenMessageIDs = []
-                        }
+                        atEnd = false
                     } else if atEnd {
                         scrollToEnd(proxy, animated: false, kind: .follow)
                     }
@@ -181,7 +177,7 @@ struct ConversationView: View {
                     ownerIsDragging = false
                     atEnd = place.isEnd
                     if atEnd {
-                        unseenMessageIDs = []
+                        reachedLatestEdge()
                     }
                 }
             )
@@ -375,25 +371,20 @@ struct ConversationView: View {
 
         let oldIDs = Set(oldIDs)
         let addedIDs = newIDs.filter { !oldIDs.contains($0) }
+        let unseenIDs = Set(unseenMessageIDs)
+        unseenMessageIDs = newIDs.filter { unseenIDs.contains($0) }
         guard !addedIDs.isEmpty else { return }
 
         if atEnd {
             scrollToEnd(proxy, animated: true, kind: .follow)
         } else {
-            unseenMessageIDs.append(contentsOf: addedIDs)
+            let unseenIDs = Set(unseenMessageIDs).union(addedIDs)
+            unseenMessageIDs = newIDs.filter { unseenIDs.contains($0) }
         }
     }
 
     private func scrollToEnd(_ proxy: ScrollViewProxy, animated: Bool, kind: ProgrammaticScroll) {
-        if place.isEnd {
-            atEnd = true
-            programmaticScroll = nil
-            if kind == .jump {
-                unseenMessageIDs = []
-            }
-        } else {
-            programmaticScroll = kind
-        }
+        programmaticScroll = kind
         if animated && !reduceMotion {
             withAnimation {
                 proxy.scrollTo(Self.bottomID, anchor: .bottom)
@@ -401,6 +392,12 @@ struct ConversationView: View {
         } else {
             proxy.scrollTo(Self.bottomID, anchor: .bottom)
         }
+    }
+
+    private func reachedLatestEdge() {
+        atEnd = true
+        unseenMessageIDs = []
+        model.markConversationShown(thread.id)
     }
 
     private func send() {
