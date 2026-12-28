@@ -1037,10 +1037,12 @@ impl AgentRouter {
                     .await?
                     .map(|row| row.record)
                     .unwrap_or_default();
-                if matches!(
-                    provider_readiness(&refreshed, &now),
-                    OperationalReadiness::Ready
-                ) {
+                if agent_cli_refusal(&pid).is_none()
+                    && matches!(
+                        provider_readiness(&refreshed, &now),
+                        OperationalReadiness::Ready
+                    )
+                {
                     return Ok(());
                 }
             }
