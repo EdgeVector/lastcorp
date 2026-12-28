@@ -388,7 +388,7 @@
 			repositoryURL = "https://github.com/EdgeVector/lastdb";
 			requirement = {
 				kind = revision;
-				revision = "swift-v0.1.13";
+				revision = "swift-v0.1.14";
 			};
 		};
 		B30000000000000000000003 /* XCRemoteSwiftPackageReference "devices" */ = {
@@ -396,7 +396,7 @@
 			repositoryURL = "https://github.com/EdgeVector/devices";
 			requirement = {
 				kind = revision;
-				revision = 62983435bd3b627276636259275e3261cccd53e1;
+				revision = 13ab55fccc2dcd0fb965f9b2b2ff63de48b67451;
 			};
 		};
 /* End XCRemoteSwiftPackageReference section */

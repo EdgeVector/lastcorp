@@ -4,7 +4,7 @@ A chat client for the owner: read and write the owner's conversations with the c
 
 The app is built for iPhone and iPad. On Apple Vision Pro it runs as the iPad app, so it opens in a wide iPad window with the chat list beside the conversation, not in a tall iPhone window. An app on Vision Pro cannot see the room, so there the first screen has no Scan the code: it offers Paste a code, for the code that Copy code on the Mac puts in the clipboard.
 
-The phone holds its own LastDB node, embedded through the [LastDB Swift SDK](https://github.com/EdgeVector/lastdb) (`swift-v0.1.13` via Swift Package Manager). It is a separate node from the Mac, with its own node key, and it fetches one database: the chat database, which it names `lastcorp-chat`.
+The phone holds its own LastDB node, embedded through the [LastDB Swift SDK](https://github.com/EdgeVector/lastdb) (`swift-v0.1.14` via Swift Package Manager). It is a separate node from the Mac, with its own node key, and it fetches one database: the chat database, which it names `lastcorp-chat`.
 
 ## Connect
 
@@ -70,7 +70,7 @@ To send, the phone writes the message at its side's `count + 1`, then its thread
 
 ## Build
 
-CI resolves the LastDB Swift package and builds the app (`.github/workflows/ios.yml`), then keeps the simulator app as the artifact `lastcorp-ios-simulator`. No Rust toolchain is required locally or in CI: the SDK ships a prebuilt `LastDBFFI.xcframework`. The Xcode project pins `https://github.com/EdgeVector/lastdb` at revision `swift-v0.1.13`; bump that pin deliberately when adopting a newer Swift SDK release.
+CI resolves the LastDB Swift package and builds the app (`.github/workflows/ios.yml`), then keeps the simulator app as the artifact `lastcorp-ios-simulator`. No Rust toolchain is required locally or in CI: the SDK ships a prebuilt `LastDBFFI.xcframework`. The Xcode project pins `https://github.com/EdgeVector/lastdb` at revision `swift-v0.1.14`; bump that pin deliberately when adopting a newer Swift SDK release.
 
 ## TestFlight
 
