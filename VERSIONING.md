@@ -323,3 +323,7 @@ When the provider host takes no turns, the notice now gives the host's actual re
 ## 0.22.4
 
 Isolated Anti Gravity turns reuse the host's existing authentication while keeping their per-turn Gemini directory. Provider order, model selection, employee responsibilities, ownership, schedules, short names, fallbacks and safety boundaries are unchanged. Schemas, dependencies and stored records are unchanged.
+
+## 0.22.5
+
+Concurrent Anti Gravity routing admissions share one bounded authentication refresh and briefly reuse an unknown result, while final selection still requires the same healthy and eligible provider state. Provider order, model selection, employee responsibilities, ownership, schedules, short names, fallbacks and safety boundaries are unchanged. Schemas, dependencies and stored records are unchanged.
