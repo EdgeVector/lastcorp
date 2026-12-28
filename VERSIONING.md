@@ -327,3 +327,11 @@ Isolated Anti Gravity turns reuse the host's existing authentication while keepi
 ## 0.22.5
 
 Concurrent Anti Gravity routing admissions share one bounded authentication refresh and briefly reuse an unknown result, while final selection still requires the same healthy and eligible provider state. Provider order, model selection, employee responsibilities, ownership, schedules, short names, fallbacks and safety boundaries are unchanged. Schemas, dependencies and stored records are unchanged.
+
+## 0.23.0
+
+The provider host now answers whether an AI program is signed in. LastCorp runs inside LastDB's app sandbox, which cannot read the keychain, so Antigravity always looked signed out there although its turns, which the host starts outside the sandbox, had a working sign-in. Without the host's answer the last known state stays.
+
+The AI Settings page shows the sign-in of each provider. `Sign in` starts the maker's own sign-in command in the provider host, where no page or agent turn can end it early; it stays open for ten minutes. `Use first` moves a provider to the top of the order in one step. A sign-in check that finds nothing new no longer rewrites the provider's record, so a change on the page is no longer refused because of one.
+
+A provider host of an earlier version does not know the new operation; until it has changed over, the last known sign-in state stays. Schemas, dependencies and stored records are unchanged.

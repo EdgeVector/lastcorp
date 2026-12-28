@@ -36,9 +36,9 @@ button:disabled, select:disabled { opacity: .55; }
 </head>
 <body>
 <main>
-  <header><div><h1>AI Settings</h1><p class="subtle">Choose LastCorp’s global provider intent and supported model defaults.</p></div><a href="/">Back to LastCorp</a></header>
-  <p class="notice">Enabled means LastCorp may choose a provider. It does not mean the provider is installed, signed in, healthy, or ready. Installation and authentication are shown as unknown because this page has no fresh, provenance-backed observation.</p>
-  <div id="status" class="error" role="status"></div>
+  <header><div><h1>AI Settings</h1><p class="subtle">Sign in to your AI providers and choose which one your employees use.</p></div><a href="/">Back to LastCorp</a></header>
+  <p class="notice">Employees use the first provider in this list that is enabled, signed in and ready. If it stops being ready, their next turn uses the one below it. To switch, choose Use first.</p>
+  <div id="status" class="subtle" role="status">Checking your AI providers…</div>
   <section id="providers" aria-live="polite"></section>
 </main>
 <script>
@@ -157,7 +157,7 @@ function providerCard(provider, index) {
   const facts = document.createElement("div");
   facts.className = "facts";
   fact(facts, "Installed", provider.installed === "unknown" ? "Unknown" : provider.installed);
-  fact(facts, "Authenticated", provider.authenticated === "unknown" ? "Unknown" : provider.authenticated);
+  fact(facts, "Sign-in", ({yes: "Signed in", no: "Not signed in"})[provider.authenticated] || "Unknown");
   fact(facts, "Adapter", provider.adapter_supported ? "Supported" : "Not supported");
   fact(facts, "Health", healthLabel(provider.healthy));
   fact(facts, "Dispatch eligibility", provider.dispatch_eligible === true ? "Last known eligible" : provider.dispatch_eligible === false ? "Not eligible from last-known state" : "Unknown");
@@ -202,7 +202,15 @@ function providerCard(provider, index) {
     down.disabled = index === view.providers.filter(item => item.configurable).length - 1;
     up.addEventListener("click", () => move(provider.provider_id, -1));
     down.addEventListener("click", () => move(provider.provider_id, 1));
-    order.append(up, down);
+    const first = text("button", "Use first");
+    first.disabled = index === 0;
+    first.addEventListener("click", () => useFirst(provider));
+    order.append(first, up, down);
+    if (provider.authenticated === "no") {
+      const signIn = text("button", "Sign in", "primary");
+      signIn.addEventListener("click", () => startSignIn(provider, signIn));
+      order.append(signIn);
+    }
     const save = text("button", "Save provider", "primary");
     save.addEventListener("click", () => saveProvider(provider, card));
     actions.append(order, save);
@@ -254,12 +262,47 @@ async function move(id, offset) {
   } catch (error) { showStatus(error.message, false); restoreControls(); }
 }
 
+async function useFirst(provider) {
+  const drafts = captureDrafts();
+  const restoreControls = freezeControls();
+  try {
+    view = await request(`/api/settings/ai/providers/${encodeURIComponent(provider.provider_id)}/first`, {method: "POST"});
+    showStatus(`${provider.display_name} is now first. Each employee uses it from their next turn.`, true);
+    render();
+    restoreDrafts(drafts);
+  } catch (error) { showStatus(error.message, false); restoreControls(); }
+}
+
+async function startSignIn(provider, button) {
+  const path = `/api/settings/ai/providers/${encodeURIComponent(provider.provider_id)}/sign-in`;
+  button.disabled = true;
+  button.textContent = "Waiting for the browser…";
+  showStatus(`Finish the sign-in to ${provider.display_name} in your browser. This page notices when you are done.`, true);
+  try {
+    let answer = await request(path, {method: "POST"});
+    while (answer.open) {
+      await new Promise(done => setTimeout(done, 2000));
+      answer = await request(path);
+    }
+    if (answer.sign_in !== "yes") throw new Error(answer.problem || "The sign-in was not completed. Try again.");
+    const drafts = captureDrafts();
+    view = await request("/api/settings/ai");
+    showStatus(`Signed in to ${provider.display_name}.`, true);
+    render();
+    restoreDrafts(drafts);
+  } catch (error) {
+    showStatus(error.message, false);
+    button.disabled = false;
+    button.textContent = "Sign in";
+  }
+}
+
 function showStatus(message, saved) {
   statusLine.textContent = message;
   statusLine.className = saved ? "saved" : "error";
 }
 
-request("/api/settings/ai").then(answer => { view = answer; render(); }).catch(error => showStatus(error.message, false));
+request("/api/settings/ai").then(answer => { view = answer; showStatus("", true); render(); }).catch(error => showStatus(error.message, false));
 </script>
 </body>
 </html>
