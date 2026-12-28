@@ -343,3 +343,7 @@ AI Settings is a page of the main window, in the window's own style, and the sid
 ## 0.23.2
 
 The model lists in AI Settings look the same in the Mac app as in a browser. Nothing else changes.
+
+## 0.23.3
+
+Boxes, avatars, messages and fields in the window have half the corner rounding, and buttons are rounded rectangles instead of pills. Nothing else changes.
