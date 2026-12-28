@@ -1,5 +1,6 @@
 //! The window, and the native pieces around the page: a menu bar item, the Dock badge, a
-//! notification for new mail, and a reload when the server comes back. They keep working while
+//! notification for new mail, and a reload when the server comes back or serves a newer page.
+//! They keep working while
 //! the window is closed: the close button only puts the window away, and the app runs until
 //! Quit.
 //!
@@ -8,7 +9,8 @@
 
 use std::io::Read;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use serde::Serialize;
@@ -34,6 +36,22 @@ const OPEN_INBOX: &str = "document.getElementById('inboxBtn')?.click()";
 const OPEN_SETTINGS: &str =
     "(b => b ? b.click() : location.assign('/settings'))(document.getElementById('settingsBtn'))";
 
+/// Load the page again, unless the owner has text there that is not sent or a send still runs.
+/// The names are those of `src/ui.html`; a page without one of them has nothing of that kind.
+const RELOAD: &str = r#"(() => {
+  const maps = [
+    () => boardReplies, () => chatSends, () => replies,
+  ].flatMap((get) => { try { return [...get().values()]; } catch { return []; } });
+  let texts = [];
+  try { texts = Object.values(drafts); } catch { /* no drafts on this page */ }
+  const typed = [...document.querySelectorAll('textarea, input:not([type=checkbox]):not([type=radio])')]
+    .some((field) => field.value !== field.defaultValue && field.value.trim());
+  const kept = texts.concat(maps.map((state) => state?.text)).some((text) => text?.trim());
+  if (!typed && !kept && !maps.some((state) => state?.sending)) location.reload();
+})()"#;
+/// The server's page is compared with the window's once in this many reads of the company.
+const COMPARE: u32 = 3;
+
 /// What the native pieces show. It is part of the status file, so a machine can read it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Native {
@@ -51,7 +69,7 @@ pub struct Native {
     pub dock_badge: String,
     /// Notifications sent for new mail.
     pub notifications: u32,
-    /// Times the window loaded the page again after the server came back.
+    /// Times the window loaded the page again, after the server came back or was updated.
     pub reloads: u32,
     /// The owner closed the window. The app still runs, and the menu bar item or the Dock icon
     /// opens the window again.
@@ -66,6 +84,34 @@ struct Closed(AtomicBool);
 /// finish loading before it presses that page's Inbox button.
 #[derive(Default)]
 struct PendingInbox(AtomicBool);
+
+/// The page that the window loaded last, to see when an update of LastCorp serves another.
+#[derive(Default)]
+struct Loaded {
+    /// The text of the page. None until it was read after the load.
+    text: Mutex<Option<String>>,
+    /// How many times the window finished loading a page of the server.
+    times: AtomicU32,
+}
+
+impl Loaded {
+    fn set(&self, text: Option<String>) {
+        *self.text.lock().unwrap_or_else(|e| e.into_inner()) = text;
+    }
+
+    /// The server serves another page than the window shows. The first read after a load is what
+    /// later ones are compared with.
+    fn differs(&self, now: String) -> bool {
+        let mut text = self.text.lock().unwrap_or_else(|e| e.into_inner());
+        match text.as_ref() {
+            Some(loaded) => *loaded != now,
+            None => {
+                *text = Some(now);
+                false
+            }
+        }
+    }
+}
 
 /// The menu lines that change.
 struct Lines {
@@ -105,9 +151,13 @@ struct Saving(AtomicBool);
 fn make_window(app: &AppHandle) -> tauri::Result<()> {
     app.manage(Saving::default());
     app.manage(PendingInbox::default());
+    app.manage(Loaded::default());
     for config in &app.config().app.windows {
         WebviewWindowBuilder::from_config(app, config)?
             .on_page_load(|window, payload| {
+                if payload.event() == PageLoadEvent::Finished {
+                    page_loaded(window.app_handle(), payload.url());
+                }
                 if payload.event() == PageLoadEvent::Finished
                     && payload.url().path() == "/"
                     && window
@@ -134,6 +184,22 @@ fn make_window(app: &AppHandle) -> tauri::Result<()> {
             .build()?;
     }
     Ok(())
+}
+
+/// The window finished loading `url`. When that is the server's page, read it now, so that an
+/// update right after the load is seen too.
+fn page_loaded(app: &AppHandle, url: &Url) {
+    let Some((page, _)) = flow::page(app) else {
+        return;
+    };
+    if !Url::parse(&page).is_ok_and(|page| page.origin() == url.origin()) {
+        return;
+    }
+    let loaded = app.state::<Loaded>();
+    loaded.set(None);
+    loaded.times.fetch_add(1, Ordering::Relaxed);
+    let app = app.clone();
+    std::thread::spawn(move || app.state::<Loaded>().set(read(&page)));
 }
 
 /// Ask the owner where the file goes, and save it there. Cancel saves nothing.
@@ -405,16 +471,19 @@ pub fn set_update_menu(app: &AppHandle, menu: &UpdateMenu) {
     let _ = lines.automatic.set_enabled(menu.can_choose);
 }
 
-fn get(url: &str) -> Option<Value> {
-    let body = ureq::AgentBuilder::new()
+fn read(url: &str) -> Option<String> {
+    ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(3))
         .build()
         .get(url)
         .call()
         .ok()?
         .into_string()
-        .ok()?;
-    serde_json::from_str(&body).ok()
+        .ok()
+}
+
+fn get(url: &str) -> Option<Value> {
+    serde_json::from_str(&read(url)?).ok()
 }
 
 /// Employees, employees in a turn, and the owner's unread mail.
@@ -496,12 +565,18 @@ fn show(app: &AppHandle, native: &Native) {
     flow::set_native(app, native.clone());
 }
 
-/// The server answers again. Load its page again, so the window shows the server that runs now.
-fn reload(app: &AppHandle, page: &str) -> bool {
+/// Load the server's page again, so the window shows the server that runs now. A page with
+/// text that is not sent stays, and the loop asks again.
+fn reload(app: &AppHandle, page: &str) {
     let (Some(window), Ok(url)) = (app.get_webview_window(WINDOW), Url::parse(page)) else {
-        return false;
+        return;
     };
-    window.navigate(url).is_ok()
+    let there = window.url().is_ok_and(|at| at.origin() == url.origin());
+    let _ = if there {
+        window.eval(RELOAD)
+    } else {
+        window.navigate(url)
+    };
 }
 
 /// The server that this app started has stopped. Show the setup page and start it again, once.
@@ -526,6 +601,10 @@ fn watch(app: &AppHandle) {
     let mut misses = 0u32;
     // The server went away and its owner restarts it. Load the page again when it answers.
     let mut reload_on_return = false;
+    // The server's page changed. Load it once the owner is not at the window.
+    let mut changed = false;
+    let mut reads = 0u32;
+    let mut loads = app.state::<Loaded>().times.load(Ordering::Relaxed);
     // The unread count at the last read. A notification needs an earlier count to compare with.
     let mut unread_before: Option<usize> = None;
     loop {
@@ -535,10 +614,20 @@ fn watch(app: &AppHandle) {
         };
         match counts(&page) {
             Some((employees, working, unread)) => {
-                if reload_on_return && attached && reload(app, &page) {
-                    native.reloads += 1;
+                let times = app.state::<Loaded>().times.load(Ordering::Relaxed);
+                if times != loads {
+                    if reload_on_return || changed {
+                        native.reloads += 1;
+                    }
+                    (loads, reload_on_return, changed) = (times, false, false);
                 }
-                reload_on_return = false;
+                reads += 1;
+                if !changed && reads.is_multiple_of(COMPARE) {
+                    changed = read(&page).is_some_and(|now| app.state::<Loaded>().differs(now));
+                }
+                if (reload_on_return && attached) || (changed && !in_front(app)) {
+                    reload(app, &page);
+                }
                 misses = 0;
                 native.connected = true;
                 native.employees = employees;

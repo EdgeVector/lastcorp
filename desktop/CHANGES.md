@@ -5,6 +5,11 @@ an update that is ready, else the notes of the version that runs. Write for the 
 company, one line for each thing they can see. The top section is the version in
 `src-tauri/tauri.conf.json`; the desktop workflow checks that.
 
+## 0.8.4
+
+- After LastCorp is updated, the window shows the new version by itself once you are not at it. You no longer have to quit and open it again.
+- The window keeps what you are writing: it waits until your text is sent or cleared.
+
 ## 0.8.3
 
 - Settings… is in the LastCorp menu at the top of the screen, and Command-comma opens it.
