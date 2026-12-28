@@ -1746,7 +1746,7 @@ async function renderPhone() {
   };
 }
 // AI Settings. Every change is saved as it is made. `ai.data` is the last answer of the server.
-const ai = { data: null, at: 0, busy: false, note: "", failed: false, signing: new Set() };
+const ai = { data: null, at: 0, saves: 0, busy: false, note: "", failed: false, signing: new Set() };
 const AI_NAMES = { agy: ["Antigravity", "Google", "AG"], codex: ["Codex", "OpenAI", "CX"], claude: ["Claude", "Anthropic", "CL"], grok: ["Grok", "xAI", "GR"] };
 const AI_TIERS = [["fast", "Fast"], ["normal", "Standard"], ["hard", "Deep reasoning"]];
 const aiName = (p) => AI_NAMES[p.provider_id]?.[0] || p.display_name;
@@ -1813,16 +1813,18 @@ async function renderSettings() {
   // A change that is being saved, or an open list of models, stays as it is.
   if (!ai.busy && Date.now() - ai.at > 15000 && document.activeElement?.tagName !== "SELECT") {
     ai.at = Date.now();
+    const saves = ai.saves;
     try {
       const data = await api("/api/settings/ai");
-      if (!ai.busy) ai.data = data;
+      // An answer from before a change must not replace what that change saved.
+      if (saves === ai.saves) ai.data = data;
     } catch (e) { ai.at = 0; if (!ai.data) throw e; ai.note = e.message; ai.failed = true; }
   }
   paintSettings();
 }
 async function aiSave(send, done) {
   if (ai.busy) return;
-  ai.busy = true; ai.note = "Saving…"; ai.failed = false;
+  ai.busy = true; ai.saves++; ai.note = "Saving…"; ai.failed = false;
   paintSettings();
   try { ai.data = await send(); ai.at = Date.now(); ai.note = done; }
   catch (e) {
