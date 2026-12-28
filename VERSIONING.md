@@ -339,3 +339,7 @@ A provider host of an earlier version does not know the new operation; until it 
 ## 0.23.1
 
 AI Settings is a page of the main window, in the window's own style, and the sidebar opens it. The address `/settings` opens the window on that page, so the Mac app's existing menu line works unchanged; the separate page is gone. Each change is saved as it is made, so there is no Save button. The `/api/settings/ai` routes, schemas, dependencies and stored records are unchanged.
+
+## 0.23.2
+
+The model lists in AI Settings look the same in the Mac app as in a browser. Nothing else changes.
