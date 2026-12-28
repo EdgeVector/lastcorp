@@ -59,6 +59,8 @@ final class AppModel: ObservableObject {
     @Published private(set) var files = FileIndex()
     /// Agent id -> the messages of the conversation that is open or was open.
     @Published var conversations: [String: [ChatMessage]] = [:]
+    /// Agent id -> the latest successful load of the conversation while it was open.
+    @Published private(set) var conversationLoadGenerations: [String: Int] = [:]
     /// Agent id -> the agent-side count this phone last showed.
     @Published var shown: [String: Int] = [:]
     /// Agent id -> the text in the composer.
@@ -89,6 +91,11 @@ final class AppModel: ObservableObject {
     private var helloPresent = false
     private var proofWritten = false
     private var openAgent: String?
+    private var nextConversationOpenGeneration = 0
+    private var conversationOpenGenerations: [String: Int] = [:]
+    private var nextConversationLoadGeneration = 0
+    /// Agent id -> the agent count represented by its latest successful open load.
+    private var loadedAgentCounts: [String: Int] = [:]
     /// Callers that wait for the running sync turn to end.
     private var turnWaiters: [CheckedContinuation<Void, Never>] = []
     /// True when a read failed after a change: the next turn reads again.
@@ -614,11 +621,19 @@ final class AppModel: ObservableObject {
     @discardableResult
     private func loadConversation(_ agentID: String) async -> Bool {
         guard let database, let thread = chat.thread(agentID) else { return true }
+        let openGeneration = openAgent == agentID ? conversationOpenGenerations[agentID] : nil
         do {
             let messages = try await ChatStore.conversation(session: session, database: database, thread: thread)
+            guard self.database == database else { return false }
             if conversations[agentID] != messages {
                 conversations[agentID] = messages
             }
+            guard let openGeneration, openAgent == agentID,
+                  conversationOpenGenerations[agentID] == openGeneration,
+                  chat.thread(agentID)?.sides == thread.sides else { return true }
+            nextConversationLoadGeneration += 1
+            loadedAgentCounts[agentID] = thread.agentCount
+            conversationLoadGenerations[agentID] = nextConversationLoadGeneration
             return true
         } catch {
             lastError = error.localizedDescription
@@ -627,10 +642,18 @@ final class AppModel: ObservableObject {
     }
 
     /// Advance read state once the open conversation has confirmed that its latest edge is visible.
-    func markConversationShown(_ agentID: String) {
-        guard openAgent == agentID, conversations[agentID] != nil,
-              let thread = chat.thread(agentID) else { return }
+    func markConversationShown(
+        _ agentID: String, loadGeneration: Int, displayedMessageIDs: [String]
+    ) -> Bool {
+        guard openAgent == agentID,
+              conversationLoadGenerations[agentID] == loadGeneration,
+              let thread = chat.thread(agentID),
+              loadedAgentCounts[agentID] == thread.agentCount,
+              thread.agentCount == 0 || displayedMessageIDs.contains(
+                  ChatKeys.messageRange(side: ChatKeys.agentSide, n: thread.agentCount)
+              ) else { return false }
         markShown(thread)
+        return true
     }
 
     private func markShown(_ thread: AgentThread) {
@@ -650,6 +673,10 @@ final class AppModel: ObservableObject {
     }
 
     func openConversation(_ agentID: String) async {
+        nextConversationOpenGeneration += 1
+        conversationOpenGenerations[agentID] = nextConversationOpenGeneration
+        loadedAgentCounts[agentID] = nil
+        conversationLoadGenerations[agentID] = nil
         openAgent = agentID
         await loadConversation(agentID)
     }
@@ -657,6 +684,8 @@ final class AppModel: ObservableObject {
     func closeConversation(_ agentID: String) {
         if openAgent == agentID {
             openAgent = nil
+            loadedAgentCounts[agentID] = nil
+            conversationLoadGenerations[agentID] = nil
         }
     }
 

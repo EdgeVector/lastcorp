@@ -47,8 +47,13 @@ struct ConversationView: View {
     private struct Place: Equatable {
         var content = CGSize.zero
         var visible = CGRect.zero
+        var messageIDs: [String] = []
+        var loadGeneration: Int?
 
-        var isEnd: Bool { visible.maxY >= content.height - 40 }
+        var isEnd: Bool {
+            loadGeneration != nil && content.height > 0 && visible.height > 0
+                && visible.maxY >= content.height - 40
+        }
     }
 
     /// What an open conversation shows before its messages are read, and when it has none.
@@ -141,13 +146,21 @@ struct ConversationView: View {
                 .padding(.horizontal, 14)
                 .padding(.vertical, 14)
                 .onGeometryChange(for: Place.self) { geometry in
-                    Place(content: geometry.size, visible: geometry.bounds(of: .scrollView) ?? .zero)
+                    Place(
+                        content: geometry.size,
+                        visible: geometry.bounds(of: .scrollView) ?? .zero,
+                        messageIDs: messages.map(\.id),
+                        loadGeneration: model.conversationLoadGenerations[thread.id]
+                    )
                 } action: { new in
                     let old = place
                     place = new
-                    let onlyPositionMoved = old.content == new.content && old.visible.size == new.visible.size
+                    let onlyPositionMoved = old.content == new.content
+                        && old.visible.size == new.visible.size
+                        && old.messageIDs == new.messageIDs
+                        && old.loadGeneration == new.loadGeneration
                     if new.isEnd {
-                        reachedLatestEdge()
+                        reachedLatestEdge(new)
                         programmaticScroll = nil
                         return
                     }
@@ -177,7 +190,7 @@ struct ConversationView: View {
                     ownerIsDragging = false
                     atEnd = place.isEnd
                     if atEnd {
-                        reachedLatestEdge()
+                        reachedLatestEdge(place)
                     }
                 }
             )
@@ -394,10 +407,15 @@ struct ConversationView: View {
         }
     }
 
-    private func reachedLatestEdge() {
+    private func reachedLatestEdge(_ place: Place) {
+        guard place.isEnd, let loadGeneration = place.loadGeneration else { return }
         atEnd = true
+        guard model.markConversationShown(
+            thread.id,
+            loadGeneration: loadGeneration,
+            displayedMessageIDs: place.messageIDs
+        ) else { return }
         unseenMessageIDs = []
-        model.markConversationShown(thread.id)
     }
 
     private func send() {
