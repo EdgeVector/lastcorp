@@ -53,6 +53,10 @@ pub fn build_router(rt: Arc<Runtime>, port: u16) -> Router {
         .route("/api/phone/connect", get(phone_status).post(phone_connect))
         .route("/api/phones", get(phones))
         .route("/api/phones/{side}/remove", post(phone_remove))
+        .route(
+            "/api/feedback",
+            post(crate::feedback::submit).fallback(crate::feedback::method_not_allowed),
+        )
         .with_state(rt.clone())
         .merge(crate::files::router(rt.db.clone()))
         // Last, so that it covers every route above.
@@ -68,6 +72,12 @@ pub fn build_router(rt: Arc<Runtime>, port: u16) -> Router {
 async fn own_page_only(State(port): State<u16>, request: Request, next: Next) -> Response {
     let mut response = if from_own_page(request.headers(), port) {
         next.run(request).await
+    } else if request.uri().path() == "/api/feedback" {
+        if request.method() != axum::http::Method::POST {
+            crate::feedback::method_not_allowed().await
+        } else {
+            crate::feedback::origin_forbidden()
+        }
     } else {
         fail(company::error(
             403,

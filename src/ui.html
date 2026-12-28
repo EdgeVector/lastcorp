@@ -305,8 +305,33 @@
   #chatContext { margin:0 max(34px, calc((100% - 860px) / 2)); padding:10px 14px; border:1px solid var(--line); border-bottom:0; border-radius:6px 6px 0 0; background:var(--wash); font-size:13px; }
   #chatContext .row { justify-content:space-between; }
   #chatContext button { padding:3px 10px; font-size:12px; }
+  #tools button[aria-expanded="true"] { background:var(--charcoal2); color:var(--paper); }
+  @media (min-width: 901px) { #bugBtn { grid-column:1 / -1; } }
+  #feedback { position:fixed; inset:0; z-index:20; display:grid; place-items:center; padding:24px; background:#181b1966; }
+  #feedback[hidden], #feedback [hidden] { display:none !important; }
+  #fb-panel { width:min(520px, 100%); max-height:min(88vh, 840px); overflow:auto; background:var(--card); border:1px solid var(--line); border-radius:9px; padding:20px 22px; box-shadow:0 18px 60px #181b1955; }
+  #fb-panel:focus { outline:none; }
+  #fb-head h2 { font-size:22px; margin:0 0 14px; }
+  #fb-form, #fb-done { display:grid; gap:12px; }
+  #fb-kinds { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
+  #fb-kinds button { padding:8px 10px; border:1px solid var(--line); border-radius:7px; background:var(--paper); color:var(--ink); font-weight:600; }
+  #fb-kinds button:hover { background:var(--wash); color:var(--ink); }
+  #fb-kinds button[aria-checked="true"] { background:var(--charcoal); color:var(--paper); border-color:var(--charcoal); }
+  #fb-ask { font-weight:600; font-size:14px; }
+  #fb-text { min-height:112px; resize:vertical; }
+  #fb-state { display:grid; gap:8px; padding:10px 12px; border:1px solid var(--line); border-radius:7px; background:var(--paper); font-size:13px; }
+  .fbStateHead { display:flex; flex-wrap:wrap; gap:8px; align-items:center; justify-content:space-between; }
+  #fb-state-summary { font-weight:600; color:var(--ink); }
+  #fb-state-drop { padding:4px 10px; font-size:12px; }
+  #fb-state-details > summary { font-size:12px; font-weight:600; color:var(--muted); user-select:none; }
+  #fb-state-json { max-height:180px; overflow:auto; margin-top:8px; padding:10px; border:1px solid var(--line); border-radius:6px; background:var(--card); font:12px/1.45 ui-monospace, Menlo, monospace; }
+  .fbFine { margin:0; font-size:12.5px; color:var(--muted); line-height:1.45; }
+  #fb-error { margin:0; font-size:13.5px; font-weight:600; }
+  .fbActions { display:flex; gap:8px; justify-content:flex-end; align-items:center; }
+  #fb-send:disabled { opacity:.6; cursor:progress; transform:none; }
+  .fbTrap { position:absolute; left:-9999px; width:1px; height:1px; opacity:0; pointer-events:none; }
   @media (max-width: 900px) { .line1 { grid-template-columns:auto minmax(0,1fr); } .line1 .state { grid-column:2; } #boardPane { padding:16px; } }
-  @media (max-width: 900px) { main { grid-template-columns:minmax(0,1fr); grid-template-rows:auto minmax(0,1fr); } #side { max-height:44vh; } #sideHead { padding:12px 14px 8px; } #side h1 { font-size:22px; margin-bottom:8px; } .models { grid-template-columns:minmax(0,1fr); gap:8px; } #tools { grid-template-columns:repeat(6, minmax(max-content,1fr)); padding:6px 8px; overflow-x:auto; } #tools button, #tools a { min-width:0; white-space:nowrap; } #detail { padding:20px; } #talk, #write { padding-left:16px; padding-right:16px; } #chatContext { margin-left:16px; margin-right:16px; } }
+  @media (max-width: 900px) { main { grid-template-columns:minmax(0,1fr); grid-template-rows:auto minmax(0,1fr); } #side { max-height:44vh; } #sideHead { padding:12px 14px 8px; } #side h1 { font-size:22px; margin-bottom:8px; } .models { grid-template-columns:minmax(0,1fr); gap:8px; } #tools { grid-template-columns:repeat(7, minmax(max-content,1fr)); padding:6px 8px; overflow-x:auto; } #tools button, #tools a { min-width:0; white-space:nowrap; } #detail { padding:20px; } #talk, #write { padding-left:16px; padding-right:16px; } #chatContext { margin-left:16px; margin-right:16px; } #feedback { padding:14px; } }
 </style>
 </head>
 <body>
@@ -325,6 +350,7 @@
       <button id="charterBtn" type="button"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 1.5h5.5L12.5 4.5v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-11a1 1 0 0 1 1-1z"/><path d="M5.5 7.5h5M5.5 10.5h5"/></svg><span>Charter</span></button>
       <button id="phoneBtn" type="button"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="4" y="1.5" width="8" height="13" rx="2"/><path d="M7.2 12.2h1.6"/></svg><span>Phone</span></button>
       <button id="settingsBtn" type="button"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 4.5h6M11.5 4.5h3M1.5 11.5h3M8.5 11.5h6"/><circle cx="9.5" cy="4.5" r="2"/><circle cx="6.5" cy="11.5" r="2"/></svg><span>AI Settings</span></button>
+      <button id="bugBtn" type="button" aria-label="Report a bug" aria-expanded="false" aria-controls="feedback" title="Report a bug, with a snapshot of LastCorp's state"><svg viewBox="0 0 18 18" aria-hidden="true"><path d="M6.6 5.2a2.4 2.4 0 0 1 4.8 0"/><rect x="5.4" y="5.2" width="7.2" height="9.3" rx="3.6"/><path d="M9 8v6.5M5.4 8.4 2.8 7M5.4 10.6H2.4M5.6 12.8 3 14.4M12.6 8.4 15.2 7M12.6 10.6h3M12.4 12.8 15 14.4M6.8 3.4 5.8 2.2M11.2 3.4l1-1.2"/></svg><span>Bug Report</span></button>
     </nav>
   </div>
   <div id="pane">
@@ -342,6 +368,46 @@
     <div id="fileReaderView" hidden></div>
     <pre id="fileReaderText" tabindex="0" hidden></pre>
   </section>
+</div>
+<div id="feedback" role="dialog" aria-modal="true" aria-labelledby="fb-title" tabindex="-1" hidden>
+  <div id="fb-panel" tabindex="-1">
+    <header id="fb-head">
+      <h2 id="fb-title">Report a bug or idea</h2>
+    </header>
+    <form id="fb-form" novalidate>
+      <div id="fb-kinds" role="radiogroup" aria-label="Kind of note">
+        <button type="button" role="radio" data-kind="bug" aria-checked="true">Something is broken</button>
+        <button type="button" role="radio" data-kind="feature" aria-checked="false">I have an idea</button>
+      </div>
+      <label for="fb-text" id="fb-ask">What went wrong?</label>
+      <textarea id="fb-text" rows="5" maxlength="4000" placeholder="What went wrong?" required></textarea>
+      <div id="fb-state" hidden>
+        <div class="fbStateHead">
+          <span id="fb-state-summary"></span>
+          <button type="button" id="fb-state-drop">Remove state snapshot</button>
+        </div>
+        <details id="fb-state-details">
+          <summary>Inspect state snapshot JSON</summary>
+          <pre id="fb-state-json" tabindex="0"></pre>
+        </details>
+      </div>
+      <input id="fb-website" class="fbTrap" type="text" name="website" tabindex="-1" autocomplete="off" aria-hidden="true">
+      <p class="fbFine" id="fb-fine">Your note is filed as an issue on LastCorp's repository with your current view, window size, version, and browser. No messages, drafts, files, keys, or state snapshot go with it.</p>
+      <p class="fbFine" id="fb-fine-state" hidden>Your note is filed as an issue on LastCorp's repository with the sanitized client state snapshot above, sanitized server runtime counts, window size, version, and browser. No messages, drafts, file contents, or keys go with it.</p>
+      <p id="fb-error" class="err" role="alert" hidden></p>
+      <div class="fbActions">
+        <button type="button" id="fb-close">Close</button>
+        <button type="submit" class="primary" id="fb-send">Send</button>
+      </div>
+    </form>
+    <div id="fb-done" hidden>
+      <p id="fb-done-text">Thank you. Your note is with us.</p>
+      <div class="fbActions">
+        <button type="button" id="fb-again">Send another</button>
+        <button type="button" class="primary" id="fb-done-close">Close</button>
+      </div>
+    </div>
+  </div>
 </div>
 <script>
 "use strict";
@@ -369,6 +435,7 @@ function openAgent(id, tab) {
   const nextTab = tab || (a?.unread ? "chat" : lastTab);
   if (nextTab === "chat") installOpenBoardReplyContext(id);
   view = { kind: "agent", id, tab: nextTab };
+  window.lastcorpWatch?.note("view", ["agent", nextTab]);
   renderTree();
   showViewLoading();
   render();
@@ -523,11 +590,60 @@ async function openFileReader(link) {
     if (fileReaderRequest === request) fileReaderRequest = null;
   }
 }
+function redactClientPath(raw) {
+  return String(raw || "")
+    .replaceAll(location.origin, "")
+    .replace(/\/files\/[a-f0-9]{32,}/gi, "/files/:id")
+    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, "<email>")
+    .split("/")
+    .reduce((acc, part, idx, arr) => {
+      if (acc.skip) { acc.skip = false; return acc; }
+      const lower = part.toLowerCase();
+      if ((lower === "users" || lower === "home") && idx + 1 < arr.length && arr[idx + 1] && !/\s/.test(arr[idx + 1])) {
+        acc.out.push("~");
+        acc.skip = true;
+        return acc;
+      }
+      acc.out.push(part);
+      return acc;
+    }, { out: [], skip: false }).out.join("/");
+}
+function cleanWatchText(raw, max = 120) {
+  return redactClientPath(raw)
+    .replace(/\b(?:lastcorp-connect-[^\s"'`]+|(?:ghp|gho|ghs|ghu|ghr)_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|sk-[A-Za-z0-9_-]+|AIza[A-Za-z0-9_-]+|[a-f0-9]{32,})\b/gi, "<redacted>")
+    .replace(/\bBearer\s+[^\s"'`]+/gi, "Bearer <redacted>")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, max);
+}
+function normalizeApiPath(rawPath) {
+  const pathOnly = String(rawPath || "").split("?")[0];
+  return pathOnly
+    .replace(/^\/api\/agents\/[^/]+(\/.*)?$/, "/api/agents/:id$1")
+    .replace(/^\/api\/boards\/[^/]+$/, "/api/boards/:id")
+    .replace(/^\/api\/projects\/[^/]+\/review$/, "/api/projects/:id/review")
+    .replace(/^\/api\/owner\/mail\/[^/]+\/read$/, "/api/owner/mail/:id/read")
+    .replace(/^\/api\/phones\/[^/]+\/remove$/, "/api/phones/:side/remove")
+    .replace(/^\/api\/settings\/ai\/providers\/[^/]+(\/.*)?$/, "/api/settings/ai/providers/:id$1")
+    .replace(/^\/files\/[^/]+(\/.*)?$/, "/files/:id$1");
+}
 async function api(path, body, method = "POST") {
   const init = body === undefined ? {} : { method, headers: { "content-type": "application/json" }, body: JSON.stringify(body) };
   const res = await fetch(path, init);
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || res.statusText);
+  if (!res.ok) {
+    if (!String(path).startsWith("/api/feedback") && res.status >= 500 && !(res.status === 503 && data?.error === "unset")) {
+      const verb = body === undefined ? "GET" : method;
+      const norm = normalizeApiPath(path);
+      window.lastcorpWatch?.fault("api", `${verb} ${norm} -> ${res.status}`, {
+        status: res.status,
+        method: verb,
+        path: norm,
+        code: cleanWatchText(data?.code || "", 40),
+      });
+    }
+    throw new Error(data.error || res.statusText);
+  }
   return data;
 }
 let modelsRequest = 0;
@@ -828,15 +944,29 @@ async function markSeen(box) {
     pendingReads.delete(m.id);
   }
 }
+let liveFailures = 0;
+function isValidLivePayload(live) {
+  return Boolean(live && typeof live === "object" && typeof live.now === "number" && (live.turns === undefined || Array.isArray(live.turns)));
+}
 async function pollLive() {
   if (view.kind !== "agent" || document.hidden) return;
   const id = view.id;
   try {
     const live = await api(`/api/agents/${encodeURIComponent(id)}/live`);
+    if (!isValidLivePayload(live)) {
+      window.lastcorpWatch?.fault("sync", "/api/agents/:id/live malformed payload", { has_now: typeof live?.now, has_turns: Array.isArray(live?.turns) });
+      return;
+    }
+    liveFailures = 0;
     if (view.kind !== "agent" || view.id !== id || page.id !== id) return;
     page.live = live;
     renderTalk();
-  } catch (e) { /* the 3-second refresh shows a lost connection */ }
+  } catch (e) {
+    liveFailures++;
+    if (liveFailures === 3) {
+      window.lastcorpWatch?.fault("sync", "/api/agents/:id/live failed 3 times in a row", { failures: liveFailures });
+    }
+  }
 }
 function buildAgent(id) {
   document.getElementById("detail").innerHTML = `<div id="chat">
@@ -876,6 +1006,7 @@ function buildAgent(id) {
     if (tab === "chat") installOpenBoardReplyContext(id);
     view = { kind: "agent", id, tab };
     lastTab = tab;
+    window.lastcorpWatch?.note("tab", tab);
     try { localStorage.setItem("tab", tab); } catch (e) { /* no storage: only until the page closes */ }
     if (tab === "chat") renderChatContext(id);
     showTab();
@@ -1016,6 +1147,10 @@ function renderChatContext(id) {
 async function renderAgent(id) {
   const path = `/api/agents/${encodeURIComponent(id)}`;
   const [d, live] = await Promise.all([api(path), api(path + "/live")]);
+  if (!d || typeof d !== "object" || !d.agent || typeof d.agent.id !== "string" || !isValidLivePayload(live)) {
+    window.lastcorpWatch?.fault("sync", "/api/agents/:id malformed payload", { has_agent: Boolean(d?.agent), valid_live: isValidLivePayload(live) });
+    throw new Error("LastCorp returned an invalid agent response");
+  }
   if (view.kind !== "agent" || view.id !== id) return;
   const fresh = page.id !== id || !document.getElementById("chat");
   if (fresh) { opened.clear(); buildAgent(id); }
@@ -1265,7 +1400,7 @@ function factText(name, x) {
   return prose(x);
 }
 const factList = (facts) => `<dl class="facts">${facts.filter(([, x]) => x).map(([n, x]) => `<dt>${esc(n)}</dt><dd>${factText(n, x)}</dd>`).join("")}</dl>`;
-const foldOf = (key, cls, summary, body) => `<details class="${cls}" data-card="${esc(key)}"${openCards.has(key) ? " open" : ""}><summary>${summary}</summary>${body}</details>`;
+const foldOf = (key, cls, summary, body, attrs = "") => `<details class="${cls}" data-card="${esc(key)}"${attrs}${openCards.has(key) ? " open" : ""}><summary>${summary}</summary>${body}</details>`;
 // The open project that a card waits for, when it names one.
 const awaited = (c, d) => c.state === "waiting" ? d.awaited.projects.find((p) => p.driver !== c.board && (p.state === "active" || p.state === "review") && c.waiting_on.includes(p.project_id)) : null;
 // What a card waits for, short: the employee when it names one, else its first words.
@@ -1309,12 +1444,13 @@ function boardTalk(c) {
 }
 function boardReplyCard(c) {
   const state = boardReplies.get(c.card_id);
+  const cardAttrs = ` data-card-id="${esc(c.card_id)}" data-card-state="${esc(c.state)}"${c.project ? ` data-project-id="${esc(c.project)}"` : ""}`;
   // The company-wide Work page can start this flow, but the composer belongs to the agent's
   // Board, where page.d supplies that agent's real conversation.
   const open = state?.open && view.kind === "agent" && view.id === c.board && view.tab === "board";
-  const task = open ? `<div class="boardReply"><h4>Full task context</h4>${factList(boardContextFacts(c))}<h4>Full conversation</h4><div class="boardThread" role="log" aria-label="Full conversation with ${esc(nameOf(c.board))}">${boardTalk(c)}</div><form data-board-agent="${esc(c.board)}" data-board-reply="${esc(c.card_id)}"><label for="reply-${esc(c.card_id)}"><b>Your reply</b></label><textarea id="reply-${esc(c.card_id)}" required aria-label="Reply about ${esc(c.title)}" placeholder="Write your answer…"></textarea><div class="review"><button type="submit" class="primary">Send reply</button><button type="button" data-open-chat>Open full Chat</button><button type="button" data-close-reply>Close</button></div><span role="status">${esc(state.sent)}</span><span class="err" role="alert">${esc(state.error)}</span></form></div>` : `<div class="review"><button type="button" class="primary" data-open-reply="${esc(c.card_id)}">Reply</button></div>${foldOf("for:" + c.card_id, "about", "About this card", factList(cardFacts(c)))}`;
+  const task = open ? `<div class="boardReply"><h4>Full task context</h4>${factList(boardContextFacts(c))}<h4>Full conversation</h4><div class="boardThread" role="log" aria-label="Full conversation with ${esc(nameOf(c.board))}">${boardTalk(c)}</div><form data-board-agent="${esc(c.board)}" data-board-reply="${esc(c.card_id)}"><label for="reply-${esc(c.card_id)}"><b>Your reply</b></label><textarea id="reply-${esc(c.card_id)}" required aria-label="Reply about ${esc(c.title)}" placeholder="Write your answer…"></textarea><div class="review"><button type="submit" class="primary">Send reply</button><button type="button" data-open-chat>Open full Chat</button><button type="button" data-close-reply>Close</button></div><span role="status">${esc(state.sent)}</span><span class="err" role="alert">${esc(state.error)}</span></form></div>` : `<div class="review"><button type="button" class="primary" data-open-reply="${esc(c.card_id)}">Reply</button></div>${foldOf("for:" + c.card_id, "about", "About this card", factList(cardFacts(c)), cardAttrs)}`;
   const sub = open ? `Reply open with ${nameOf(c.board)} until you close it` : `${nameOf(c.board)} waits for your answer`;
-  return `<section class="card waits" data-reply-card="${esc(c.card_id)}"><b>${esc(c.title)}</b><span class="sub">${esc(sub)}</span>${task}</section>`;
+  return `<section class="card waits" data-reply-card="${esc(c.card_id)}"${cardAttrs}><b>${esc(c.title)}</b><span class="sub">${esc(sub)}</span>${task}</section>`;
 }
 function workCard(c, d) {
   const subs = [], age = c.state === "done" ? when(stamp(c.moved_at)) : ageOf(c), since = age ? ", " + age : "";
@@ -1325,7 +1461,8 @@ function workCard(c, d) {
   if (c.nobody_on_it) subs.push(["alert", "Nobody on it" + since]);
   if (!subs.length && age) subs.push(["", age]);
   const facts = [["Waits for", c.waiting_on !== "owner" && !said.endsWith(": " + c.waiting_on) && c.waiting_on], ...cardFacts(c)];
-  return foldOf(c.card_id, "work", esc(c.title) + subs.map(([cls, t]) => `<span class="sub ${cls}">${esc(t)}</span>`).join(""), factList(facts));
+  const attrs = ` data-card-id="${esc(c.card_id)}" data-card-state="${esc(c.state)}"${c.project ? ` data-project-id="${esc(c.project)}"` : ""}`;
+  return foldOf(c.card_id, "work", esc(c.title) + subs.map(([cls, t]) => `<span class="sub ${cls}">${esc(t)}</span>`).join(""), factList(facts), attrs);
 }
 // Cards by state, without the states that have none. `done` is how many are finished.
 function cardGroups(key, cards, done, d) {
@@ -1345,13 +1482,15 @@ function projectFacts(p) {
 function projectCard(p, d) {
   const cards = d.cards.filter((c) => c.project === p.project_id);
   const sub = p.state === "review" ? `Finished; ${nameOf(p.reviewer)} checks it` : p.review_note ? `Sent back by ${nameOf(p.reviewed_by)}: ${p.review_note}` : "";
-  return `<section class="card project"><header><b>${esc(p.title)}</b><span class="state">${esc(progress(p, d).text)}</span></header>${sub ? `<span class="sub">${esc(sub)}</span>` : ""}${cardGroups(p.project_id, cards, p.cards_done, d)}${foldOf(p.project_id, "about", "About this project", factList(projectFacts(p)))}</section>`;
+  const pAttrs = ` data-project-id="${esc(p.project_id)}" data-project-state="${esc(p.state)}"`;
+  return `<section class="card project"${pAttrs}><header><b>${esc(p.title)}</b><span class="state">${esc(progress(p, d).text)}</span></header>${sub ? `<span class="sub">${esc(sub)}</span>` : ""}${cardGroups(p.project_id, cards, p.cards_done, d)}${foldOf(p.project_id, "about", "About this project", factList(projectFacts(p)), pAttrs)}</section>`;
 }
 // A project that the owner decides on: accept it, or say what must change.
 function reviewCard(p) {
   const id = p.project_id, writes = asking.has(id);
   const file = p.link ? `<div class="row">${factText("Link", p.link)}</div>` : "";
-  return `<section class="card waits"><b>${esc(p.title)}</b><span class="sub">${esc(nameOf(p.driver))} says this is finished. Do you accept it?</span>${file}<form class="review" data-project="${esc(id)}">${writes ? `<textarea maxlength="2000" aria-label="What must change" placeholder="What must change?"></textarea><button type="button" value="back" class="primary">Send</button><button type="button" value="cancel">Cancel</button>` : `<button type="button" value="complete" class="primary">Accept</button><button type="button" value="ask">Ask for changes</button>`}</form><span class="err" role="alert">${esc(cardErrors[id])}</span>${foldOf("review:" + id, "about", "What was asked, and the result", factList([["Done when", p.done_when], ["Result", p.result]]))}</section>`;
+  const pAttrs = ` data-project-id="${esc(id)}" data-project-state="${esc(p.state)}"`;
+  return `<section class="card waits"${pAttrs}><b>${esc(p.title)}</b><span class="sub">${esc(nameOf(p.driver))} says this is finished. Do you accept it?</span>${file}<form class="review" data-project="${esc(id)}">${writes ? `<textarea maxlength="2000" aria-label="What must change" placeholder="What must change?"></textarea><button type="button" value="back" class="primary">Send</button><button type="button" value="cancel">Cancel</button>` : `<button type="button" value="complete" class="primary">Accept</button><button type="button" value="ask">Ask for changes</button>`}</form><span class="err" role="alert">${esc(cardErrors[id])}</span>${foldOf("review:" + id, "about", "What was asked, and the result", factList([["Done when", p.done_when], ["Result", p.result]]), pAttrs)}</section>`;
 }
 function forYou(reviews, waits) {
   if (!reviews.length && !waits.length) return "";
@@ -1546,7 +1685,7 @@ async function renderBoard(id) {
     (projects.length ? `<h3>Projects · ${projects.length}</h3>${projects.map((p) => projectCard(p, d)).join("")}` : "") +
     (open.length ? `<h3>${projects.length ? "Other work" : "Work"} · ${open.length}</h3><section class="card">${cardGroups("open", open, 0, d)}</section>` : "") +
     (projects.length || open.length || reviews.length || replyCards.length ? "" : emptyState("No open work", `${nameOf(id)} has no open work. Write in the chat to give it some.`)) +
-    (over.length || done.length ? foldOf("over:" + id, "fold", "Finished", `<section class="card">${over.length ? `<div class="group"><span>Projects</span><div>${over.map((p) => foldOf(p.project_id, "work", `${esc(p.title)}<span class="sub">${p.state === "dropped" ? "Dropped, " : ""}${esc(when(stamp(p.moved_at)))}</span>`, factList(projectFacts(p)))).join("")}</div></div>` : ""}${done.length ? `<div class="group"><span>Cards</span><div>${done.map((c) => workCard(c, d)).join("")}</div></div>` : ""}</section>`) : "");
+    (over.length || done.length ? foldOf("over:" + id, "fold", "Finished", `<section class="card">${over.length ? `<div class="group"><span>Projects</span><div>${over.map((p) => foldOf(p.project_id, "work", `${esc(p.title)}<span class="sub">${p.state === "dropped" ? "Dropped, " : ""}${esc(when(stamp(p.moved_at)))}</span>`, factList(projectFacts(p)), ` data-project-id="${esc(p.project_id)}" data-project-state="${esc(p.state)}"`)).join("")}</div></div>` : ""}${done.length ? `<div class="group"><span>Cards</span><div>${done.map((c) => workCard(c, d)).join("")}</div></div>` : ""}</section>`) : "");
   pane._boardWaits = replyCards;
   if (setHtml(pane, html)) {
     bindWork(pane);
@@ -1570,7 +1709,7 @@ function nowOf(p, d) {
 async function renderBoards() {
   const d = await api("/api/boards");
   if (view.kind !== "boards") return;
-  const row = (id, title, [cls, sub], side) => { const a = company.agents.find((x) => x.id === id); return `<button type="button" class="line1" data-board="${esc(id)}">${a ? avatar(a) : "<span></span>"}<span><b>${esc(title)}</b><span class="sub ${cls}">${esc(nameOf(id))} · ${esc(sub)}</span></span><span class="state">${side}</span></button>`; };
+  const row = (id, title, [cls, sub], side, attrs = "") => { const a = company.agents.find((x) => x.id === id); return `<button type="button" class="line1" data-board="${esc(id)}"${attrs}>${a ? avatar(a) : "<span></span>"}<span><b>${esc(title)}</b><span class="sub ${cls}">${esc(nameOf(id))} · ${esc(sub)}</span></span><span class="state">${side}</span></button>`; };
   const projects = d.projects.filter((p) => isOpen(p) && p.reviewer !== "owner"), over = d.projects.filter((p) => !isOpen(p));
   const shown = new Set(projects.map((p) => p.project_id));
   // A card that waits for a project listed here only repeats that project.
@@ -1578,10 +1717,10 @@ async function renderBoards() {
   const about = (c) => c.state === "waiting" ? ["", waiting(c, d)] : c.nobody_on_it ? ["alert", "Nobody on it"] : ["", c.state === "doing" ? "Working on it" : "Next"];
   const none = company.agents.filter((a) => a.employee && a.state !== "left" && !d.cards.some((c) => c.board === a.id && c.state !== "done") && !d.projects.some((p) => isOpen(p) && p.driver === a.id));
   const html = `<h2>Work</h2>` + forYou(d.owner_reviews, d.waiting_for_owner) +
-    (projects.length ? `<h3>Projects · ${projects.length}</h3><div class="list">${projects.map((p) => { const g = progress(p, d); return row(p.driver, p.title, nowOf(p, d), (g.all ? `<span class="bar"><i style="width:${Math.round(100 * p.cards_done / g.all)}%"></i></span>` : "") + esc(g.text)); }).join("")}</div>` : "") +
-    (others.length ? `<h3>Other work · ${others.length}</h3><div class="list">${others.map((c) => row(c.board, c.title, about(c), esc(ageOf(c)))).join("")}</div>` : "") +
+    (projects.length ? `<h3>Projects · ${projects.length}</h3><div class="list">${projects.map((p) => { const g = progress(p, d); return row(p.driver, p.title, nowOf(p, d), (g.all ? `<span class="bar"><i style="width:${Math.round(100 * p.cards_done / g.all)}%"></i></span>` : "") + esc(g.text), ` data-project-id="${esc(p.project_id)}" data-project-state="${esc(p.state)}"`); }).join("")}</div>` : "") +
+    (others.length ? `<h3>Other work · ${others.length}</h3><div class="list">${others.map((c) => row(c.board, c.title, about(c), esc(ageOf(c)), ` data-card-id="${esc(c.card_id)}" data-card-state="${esc(c.state)}"${c.project ? ` data-project-id="${esc(c.project)}"` : ""}`)).join("")}</div>` : "") +
     (projects.length || others.length ? "" : emptyState("No open work", "Tell the CEO in the chat what you want the company to do.")) +
-    (over.length ? foldOf("over", "fold", `Finished · ${many(over.length, "project")}`, `<div class="list">${over.slice(0, 20).map((p) => row(p.driver, p.title, ["", p.state === "dropped" ? "Dropped" : "Complete"], esc(when(stamp(p.moved_at))))).join("")}</div>`) : "") +
+    (over.length ? foldOf("over", "fold", `Finished · ${many(over.length, "project")}`, `<div class="list">${over.slice(0, 20).map((p) => row(p.driver, p.title, ["", p.state === "dropped" ? "Dropped" : "Complete"], esc(when(stamp(p.moved_at))), ` data-project-id="${esc(p.project_id)}" data-project-state="${esc(p.state)}"`)).join("")}</div>`) : "") +
     (none.length ? emptyState("Available for work", `${none.map((a) => face(a).label).join(", ")}. Message one in Chat to give it work.`) : "");
   const detail = document.getElementById("detail");
   // Another view may have replaced the content since: then the kept text says nothing.
@@ -1919,6 +2058,7 @@ async function render() {
 }
 let refreshRequest = 0;
 let lastRefresh = 0;
+let refreshFailures = 0;
 // Requests for the company that have not answered yet. The timer starts no new one meanwhile.
 let refreshing = 0;
 async function refresh() {
@@ -1926,8 +2066,16 @@ async function refresh() {
   try {
     refreshing++;
     const data = await api("/api/company").finally(() => { refreshing--; });
+    if (!data || typeof data !== "object" || !Array.isArray(data.agents) || data.agents.some((a) => !a || typeof a.id !== "string")) {
+      window.lastcorpWatch?.fault("sync", "/api/company malformed payload", { kind: typeof data, has_agents: Array.isArray(data?.agents) });
+      throw new Error("LastCorp returned an invalid company response");
+    }
     if (request < lastRefresh) return;
+    const wasFirst = lastRefresh === 0;
     lastRefresh = request;
+    if (wasFirst) window.lastcorpWatch?.note("ready", { agents: data.agents.length });
+    else if (refreshFailures > 0) window.lastcorpWatch?.note("reconnected", { after: refreshFailures });
+    refreshFailures = 0;
     company = data;
     setFaces();
     const failing = company.agents.filter((a) => a.failure && a.failure.times > 1);
@@ -1940,6 +2088,9 @@ async function refresh() {
     count.setAttribute("aria-label", `${company.owner_unread} unread`);
   } catch (e) {
     if (request < lastRefresh) return;
+    refreshFailures++;
+    if (refreshFailures === 1) window.lastcorpWatch?.note("disconnect", { view: view.kind });
+    if (refreshFailures === 3) window.lastcorpWatch?.fault("sync", "/api/company failed 3 times in a row", { failures: refreshFailures, view: view.kind });
     const trouble = document.getElementById("trouble");
     trouble.hidden = false;
     trouble.textContent = "No connection to LastCorp: " + e.message;
@@ -1965,6 +2116,7 @@ document.addEventListener("click", (e) => {
 fileReader.onclick = (e) => { if (e.target === fileReader) closeFileReader(); };
 document.getElementById("fileReaderClose").onclick = closeFileReader;
 fileReader.addEventListener("keydown", (e) => {
+  if (!document.getElementById("feedback").hidden) return;
   if (e.key === "Escape") { e.preventDefault(); closeFileReader(); }
   else if (e.key === "Tab") {
     e.preventDefault();
@@ -1974,10 +2126,14 @@ fileReader.addEventListener("keydown", (e) => {
     stops[(at + (e.shiftKey ? stops.length - 1 : 1)) % stops.length].focus();
   }
 });
-// A click outside the card about an agent closes it.
-document.addEventListener("click", (e) => { const m = document.getElementById("menu"); if (m?.open && !m.contains(e.target)) m.open = false; });
+// A click outside the card about an agent closes it, except when opening or using Bug Report.
+document.addEventListener("click", (e) => {
+  const m = document.getElementById("menu");
+  if (m?.open && !m.contains(e.target) && !e.target.closest("#bugBtn, #feedback")) m.open = false;
+});
 function openUtility(kind) {
   view = { kind };
+  window.lastcorpWatch?.note("view", kind);
   renderTree();
   showViewLoading();
   render();
@@ -1987,6 +2143,532 @@ document.getElementById("boardsBtn").onclick = () => openUtility("boards");
 document.getElementById("charterBtn").onclick = () => openUtility("charter");
 document.getElementById("phoneBtn").onclick = () => openUtility("phone");
 document.getElementById("settingsBtn").onclick = () => { ai.at = 0; ai.note = ""; openUtility("settings"); };
+
+// Sanitized state snapshot and two-part bug reporting (automatic self-watch + Bug Report button).
+function feedbackWhere() {
+  const activeView = view.kind === "agent"
+    ? `agent:${cleanWatchText(view.id, 60)}${view.tab ? ` (${cleanWatchText(view.tab, 16)})` : ""}`
+    : cleanWatchText(view.kind, 24);
+  return {
+    view: activeView,
+    window: `${innerWidth}×${innerHeight}${document.documentElement.classList.contains("windowed") ? " (app)" : ""}`,
+  };
+}
+function captureBoardContext() {
+  const projectSet = new Set();
+  const cardSet = new Set();
+  const openCardItems = [];
+  const seenOpenCards = new Set();
+  for (const el of document.querySelectorAll("details.work[open], details.about[open], details[open][data-project-id], details[open][data-card-id]")) {
+    if (el.closest("[hidden]")) continue;
+    const pid = el.dataset.projectId;
+    const cid = el.dataset.cardId;
+    if (pid) projectSet.add(cleanWatchText(pid, 40));
+    if (cid) {
+      const cleanCid = cleanWatchText(cid, 40);
+      cardSet.add(cleanCid);
+      if (!seenOpenCards.has(cleanCid)) {
+        seenOpenCards.add(cleanCid);
+        const item = { id: cleanCid, state: cleanWatchText(el.dataset.cardState || "open", 24) };
+        if (pid) item.project_id = cleanWatchText(pid, 40);
+        openCardItems.push(item);
+      }
+    }
+  }
+  if (view.kind === "boards") {
+    for (const el of document.querySelectorAll("#boards [data-project-id], #boards [data-card-id]")) {
+      if (el.dataset.projectId) projectSet.add(cleanWatchText(el.dataset.projectId, 40));
+      if (el.dataset.cardId) cardSet.add(cleanWatchText(el.dataset.cardId, 40));
+    }
+  }
+  if (!projectSet.size && !cardSet.size && view.kind !== "boards") return null;
+  return {
+    project_ids: [...projectSet].slice(0, 30),
+    card_ids: [...cardSet].slice(0, 30),
+    open_cards: openCardItems.slice(0, 30),
+  };
+}
+function captureState() {
+  const agents = Array.isArray(company?.agents) ? company.agents : [];
+  const here = agents.filter((a) => a && a.state !== "left");
+  const viewSnap = { kind: cleanWatchText(view?.kind || "agent", 24) };
+  const readerOpen = !fileReader.hidden;
+  if (view?.kind === "agent") {
+    const a = agents.find((x) => x.id === view.id) || (page?.id === view.id ? page.d?.agent : null);
+    const live = page?.id === view.id ? page.live : null;
+    const failure = a?.failure || live?.failure || null;
+    viewSnap.id = cleanWatchText(view.id || "", 80);
+    viewSnap.tab = cleanWatchText(view.tab || "chat", 16);
+    viewSnap.label = cleanWatchText(a ? face(a).label : view.id || "", 80);
+    viewSnap.employee = Boolean(a?.employee);
+    viewSnap.state = cleanWatchText(a?.state || "unknown", 24);
+    viewSnap.in_turn = Boolean(a?.in_turn || live?.in_turn);
+    viewSnap.waiting = Boolean(a?.waiting || live?.waiting);
+    viewSnap.held = Number(a?.held || 0);
+    viewSnap.unread = Number(a?.unread || 0);
+    viewSnap.has_failure = Boolean(failure);
+    viewSnap.failure_times = Number(failure?.times || 0);
+    viewSnap.menu_open = Boolean(document.getElementById("menu")?.open);
+    viewSnap.file_reader_open = readerOpen;
+  } else if (readerOpen) {
+    viewSnap.file_reader_open = true;
+  }
+  const boardCtx = captureBoardContext();
+  if (boardCtx) {
+    viewSnap.project_ids = boardCtx.project_ids;
+    viewSnap.card_ids = boardCtx.card_ids;
+    if (boardCtx.open_cards.length) viewSnap.open_cards = boardCtx.open_cards;
+  }
+  const tr = document.getElementById("trouble");
+  const trVisible = Boolean(tr && !tr.hidden);
+  const rep = window.lastcorpWatch ? window.lastcorpWatch.report() : { open_for: 0, faults: [], silent: [], trail: [] };
+  return {
+    captured_at: new Date().toISOString(),
+    view: viewSnap,
+    company_counts: {
+      total_agents: agents.length,
+      active_employees: here.filter((a) => a.employee).length,
+      active_workers: here.filter((a) => !a.employee).length,
+      working: here.filter(working).length,
+      in_turn: here.filter((a) => a.in_turn).length,
+      waiting: here.filter((a) => a.waiting).length,
+      failing: here.filter((a) => Boolean(a.failure)).length,
+      owner_unread: Number(company?.owner_unread || 0),
+    },
+    trouble: {
+      visible: trVisible,
+      kind: trVisible ? (String(tr.textContent || "").startsWith("No connection") ? "disconnected" : "agents_failing") : "none",
+    },
+    window: `${innerWidth}×${innerHeight}`,
+    windowed: document.documentElement.classList.contains("windowed"),
+    watch: {
+      open_for: rep.open_for,
+      faults: rep.faults.slice(-20).map((f) => ({ at: f.at, view: f.view, kind: f.kind, mark: f.mark, facts: f.facts })),
+      silent: rep.silent.slice(0, 20),
+      trail: rep.trail.slice(-40),
+    },
+  };
+}
+const captureWatchState = () => captureState();
+
+(() => {
+  const KEY = "lastcorp:watch";
+  const T0 = Date.now();
+  const now = () => Date.now();
+  const trail = [];
+  const faults = [];
+  const once = new Set();
+  const buttons = {};
+  let sent = 0;
+
+  const read = (key, or) => {
+    try { return JSON.parse(localStorage.getItem(key)) || or; } catch (e) { return or; }
+  };
+  const write = (key, value) => {
+    try { localStorage.setItem(key, JSON.stringify(value)); } catch (e) { /* private mode */ }
+  };
+  const quiet = () => navigator.globalPrivacyControl === true || navigator.doNotTrack === "1" || navigator.webdriver === true;
+
+  function sanitizeFacts(v, depth = 2) {
+    if (v == null || typeof v === "boolean" || typeof v === "number") return v;
+    if (typeof v === "string") return cleanWatchText(v, 160);
+    if (depth <= 0) return "";
+    if (Array.isArray(v)) return v.slice(0, 10).map((item) => sanitizeFacts(item, depth - 1));
+    if (typeof v === "object") {
+      const out = {};
+      for (const k of Object.keys(v).slice(0, 10)) out[cleanWatchText(k, 32)] = sanitizeFacts(v[k], depth - 1);
+      return out;
+    }
+    return "";
+  }
+
+  function note(what, facts) {
+    trail.push([now() - T0, cleanWatchText(what, 40), facts === undefined ? "" : sanitizeFacts(facts)]);
+    if (trail.length > 160) trail.shift();
+  }
+
+  function fault(kind, mark, facts) {
+    const cleanKind = cleanWatchText(kind, 24) || "error";
+    const cleanMark = cleanWatchText(mark, 120) || cleanKind;
+    const id = cleanKind + ":" + cleanMark;
+    if (once.has(id) || faults.length >= 40) return null;
+    once.add(id);
+    const f = {
+      at: new Date().toISOString(),
+      view: cleanWatchText(view?.kind || "agent", 24),
+      kind: cleanKind,
+      mark: cleanMark,
+      facts: sanitizeFacts(facts || {}),
+      trail: trail.slice(-40),
+    };
+    faults.push(f);
+    note("fault", id.slice(0, 80));
+    const all = read(KEY, []);
+    all.push(f);
+    write(KEY, all.slice(-20));
+    console.warn("[watch]", cleanKind, cleanMark, f.facts);
+    if (typeof W.onFault === "function") {
+      try { W.onFault(f); } catch (e) { /* listener errors must not break self-watch */ }
+    }
+    send(f, false);
+    return f;
+  }
+
+  function send(f, force) {
+    const target = f || faults[faults.length - 1];
+    if (!target) return Promise.resolve(false);
+    if (!force && (quiet() || sent >= 3)) return Promise.resolve(false);
+    const dayKey = new Date().toISOString().slice(0, 10);
+    const told = read(KEY + ":told", {});
+    const id = target.kind + ":" + target.mark;
+    if (!force && told[id] === dayKey) return Promise.resolve(false);
+    sent++;
+    told[id] = dayKey;
+    write(KEY + ":told", Object.fromEntries(Object.entries(told).filter((e) => e[1] === dayKey)));
+    let text = JSON.stringify(target);
+    const baseTrail = Array.isArray(target.trail) ? target.trail : [];
+    for (let keep = baseTrail.length; text.length > 3900 && keep > 0; keep -= 5) {
+      text = JSON.stringify({ ...target, trail: baseTrail.slice(-keep) });
+    }
+    return fetch("/api/feedback", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        kind: "watch",
+        message: `${target.kind}: ${target.mark}\n${text}`.slice(0, 4000),
+        where: feedbackWhere(),
+        state: captureWatchState(),
+        website: "",
+      }),
+    }).then((r) => r.ok, () => false);
+  }
+
+  let errors = 0;
+  const NOISE = /ResizeObserver loop|^Script error\.?/i;
+  const failed = (text) => {
+    const raw = String(text || "");
+    if (!raw || NOISE.test(raw)) return;
+    if (errors++ < 5) {
+      fault("error", cleanWatchText(raw, 110), { text: cleanWatchText(raw, 280) });
+    }
+  };
+  addEventListener("error", (e) => {
+    const t = e.target;
+    if (t && t !== window && (t.src || t.href)) {
+      const ref = String(t.src || t.href).replace(location.origin, "").split("?")[0];
+      failed("did not load: " + ref);
+    } else if (e.message) {
+      const file = String(e.filename || "").replace(location.origin, "").split("?")[0];
+      failed(`${e.message} (${file}:${e.lineno || 0})`);
+    }
+  }, true);
+  addEventListener("unhandledrejection", (e) => {
+    const reason = e.reason && e.reason.message ? e.reason.message : e.reason;
+    failed("promise: " + String(reason));
+  });
+
+  setTimeout(() => {
+    if (lastRefresh === 0) {
+      fault("blank", "company still loading after 25 s", { refreshing, view: cleanWatchText(view?.kind || "agent", 24) });
+    }
+  }, 25000);
+
+  const SHOWS = 600;
+  let lastSilent = null;
+  function labelOf(b) {
+    if (b.id) return "#" + cleanWatchText(b.id, 40);
+    if (b.classList.contains("node") || b.closest(".node")) return "agent-node";
+    if (b.classList.contains("line1")) return "board-row";
+    if (b.classList.contains("fileLink") || b.classList.contains("fileSave")) return "file-link";
+    if (b.tagName === "SUMMARY") {
+      if (b.closest("#menu")) return "#menu>summary";
+      if (b.closest("#fb-state-details")) return "#fb-state-details>summary";
+      if (b.closest("#talk")) return "turn-steps";
+      if (b.closest("details.work")) return "work-card";
+      return "summary";
+    }
+    if (b.dataset.ai && b.dataset.act) return "ai:" + cleanWatchText(b.dataset.act, 24);
+    if (b.dataset.tab) return "tab:" + cleanWatchText(b.dataset.tab, 16);
+    if (b.dataset.kind) return "fb-kind:" + cleanWatchText(b.dataset.kind, 16);
+    if (b.dataset.side) return "phone-remove";
+    if (b.hasAttribute("data-open-reply")) return "board-open-reply";
+    if (b.hasAttribute("data-open-chat")) return "board-open-chat";
+    if (b.hasAttribute("data-close-reply")) return "board-close-reply";
+    if (b.hasAttribute("data-retry-view") || b.hasAttribute("data-retry-board") || b.hasAttribute("data-retry-phones")) return "retry";
+    if (b.closest("form.review")) return "project-review:" + cleanWatchText(b.value || "btn", 16);
+    if (b.classList.contains("readMail")) return "read-mail";
+    if (b.classList.contains("replyBtn")) return "mail-reply";
+    if (b.getAttribute("href") === "/files") return "nav:files";
+    return cleanWatchText(b.textContent || "button", 32) || "button";
+  }
+
+  addEventListener("click", (e) => {
+    const b = e.target && e.target.closest && e.target.closest('button, [role="button"], a[href], summary');
+    if (!b || b.id === "fb-website" || b.closest(".fbTrap")) return;
+    if (!e.isTrusted && !W.countScripted) return;
+    const label = labelOf(b);
+    const row = (buttons[label] = buttons[label] || { n: 0, silent: 0, worst: 0 });
+    row.n++;
+    if (b.tagName === "A" && (b.target === "_blank" || b.hasAttribute("download") || b.classList.contains("fileSave"))) {
+      note("press", [label, 0]);
+      return;
+    }
+    if (lastSilent && lastSilent.label === label && now() - lastSilent.at < 4000) {
+      fault("button", label, { what: "showed nothing and was pressed again", after: now() - lastSilent.at });
+    }
+    const from = performance.now();
+    let done = false;
+    const end = (ms) => {
+      if (done) return;
+      done = true;
+      seen.disconnect();
+      clearTimeout(timer);
+      removeEventListener("pagehide", left);
+      if (ms === null) {
+        row.silent++;
+        lastSilent = { label, at: now() };
+        note("press", [label, "nothing shown"]);
+      } else {
+        row.worst = Math.max(row.worst, Math.round(ms));
+        note("press", [label, Math.round(ms)]);
+      }
+    };
+    const seen = new MutationObserver((list) => {
+      const meaningful = list.some((m) => {
+        if (m.attributeName === "style") return false;
+        const el = m.target.nodeType === 1 ? m.target : m.target.parentElement;
+        if (!el) return true;
+        if (el.closest("#pulse") || el.closest(".time") || el.id === "codeLeft") return false;
+        return true;
+      });
+      if (meaningful) end(performance.now() - from);
+    });
+    seen.observe(document.documentElement, { subtree: true, childList: true, attributes: true, characterData: true });
+    const left = () => end(performance.now() - from);
+    addEventListener("pagehide", left);
+    const timer = setTimeout(() => end(null), SHOWS);
+  }, true);
+
+  const W = (window.lastcorpWatch = {
+    recent: (n = 20) => trail.slice(-n).map((e) => [e[0], e[1]]),
+    note,
+    fault,
+    onFault: null,
+    countScripted: false,
+    report: () => ({
+      view: cleanWatchText(view?.kind || "agent", 24),
+      open_for: now() - T0,
+      faults: faults.slice(),
+      kept: read(KEY, []),
+      buttons: { ...buttons },
+      silent: Object.keys(buttons).filter((b) => buttons[b].silent).map((b) => `${b} ×${buttons[b].silent}`),
+      trail: trail.slice(-60),
+    }),
+    stats: () => ({
+      open_for: now() - T0,
+      sent,
+      refresh_ok: lastRefresh > 0,
+      faults: faults.map((f) => `${f.kind}: ${f.mark}`),
+    }),
+    send: (f) => send(f || faults[faults.length - 1], true),
+    clear: () => {
+      faults.length = 0;
+      once.clear();
+      write(KEY, []);
+    },
+  });
+})();
+
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const ASK = {
+    bug: {
+      label: "What went wrong?",
+      hint: "What went wrong? What you did, what you expected, and what happened instead.",
+    },
+    feature: {
+      label: "What would you like LastCorp to do?",
+      hint: "What would you like LastCorp to do? What you were trying to do, and what would make it better.",
+    },
+  };
+  const WHY = {
+    slow: "That is a lot of notes at once. Try again in a few minutes.",
+    big: "The state snapshot is too big to send. Remove it and send the words.",
+    unset: "Feedback is not switched on here yet.",
+    invalid: "Write a few words first.",
+    origin: "Open LastCorp from its own address to send feedback.",
+    upstream: "GitHub could not be reached right now. Try again in a moment.",
+  };
+  let kind = "bug";
+  let sending = false;
+  let snap = null;
+
+  function summarizeSnap(s) {
+    if (!s) return "";
+    const v = s.view?.kind === "agent"
+      ? `Agent ${s.view.label || s.view.id} (${s.view.state})`
+      : `View: ${s.view?.kind || "company"}`;
+    const active = s.company_counts ? `${s.company_counts.working} working` : "";
+    const watchFaults = s.watch?.faults?.length ? `, ${s.watch.faults.length} watch fault${s.watch.faults.length === 1 ? "" : "s"}` : "";
+    return `State snapshot attached · ${v}${active ? ` · ${active}` : ""}${watchFaults}`;
+  }
+
+  function shown() {
+    const on = Boolean(snap) && kind === "bug";
+    $("fb-state").hidden = !on;
+    $("fb-fine-state").hidden = !on;
+    $("fb-fine").hidden = on;
+  }
+
+  function setSnap(next) {
+    snap = next || null;
+    if (snap) {
+      $("fb-state-summary").textContent = summarizeSnap(snap);
+      $("fb-state-json").textContent = JSON.stringify(snap, null, 2);
+    } else {
+      $("fb-state-summary").textContent = "";
+      $("fb-state-json").textContent = "";
+      $("fb-state-details").open = false;
+    }
+    shown();
+  }
+
+  function setKind(k) {
+    if (!ASK[k]) return;
+    kind = k;
+    for (const b of document.querySelectorAll("#fb-kinds button")) {
+      const checked = b.dataset.kind === k;
+      b.setAttribute("aria-checked", String(checked));
+      b.tabIndex = checked ? 0 : -1;
+    }
+    shown();
+    $("fb-ask").textContent = ASK[k].label;
+    $("fb-text").placeholder = ASK[k].hint;
+  }
+
+  function show(on) {
+    const dialog = $("feedback");
+    const wasOpen = !dialog.hidden;
+    dialog.hidden = !on;
+    $("bugBtn").setAttribute("aria-expanded", String(on));
+    if (!on) {
+      if (wasOpen) $("bugBtn").focus({ preventScroll: true });
+      return;
+    }
+    $("fb-form").hidden = false;
+    $("fb-done").hidden = true;
+    $("fb-error").hidden = true;
+    $("fb-text").focus({ preventScroll: true });
+  }
+
+  async function send() {
+    const message = $("fb-text").value.trim();
+    if (sending) return;
+    if (message.length < 3) {
+      $("fb-error").textContent = WHY.invalid;
+      $("fb-error").hidden = false;
+      return;
+    }
+    sending = true;
+    $("fb-send").disabled = true;
+    $("fb-send").textContent = "Sending…";
+    $("fb-error").hidden = true;
+    try {
+      const r = await fetch("/api/feedback", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          kind,
+          message,
+          where: feedbackWhere(),
+          state: (kind === "bug" && snap) || undefined,
+          website: $("fb-website").value,
+        }),
+      });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok || !j.ok) {
+        throw new Error(WHY[j.error] || "It did not go through. Try again in a moment.");
+      }
+      $("fb-text").value = "";
+      setSnap(null);
+      $("fb-done-text").textContent = kind === "bug" ? "Bug report sent. Thank you." : "Feature request sent. Thank you.";
+      $("fb-form").hidden = true;
+      $("fb-done").hidden = false;
+      $("fb-done-close").focus({ preventScroll: true });
+    } catch (e) {
+      $("fb-error").textContent = e instanceof TypeError
+        ? "It did not go through. Check the connection and try again."
+        : e.message;
+      $("fb-error").hidden = false;
+    } finally {
+      sending = false;
+      $("fb-send").disabled = false;
+      $("fb-send").textContent = "Send";
+    }
+  }
+
+  $("bugBtn").addEventListener("click", () => {
+    if (!$("feedback").hidden) {
+      show(false);
+      return;
+    }
+    setSnap(captureState());
+    setKind("bug");
+    show(true);
+  });
+  $("fb-state-drop").addEventListener("click", () => setSnap(null));
+  $("fb-close").addEventListener("click", () => show(false));
+  $("fb-done-close").addEventListener("click", () => show(false));
+  $("fb-again").addEventListener("click", () => {
+    if (kind === "bug") setSnap(captureState());
+    show(true);
+  });
+  $("feedback").addEventListener("click", (e) => {
+    if (e.target === $("feedback")) show(false);
+  });
+  for (const b of document.querySelectorAll("#fb-kinds button")) {
+    b.addEventListener("click", () => setKind(b.dataset.kind));
+  }
+  $("fb-kinds").addEventListener("keydown", (e) => {
+    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+    e.preventDefault();
+    const next = kind === "bug" ? "feature" : "bug";
+    setKind(next);
+    document.querySelector(`#fb-kinds button[data-kind="${next}"]`)?.focus();
+  });
+  $("fb-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    send();
+  });
+  $("fb-text").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+      e.preventDefault();
+      send();
+    }
+  });
+  window.addEventListener("keydown", (e) => {
+    if ($("feedback").hidden) return;
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      show(false);
+    } else if (e.key === "Tab") {
+      const focusable = [...$("fb-panel").querySelectorAll('button:not(:disabled), textarea:not(:disabled), summary, pre[tabindex="0"]')]
+        .filter((el) => !el.closest("[hidden]") && (!el.closest("details") || el.tagName === "SUMMARY" || el.closest("details").open));
+      if (!focusable.length) return;
+      const idx = focusable.indexOf(document.activeElement);
+      if (e.shiftKey && (idx <= 0)) {
+        e.preventDefault();
+        focusable[focusable.length - 1].focus();
+      } else if (!e.shiftKey && (idx === -1 || idx === focusable.length - 1)) {
+        e.preventDefault();
+        focusable[0].focus();
+      }
+    }
+  }, true);
+  setKind("bug");
+})();
+
 refresh();
 setInterval(() => { if (!refreshing) refresh(); }, 3000);
 setInterval(pollLive, 1000);
