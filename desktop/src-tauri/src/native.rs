@@ -30,6 +30,9 @@ const POLL: Duration = Duration::from_secs(5);
 const MISSES: u32 = 2;
 /// The page's inbox button, in `src/ui.html` of this repository.
 const OPEN_INBOX: &str = "document.getElementById('inboxBtn')?.click()";
+/// The page's AI Settings button. A LastCorp older than 0.23.1 has none and opens its own page.
+const OPEN_SETTINGS: &str =
+    "(b => b ? b.click() : location.assign('/settings'))(document.getElementById('settingsBtn'))";
 
 /// What the native pieces show. It is part of the status file, so a machine can read it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
@@ -195,6 +198,17 @@ fn not_saved(app: &AppHandle, why: &str) {
     dialog.show(|_| {});
 }
 
+/// The menus at the top of the screen: the usual ones, with Settings… where Mac apps have it,
+/// under About.
+pub fn app_menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
+    let menu = Menu::default(app)?;
+    let settings = MenuItem::with_id(app, "settings", "Settings…", true, Some("CmdOrCtrl+,"))?;
+    if let Some(first) = menu.items()?.first().and_then(|item| item.as_submenu()) {
+        first.insert_items(&[&settings, &PredefinedMenuItem::separator(app)?], 2)?;
+    }
+    Ok(menu)
+}
+
 /// Make the window and the menu bar item, and start the loop. Call it once, from the app's setup.
 pub fn begin(app: &AppHandle) -> tauri::Result<()> {
     make_window(app)?;
@@ -245,7 +259,8 @@ pub fn begin(app: &AppHandle) -> tauri::Result<()> {
         .on_menu_event(|app, event| match event.id().as_ref() {
             "open" => show_window(app, false),
             "inbox" => show_window(app, true),
-            "ai-settings" => show_settings(app),
+            // This handler also gets what is chosen in the menus at the top of the screen.
+            "ai-settings" | "settings" => show_settings(app),
             "update" => update::restart(app),
             "notes" => update::whats_new(app),
             "skip" => update::skip(app),
@@ -345,19 +360,22 @@ pub fn show_window(app: &AppHandle, inbox: bool) {
     }
 }
 
-/// Open the standalone settings page on LastCorp's own loopback server. When the server is not
+/// Open AI Settings in the owner's page on LastCorp's own loopback server. When the server is not
 /// ready, leave the setup or unavailable page in place instead of opening a browser or claiming
 /// that settings can be loaded.
 fn show_settings(app: &AppHandle) {
     let Some(window) = app.get_webview_window(WINDOW) else {
         return;
     };
-    let at_settings = window.url().is_ok_and(|url| url.path() == "/settings");
+    let at = window.url().ok();
     app.state::<PendingInbox>()
         .0
         .store(false, Ordering::Relaxed);
-    if !at_settings {
-        if let Some(mut url) = flow::page(app).and_then(|(page, _)| Url::parse(&page).ok()) {
+    if let Some(mut url) = flow::page(app).and_then(|(page, _)| Url::parse(&page).ok()) {
+        // The page is open already: turn to its settings and keep what the owner was writing.
+        if at.is_some_and(|at| at.origin() == url.origin() && at.path() == "/") {
+            let _ = window.eval(OPEN_SETTINGS);
+        } else {
             url.set_path("/settings");
             url.set_query(None);
             url.set_fragment(None);

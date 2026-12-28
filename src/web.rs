@@ -17,7 +17,6 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 const UI: &str = include_str!("ui.html");
-const SETTINGS: &str = include_str!("settings.html");
 
 /// Messages between the owner and an agent that its page shows.
 const TALK: usize = 60;
@@ -28,7 +27,8 @@ type App = State<Arc<Runtime>>;
 pub fn build_router(rt: Arc<Runtime>, port: u16) -> Router {
     Router::new()
         .route("/", get(|| async { Html(UI) }))
-        .route("/settings", get(|| async { Html(SETTINGS) }))
+        // The page reads its address: this one opens it on AI Settings.
+        .route("/settings", get(|| async { Html(UI) }))
         .route("/api/company", get(company_view))
         .route("/api/models", get(models_view))
         .route("/api/settings/ai", get(ai_settings))

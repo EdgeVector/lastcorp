@@ -1767,7 +1767,7 @@ dependencies = [
 
 [[package]]
 name = "lastcorp-desktop"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "libc",
  "serde",

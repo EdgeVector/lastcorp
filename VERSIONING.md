@@ -335,3 +335,7 @@ The provider host now answers whether an AI program is signed in. LastCorp runs 
 The AI Settings page shows the sign-in of each provider. `Sign in` starts the maker's own sign-in command in the provider host, where no page or agent turn can end it early; it stays open for ten minutes. `Use first` moves a provider to the top of the order in one step. A sign-in check that finds nothing new no longer rewrites the provider's record, so a change on the page is no longer refused because of one.
 
 A provider host of an earlier version does not know the new operation; until it has changed over, the last known sign-in state stays. Schemas, dependencies and stored records are unchanged.
+
+## 0.23.1
+
+AI Settings is a page of the main window, in the window's own style, and the sidebar opens it. The address `/settings` opens the window on that page, so the Mac app's existing menu line works unchanged; the separate page is gone. Each change is saved as it is made, so there is no Save button. The `/api/settings/ai` routes, schemas, dependencies and stored records are unchanged.

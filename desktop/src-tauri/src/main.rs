@@ -22,6 +22,7 @@ use tauri::{Manager, RunEvent, WindowEvent};
 
 fn main() {
     let app = tauri::Builder::default()
+        .menu(native::app_menu)
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
         .manage(flow::Shared::default())
