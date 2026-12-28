@@ -34,7 +34,7 @@ LastCorp is a company of AI agents. The owner talks to the CEO (agent `ceo`); th
 
 - Read only: `agents`, `inspect`, `board`, `projects`, `mail` (marks nothing read), `charter` without `--set`, `files`, `schemas`.
 - Change the company: `send` (brings back an agent that left), `card`, `project`, `project-review`, `stop`, `charter --set`, `publish-file`, `serve`.
-- `router probe` writes provider health and a route log. `router status` adds the default Codex record on a new database and otherwise only reads.
+- `router probe` writes provider health and a route log. `router status` adds missing default providers and updates their saved sign-in state without calling a model. If a sign-in check times out, the provider keeps its last known state.
 - `open` writes no database records; it may install the Mac app.
 
 `lastcorp serve` must run for agents to work. A message sent while it is stopped waits in the inbox.
