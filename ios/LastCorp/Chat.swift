@@ -125,7 +125,7 @@ struct ChatAgent: Identifiable, Hashable {
     var name: String
     /// The roster's short name for lists. Empty when the roster has none.
     var short = ""
-    /// The agent's 0-based position in the roster. An avatar takes its color from it.
+    /// The agent's 0-based position in the roster. An avatar takes its color and shape from it.
     var tint = 0
 
     var displayName: String { short.isEmpty ? name : short }
