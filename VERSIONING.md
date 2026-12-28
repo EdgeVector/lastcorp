@@ -349,3 +349,7 @@ The model lists in AI Settings look the same in the Mac app as in a browser. Not
 Boxes, avatars, messages and fields in the window have half the corner rounding, and buttons are rounded rectangles instead of pills.
 
 Each agent has a shape (circle, triangle, star or cloud) in place of a square. The shape of a working agent moves slowly and shakes now and then; a resting one stays still, and nothing moves when macOS is set to reduce motion. Routes, schemas and stored records are unchanged.
+
+## 0.23.4
+
+A busy Mac no longer stops turns on Antigravity. LastCorp checks once for each Antigravity binary that a private configuration folder is honored, instead of before every turn, as it does for Grok Build. These checks may take two minutes, and one that gets no answer says so. Routes, schemas and stored records are unchanged.

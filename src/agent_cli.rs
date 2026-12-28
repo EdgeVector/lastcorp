@@ -23,6 +23,35 @@ use uuid::Uuid;
 /// The programs that can take an acting turn, by provider id.
 const RUNNERS: &[&str] = &["codex", "claude", "agy", "grok"];
 
+/// How long a program may take to confirm its limits before a turn. The answer normally takes
+/// under a second; a busy Mac needs much longer to start a program.
+const CONFIRM_LIMIT: Duration = Duration::from_secs(120);
+
+/// The binary that last passed a check whose answer is about the program, not the turn. A
+/// changed binary, such as an update, is checked again.
+struct Checked(std::sync::Mutex<Option<(PathBuf, std::time::SystemTime)>>);
+
+impl Checked {
+    const fn new() -> Self {
+        Self(std::sync::Mutex::new(None))
+    }
+
+    /// The program's file and when it changed. None when that cannot be read, so it is checked.
+    fn stamp(bin: &str) -> Option<(PathBuf, std::time::SystemTime)> {
+        let file = std::fs::canonicalize(bin).ok()?;
+        let changed = std::fs::metadata(&file).and_then(|m| m.modified()).ok()?;
+        Some((file, changed))
+    }
+
+    fn passed(&self, stamp: &Option<(PathBuf, std::time::SystemTime)>) -> bool {
+        stamp.is_some() && *self.0.lock().unwrap_or_else(|e| e.into_inner()) == *stamp
+    }
+
+    fn keep(&self, stamp: Option<(PathBuf, std::time::SystemTime)>) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = stamp;
+    }
+}
+
 pub(crate) fn runs_turns(provider: &str) -> bool {
     RUNNERS.contains(&provider)
 }
@@ -367,7 +396,7 @@ async fn claude_sandbox_confirmed(mut command: Command) -> Result<(), Operationa
         .write_all(format!("{ask}\n").as_bytes())
         .await
         .map_err(|_| refuse("it took no question"))?;
-    let answer = tokio::time::timeout(Duration::from_secs(30), async {
+    let answer = tokio::time::timeout(CONFIRM_LIMIT, async {
         let mut lines = BufReader::new(stdout).lines();
         while let Ok(Some(line)) = lines.next_line().await {
             let Ok(event) = serde_json::from_str::<Value>(&line) else {
@@ -509,17 +538,29 @@ async fn antigravity(bin: &str, scope: &Scope<'_>) -> Result<Launch, Operational
             .arg(format!("--gemini_dir={}", run.display()));
         command
     };
-    // With the private folder honored, Antigravity knows no MCP server yet.
-    let mut list = isolated();
-    list.args(["mcp", "list"]).stdin(Stdio::null());
-    let listed = tokio::time::timeout(Duration::from_secs(30), list.output()).await;
-    let alone = matches!(&listed, Ok(Ok(out)) if out.status.success()
-        && String::from_utf8_lossy(&out.stdout).contains("No MCP servers configured"));
-    if !alone {
-        return Err(OperationalFailure::runtime(
-            "provider_limits_unconfirmed",
-            "Antigravity did not confirm a private configuration for the turn; the turn was not started",
-        ));
+    // One check for each Antigravity binary: whether it honors the flag is about the program.
+    static CHECKED: Checked = Checked::new();
+    let stamp = Checked::stamp(bin);
+    if !CHECKED.passed(&stamp) {
+        // With the private folder honored, Antigravity knows no MCP server yet.
+        let mut list = isolated();
+        list.args(["mcp", "list"]).stdin(Stdio::null());
+        let refuse = |why: &str| OperationalFailure::runtime("provider_limits_unconfirmed", why);
+        let Ok(listed) = tokio::time::timeout(CONFIRM_LIMIT, list.output()).await else {
+            return Err(refuse(
+                "Antigravity did not answer within two minutes; this Mac may be too busy. The turn was not started",
+            ));
+        };
+        let alone = listed.is_ok_and(|out| {
+            out.status.success()
+                && String::from_utf8_lossy(&out.stdout).contains("No MCP servers configured")
+        });
+        if !alone {
+            return Err(refuse(
+                "Antigravity did not confirm a private configuration for the turn; the turn was not started",
+            ));
+        }
+        CHECKED.keep(stamp);
     }
     private_file(
         &config.join("config.json"),
@@ -663,7 +704,7 @@ async fn grok_has_local_servers_only(mut command: Command, cwd: &str) -> bool {
         return false;
     };
     let mut lines = BufReader::new(stdout).lines();
-    let listed = tokio::time::timeout(Duration::from_secs(90), async {
+    let listed = tokio::time::timeout(CONFIRM_LIMIT, async {
         let capabilities = json!({"protocolVersion": 1, "clientCapabilities":
             {"fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false}});
         rpc(&mut stdin, &mut lines, 1, "initialize", capabilities).await?;
@@ -704,21 +745,16 @@ async fn grok(bin: &str, scope: &Scope<'_>) -> Result<Launch, OperationalFailure
     private_dir(&own)?;
     let scratch = Scratch(vec![own.clone()]);
     // One check for each Grok Build binary: the answer is about the program, not the turn.
-    static CHECKED: std::sync::Mutex<Option<(String, std::time::SystemTime)>> =
-        std::sync::Mutex::new(None);
-    let stamp = std::fs::metadata(bin)
-        .and_then(|meta| meta.modified())
-        .map(|changed| (bin.to_string(), changed))
-        .ok();
-    let known = stamp.is_some() && *CHECKED.lock().unwrap_or_else(|e| e.into_inner()) == stamp;
-    if !known {
+    static CHECKED: Checked = Checked::new();
+    let stamp = Checked::stamp(bin);
+    if !CHECKED.passed(&stamp) {
         if !grok_has_local_servers_only(grok_base(bin, scope, &home, &own), scope.cwd).await {
             return Err(OperationalFailure::runtime(
                 "provider_limits_unconfirmed",
                 "Grok Build did not confirm that the account's hosted connectors are off; the turn was not started",
             ));
         }
-        *CHECKED.lock().unwrap_or_else(|e| e.into_inner()) = stamp;
+        CHECKED.keep(stamp);
     }
     let mut command = grok_base(bin, scope, &home, &own);
     command
