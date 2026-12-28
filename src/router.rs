@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use std::env;
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
@@ -138,6 +139,10 @@ pub struct CodexModel {
 
 static CODEX_CATALOG: std::sync::Mutex<Option<(Instant, Vec<CodexModel>)>> =
     std::sync::Mutex::new(None);
+
+const AUTH_CHECK_CACHE_TTL: Duration = Duration::from_secs(15);
+static AGY_AUTH_CHECK_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static AGY_AUTH_CHECK_CACHE: Mutex<Option<(Instant, SignIn)>> = Mutex::new(None);
 
 fn seed_model(seed: &ProviderSeed, fallback: &'static str) -> &'static str {
     if seed.id == "codex" {
@@ -955,7 +960,10 @@ impl AgentRouter {
         Ok(())
     }
 
-    pub async fn refresh_zero_token_auth(&self) -> Result<(), LastDbError> {
+    async fn refresh_zero_token_auth_inner(
+        &self,
+        stop_after_first_ready: bool,
+    ) -> Result<(), LastDbError> {
         let rows = self.list_providers().await?;
         let now = now_rfc3339();
 
@@ -1013,6 +1021,7 @@ impl AgentRouter {
                     {
                         rec["credit_status"] = json!("auth_ready");
                         rec["cooldown_until"] = json!("");
+                        rec["last_error"] = json!("");
                         rec["remaining_note"] = json!(preserved_note(&auth_note));
                     }
                     if pid == "agy" && should_auto_enable_agy(&rec, has_bin && auth_ok) {
@@ -1021,8 +1030,26 @@ impl AgentRouter {
                     rec
                 })
                 .await?;
+            if stop_after_first_ready {
+                let refreshed = self
+                    .db
+                    .read_one(SCHEMA_PROVIDER_CREDIT, &pid, None)
+                    .await?
+                    .map(|row| row.record)
+                    .unwrap_or_default();
+                if matches!(
+                    provider_readiness(&refreshed, &now),
+                    OperationalReadiness::Ready
+                ) {
+                    return Ok(());
+                }
+            }
         }
         Ok(())
+    }
+
+    pub async fn refresh_zero_token_auth(&self) -> Result<(), LastDbError> {
+        self.refresh_zero_token_auth_inner(false).await
     }
 
     pub async fn sync_from_db(&self) -> Result<Vec<Value>, LastDbError> {
@@ -1324,7 +1351,9 @@ impl AgentRouter {
         // A stored ready state is not authentication. Reconfirm every program's
         // zero-token sign-in before deterministic selection, so a program that says it is
         // signed out never starts an acting turn. No answer keeps the last known state.
-        self.refresh_zero_token_auth().await?;
+        // Admission needs only the first ready provider in the owner's order. Do not
+        // launch every provider's sign-in command for every simultaneous employee wake.
+        self.refresh_zero_token_auth_inner(true).await?;
         let chosen = self.first_ready_provider().await?;
         let (provider, mut readiness) = chosen;
         if matches!(&readiness, OperationalReadiness::Ready) {
@@ -1952,27 +1981,58 @@ async fn check_provider_auth_zero_token(provider_id: &str) -> (String, SignIn, S
             )
         }
         "agy" => {
+            if let Some(sign_in) = AGY_AUTH_CHECK_CACHE
+                .lock()
+                .ok()
+                .and_then(|cache| *cache)
+                .filter(|(checked, _)| checked.elapsed() < AUTH_CHECK_CACHE_TTL)
+                .map(|(_, sign_in)| sign_in)
+            {
+                let note = if sign_in == SignIn::Yes {
+                    "Antigravity sign-in found"
+                } else {
+                    "Not signed in · run `agy login`"
+                };
+                return (bin, sign_in, note.to_string());
+            }
+            let _singleflight = AGY_AUTH_CHECK_LOCK.lock().await;
+            if let Some(sign_in) = AGY_AUTH_CHECK_CACHE
+                .lock()
+                .ok()
+                .and_then(|cache| *cache)
+                .filter(|(checked, _)| checked.elapsed() < AUTH_CHECK_CACHE_TTL)
+                .map(|(_, sign_in)| sign_in)
+            {
+                let note = if sign_in == SignIn::Yes {
+                    "Antigravity sign-in found"
+                } else {
+                    "Not signed in · run `agy login`"
+                };
+                return (bin, sign_in, note.to_string());
+            }
             let mut cmd = Command::new(&bin);
             cmd.args(["login", "--status"]);
             cmd.env("PATH", standard_path_env());
             cmd.env("AGY_CLI_DISABLE_AUTO_UPDATE", "1");
             cmd.stdin(Stdio::null());
             cmd.kill_on_drop(true);
-            match tokio::time::timeout(Duration::from_millis(8000), cmd.output()).await {
-                Ok(Ok(out)) if out.status.success() => {
-                    (bin, SignIn::Yes, "Antigravity sign-in found".to_string())
+            let (sign_in, note) =
+                match tokio::time::timeout(Duration::from_millis(8000), cmd.output()).await {
+                    Ok(Ok(out)) if out.status.success() => {
+                        (SignIn::Yes, "Antigravity sign-in found")
+                    }
+                    Ok(Ok(_)) => (SignIn::No, "Not signed in · run `agy login`"),
+                    _ => (
+                        SignIn::Unknown,
+                        "Antigravity did not answer its sign-in check",
+                    ),
+                };
+            if sign_in != SignIn::Unknown {
+                if let Ok(mut cache) = AGY_AUTH_CHECK_CACHE.lock() {
+                    *cache = Some((Instant::now(), sign_in));
                 }
-                Ok(Ok(_)) => (
-                    bin,
-                    SignIn::No,
-                    "Not signed in · run `agy login`".to_string(),
-                ),
-                _ => (
-                    bin,
-                    SignIn::Unknown,
-                    "Antigravity did not answer its sign-in check".to_string(),
-                ),
             }
+            (bin, sign_in, note.to_string())
         }
         "grok" => {
             let mut cmd = Command::new(&bin);
