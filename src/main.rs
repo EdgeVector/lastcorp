@@ -7,6 +7,7 @@ mod chat;
 mod company;
 mod config_env;
 mod deps;
+mod feedback;
 mod files;
 mod github;
 mod lastdb;

@@ -218,6 +218,73 @@ async fn token() -> Result<String, LastDbError> {
     Ok(token)
 }
 
+/// Token used by `/api/feedback` to file issues: `LASTCORP_FEEDBACK_TOKEN` when present,
+/// falling back to the server's configured GitHub credential.
+pub(crate) async fn feedback_token() -> Option<String> {
+    if let Ok(raw) = std::env::var("LASTCORP_FEEDBACK_TOKEN") {
+        let trimmed = raw.trim().to_string();
+        if !trimmed.is_empty() && !trimmed.contains('\n') {
+            return Some(trimmed);
+        }
+    }
+    token().await.ok()
+}
+
+/// File an issue in `repo`, trying each label list in `label_sets` from richest to plainest so
+/// missing repository labels or restricted label permissions never drop a report.
+pub(crate) async fn create_issue(
+    token: &str,
+    repo: &str,
+    title: &str,
+    body: &str,
+    label_sets: &[&[&str]],
+) -> Result<Value, LastDbError> {
+    let path = format!("repos/{repo}/issues");
+    let sets: &[&[&str]] = if label_sets.is_empty() {
+        &[&[]]
+    } else {
+        label_sets
+    };
+    let mut last_err = None;
+    for (idx, labels) in sets.iter().enumerate() {
+        let payload = if labels.is_empty() {
+            json!({"title": title, "body": body})
+        } else {
+            json!({"title": title, "body": body, "labels": labels})
+        };
+        let out = gh(
+            token,
+            &["api", &path, "--method", "POST", "--input", "-"],
+            Some(payload),
+        )
+        .await?;
+        if out.ok {
+            if out.stdout.trim().is_empty() {
+                return Ok(Value::Null);
+            }
+            return serde_json::from_str(&out.stdout)
+                .map_err(|_| error(502, "github_reply", "GitHub returned invalid JSON"));
+        }
+        let combined = format!("{}\n{}", out.stderr, out.stdout).to_ascii_lowercase();
+        let fatal_non_label = combined.contains("http 401")
+            || combined.contains("bad credentials")
+            || combined.contains("http 404")
+            || combined.contains("http 500")
+            || combined.contains("http 502")
+            || combined.contains("http 503")
+            || combined.contains("http 504");
+        last_err = Some(error(
+            502,
+            "github_refused",
+            out.stderr.trim().chars().take(400).collect::<String>(),
+        ));
+        if fatal_non_label || idx + 1 == sets.len() {
+            break;
+        }
+    }
+    Err(last_err.unwrap_or_else(|| error(502, "github_refused", "GitHub refused the issue")))
+}
+
 async fn gh(token: &str, args: &[&str], input: Option<Value>) -> Result<Output, LastDbError> {
     let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
     run(
