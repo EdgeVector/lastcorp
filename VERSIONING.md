@@ -353,3 +353,7 @@ Each agent has a shape (circle, triangle, star or cloud) in place of a square. T
 ## 0.23.4
 
 A busy Mac no longer stops turns on Antigravity. LastCorp checks once for each Antigravity binary that a private configuration folder is honored, instead of before every turn, as it does for Grok Build. These checks may take two minutes, and one that gets no answer says so. Routes, schemas and stored records are unchanged.
+
+## 0.23.5
+
+The page has a Bug Report button, which posts what the owner writes, and a state snapshot unless they remove it, as a public GitHub issue from their GitHub account. LastCorp can also post problems it notices by itself; this is off until the owner turns it on in AI Settings. What LastCorp writes in a report names no agent. The choice is one file in the app data folder. Schemas and stored records are unchanged.

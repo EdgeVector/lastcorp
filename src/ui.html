@@ -392,8 +392,8 @@
         </details>
       </div>
       <input id="fb-website" class="fbTrap" type="text" name="website" tabindex="-1" autocomplete="off" aria-hidden="true">
-      <p class="fbFine" id="fb-fine">Your note is filed as an issue on LastCorp's repository with your current view, window size, version, and browser. No messages, drafts, files, keys, or state snapshot go with it.</p>
-      <p class="fbFine" id="fb-fine-state" hidden>Your note is filed as an issue on LastCorp's repository with the sanitized client state snapshot above, sanitized server runtime counts, window size, version, and browser. No messages, drafts, file contents, or keys go with it.</p>
+      <p class="fbFine" id="fb-fine"><b>This is public.</b> Your note is posted as a GitHub issue from your GitHub account, and anyone can read it. It includes your current view, window size, version, and browser. No messages, drafts, files, keys, or state snapshot go with it.</p>
+      <p class="fbFine" id="fb-fine-state" hidden><b>This is public.</b> Your note is posted as a GitHub issue from your GitHub account, and anyone can read it. It includes the state snapshot above, counts from the server, window size, version, and browser. No messages, drafts, file contents, or keys go with it.</p>
       <p id="fb-error" class="err" role="alert" hidden></p>
       <div class="fbActions">
         <button type="button" id="fb-close">Close</button>
@@ -593,7 +593,7 @@ async function openFileReader(link) {
 function redactClientPath(raw) {
   return String(raw || "")
     .replaceAll(location.origin, "")
-    .replace(/\/files\/[a-f0-9]{32,}/gi, "/files/:id")
+    .replace(/\/files\/[^\s"'`)]+/g, "/files/:file")
     .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, "<email>")
     .split("/")
     .reduce((acc, part, idx, arr) => {
@@ -608,8 +608,15 @@ function redactClientPath(raw) {
       return acc;
     }, { out: [], skip: false }).out.join("/");
 }
+// Reports are public, so what LastCorp writes in them names no agent.
+function hideAgentNames(text) {
+  let agents = [];
+  try { agents = company?.agents || []; } catch { /* the page is still starting */ }
+  const names = agents.flatMap((a) => [a.id, a.name, a.short_name]).filter((n) => n?.trim().length > 1).sort((a, b) => b.length - a.length);
+  return names.reduce((out, name) => out.replace(new RegExp(`(?<![\\p{L}\\p{N}])${name.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\p{L}\\p{N}])`, "gu"), "<agent>"), text);
+}
 function cleanWatchText(raw, max = 120) {
-  return redactClientPath(raw)
+  return redactClientPath(hideAgentNames(String(raw || "")))
     .replace(/\b(?:lastcorp-connect-[^\s"'`]+|(?:ghp|gho|ghs|ghu|ghr)_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|sk-[A-Za-z0-9_-]+|AIza[A-Za-z0-9_-]+|[a-f0-9]{32,})\b/gi, "<redacted>")
     .replace(/\bBearer\s+[^\s"'`]+/gi, "Bearer <redacted>")
     .replace(/\s+/g, " ")
@@ -945,8 +952,9 @@ async function markSeen(box) {
   }
 }
 let liveFailures = 0;
+// `turns` is null for an agent that has not worked since LastCorp started.
 function isValidLivePayload(live) {
-  return Boolean(live && typeof live === "object" && typeof live.now === "number" && (live.turns === undefined || Array.isArray(live.turns)));
+  return Boolean(live && typeof live === "object" && typeof live.now === "number" && (live.turns == null || Array.isArray(live.turns)));
 }
 async function pollLive() {
   if (view.kind !== "agent" || document.hidden) return;
@@ -1968,10 +1976,15 @@ function paintSettings() {
   if (view.kind !== "settings" || !ai.data) return;
   const detail = document.getElementById("detail");
   if (!document.getElementById("ai")) {
-    detail.innerHTML = `<div id="ai"><h2>AI Settings</h2><p class="lead">Employees use the first provider here that is ready. If it stops being ready, their next turn uses the one below it.</p><p id="aiNote" role="status"></p><div id="aiList"></div></div>`;
+    detail.innerHTML = `<div id="ai"><h2>AI Settings</h2><p class="lead">Employees use the first provider here that is ready. If it stops being ready, their next turn uses the one below it.</p><p id="aiNote" role="status"></p><div id="aiList"></div><h3>Bug reports</h3><article class="card ai"><div class="aiHead"><span class="who"><b>Send problems automatically</b><span class="sub" id="reportsSub"></span></span><button type="button" class="switch" id="reportsSwitch" role="switch" aria-label="Send problems automatically"><i></i></button></div></article></div>`;
+    document.getElementById("reportsSwitch").onclick = saveReports;
     // The key says which content setHtml wrote. This page wrote its own.
     delete detail.dataset.html;
   }
+  const reports = document.getElementById("reportsSwitch");
+  reports.disabled = ai.busy || !ai.reports;
+  reports.setAttribute("aria-checked", String(Boolean(ai.reports?.automatic)));
+  document.getElementById("reportsSub").textContent = "When something breaks, LastCorp posts it as a public GitHub issue from your GitHub account. Anyone can read it. Employee names, messages and files are left out.";
   const note = document.getElementById("aiNote");
   note.className = ai.failed ? "err" : "";
   if (note.textContent !== ai.note) note.textContent = ai.note;
@@ -1991,12 +2004,17 @@ async function renderSettings() {
     ai.at = Date.now();
     const saves = ai.saves;
     try {
-      const data = await api("/api/settings/ai");
+      const [data, reports] = await Promise.all([api("/api/settings/ai"), api("/api/settings/reports")]);
       // An answer from before a change must not replace what that change saved.
-      if (saves === ai.saves) ai.data = data;
+      if (saves === ai.saves) { ai.data = data; ai.reports = reports; }
     } catch (e) { ai.at = 0; if (!ai.data) throw e; ai.note = e.message; ai.failed = true; }
   }
   paintSettings();
+}
+function saveReports() {
+  const automatic = !ai.reports.automatic;
+  // The answer is not the list of providers, so that list stays as it is.
+  aiSave(async () => { ai.reports = await api("/api/settings/reports", { automatic }); return ai.data; }, automatic ? "Problems are sent automatically." : "Nothing is sent unless you press Bug Report.");
 }
 async function aiSave(send, done) {
   if (ai.busy) return;
@@ -2147,7 +2165,7 @@ document.getElementById("settingsBtn").onclick = () => { ai.at = 0; ai.note = ""
 // Sanitized state snapshot and two-part bug reporting (automatic self-watch + Bug Report button).
 function feedbackWhere() {
   const activeView = view.kind === "agent"
-    ? `agent:${cleanWatchText(view.id, 60)}${view.tab ? ` (${cleanWatchText(view.tab, 16)})` : ""}`
+    ? `agent page${view.tab ? ` (${cleanWatchText(view.tab, 16)})` : ""}`
     : cleanWatchText(view.kind, 24);
   return {
     view: activeView,
@@ -2197,9 +2215,7 @@ function captureState() {
     const a = agents.find((x) => x.id === view.id) || (page?.id === view.id ? page.d?.agent : null);
     const live = page?.id === view.id ? page.live : null;
     const failure = a?.failure || live?.failure || null;
-    viewSnap.id = cleanWatchText(view.id || "", 80);
     viewSnap.tab = cleanWatchText(view.tab || "chat", 16);
-    viewSnap.label = cleanWatchText(a ? face(a).label : view.id || "", 80);
     viewSnap.employee = Boolean(a?.employee);
     viewSnap.state = cleanWatchText(a?.state || "unknown", 24);
     viewSnap.in_turn = Boolean(a?.in_turn || live?.in_turn);
@@ -2314,14 +2330,17 @@ const captureWatchState = () => captureState();
     return f;
   }
 
-  function send(f, force) {
+  async function send(f, force) {
     const target = f || faults[faults.length - 1];
-    if (!target) return Promise.resolve(false);
-    if (!force && (quiet() || sent >= 3)) return Promise.resolve(false);
+    if (!target || (!force && quiet())) return false;
+    // Reports are public: off until the owner turns them on in AI Settings.
+    const allowed = await fetch("/api/settings/reports").then((r) => r.json(), () => null);
+    if (allowed?.automatic !== true) return false;
+    if (!force && sent >= 3) return false;
     const dayKey = new Date().toISOString().slice(0, 10);
     const told = read(KEY + ":told", {});
     const id = target.kind + ":" + target.mark;
-    if (!force && told[id] === dayKey) return Promise.resolve(false);
+    if (!force && told[id] === dayKey) return false;
     sent++;
     told[id] = dayKey;
     write(KEY + ":told", Object.fromEntries(Object.entries(told).filter((e) => e[1] === dayKey)));
@@ -2399,7 +2418,8 @@ const captureWatchState = () => captureState();
     if (b.classList.contains("readMail")) return "read-mail";
     if (b.classList.contains("replyBtn")) return "mail-reply";
     if (b.getAttribute("href") === "/files") return "nav:files";
-    return cleanWatchText(b.textContent || "button", 32) || "button";
+    // Not its text: that can be the title of a project or a file.
+    return "button" + (b.classList[0] ? "." + cleanWatchText(b.classList[0], 32) : "");
   }
 
   addEventListener("click", (e) => {
@@ -2492,6 +2512,7 @@ const captureWatchState = () => captureState();
     },
   };
   const WHY = {
+    names: "LastCorp could not read its employee list to leave names out. Try again, or remove the state snapshot.",
     slow: "That is a lot of notes at once. Try again in a few minutes.",
     big: "The state snapshot is too big to send. Remove it and send the words.",
     unset: "Feedback is not switched on here yet.",
@@ -2506,7 +2527,7 @@ const captureWatchState = () => captureState();
   function summarizeSnap(s) {
     if (!s) return "";
     const v = s.view?.kind === "agent"
-      ? `Agent ${s.view.label || s.view.id} (${s.view.state})`
+      ? `Agent page (${s.view.state})`
       : `View: ${s.view?.kind || "company"}`;
     const active = s.company_counts ? `${s.company_counts.working} working` : "";
     const watchFaults = s.watch?.faults?.length ? `, ${s.watch.faults.length} watch fault${s.watch.faults.length === 1 ? "" : "s"}` : "";

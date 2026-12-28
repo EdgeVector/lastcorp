@@ -20,6 +20,8 @@ const MAX_BODY_BYTES: usize = 128 * 1024;
 const MAX_MESSAGE_CHARS: usize = 4000;
 const RATE_WINDOW: Duration = Duration::from_secs(600);
 const RATE_LIMIT: usize = 5;
+/// The file in the app data folder that holds the owner's choice on automatic reports.
+const AUTOMATIC_FILE: &str = "automatic-reports";
 const RATE_MAX_KEYS: usize = 5000;
 
 static RATE_LIMITER: OnceLock<Mutex<HashMap<String, Vec<Instant>>>> = OnceLock::new();
@@ -74,10 +76,7 @@ fn reply(status: StatusCode, body: Value) -> Response {
 pub async fn method_not_allowed() -> Response {
     (
         StatusCode::METHOD_NOT_ALLOWED,
-        [
-            (header::CACHE_CONTROL, "no-store"),
-            (header::ALLOW, "POST"),
-        ],
+        [(header::CACHE_CONTROL, "no-store"), (header::ALLOW, "POST")],
         Json(json!({"ok": false, "error": "method"})),
     )
         .into_response()
@@ -221,7 +220,21 @@ fn is_path_segment_char(c: char) -> bool {
     !c.is_whitespace()
         && !matches!(
             c,
-            '/' | '\\' | ':' | '"' | '\'' | '`' | '<' | '>' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';'
+            '/' | '\\'
+                | ':'
+                | '"'
+                | '\''
+                | '`'
+                | '<'
+                | '>'
+                | '('
+                | ')'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | ','
+                | ';'
         )
 }
 
@@ -252,7 +265,9 @@ fn redact_home_paths(input: &str) -> String {
         }
         if chars[i] == '/' || chars[i] == '\\' {
             let boundary_ok = i == 0
-                || !chars[i - 1].is_ascii_alphanumeric() && chars[i - 1] != '_' && chars[i - 1] != '.';
+                || !chars[i - 1].is_ascii_alphanumeric()
+                    && chars[i - 1] != '_'
+                    && chars[i - 1] != '.';
             if boundary_ok {
                 if let Some(next_i) = consume_home_prefix(&chars, i) {
                     out.push('~');
@@ -531,9 +546,7 @@ fn scrub_single_token(token: &str) -> String {
             '"' | '\'' | '`' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | ',' | ';'
         )
     };
-    let trim_end_char = |c: char| {
-        trim_start_char(c) || matches!(c, '.' | ':' | '!' | '?')
-    };
+    let trim_end_char = |c: char| trim_start_char(c) || matches!(c, '.' | ':' | '!' | '?');
     let start = token
         .char_indices()
         .find(|(_, c)| !trim_start_char(*c))
@@ -558,8 +571,11 @@ fn scrub_single_token(token: &str) -> String {
 
     // `key=value` or `key:value` inline assignments
     if let Some((k, v)) = core.split_once('=').or_else(|| core.split_once(':')) {
-        if !v.is_empty() && (is_sensitive_key_name(k) || has_secret_prefix(v) || looks_like_long_secret(v)) {
-            let sep = if core.contains('=') && core.find('=') < core.find(':').or(Some(usize::MAX)) {
+        if !v.is_empty()
+            && (is_sensitive_key_name(k) || has_secret_prefix(v) || looks_like_long_secret(v))
+        {
+            let sep = if core.contains('=') && core.find('=') < core.find(':').or(Some(usize::MAX))
+            {
                 '='
             } else {
                 ':'
@@ -794,7 +810,10 @@ fn clean_str_field(v: Option<&Value>, max: usize) -> Option<Value> {
 }
 
 fn clean_u64_field(v: Option<&Value>) -> Option<Value> {
-    let n = v.and_then(|x| x.as_u64().or_else(|| x.as_i64().filter(|i| *i >= 0).map(|i| i as u64)))?;
+    let n = v.and_then(|x| {
+        x.as_u64()
+            .or_else(|| x.as_i64().filter(|i| *i >= 0).map(|i| i as u64))
+    })?;
     Some(json!(n))
 }
 
@@ -871,13 +890,7 @@ fn sanitize_open_cards(v: Option<&Value>) -> Option<Value> {
 fn sanitize_view(v: &Value) -> Option<Value> {
     let obj = v.as_object()?;
     let mut out = Map::new();
-    for (key, max) in [
-        ("kind", 24usize),
-        ("tab", 16),
-        ("id", 80),
-        ("label", 80),
-        ("state", 24),
-    ] {
+    for (key, max) in [("kind", 24usize), ("tab", 16), ("state", 24)] {
         if let Some(val) = clean_str_field(obj.get(key), max) {
             out.insert(key.into(), val);
         }
@@ -1130,8 +1143,8 @@ async fn collect_server_state(rt: &Runtime) -> Value {
                     .and_then(|s| s.parse::<u32>().ok())
                     .or_else(|| p["priority_rank"].as_u64().map(|n| n as u32))
                     .unwrap_or(99);
-                let enabled = p["enabled"].as_str() != Some("false")
-                    && p["enabled"].as_bool() != Some(false);
+                let enabled =
+                    p["enabled"].as_str() != Some("false") && p["enabled"].as_bool() != Some(false);
                 let readiness_status = readiness_status_token(p["credit_status"].as_str());
                 let fallback_ready = p["fallback_ready"].as_bool().unwrap_or(false);
                 json!({
@@ -1179,8 +1192,14 @@ async fn collect_server_state(rt: &Runtime) -> Value {
             let total = agents.len();
             let employees = agents.iter().filter(|a| a.is_employee()).count();
             let workers = total.saturating_sub(employees);
-            let working = agents.iter().filter(|a| a.state == company::WORKING).count();
-            let resting = agents.iter().filter(|a| a.state == company::RESTING).count();
+            let working = agents
+                .iter()
+                .filter(|a| a.state == company::WORKING)
+                .count();
+            let resting = agents
+                .iter()
+                .filter(|a| a.state == company::RESTING)
+                .count();
             let left = agents.iter().filter(|a| a.state == company::LEFT).count();
             (
                 json!({
@@ -1245,8 +1264,14 @@ async fn collect_server_state(rt: &Runtime) -> Value {
     };
     let (active_projects, projects_in_review) = match project::all(&rt.db).await {
         Ok(projects) => (
-            projects.iter().filter(|p| p.state == project::ACTIVE).count(),
-            projects.iter().filter(|p| p.state == project::REVIEW).count(),
+            projects
+                .iter()
+                .filter(|p| p.state == project::ACTIVE)
+                .count(),
+            projects
+                .iter()
+                .filter(|p| p.state == project::REVIEW)
+                .count(),
         ),
         Err(_) => (0, 0),
     };
@@ -1268,6 +1293,87 @@ async fn collect_server_state(rt: &Runtime) -> Value {
             "trouble": failing_agents > 0,
         },
     })
+}
+
+/// Whether LastCorp may file a report by itself. Reports are public, so only the owner's
+/// `on` turns this on; a missing or unreadable file is off.
+fn automatic() -> bool {
+    crate::provider_host::data_dir(&[])
+        .ok()
+        .and_then(|data| std::fs::read_to_string(data.join(AUTOMATIC_FILE)).ok())
+        .is_some_and(|text| text.trim() == "on")
+}
+
+/// `GET /api/settings/reports`
+pub async fn settings() -> Response {
+    reply(StatusCode::OK, json!({"automatic": automatic()}))
+}
+
+/// `POST /api/settings/reports` with `{"automatic": true|false}`
+pub async fn save_settings(Json(body): Json<Value>) -> Response {
+    let Some(on) = body["automatic"].as_bool() else {
+        return reply(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "automatic must be true or false"}),
+        );
+    };
+    let saved = crate::provider_host::data_dir(&[]).and_then(|data| {
+        let fresh = data.join(format!("{AUTOMATIC_FILE}.new"));
+        std::fs::write(&fresh, if on { "on\n" } else { "off\n" })
+            .and_then(|()| std::fs::rename(&fresh, data.join(AUTOMATIC_FILE)))
+            .map_err(|e| format!("cannot save the choice: {e}"))
+    });
+    match saved {
+        Ok(()) => settings().await,
+        Err(error) => reply(StatusCode::INTERNAL_SERVER_ERROR, json!({"error": error})),
+    }
+}
+
+/// Every name an agent goes by, longest first, so that a name inside another one goes last.
+async fn agent_names(rt: &Runtime) -> Result<Vec<String>, ()> {
+    let agents = company::list_agents(&rt.db).await.map_err(|_| ())?;
+    let mut names: Vec<String> = agents
+        .into_iter()
+        .flat_map(|a| [a.id, a.name, a.short_name])
+        .map(|name| name.trim().to_string())
+        .filter(|name| name.chars().count() > 1)
+        .collect();
+    names.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    names.dedup();
+    Ok(names)
+}
+
+/// Replace each agent name that stands as whole words.
+fn hide_names(text: &str, names: &[String]) -> String {
+    let mut out = text.to_string();
+    for name in names {
+        let mut kept = String::with_capacity(out.len());
+        let mut rest = out.as_str();
+        while let Some(at) = rest.find(name.as_str()) {
+            let end = at + name.len();
+            let before = rest[..at].chars().next_back().or(kept.chars().next_back());
+            let whole = !before.is_some_and(char::is_alphanumeric)
+                && !rest[end..]
+                    .chars()
+                    .next()
+                    .is_some_and(char::is_alphanumeric);
+            kept.push_str(&rest[..at]);
+            kept.push_str(if whole { "<agent>" } else { name });
+            rest = &rest[end..];
+        }
+        kept.push_str(rest);
+        out = kept;
+    }
+    out
+}
+
+fn hide_names_in(v: &mut Value, names: &[String]) {
+    match v {
+        Value::String(s) => *s = hide_names(s, names),
+        Value::Array(items) => items.iter_mut().for_each(|item| hide_names_in(item, names)),
+        Value::Object(map) => map.values_mut().for_each(|item| hide_names_in(item, names)),
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
 }
 
 fn feedback_repository() -> Option<String> {
@@ -1293,11 +1399,7 @@ fn issue_title(kind: FeedbackKind, message: &str) -> String {
     format!("[{}] {}", kind.tag(), summary)
 }
 
-pub async fn submit(
-    State(rt): State<Arc<Runtime>>,
-    headers: HeaderMap,
-    body: Body,
-) -> Response {
+pub async fn submit(State(rt): State<Arc<Runtime>>, headers: HeaderMap, body: Body) -> Response {
     if !same_origin(&headers) {
         return origin_forbidden();
     }
@@ -1345,6 +1447,10 @@ pub async fn submit(
         );
     };
 
+    if kind == FeedbackKind::Watch && !automatic() {
+        return reply(StatusCode::FORBIDDEN, json!({"ok": false, "error": "off"}));
+    }
+
     let raw_message = clip_value(parsed.get("message"), MAX_MESSAGE_CHARS);
     if raw_message.chars().count() < 3 {
         return reply(
@@ -1352,7 +1458,7 @@ pub async fn submit(
             json!({"ok": false, "error": "invalid"}),
         );
     }
-    let message = clip_str(&scrub_text(&raw_message), MAX_MESSAGE_CHARS);
+    let mut message = clip_str(&scrub_text(&raw_message), MAX_MESSAGE_CHARS);
     if message.chars().count() < 3 {
         return reply(
             StatusCode::BAD_REQUEST,
@@ -1368,7 +1474,7 @@ pub async fn submit(
     }
 
     // Validate optional client `state` when attached on bug or watch reports.
-    let client_state = match (kind, parsed.get("state")) {
+    let mut client_state = match (kind, parsed.get("state")) {
         (FeedbackKind::Bug | FeedbackKind::Watch, Some(v)) if !v.is_null() => {
             match sanitize_client_state(v) {
                 Ok(clean) => Some(clean),
@@ -1404,6 +1510,23 @@ pub async fn submit(
         );
     };
 
+    // What LastCorp writes itself never names an agent. The owner's own words stay as written.
+    if kind == FeedbackKind::Watch || client_state.is_some() {
+        let Ok(names) = agent_names(&rt).await else {
+            return reply(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"ok": false, "error": "names"}),
+            );
+        };
+        if kind == FeedbackKind::Watch {
+            message = hide_names(&message, &names);
+        }
+        // Everything else in the state is a count or a fixed word.
+        if let Some(watch) = client_state.as_mut().and_then(|s| s.get_mut("watch")) {
+            hide_names_in(watch, &names);
+        }
+    }
+
     let where_obj = parsed.get("where").and_then(Value::as_object);
     let view_fact = where_obj
         .and_then(|w| w.get("view").or_else(|| w.get("page")))
@@ -1430,8 +1553,8 @@ pub async fn submit(
 
     // Respect user opt-out: on a Bug Report where the user removed the state snapshot
     // (`client_state` is None), attach neither client nor server runtime state.
-    let attach_state = kind == FeedbackKind::Watch
-        || (kind == FeedbackKind::Bug && client_state.is_some());
+    let attach_state =
+        kind == FeedbackKind::Watch || (kind == FeedbackKind::Bug && client_state.is_some());
 
     let mut lines = vec![
         kind.intro().to_string(),
