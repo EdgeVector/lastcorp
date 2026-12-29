@@ -57,6 +57,14 @@ jobs:
                   raise RuntimeError(f"failed ({r.returncode}): {' '.join(cmd)}\n{r.stderr}")
               return r.stdout.strip()
 
+          def pr(*args, check=True):
+              # GitHub Actions may not open pull requests in this organization, so these calls
+              # use GH_PAT. Its pull requests also start the usual checks by themselves.
+              tok = os.environ.get("CASCADE_GIT_TOKEN", "").strip()
+              if not tok:
+                  raise RuntimeError("CASCADE_GIT_TOKEN (secrets.GH_PAT) is required to open the pull request")
+              return run(["gh", "pr", *args], env={**os.environ, "GH_TOKEN": tok}, check=check)
+
           def push_env():
               env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_CONFIG")}
               tok = os.environ.get("CASCADE_GIT_TOKEN") or os.environ.get("GH_TOKEN") or ""
@@ -116,15 +124,13 @@ jobs:
           run(["git", "commit", "-m", title])
           run(["git", "push", "--force-with-lease", "origin", f"HEAD:refs/heads/{BRANCH}"], env=push_env())
 
-          existing = json.loads(run(["gh", "pr", "list", "-R", REPO, "--head", BRANCH, "--state", "open", "--json", "number,url"]))
+          existing = json.loads(pr("list", "-R", REPO, "--head", BRANCH, "--state", "open", "--json", "number,url"))
           body = f"Automated cascade: updates `LastDB` (`{cur_tag}` -> `{tag}`) and declared companion Swift package pin(s)."
           if existing:
               url = existing[0]["url"]
-              run(["gh", "pr", "edit", str(existing[0]["number"]), "-R", REPO, "--title", title, "--body", body])
+              pr("edit", str(existing[0]["number"]), "-R", REPO, "--title", title, "--body", body)
           else:
-              url = run(["gh", "pr", "create", "-R", REPO, "--head", BRANCH, "--base", "main", "--title", title, "--body", body])
-              run(["git", "commit", "--amend", "--no-edit"])
-              run(["git", "push", "--force-with-lease", "origin", f"HEAD:refs/heads/{BRANCH}"], env=push_env())
-          run(["gh", "pr", "merge", url, "--auto", "--squash"], check=False)
+              url = pr("create", "-R", REPO, "--head", BRANCH, "--base", "main", "--title", title, "--body", body)
+          pr("merge", url, "--auto", "--squash", check=False)
           print(f"PR ready: {url}")
           PY
