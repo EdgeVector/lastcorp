@@ -928,6 +928,7 @@ pub async fn handle(
                 Ok(())
             })
             .await?;
+            crate::work::agents_left(&[me.to_string()]);
             for child in company::list_agents(db)
                 .await?
                 .into_iter()
@@ -972,7 +973,7 @@ pub async fn handle(
             .map_err(|message| error(503, "screen_control", message)),
         "work" => crate::work::look(db, me, args).await,
         "claim" => crate::work::claim(db, me, args).await,
-        "release" => crate::work::release(me, args).await,
+        "release" => crate::work::release(db, me, args).await,
         "github_clone" => crate::github::clone(&desk, me, args).await,
         "github_push" => crate::github::push(&desk, args).await,
         "github_open_pr" => crate::github::open_pr(args).await,
