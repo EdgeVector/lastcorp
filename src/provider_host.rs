@@ -518,40 +518,50 @@ fn place_launcher(data: &Path, binary: &Path) -> Result<PathBuf, String> {
     Ok(launcher)
 }
 
-/// True when the LaunchAgent starts the host through the launcher of this revision.
+/// As a `Background` job the host gets almost no processor time on a busy Mac, and nothing it
+/// starts can rise above that: sign-in checks that take a second did not end in ten. The turns
+/// put themselves in the background (`invoke_tracked_operational`).
+const PROCESS_TYPE: &str = "<key>ProcessType</key><string>Standard</string>";
+
+/// True when the LaunchAgent starts the host through the launcher of this revision, at the
+/// priority of this version.
 fn launcher_installed(data: &Path) -> bool {
     let launcher = xml(&launcher_path(data).to_string_lossy());
     let revision = data.join("provider-host/launcher/revision");
     launcher_path(data).is_file()
         && std::fs::read_to_string(revision).is_ok_and(|text| text.trim() == LAUNCHER_REVISION)
-        && std::fs::read_to_string(plist_path())
-            .is_ok_and(|plist| plist.contains(&format!("<string>{launcher}</string>")))
+        && std::fs::read_to_string(plist_path()).is_ok_and(|plist| {
+            plist.contains(&format!("<string>{launcher}</string>")) && plist.contains(PROCESS_TYPE)
+        })
 }
 
-/// A host that launchd started directly cannot be moved by `install` while a company is
+/// A host whose LaunchAgent is out of date cannot be moved by `install` while a company is
 /// registered with it, and a company is registered for as long as it runs. So such a host
 /// moves itself when it starts, before any company can register: it starts `install` in a
-/// session of its own and leaves. `install` then finds no host, writes the LaunchAgent that
-/// starts the launcher and loads it. One try for each installed binary: if the move fails,
-/// launchd starts this host again and it serves as before.
-fn moves_behind_launcher(data: &Path) -> bool {
+/// session of its own and waits. `install` then finds no host, writes the new LaunchAgent and
+/// loads it, which ends this process. One try for each installed binary: if the move fails,
+/// this host serves as before.
+fn renew_launch_agent(data: &Path) {
     use std::os::unix::process::CommandExt;
-    if unsafe { libc::getppid() } != 1 || !plist_path().is_file() || launcher_installed(data) {
-        return false;
+    // The launcher stands between launchd and the host, which inherits the name of the job.
+    let from_launchd = unsafe { libc::getppid() } == 1
+        || std::env::var("XPC_SERVICE_NAME").is_ok_and(|name| name == LABEL);
+    if !from_launchd || !plist_path().is_file() || launcher_installed(data) {
+        return;
     }
     let Ok(own) = process_identity() else {
-        return false;
+        return;
     };
     if private_dir(&data.join("provider-host")).is_err() {
-        return false;
+        return;
     }
     let mark = data.join("provider-host/launcher-move");
     let tried = format!("{}:{}", own.device, own.inode);
     if std::fs::read_to_string(&mark).is_ok_and(|text| text.trim() == tried) {
-        return false;
+        return;
     }
     if write_private(&mark, format!("{tried}\n").as_bytes()).is_err() {
-        return false;
+        return;
     }
     let mut install = std::process::Command::new(&own.executable);
     install
@@ -567,7 +577,17 @@ fn moves_behind_launcher(data: &Path) -> bool {
             Ok(())
         });
     }
-    install.spawn().is_ok()
+    let Ok(mut install) = install.spawn() else {
+        return;
+    };
+    // Leaving now would let launchd start this host again before `install` has replaced the job.
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    while std::time::Instant::now() < deadline {
+        if !matches!(install.try_wait(), Ok(None)) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
 }
 
 extern "C" fn forward_signal(signal: libc::c_int) {
@@ -1925,7 +1945,8 @@ async fn native_call(operation: &str, payload: Value) -> Result<Value, String> {
     let response: Reply = tokio::time::timeout(
         Duration::from_secs(match operation {
             "provider_outcome" => 5,
-            SIGN_IN => 12,
+            // The sign-in and then the quota, eight seconds each.
+            SIGN_IN => 20,
             _ => 1800,
         }),
         read_frame(&mut stream),
@@ -1980,6 +2001,11 @@ async fn owner_sign_in(
     let was_open = matches!(sign_in_run(provider), Some(SignInRun::Open));
     let (binary, answer, note) = crate::router::check_sign_in_here(provider).await;
     let signed_in = answer == crate::router::SignIn::Yes;
+    let quota = if signed_in {
+        crate::router::quota_here(provider).await
+    } else {
+        None
+    };
     match payload["action"].as_str() {
         Some("check") => {}
         // With a sign-in there is nothing to open.
@@ -1994,6 +2020,7 @@ async fn owner_sign_in(
     Ok(json!({
         "sign_in": answer.word(),
         "note": note,
+        "quota": quota,
         "open": !signed_in && (was_open || matches!(run, Some(SignInRun::Open))),
         "problem": match run {
             Some(SignInRun::Ended(why)) if !signed_in => why,
@@ -2626,9 +2653,7 @@ impl Drop for HostCleanup {
 
 async fn serve(data: PathBuf) -> Result<Value, String> {
     owner()?;
-    if moves_behind_launcher(&data) {
-        return Ok(json!({"provider_host":"moving_behind_launcher"}));
-    }
+    renew_launch_agent(&data);
     PRIVATE_APP_DATA
         .set(data.clone())
         .map_err(|_| "Provider host app data is already bound".to_string())?;
@@ -2832,7 +2857,8 @@ fn xml(text: &str) -> String {
 
 async fn launchctl(args: &[&str], required: bool) -> Result<(), String> {
     let output = tokio::time::timeout(
-        Duration::from_secs(15),
+        // Between unloading and loading the job, giving up would leave no host.
+        Duration::from_secs(60),
         tokio::process::Command::new("/bin/launchctl")
             .args(args)
             .kill_on_drop(true)
@@ -2935,7 +2961,7 @@ async fn install(data: PathBuf) -> Result<Value, String> {
     let launcher = place_launcher(&data, &binary)?;
     let home = crate::config_env::home_dir();
     let path = format!("{home}/.local/bin:{home}/.bun/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin");
-    let contents = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>Label</key><string>{LABEL}</string><key>ProgramArguments</key><array><string>{}</string><string>provider-host</string><string>launch</string><string>--data-dir</string><string>{}</string></array><key>EnvironmentVariables</key><dict><key>HOME</key><string>{}</string><key>PATH</key><string>{}</string></dict><key>RunAtLoad</key><true/><key>KeepAlive</key><true/><key>ThrottleInterval</key><integer>10</integer><key>ProcessType</key><string>Background</string><key>StandardOutPath</key><string>/dev/null</string><key>StandardErrorPath</key><string>/dev/null</string></dict></plist>\n", xml(&launcher.to_string_lossy()), xml(&data.to_string_lossy()), xml(&home), xml(&path));
+    let contents = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>Label</key><string>{LABEL}</string><key>ProgramArguments</key><array><string>{}</string><string>provider-host</string><string>launch</string><string>--data-dir</string><string>{}</string></array><key>EnvironmentVariables</key><dict><key>HOME</key><string>{}</string><key>PATH</key><string>{}</string></dict><key>RunAtLoad</key><true/><key>KeepAlive</key><true/><key>ThrottleInterval</key><integer>10</integer>{PROCESS_TYPE}<key>StandardOutPath</key><string>/dev/null</string><key>StandardErrorPath</key><string>/dev/null</string></dict></plist>\n", xml(&launcher.to_string_lossy()), xml(&data.to_string_lossy()), xml(&home), xml(&path));
     let contents = contents.replace(
         "</dict><key>RunAtLoad",
         &format!(

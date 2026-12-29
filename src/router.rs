@@ -150,8 +150,121 @@ const NOT_SIGNED_IN: &str = "Not signed in · the owner signs in on the AI Setti
 const LIGHTS_CHECK_EVERY: Duration = Duration::from_secs(300);
 const AUTH_CHECK_CACHE_TTL: Duration = Duration::from_secs(15);
 const UNKNOWN_AUTH_CHECK_CACHE_TTL: Duration = Duration::from_secs(2);
+const AGY_QUOTA_CACHE_TTL: Duration = Duration::from_secs(60);
+/// How long a turn's own quota refusal outweighs a quota report that still shows some left.
+const EXHAUSTED_RECHECK_SECS: u64 = 15 * 60;
 static AGY_AUTH_CHECK_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static AGY_AUTH_CHECK_CACHE: Mutex<Option<(Instant, SignIn)>> = Mutex::new(None);
+type AgyQuotaCache = Option<(Instant, Option<Vec<Quota>>)>;
+/// Held during a read, so that simultaneous checks share one answer.
+static AGY_QUOTA_CACHE: tokio::sync::Mutex<AgyQuotaCache> = tokio::sync::Mutex::const_new(None);
+
+/// One limit of an AI program's plan, as the program itself reports it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct Quota {
+    /// The models that share the limit, for example "Gemini Models".
+    group: String,
+    /// For example "Five Hour Limit".
+    limit: String,
+    percent_left: f64,
+    resets_at: String,
+}
+
+/// `agy usage` prints a line for each limit: models, limit, percent left and reset time,
+/// separated by tabs. A line without a known percentage or time says nothing about the limit.
+fn parse_agy_usage(raw: &str) -> Vec<Quota> {
+    raw.lines()
+        .filter_map(|line| {
+            let mut fields = line.split('\t').map(str::trim);
+            let (group, limit) = (fields.next()?, fields.next()?);
+            let percent_left = fields.next()?.strip_suffix('%')?.trim().parse().ok()?;
+            let resets_at = fields.next()?;
+            parse_rfc3339_secs(resets_at)?;
+            Some(Quota {
+                group: group.into(),
+                limit: limit.trim_end_matches("Remaining").trim().into(),
+                percent_left,
+                resets_at: resets_at.into(),
+            })
+        })
+        .collect()
+}
+
+/// What is left of a signed-in program's plan. This starts no model. Only Antigravity has a
+/// command for it. `None`: not known.
+pub(crate) async fn quota_here(provider_id: &str) -> Option<Vec<Quota>> {
+    if provider_id != "agy" {
+        return None;
+    }
+    let bin = resolve_binary_path(provider_id)?;
+    let mut cache = AGY_QUOTA_CACHE.lock().await;
+    if let Some((at, quota)) = cache.as_ref() {
+        if at.elapsed() < AGY_QUOTA_CACHE_TTL {
+            return quota.clone();
+        }
+    }
+    let mut cmd = Command::new(&bin);
+    cmd.arg("usage")
+        .env("PATH", standard_path_env())
+        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "1")
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    let quota = match tokio::time::timeout(Duration::from_millis(8000), cmd.output()).await {
+        Ok(Ok(out)) if out.status.success() => {
+            Some(parse_agy_usage(&String::from_utf8_lossy(&out.stdout))).filter(|q| !q.is_empty())
+        }
+        _ => None,
+    };
+    *cache = Some((Instant::now(), quota.clone()));
+    quota
+}
+
+/// The used-up limit that keeps Antigravity from the models this record selects: its name and
+/// when it resets. With several, the one that resets last.
+fn agy_spent_limit<'a>(record: &Value, quota: &'a [Quota], now: &str) -> Option<&'a Quota> {
+    let is_gemini = |name: &str| name.to_ascii_lowercase().starts_with("gemini");
+    let families: Vec<bool> = ["fast", "normal", "hard"]
+        .iter()
+        .map(|tier| {
+            if stored_model_is_auto("agy", tier, record) {
+                is_gemini(&fallback_model("agy", tier))
+            } else {
+                is_gemini(record[tier_model_key(tier)].as_str().unwrap_or("").trim())
+            }
+        })
+        .collect();
+    quota
+        .iter()
+        .filter(|q| q.percent_left <= 0.0 && q.resets_at.as_str() > now)
+        .filter(|q| families.contains(&is_gemini(&q.group)))
+        .max_by(|a, b| a.resets_at.cmp(&b.resets_at))
+}
+
+/// Put what the program says about its plan into the provider record.
+fn apply_agy_quota(rec: &mut Value, quota: &[Quota], now: &str) {
+    let note = match agy_spent_limit(rec, quota, now) {
+        Some(spent) => {
+            rec["credit_status"] = json!("exhausted");
+            rec["cooldown_until"] = json!(spent.resets_at);
+            let note = format!("Antigravity {} used up", truncate_clean(&spent.limit, 60));
+            rec["last_error"] = json!(note);
+            note
+        }
+        None => {
+            // A turn that was just refused knows better than a report from before it.
+            let observed = parse_rfc3339_secs(rec["last_checked_at"].as_str().unwrap_or(""));
+            let recent = observed.is_some_and(|at| at + EXHAUSTED_RECHECK_SECS > now_epoch_secs());
+            if rec["credit_status"] != "exhausted" || recent {
+                return;
+            }
+            rec["credit_status"] = json!("auth_ready");
+            rec["cooldown_until"] = json!("");
+            rec["last_error"] = json!("");
+            "Antigravity has usage left".to_string()
+        }
+    };
+    rec["remaining_note"] = json!(preserve_manual_disabled_tag(rec, &note));
+}
 
 fn cached_agy_sign_in() -> Option<SignIn> {
     AGY_AUTH_CHECK_CACHE
@@ -176,6 +289,8 @@ pub(crate) async fn forget_sign_in_answers() {
     if let Ok(mut cache) = AGY_AUTH_CHECK_CACHE.lock() {
         *cache = None;
     }
+    // The new sign-in may be to another account.
+    *AGY_QUOTA_CACHE.lock().await = None;
 }
 
 fn agy_sign_in_note(sign_in: SignIn) -> &'static str {
@@ -352,6 +467,12 @@ pub async fn codex_catalog() -> Vec<CodexModel> {
     models
 }
 
+/// The last answer of `codex_catalog`, whatever its age. `None` before the first one.
+fn known_codex_catalog() -> Option<Vec<CodexModel>> {
+    let guard = CODEX_CATALOG.lock().ok()?;
+    guard.as_ref().map(|(_, models)| models.clone())
+}
+
 async fn fetch_codex_catalog() -> Vec<CodexModel> {
     let Some(bin) = resolve_binary_path("codex") else {
         return Vec::new();
@@ -374,6 +495,15 @@ async fn fetch_codex_catalog() -> Vec<CodexModel> {
 /// The model a call will actually use for `tier`: the user's pinned model, or
 /// for `auto` the newest one the provider offers.
 pub async fn effective_model(provider_id: &str, tier: &str, record: &Value) -> String {
+    let catalog = if provider_id == "codex" && stored_model_is_auto(provider_id, tier, record) {
+        codex_catalog().await
+    } else {
+        Vec::new()
+    };
+    model_from(provider_id, tier, record, &catalog)
+}
+
+fn model_from(provider_id: &str, tier: &str, record: &Value, catalog: &[CodexModel]) -> String {
     if !stored_model_is_auto(provider_id, tier, record) {
         return record[tier_model_key(tier)]
             .as_str()
@@ -382,7 +512,7 @@ pub async fn effective_model(provider_id: &str, tier: &str, record: &Value) -> S
             .to_string();
     }
     if provider_id == "codex" {
-        if let Some(m) = newest_codex_model(&codex_catalog().await, tier) {
+        if let Some(m) = newest_codex_model(catalog, tier) {
             return m;
         }
     }
@@ -402,6 +532,8 @@ pub struct AgentRouter {
     pub db: LastDbClient,
     models: Arc<crate::live::Models>,
     light_rows: Arc<Mutex<LightRows>>,
+    /// The last sign-in answer of each provider since this program started.
+    sign_ins: Arc<Mutex<HashMap<String, SignIn>>>,
 }
 
 /// Provider health observed for admission or an owned failed turn, independently
@@ -624,6 +756,7 @@ impl AgentRouter {
             db,
             models: Default::default(),
             light_rows: Default::default(),
+            sign_ins: Default::default(),
         }
     }
 
@@ -741,13 +874,19 @@ impl AgentRouter {
     /// Owner-facing configuration. This is deliberately separate from `/api/models`, whose
     /// answer is only the identity selected by calls that are active right now.
     ///
-    /// The sign-in of each provider is asked now. ProviderCredit does not prove where an
+    /// This reads what is already known and starts no program, so the page opens at once.
+    /// `settings_checked` asks the programs. ProviderCredit does not prove where an
     /// executable came from, so that is reported as unknown instead of being inferred from
     /// `binary_path`.
     pub async fn settings_view(&self) -> Result<Value, LastDbError> {
-        let sign_ins = self.refresh_zero_token_auth_inner(false).await?;
+        let sign_ins = self
+            .sign_ins
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let rows = self.configured_rows().await?;
-        let catalog = codex_catalog().await;
+        let known_catalog = known_codex_catalog();
+        let catalog = known_catalog.clone().unwrap_or_default();
         let catalog_choices: Vec<String> = catalog
             .iter()
             .filter(|model| model.listed)
@@ -785,9 +924,11 @@ impl AgentRouter {
             let record = &row.record;
             let enabled = record["enabled"].as_str() != Some("false");
             let health = provider_health_readiness(record, &now_rfc3339());
+            let mut until = String::new();
             let (healthy, health_unavailable, health_allows_dispatch) = match health {
                 OperationalReadiness::Ready => ("last_known_ready", String::new(), true),
-                OperationalReadiness::Cooldown { reason, .. } => {
+                OperationalReadiness::Cooldown { reason, wake_at } => {
+                    until = wake_at;
                     ("last_known_cooldown", reason, false)
                 }
                 OperationalReadiness::Unavailable { reason } => {
@@ -819,7 +960,12 @@ impl AgentRouter {
                 );
                 effective.insert(
                     tier.to_owned(),
-                    json!(effective_model(seed.id, tier, record).await),
+                    // Before the first list of Codex's models, the newest one is not known.
+                    if automatic && seed.id == "codex" && known_catalog.is_none() {
+                        Value::Null
+                    } else {
+                        json!(model_from(seed.id, tier, record, &catalog))
+                    },
                 );
             }
             let model_editable = seed.id == "codex" && !catalog_choices.is_empty();
@@ -832,6 +978,8 @@ impl AgentRouter {
                 "adapter_supported": adapter_supported,
                 "healthy": healthy,
                 "health_basis": "last_known_dispatch_state",
+                "status": record["credit_status"],
+                "until": until,
                 "enabled": enabled,
                 "selected": Value::Object(selected),
                 "effective": Value::Object(effective),
@@ -877,9 +1025,18 @@ impl AgentRouter {
 
         Ok(json!({
             "providers": providers,
-            "authentication_fresh": true,
+            "authentication_fresh": false,
             "installation_provenance_available": false,
         }))
+    }
+
+    /// The same view after every program was asked for its sign-in. This can take seconds.
+    pub async fn settings_checked(&self) -> Result<Value, LastDbError> {
+        let (checked, _) = tokio::join!(self.refresh_zero_token_auth(), codex_catalog());
+        checked?;
+        let mut view = self.settings_view().await?;
+        view["authentication_fresh"] = json!(true);
+        Ok(view)
     }
 
     /// Change only owner intent in one ProviderCredit record at the revision the settings page
@@ -1190,7 +1347,7 @@ impl AgentRouter {
             if pid.is_empty() {
                 continue;
             }
-            let (bin_path, sign_in, auth_note) = match checked.remove(&pid) {
+            let (bin_path, sign_in, auth_note, quota) = match checked.remove(&pid) {
                 Some(answer) => answer,
                 None => check_provider_auth_zero_token(&pid).await,
             };
@@ -1201,6 +1358,7 @@ impl AgentRouter {
                 eprintln!("lastcorp: router: {auth_note}; its last known state stays");
                 continue;
             }
+            self.remember_sign_in(&pid, sign_in);
             let auth_ok = sign_in == SignIn::Yes;
             let has_bin = !bin_path.is_empty();
 
@@ -1240,6 +1398,9 @@ impl AgentRouter {
                 // Signing back in does not end an outstanding provider cooldown.
                 if has_bin && auth_ok && cooldown_expired {
                     rec["cooldown_until"] = json!("");
+                }
+                if let (true, true, Some(quota)) = (has_bin, auth_ok, &quota) {
+                    apply_agy_quota(&mut rec, quota, &now);
                 }
                 if pid == "agy" && should_auto_enable_agy(&rec, has_bin && auth_ok) {
                     rec["enabled"] = json!("true");
@@ -1289,6 +1450,13 @@ impl AgentRouter {
         self.refresh_zero_token_auth_inner(false).await.map(|_| ())
     }
 
+    fn remember_sign_in(&self, provider_id: &str, sign_in: SignIn) {
+        self.sign_ins
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(provider_id.to_string(), sign_in);
+    }
+
     /// Put one provider first, whatever else changes its record at the same time.
     pub async fn use_first(&self, provider_id: &str) -> Result<Value, LastDbError> {
         let first = [provider_id.to_string()];
@@ -1319,9 +1487,15 @@ impl AgentRouter {
                 format!("{provider_id} is not an AI provider that LastCorp knows"),
             ));
         }
-        crate::provider_host::sign_in(action, provider_id)
+        let answer = crate::provider_host::sign_in(action, provider_id)
             .await
-            .map_err(|why| refuse(503, "provider_sign_in_unavailable", why))
+            .map_err(|why| refuse(503, "provider_sign_in_unavailable", why))?;
+        match answer["sign_in"].as_str() {
+            Some("yes") => self.remember_sign_in(provider_id, SignIn::Yes),
+            Some("no") => self.remember_sign_in(provider_id, SignIn::No),
+            _ => {}
+        }
+        Ok(answer)
     }
 
     pub async fn sync_from_db(&self) -> Result<Vec<Value>, LastDbError> {
@@ -1943,6 +2117,12 @@ impl AgentRouter {
     ) -> Result<(String, OperationalReadiness), LastDbError> {
         let now = now_rfc3339();
         let now_s = now_epoch_secs();
+        // Antigravity says when its limit resets. Without that, try again in six hours.
+        let quota = if provider_id == "agy" && matches!(fail, CallFailureKind::Exhausted(_)) {
+            check_provider_auth_zero_token(provider_id).await.3
+        } else {
+            None
+        };
         let (new_status, cooldown, summary) = match fail {
             CallFailureKind::Exhausted(msg) => (
                 "exhausted",
@@ -1986,6 +2166,12 @@ impl AgentRouter {
                     rec["cooldown_until"] = json!(cooldown);
                     rec["last_error"] = json!(summary);
                     rec["remaining_note"] = json!(preserve_manual_disabled_tag(&rec, &summary));
+                }
+                if let Some(spent) = quota
+                    .as_deref()
+                    .and_then(|quota| agy_spent_limit(&rec, quota, &now))
+                {
+                    rec["cooldown_until"] = json!(spent.resets_at);
                 }
                 rec["total_calls"] = json!(total.to_string());
                 rec["failover_count"] = json!(fails.to_string());
@@ -2195,12 +2381,23 @@ impl SignIn {
 /// does not let this process or its children read. Asked from inside the sandbox, a signed-in
 /// program answers "not signed in". So the provider host, which starts the turns outside the
 /// sandbox, asks. Without its answer the state is unknown, never "not signed in".
-async fn check_provider_auth_zero_token(provider_id: &str) -> (String, SignIn, String) {
+///
+/// The last part is what is left of the plan, where the program reports it.
+async fn check_provider_auth_zero_token(
+    provider_id: &str,
+) -> (String, SignIn, String, Option<Vec<Quota>>) {
     let Some(bin) = resolve_binary_path(provider_id) else {
-        return (String::new(), SignIn::No, "CLI binary missing".to_string());
+        let note = "CLI binary missing".to_string();
+        return (String::new(), SignIn::No, note, None);
     };
     if !crate::provider_host::actually_sandboxed().unwrap_or(false) {
-        return check_sign_in_here(provider_id).await;
+        let (bin, sign_in, note) = check_sign_in_here(provider_id).await;
+        let quota = if sign_in == SignIn::Yes {
+            quota_here(provider_id).await
+        } else {
+            None
+        };
+        return (bin, sign_in, note, quota);
     }
     match crate::provider_host::sign_in("check", provider_id).await {
         Ok(answer) => {
@@ -2210,12 +2407,15 @@ async fn check_provider_auth_zero_token(provider_id: &str) -> (String, SignIn, S
                 _ => SignIn::Unknown,
             };
             let note = answer["note"].as_str().unwrap_or("").to_string();
-            (bin, sign_in, note)
+            // A host of an earlier version sends no quota.
+            let quota = serde_json::from_value(answer["quota"].clone()).ok();
+            (bin, sign_in, note, quota)
         }
         Err(why) => (
             bin,
             SignIn::Unknown,
             format!("The provider host did not check the sign-in of {provider_id}: {why}"),
+            None,
         ),
     }
 }
@@ -2991,6 +3191,16 @@ async fn invoke_tracked_operational(
         }
         (launch.command, launch.stdin, None, Some(launch._scratch))
     };
+    // The provider host itself runs at normal priority, so that it answers the owner's page on
+    // a busy Mac. A turn and all it starts stay in the background.
+    #[cfg(target_os = "macos")]
+    unsafe {
+        cmd.pre_exec(|| {
+            // Advisory: a turn at normal priority is better than none.
+            libc::setpriority(libc::PRIO_DARWIN_PROCESS, 0, libc::PRIO_DARWIN_BG);
+            Ok(())
+        });
+    }
     let mut child = cmd.spawn().map_err(|_| {
         OperationalFailure::runtime(
             "operational_turn_failed",
@@ -3399,6 +3609,10 @@ fn classify_cli_failure(combined: &str, exit_ok: bool) -> Option<CallFailureKind
         "exceeded your current quota",
         "credit balance is too low",
         "usage balance exhausted",
+        "quota limit reached",
+        "model quota reached",
+        "third-party quota reached",
+        "exhausted your quota",
         "status 402 payment required",
         "402 payment required",
     ];

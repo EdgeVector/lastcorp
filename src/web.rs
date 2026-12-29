@@ -37,6 +37,7 @@ pub fn build_router(rt: Arc<Runtime>, port: u16) -> Router {
         .route("/api/models", get(models_view))
         .route("/api/ai/status", get(ai_status))
         .route("/api/settings/ai", get(ai_settings))
+        .route("/api/settings/ai/checked", get(ai_settings_checked))
         .route("/api/settings/ai/providers/{id}", patch(update_ai_provider))
         .route("/api/settings/ai/order", post(update_ai_order))
         .route("/api/settings/ai/providers/{id}/first", post(use_ai_first))
@@ -158,7 +159,12 @@ async fn ai_status(State(rt): App) -> Response {
     if rt.router.lights_check_due() {
         let rt = rt.clone();
         tokio::spawn(async move {
-            if let Err(error) = rt.router.refresh_zero_token_auth().await {
+            // The list of Codex's models is then ready when AI Settings opens.
+            let (checked, _) = tokio::join!(
+                rt.router.refresh_zero_token_auth(),
+                crate::router::codex_catalog()
+            );
+            if let Err(error) = checked {
                 eprintln!(
                     "lastcorp: router: the sign-in check failed: {}",
                     error.message
@@ -171,6 +177,15 @@ async fn ai_status(State(rt): App) -> Response {
 
 async fn ai_settings(State(rt): App) -> Response {
     rt.router.settings_view().await.map(ok).unwrap_or_else(fail)
+}
+
+/// The same answer after each program was asked for its sign-in, which can take seconds.
+async fn ai_settings_checked(State(rt): App) -> Response {
+    rt.router
+        .settings_checked()
+        .await
+        .map(ok)
+        .unwrap_or_else(fail)
 }
 
 #[derive(Deserialize)]

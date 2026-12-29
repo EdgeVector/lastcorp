@@ -373,3 +373,11 @@ On macOS the local web server requests user-initiated priority on its own thread
 The sidebar reuses provider records while the company change feed is current. A provider change, a feed gap or a stale feed causes a fresh batched read. The lights still account for elapsed cooldowns and current access. Routing and edits continue to read the authoritative records.
 
 The owner page labels reads triggered by a selection or retry as `lastcorp.foreground`. Compatible macOS nodes can prioritize those reads. The label changes no permission, and older nodes still serve the same requests. Periodic refreshes and agent work keep the ordinary client label.
+
+## 0.24.2
+
+AI Settings opens at once with what LastCorp already knows. The sign-in checks run behind it, through the new route `GET /api/settings/ai/checked`, and the page fills in their answer. `GET /api/settings/ai` starts no program any more, so its `authentication_fresh` is false.
+
+LastCorp reads how much of the Antigravity plan is left from `agy usage`. When a limit on the models it uses is spent, Antigravity is unavailable until the reset time that Antigravity gives, in the lights, in AI Settings and for new turns. More of Antigravity's own quota messages count as a spent limit instead of a short failure.
+
+The provider host's LaunchAgent has ProcessType Standard instead of Background, under which sign-in checks starved on a busy Mac. Agent turns still run in the background. An installed host rewrites its LaunchAgent once, when it first starts as this version. Schemas and stored records are unchanged.

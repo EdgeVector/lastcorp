@@ -2684,7 +2684,7 @@ async function renderPhone() {
   };
 }
 // AI Settings. Every change is saved as it is made. `ai.data` is the last answer of the server.
-const ai = { data: null, at: 0, saves: 0, busy: false, note: "", failed: false, signing: new Set() };
+const ai = { data: null, at: 0, checkedAt: 0, checking: false, saves: 0, busy: false, note: "", failed: false, signing: new Set() };
 const AI_NAMES = { agy: ["Antigravity", "Google", "AG"], codex: ["Codex", "OpenAI", "CX"], claude: ["Claude", "Anthropic", "CL"], grok: ["Grok", "xAI", "GR"] };
 const AI_TIERS = [["fast", "Fast"], ["normal", "Standard"], ["hard", "Deep reasoning"]];
 const aiName = (p) => AI_NAMES[p.provider_id]?.[0] || p.display_name;
@@ -2699,7 +2699,7 @@ const AI_MARKS = {
 };
 const AI_WHY = {
   off: "Off", not_set_up: "Not set up", missing_binary: "Not installed", needs_full_access: "Needs full access to this computer",
-  auth_error: "Not signed in", exhausted: "Out of credits", rate_limited: "At its rate limit", transient_errors: "Not answering",
+  auth_error: "Not signed in", exhausted: "Usage limit reached", rate_limited: "At its rate limit", transient_errors: "Not answering",
 };
 let lights = null, lightsRequest = 0;
 function paintLights() {
@@ -2727,9 +2727,10 @@ function aiState(p, inUse) {
   if (!p.enabled) return ["", "Off · employees do not use it"];
   if (ai.signing.has(p.provider_id)) return ["", "Finish the sign-in in your browser"];
   if (p.authenticated === "no") return ["alert", "Not signed in"];
+  if (p.until && AI_WHY[p.status]) { const until = Date.parse(p.until) / 1000; return ["alert", `${AI_WHY[p.status]}, until ${day(until)}${clock(until)}`]; }
   if (p.unavailable) return ["alert", p.unavailable];
   if (!aiReady(p)) return ["", "Not known to be ready"];
-  return ["", (p.authenticated === "yes" ? "Signed in" : "Sign-in not checked") + (inUse ? " · new work goes here" : " · ready as a backup")];
+  return ["", (p.authenticated === "yes" ? "Signed in" : ai.checking ? "Checking sign-in…" : "Sign-in not checked") + (inUse ? " · new work goes here" : " · ready as a backup")];
 }
 function aiModel(p, [tier, label]) {
   const chosen = p.selected[tier].value, now = p.effective?.[tier] || chosen;
@@ -2795,7 +2796,20 @@ async function renderSettings(foreground = false) {
       if (saves === ai.saves) { ai.data = data; ai.reports = reports; }
     } catch (e) { ai.at = 0; if (!ai.data) throw e; ai.note = e.message; ai.failed = true; }
   }
+  if (!ai.busy && !ai.checking && Date.now() - ai.checkedAt > 60000) checkSignIns();
   paintSettings();
+}
+// Asking the programs for their sign-ins takes seconds, so the page shows what is known meanwhile.
+async function checkSignIns() {
+  ai.checking = true; ai.checkedAt = Date.now();
+  const saves = ai.saves;
+  try {
+    const data = await api("/api/settings/ai/checked");
+    if (saves === ai.saves && document.activeElement?.tagName !== "SELECT") { ai.data = data; ai.at = Date.now(); }
+  } catch (e) { /* what was known stays, and the state says the sign-in was not checked */ }
+  ai.checking = false;
+  paintSettings();
+  pollLights();
 }
 function saveReports() {
   const automatic = !ai.reports.automatic;
@@ -2843,7 +2857,7 @@ async function aiSignIn(p) {
     ai.note = `Signed in to ${aiName(p)}.`;
   } catch (e) { ai.note = e.message; ai.failed = true; }
   ai.signing.delete(id);
-  ai.at = 0;
+  ai.at = 0; ai.checkedAt = 0;
   if (view.kind === "settings") await render();
   pollLights();
 }
