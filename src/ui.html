@@ -606,46 +606,96 @@ const BIP39_WORDS = new Set("abandon ability able about above absent absorb abst
 const BIP39_PROSE_WORDS = new Set(["when", "you", "this", "that", "will", "have", "please", "nothing", "because", "click", "page", "board", "card", "project", "agent"]);
 const HOME_PATH_RE = new RegExp("(?:^|(?<=[^A-Za-z0-9_.~]))(?:[A-Za-z]:)?(\\/|\\\\{1,2}|\\\\\\/)(?:u" + "sers|h" + "ome)(?:\\/|\\\\{1,2}|\\\\\\/)[^\\/\\\\\\s\"'`<>()[\\]{},;:?&#=]+", "gi");
 const SENSITIVE_KEY_EXACT = new Set([
-  "token", "secret", "password", "passwd", "pwd", "api_key", "apikey", "private_key",
-  "secret_key", "access_key", "client_key", "signing_key", "master_key", "auth_key",
-  "encryption_key", "pairing_code", "connect_code", "phone_code", "auth_code", "device_code",
+  "token", "secret", "password", "passwd", "pwd", "passphrase", "passcode",
+  "api_key", "apikey", "private_key", "secret_key", "access_key", "access_key_id",
+  "client_key", "signing_key", "master_key", "auth_key", "encryption_key",
+  "pairing_code", "connect_code", "phone_code", "auth_code", "device_code",
   "recovery_code", "backup_code", "recovery_phrase", "seed_phrase", "mnemonic", "seed",
   "authorization", "proxy_authorization", "cookie", "set_cookie", "session", "session_id",
-  "sessionid", "sig", "signature", "credentials", "credential", "bearer", "x_amz_credential"
+  "sessionid", "sig", "signature", "credentials", "credential", "bearer",
+  "x_amz_credential", "x_amz_security_token", "x_goog_signature", "x_goog_credential"
+]);
+const AUTH_HEADER_SCHEMES = new Set([
+  "bearer", "basic", "token", "apikey", "api_key", "api-key", "key",
+  "digest", "negotiate", "ntlm", "oauth", "hmac", "aws4-hmac-sha256",
+  "hoba", "mutual", "dpop", "gnap", "hawk", "scram", "scram-sha-1",
+  "scram-sha-256", "vapid", "concealed", "privatetoken"
 ]);
 function normalizeClientKey(raw) {
-  return String(raw || "").replace(/^[^A-Za-z0-9_-]+|[^A-Za-z0-9_-]+$/g, "").toLowerCase().replace(/-/g, "_");
+  return String(raw || "")
+    .replace(/^[^A-Za-z0-9]+|[^A-Za-z0-9]+$/g, "")
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1_$2")
+    .replace(/[-._]+/g, "_")
+    .toLowerCase();
 }
 function isSensitiveClientKey(raw) {
   const k = normalizeClientKey(raw);
   if (!k) return false;
   return SENSITIVE_KEY_EXACT.has(k) ||
-    k.endsWith("_token") || k.endsWith("_secret") || k.endsWith("_password") ||
-    k.endsWith("_passwd") || k.endsWith("_api_key") || k.endsWith("_apikey") ||
-    k.endsWith("_private_key") || k.endsWith("_secret_key") || k.endsWith("_access_key") ||
-    k.endsWith("_signature");
+    k.endsWith("token") || k.endsWith("secret") || k.endsWith("password") ||
+    k.endsWith("passwd") || k.endsWith("passphrase") || k.endsWith("passcode") ||
+    k.endsWith("_api_key") || k.endsWith("apikey") ||
+    k.endsWith("_private_key") || k.endsWith("privatekey") ||
+    k.endsWith("_secret_key") || k.endsWith("secretkey") ||
+    k.endsWith("_access_key") || k.endsWith("accesskey") ||
+    k.endsWith("_access_key_id") || k.endsWith("accesskeyid") ||
+    k.endsWith("_signing_key") || k.endsWith("signingkey") ||
+    k.endsWith("_master_key") || k.endsWith("masterkey") ||
+    k.endsWith("_auth_key") || k.endsWith("authkey") ||
+    k.endsWith("_client_key") || k.endsWith("clientkey") ||
+    k.endsWith("_encryption_key") || k.endsWith("encryptionkey") ||
+    k.endsWith("_session_id") || k.endsWith("sessionid") ||
+    k.endsWith("_pairing_code") || k.endsWith("pairingcode") ||
+    k.endsWith("_connect_code") || k.endsWith("connectcode") ||
+    k.endsWith("_auth_code") || k.endsWith("authcode") ||
+    k.endsWith("_phone_code") || k.endsWith("phonecode") ||
+    k.endsWith("_device_code") || k.endsWith("devicecode") ||
+    k.endsWith("_recovery_code") || k.endsWith("recoverycode") ||
+    k.endsWith("_backup_code") || k.endsWith("backupcode") ||
+    k.endsWith("_recovery_phrase") || k.endsWith("recoveryphrase") ||
+    k.endsWith("_seed_phrase") || k.endsWith("seedphrase") ||
+    k.endsWith("_mnemonic") || k.endsWith("mnemonic") ||
+    k.endsWith("_cookie") || k.endsWith("_authorization") ||
+    k.endsWith("_signature") || k.endsWith("_credential") || k.endsWith("_credentials");
 }
 function isSensitiveClientQueryKey(raw) {
-  const k = normalizeClientKey(raw);
-  return isSensitiveClientKey(raw) || k === "key" || k === "code" || k === "auth";
+  const kl = String(raw || "").replace(/^[^A-Za-z0-9_.-]+|[^A-Za-z0-9_.-]+$/g, "").toLowerCase();
+  if (!kl) return false;
+  return isSensitiveClientKey(raw) ||
+    ["token", "secret", "password", "passwd", "pwd", "apikey", "key", "auth", "code", "sig", "signature", "cookie", "session", "credential", "credentials", "bearer"]
+      .some((s) => kl === s || kl.endsWith(s));
 }
 function looksLikeLongClientSecret(tok) {
-  if (!tok || tok.length < 32 || tok.startsWith("/") || tok.includes("//") || /^(?:https?|wss?):\/\//i.test(tok)) return false;
+  if (!tok || tok.length < 32 || /^(?:https?|wss?):\/\//i.test(tok)) return false;
   if (/^[0-9a-f]{32,}$/i.test(tok)) return true;
   if (!/^[A-Za-z0-9+/_-]+={0,2}$/.test(tok)) return false;
-  if (tok.includes("/") && !tok.includes("+") && !tok.endsWith("=")) {
-    return tok.split("/").some((seg) => seg.length >= 20 && /[A-Z]/.test(seg) && /[a-z]/.test(seg) && /[0-9]/.test(seg));
+  const body = tok.replace(/=+$/, ""), eqCount = tok.length - body.length;
+  if (!body) return false;
+  if (tok.includes("/")) {
+    const strictB64 = /^[A-Za-z0-9+/]+$/.test(body);
+    if ((body.includes("+") || eqCount > 0) && strictB64) {
+      const up = /[A-Z]/.test(body), lo = /[a-z]/.test(body), dg = /[0-9]/.test(body);
+      return (up && lo && dg) || up || dg;
+    }
+    const segs = tok.split("/");
+    if (segs.some((seg) => /^[0-9a-f]{32,}$/i.test(seg) || (seg.length >= 20 && /[A-Z]/.test(seg) && /[a-z]/.test(seg) && /[0-9]/.test(seg)))) {
+      return true;
+    }
+    if (strictB64 && !tok.endsWith("/")) {
+      return segs.filter((seg) => seg.length >= 6 && /[A-Z]/.test(seg) && /[a-z]/.test(seg) && /[0-9]/.test(seg)).length >= 2;
+    }
+    return false;
   }
-  const up = /[A-Z]/.test(tok), lo = /[a-z]/.test(tok), dg = /[0-9]/.test(tok), sym = /[+/=]/.test(tok);
+  const up = /[A-Z]/.test(body), lo = /[a-z]/.test(body), dg = /[0-9]/.test(body), sym = body.includes("+") || eqCount > 0;
   return (up && lo && dg) || (sym && (up || dg));
 }
 function shouldRedactClientBip39(words, numbered) {
-  if (words.length >= 24) return true;
   if (words.length < 12) return false;
   if (numbered) return true;
   let proseHits = 0;
   for (const w of words) if (BIP39_PROSE_WORDS.has(w)) proseHits++;
-  return proseHits < 2;
+  return proseHits < (words.length >= 24 ? 3 : 2);
 }
 function redactClientBip39(raw) {
   let s = String(raw || "").replace(/(\\"|")([A-Za-z]{3,8})\1(?:\s*,\s*\1[A-Za-z]{3,8}\1){11,}/g, (full, q) => {
@@ -677,6 +727,7 @@ function redactClientBip39(raw) {
     const runStart = ordStart >= 0 ? ordStart : items[cur].start;
     let lastEnd = items[cur].end, numbered = ordStart >= 0, nextCur = cur + 1;
     const words = [items[cur].word];
+    const spans = [[runStart, items[cur].end]];
     while (nextCur < items.length) {
       let p = nextCur, sawSep = false, sawComma = false, sawOrd = false;
       while (p < items.length) {
@@ -688,13 +739,25 @@ function redactClientBip39(raw) {
       if (!sawSep || p >= items.length || items[p].kind !== "word" || !items[p].word) break;
       if (sawOrd) numbered = true;
       words.push(items[p].word);
+      spans.push([items[p].start, items[p].end]);
       lastEnd = items[p].end;
       nextCur = p + 1;
     }
     if (shouldRedactClientBip39(words, numbered)) {
       edits.push([runStart, lastEnd]);
-      i = nextCur;
-    } else i = cur + 1;
+    } else if (words.length > 24) {
+      for (let w = 0; w + 24 <= words.length;) {
+        if (shouldRedactClientBip39(words.slice(w, w + 24), false)) {
+          let sIdx = w, eIdx = w + 24;
+          while (eIdx < words.length && !BIP39_PROSE_WORDS.has(words[eIdx])) eIdx++;
+          while (eIdx - sIdx > 24 && BIP39_PROSE_WORDS.has(words[sIdx])) sIdx++;
+          while (eIdx - sIdx > 24 && BIP39_PROSE_WORDS.has(words[eIdx - 1])) eIdx--;
+          edits.push([spans[sIdx][0], spans[eIdx - 1][1]]);
+          w = eIdx;
+        } else w++;
+      }
+    }
+    i = nextCur;
   }
   if (!edits.length) return s;
   let out = "", cursor = 0;
@@ -723,12 +786,55 @@ function hideAgentNames(text) {
   const names = agents.flatMap((a) => [a.id, a.name, a.short_name]).filter((n) => n?.trim().length > 1).sort((a, b) => b.length - a.length);
   return names.reduce((out, name) => out.replace(new RegExp(`(?<![\\p{L}\\p{N}])${name.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\p{L}\\p{N}])`, "gu"), "<agent>"), text);
 }
+function redactClientAuthHeaders(s) {
+  const headerRe = /(^|[^A-Za-z0-9_.?&/-])([A-Za-z](?:[A-Za-z0-9_-]|\.[A-Za-z0-9])*)([ \t]*[=:][ \t]*)/gi;
+  const paramRe = /^[A-Za-z][A-Za-z0-9_.-]*=(?:\\"(?:[^\\]|\\(?!"))*\\"|"(?:\\.|[^"\\])*"|[^\s"'`,;)\]}<>\\]+(?:;[A-Za-z0-9_.-]+)*)/;
+  let out = "", cursor = 0, m;
+  while ((m = headerRe.exec(s)) !== null) {
+    const norm = normalizeClientKey(m[2]);
+    if (norm !== "authorization" && norm !== "proxy_authorization") continue;
+    const vStart = m.index + m[0].length;
+    const sm = s.slice(vStart).match(/^([A-Za-z0-9_-]+)([ \t]+)/);
+    if (!sm || !AUTH_HEADER_SCHEMES.has(sm[1].toLowerCase())) continue;
+    const pos = vStart + sm[0].length;
+    let pm = s.slice(pos).match(paramRe), authEnd = 0;
+    if (pm) {
+      let rawParam = pm[0];
+      if (!rawParam.endsWith('"')) rawParam = rawParam.replace(/[.!?]+$/, "");
+      if (rawParam.endsWith("=")) continue;
+      authEnd = pos + rawParam.length;
+    } else {
+      const cm = s.slice(pos).match(/^[^\s"'`,;)\]}<>\\]+/);
+      if (!cm) continue;
+      const cred = cm[0].replace(/[.!?]+$/, "");
+      if (!cred) continue;
+      authEnd = pos + cred.length;
+    }
+    while (authEnd < s.length) {
+      const sepMatch = s.slice(authEnd).match(/^(?:,[ \t]*|[ \t]+)/);
+      if (!sepMatch) break;
+      const nextPos = authEnd + sepMatch[0].length;
+      const npm = s.slice(nextPos).match(paramRe);
+      if (!npm) break;
+      let rawNext = npm[0];
+      if (!rawNext.endsWith('"')) rawNext = rawNext.replace(/[.!?]+$/, "");
+      if (rawNext.endsWith("=")) break;
+      authEnd = nextPos + rawNext.length;
+    }
+    out += s.slice(cursor, vStart) + "<redacted>";
+    cursor = authEnd;
+    headerRe.lastIndex = authEnd;
+  }
+  return cursor ? out + s.slice(cursor) : s;
+}
 function scrubClientScalars(raw) {
   const withUrls = redactClientBip39(String(raw || ""))
     .replace(/\b((?:https?|wss?):\/\/)([^\s"'`<>/@\\]+@)/gi, "$1<redacted>@")
+    .replace(/\b((?:https?|wss?):\/\/[^/\s"'`<>?#\\]+)(\/[^\s"'`<>?#);,\]]*)/gi, (full, origin, path) =>
+      origin + path.split("/").map((seg) => looksLikeLongClientSecret(seg) ? "<redacted>" : seg).join("/"))
     .replace(/([?&])([A-Za-z0-9_.-]+)=([^&#\s"'`<>)\]},;\\]+)/g, (full, sep, k, v) =>
       v && v !== "<redacted>" && (isSensitiveClientQueryKey(k) || looksLikeLongClientSecret(v)) ? `${sep}${k}=<redacted>` : full);
-  return redactClientPath(withUrls)
+  return redactClientAuthHeaders(redactClientPath(withUrls))
     .replace(/\b(Bearer)[ \t]+([^\s"'`,;)\]}<>\\]+)/gi, (full, scheme, cred) => {
       const m = cred.match(/^(.*?)([.!?]*)$/), core = m[1], tail = m[2];
       if (!core || core === "<redacted>" || core.length < 4 || /^(?:of|is|was|bond|bonds|shares|check|checks)$/i.test(core)) return full;
@@ -740,7 +846,7 @@ function scrubClientScalars(raw) {
       if (/[0-9+/=_.-]/.test(core) || (/[A-Z]/.test(core) && /[a-z]/.test(core)) || looksLikeLongClientSecret(core)) return `${scheme} <redacted>${tail}`;
       return full;
     })
-    .replace(/(^|[^A-Za-z0-9_."'?&/-])((?:(?:pairing|connect|phone)[ \t]+code)|[A-Za-z][A-Za-z0-9_-]*)([ \t]*[=:][ \t]*)([^\s"'`,;)\]}<>\\]+)/gi, (full, pre, key, sep, val) => {
+    .replace(/(^|[^A-Za-z0-9_.?&/-])((?:(?:pairing|connect|phone)[ \t]+code)|[A-Za-z](?:[A-Za-z0-9_-]|\.[A-Za-z0-9])*)([ \t]*[=:][ \t]*)([^\s"'`,;)\]}<>\\]+)/gi, (full, pre, key, sep, val) => {
       const isCodeLabel = /^(?:pairing|connect|phone)[ \t]+code$/i.test(key);
       if (!isCodeLabel && !isSensitiveClientKey(key)) return full;
       const m = val.match(/^(.*?)([.!?]*)$/), core = m[1], tail = m[2];
@@ -748,7 +854,7 @@ function scrubClientScalars(raw) {
     })
     .replace(/(?:lastcorp-connect-[A-Za-z0-9._~+/=-]+|(?:ghp|gho|ghs|ghu|ghr)_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,}|sk-[A-Za-z0-9_-]{8,}|xox[bpars]-[A-Za-z0-9-]{8,}|glpat-[A-Za-z0-9_=-]{8,}|xai-[A-Za-z0-9_-]{8,}|npm_[A-Za-z0-9]{8,}|AIza[A-Za-z0-9_-]{12,}|A(?:KIA|SIA)[A-Z0-9]{12,}|eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,})/gi, (tok) =>
       /^a(?:kia|sia)/i.test(tok) && !/^A(?:KIA|SIA)[A-Z0-9]{12,}$/.test(tok) ? tok : "<redacted>")
-    .replace(/(?<![A-Za-z0-9_+=/\\-])[A-Za-z0-9+/_-]{32,}={0,2}(?![A-Za-z0-9_+=-])/g, (tok) =>
+    .replace(/(?<![A-Za-z0-9_+/\\-])[A-Za-z0-9+/_-]{32,}={0,2}(?![A-Za-z0-9_+/=-])/g, (tok) =>
       looksLikeLongClientSecret(tok) ? "<redacted>" : tok);
 }
 function scrubClientProse(raw, depth = 0) {

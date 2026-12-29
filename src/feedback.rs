@@ -456,8 +456,8 @@ fn has_valid_bip39_checksum(indices: &[usize]) -> bool {
             bit_pos += 1;
         }
     }
-    let mask = (1u8 << cs_bits) - 1;
-    let actual_cs = bytes[ent_bytes] >> (8 - cs_bits);
+    let mask = u8::MAX >> (8 - cs_bits);
+    let actual_cs = (bytes[ent_bytes] >> (8 - cs_bits)) & mask;
     let expected_cs = (Sha256::digest(&bytes[..ent_bytes])[0] >> (8 - cs_bits)) & mask;
     actual_cs == expected_cs
 }
@@ -483,30 +483,26 @@ fn is_prose_clause_bip39_word(lower: &str) -> bool {
     )
 }
 
+fn count_prose_bip39(indices: &[usize]) -> usize {
+    indices
+        .iter()
+        .filter(|&&i| is_prose_clause_bip39_word(BIP39_ENGLISH[i]))
+        .count()
+}
+
 fn should_redact_bip39_run(indices: &[usize], numbered: bool) -> bool {
-    if indices.len() >= 24 {
-        return true;
-    }
-    if indices.len() < 12 {
+    let len = indices.len();
+    if len < 12 {
         return false;
     }
     if numbered {
         return true;
     }
-    for len in [24usize, 21, 18, 15, 12] {
-        if indices.len() >= len {
-            for window in indices.windows(len) {
-                if has_valid_bip39_checksum(window) {
-                    return true;
-                }
-            }
-        }
+    let prose_hits = count_prose_bip39(indices);
+    if prose_hits <= 4 && has_valid_bip39_checksum(indices) {
+        return true;
     }
-    let prose_hits = indices
-        .iter()
-        .filter(|&&i| is_prose_clause_bip39_word(BIP39_ENGLISH[i]))
-        .count();
-    prose_hits < 2
+    prose_hits < if len >= 24 { 3 } else { 2 }
 }
 
 fn consume_json_quote(bytes: &[u8], idx: usize) -> Option<(usize, &'static str)> {
@@ -720,6 +716,7 @@ fn redact_bip39_phrases(input: &str) -> String {
         let run_start = ord_start.unwrap_or(first_word_start);
         let mut numbered = ord_start.is_some();
         let mut run_indices = vec![first_bip39];
+        let mut run_spans = vec![(run_start, last_word_end)];
         let mut next_cur = cur + 1;
 
         loop {
@@ -749,9 +746,9 @@ fn redact_bip39_phrases(input: &str) -> String {
                 break;
             }
             let Some(MnemonicScanItem::Word {
+                start: w_start,
                 end,
                 bip39: Some(w_idx),
-                ..
             }) = items.get(probe).copied()
             else {
                 break;
@@ -760,16 +757,42 @@ fn redact_bip39_phrases(input: &str) -> String {
                 numbered = true;
             }
             run_indices.push(w_idx);
+            run_spans.push((w_start, end));
             last_word_end = end;
             next_cur = probe + 1;
         }
 
         if should_redact_bip39_run(&run_indices, numbered) {
             replacements.push((run_start, last_word_end));
-            idx = next_cur;
-        } else {
-            idx = cur + 1;
+        } else if run_indices.len() > 24 {
+            let mut w = 0usize;
+            while w + 24 <= run_indices.len() {
+                if should_redact_bip39_run(&run_indices[w..w + 24], false) {
+                    let mut s_idx = w;
+                    let mut e_idx = w + 24;
+                    while e_idx < run_indices.len()
+                        && !is_prose_clause_bip39_word(BIP39_ENGLISH[run_indices[e_idx]])
+                    {
+                        e_idx += 1;
+                    }
+                    while e_idx - s_idx > 24
+                        && is_prose_clause_bip39_word(BIP39_ENGLISH[run_indices[s_idx]])
+                    {
+                        s_idx += 1;
+                    }
+                    while e_idx - s_idx > 24
+                        && is_prose_clause_bip39_word(BIP39_ENGLISH[run_indices[e_idx - 1]])
+                    {
+                        e_idx -= 1;
+                    }
+                    replacements.push((run_spans[s_idx].0, run_spans[e_idx - 1].1));
+                    w = e_idx;
+                } else {
+                    w += 1;
+                }
+            }
         }
+        idx = next_cur;
     }
 
     if replacements.is_empty() {
@@ -1064,42 +1087,98 @@ fn looks_like_long_secret(core: &str) -> bool {
     if core.len() < 32 {
         return false;
     }
-    if core.starts_with("http://")
-        || core.starts_with("https://")
-        || core.starts_with("ws://")
-        || core.starts_with("wss://")
-        || core.starts_with('/')
+    let lower = core.to_ascii_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("ws://")
+        || lower.starts_with("wss://")
     {
         return false;
     }
     if core.chars().all(|c| c.is_ascii_hexdigit()) {
         return true;
     }
-    let valid_chars = core
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '_' | '-'));
-    if !valid_chars || core.contains("//") {
+    let stripped = core.trim_end_matches('=');
+    let eq_count = core.len() - stripped.len();
+    if eq_count > 2 || stripped.is_empty() || stripped.contains('=') {
         return false;
     }
-    if core.contains('/') && !core.contains('+') && !core.ends_with('=') {
-        return core.split('/').any(|seg| {
-            seg.len() >= 20
-                && seg.chars().any(|c| c.is_ascii_uppercase())
-                && seg.chars().any(|c| c.is_ascii_lowercase())
-                && seg.chars().any(|c| c.is_ascii_digit())
-        });
+    let valid_chars = stripped
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '_' | '-'));
+    if !valid_chars {
+        return false;
     }
-    let has_upper = core.chars().any(|c| c.is_ascii_uppercase());
-    let has_lower = core.chars().any(|c| c.is_ascii_lowercase());
-    let has_digit = core.chars().any(|c| c.is_ascii_digit());
-    let has_b64_sym = core.chars().any(|c| matches!(c, '+' | '/' | '='));
+    if core.contains('/') {
+        let strict_b64_chars = stripped
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/'));
+        if (stripped.contains('+') || eq_count > 0) && strict_b64_chars {
+            let has_upper = stripped.chars().any(|c| c.is_ascii_uppercase());
+            let has_lower = stripped.chars().any(|c| c.is_ascii_lowercase());
+            let has_digit = stripped.chars().any(|c| c.is_ascii_digit());
+            let has_b64_sym = true;
+            return (has_upper && has_lower && has_digit)
+                || (has_b64_sym && (has_upper || has_digit));
+        }
+        if core.split('/').any(|seg| {
+            (seg.len() >= 32 && seg.chars().all(|c| c.is_ascii_hexdigit()))
+                || (seg.len() >= 20
+                    && seg.chars().any(|c| c.is_ascii_uppercase())
+                    && seg.chars().any(|c| c.is_ascii_lowercase())
+                    && seg.chars().any(|c| c.is_ascii_digit()))
+        }) {
+            return true;
+        }
+        if strict_b64_chars && !core.ends_with('/') {
+            let mixed_segs = core
+                .split('/')
+                .filter(|seg| {
+                    seg.len() >= 6
+                        && seg.chars().any(|c| c.is_ascii_uppercase())
+                        && seg.chars().any(|c| c.is_ascii_lowercase())
+                        && seg.chars().any(|c| c.is_ascii_digit())
+                })
+                .count();
+            if mixed_segs >= 2 {
+                return true;
+            }
+        }
+        return false;
+    }
+    let has_upper = stripped.chars().any(|c| c.is_ascii_uppercase());
+    let has_lower = stripped.chars().any(|c| c.is_ascii_lowercase());
+    let has_digit = stripped.chars().any(|c| c.is_ascii_digit());
+    let has_b64_sym = stripped.contains('+') || eq_count > 0;
     (has_upper && has_lower && has_digit) || (has_b64_sym && (has_upper || has_digit))
 }
 
 fn normalize_key_name(key: &str) -> String {
-    key.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
-        .to_ascii_lowercase()
-        .replace('-', "_")
+    let trimmed = key.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+    let bytes = trimmed.as_bytes();
+    let mut out = String::with_capacity(trimmed.len() + 4);
+    for i in 0..bytes.len() {
+        let b = bytes[i];
+        if matches!(b, b'-' | b'.' | b'_') {
+            if !out.ends_with('_') {
+                out.push('_');
+            }
+            continue;
+        }
+        if b.is_ascii_uppercase() && i > 0 {
+            let prev = bytes[i - 1];
+            let next_is_lower = i + 1 < bytes.len() && bytes[i + 1].is_ascii_lowercase();
+            if (prev.is_ascii_lowercase()
+                || prev.is_ascii_digit()
+                || (prev.is_ascii_uppercase() && next_is_lower))
+                && !out.ends_with('_')
+            {
+                out.push('_');
+            }
+        }
+        out.push((b as char).to_ascii_lowercase());
+    }
+    out
 }
 
 fn is_sensitive_key_name(key: &str) -> bool {
@@ -1114,11 +1193,14 @@ fn is_sensitive_key_name(key: &str) -> bool {
             | "password"
             | "passwd"
             | "pwd"
+            | "passphrase"
+            | "passcode"
             | "api_key"
             | "apikey"
             | "private_key"
             | "secret_key"
             | "access_key"
+            | "access_key_id"
             | "client_key"
             | "signing_key"
             | "master_key"
@@ -1148,21 +1230,92 @@ fn is_sensitive_key_name(key: &str) -> bool {
             | "credential"
             | "bearer"
             | "x_amz_credential"
-    ) || k.ends_with("_token")
-        || k.ends_with("_secret")
-        || k.ends_with("_password")
-        || k.ends_with("_passwd")
+            | "x_amz_security_token"
+            | "x_goog_signature"
+            | "x_goog_credential"
+    ) || k.ends_with("token")
+        || k.ends_with("secret")
+        || k.ends_with("password")
+        || k.ends_with("passwd")
+        || k.ends_with("passphrase")
+        || k.ends_with("passcode")
         || k.ends_with("_api_key")
-        || k.ends_with("_apikey")
+        || k.ends_with("apikey")
         || k.ends_with("_private_key")
+        || k.ends_with("privatekey")
         || k.ends_with("_secret_key")
+        || k.ends_with("secretkey")
         || k.ends_with("_access_key")
+        || k.ends_with("accesskey")
+        || k.ends_with("_access_key_id")
+        || k.ends_with("accesskeyid")
+        || k.ends_with("_signing_key")
+        || k.ends_with("signingkey")
+        || k.ends_with("_master_key")
+        || k.ends_with("masterkey")
+        || k.ends_with("_auth_key")
+        || k.ends_with("authkey")
+        || k.ends_with("_client_key")
+        || k.ends_with("clientkey")
+        || k.ends_with("_encryption_key")
+        || k.ends_with("encryptionkey")
+        || k.ends_with("_session_id")
+        || k.ends_with("sessionid")
+        || k.ends_with("_pairing_code")
+        || k.ends_with("pairingcode")
+        || k.ends_with("_connect_code")
+        || k.ends_with("connectcode")
+        || k.ends_with("_auth_code")
+        || k.ends_with("authcode")
+        || k.ends_with("_phone_code")
+        || k.ends_with("phonecode")
+        || k.ends_with("_device_code")
+        || k.ends_with("devicecode")
+        || k.ends_with("_recovery_code")
+        || k.ends_with("recoverycode")
+        || k.ends_with("_backup_code")
+        || k.ends_with("backupcode")
+        || k.ends_with("_recovery_phrase")
+        || k.ends_with("recoveryphrase")
+        || k.ends_with("_seed_phrase")
+        || k.ends_with("seedphrase")
+        || k.ends_with("_mnemonic")
+        || k.ends_with("mnemonic")
+        || k.ends_with("_cookie")
+        || k.ends_with("_authorization")
         || k.ends_with("_signature")
+        || k.ends_with("_credential")
+        || k.ends_with("_credentials")
 }
 
 fn is_sensitive_query_param(key: &str) -> bool {
-    let k = normalize_key_name(key);
-    is_sensitive_key_name(key) || matches!(k.as_str(), "key" | "code" | "auth")
+    let kl = key
+        .trim_matches(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-' | '.'))
+        .to_ascii_lowercase();
+    if kl.is_empty() {
+        return false;
+    }
+    is_sensitive_key_name(key)
+        || [
+            "token",
+            "secret",
+            "password",
+            "passwd",
+            "pwd",
+            "apikey",
+            "key",
+            "auth",
+            "code",
+            "sig",
+            "signature",
+            "cookie",
+            "session",
+            "credential",
+            "credentials",
+            "bearer",
+        ]
+        .iter()
+        .any(|s| kl == *s || kl.ends_with(s))
 }
 
 fn scrub_query_pairs(query: &str) -> String {
@@ -1503,8 +1656,154 @@ fn looks_like_auth_credential(scheme_lower: &str, cred: &str) -> bool {
                 && cred.chars().any(|c| c.is_ascii_lowercase())))
 }
 
+fn is_auth_header_key(ident: &str) -> bool {
+    matches!(
+        normalize_key_name(ident).as_str(),
+        "authorization" | "proxy_authorization"
+    )
+}
+
+fn is_auth_scheme(token: &str) -> bool {
+    matches!(
+        token.to_ascii_lowercase().as_str(),
+        "bearer"
+            | "basic"
+            | "token"
+            | "apikey"
+            | "api_key"
+            | "api-key"
+            | "key"
+            | "digest"
+            | "negotiate"
+            | "ntlm"
+            | "oauth"
+            | "hmac"
+            | "aws4-hmac-sha256"
+            | "hoba"
+            | "mutual"
+            | "dpop"
+            | "gnap"
+            | "hawk"
+            | "scram"
+            | "scram-sha-1"
+            | "scram-sha-256"
+            | "vapid"
+            | "concealed"
+            | "privatetoken"
+    )
+}
+
+fn consume_auth_param(input: &str, pos: usize) -> Option<usize> {
+    let bytes = input.as_bytes();
+    if pos >= bytes.len() || !bytes[pos].is_ascii_alphabetic() {
+        return None;
+    }
+    let mut k_end = pos + 1;
+    while k_end < bytes.len()
+        && (bytes[k_end].is_ascii_alphanumeric() || matches!(bytes[k_end], b'_' | b'-' | b'.'))
+    {
+        k_end += 1;
+    }
+    if k_end >= bytes.len() || bytes[k_end] != b'=' {
+        return None;
+    }
+    let val_pos = k_end + 1;
+    if let Some((q_start, q_delim)) = consume_json_quote(bytes, val_pos) {
+        if let Some((_, after_q)) = scan_quoted_content(bytes, q_start, q_delim) {
+            return Some(after_q);
+        }
+    }
+    let mut v_end = val_pos;
+    while v_end < bytes.len() {
+        if bytes[v_end] == b';'
+            && v_end + 1 < bytes.len()
+            && (bytes[v_end + 1].is_ascii_alphanumeric()
+                || matches!(bytes[v_end + 1], b'_' | b'-' | b'.'))
+        {
+            v_end += 1;
+            continue;
+        }
+        if is_inline_val_stop(input, v_end) {
+            break;
+        }
+        let c = input[v_end..].chars().next().unwrap_or('\0');
+        v_end += c.len_utf8();
+    }
+    while v_end > val_pos && matches!(bytes[v_end - 1], b'.' | b'!' | b'?') {
+        v_end -= 1;
+    }
+    if v_end > val_pos {
+        Some(v_end)
+    } else {
+        None
+    }
+}
+
+fn consume_auth_header_value(input: &str, v_start: usize) -> Option<usize> {
+    let bytes = input.as_bytes();
+    if v_start >= bytes.len() {
+        return None;
+    }
+    let mut s_end = v_start;
+    while s_end < bytes.len()
+        && (bytes[s_end].is_ascii_alphanumeric() || matches!(bytes[s_end], b'_' | b'-'))
+    {
+        s_end += 1;
+    }
+    if s_end > v_start
+        && is_auth_scheme(&input[v_start..s_end])
+        && s_end < bytes.len()
+        && matches!(bytes[s_end], b' ' | b'\t')
+    {
+        let mut after_ws = s_end;
+        while after_ws < bytes.len() && matches!(bytes[after_ws], b' ' | b'\t') {
+            after_ws += 1;
+        }
+        let mut auth_end = if let Some(param_end) = consume_auth_param(input, after_ws) {
+            param_end
+        } else {
+            let mut c_end = after_ws;
+            while !is_inline_val_stop(input, c_end) {
+                let c = input[c_end..].chars().next().unwrap_or('\0');
+                c_end += c.len_utf8();
+            }
+            while c_end > after_ws && matches!(bytes[c_end - 1], b'.' | b'!' | b'?') {
+                c_end -= 1;
+            }
+            if c_end > after_ws {
+                c_end
+            } else {
+                return Some(s_end);
+            }
+        };
+        loop {
+            let mut p = auth_end;
+            let mut saw_sep = false;
+            if p < bytes.len() && bytes[p] == b',' {
+                saw_sep = true;
+                p += 1;
+            }
+            while p < bytes.len() && matches!(bytes[p], b' ' | b'\t') {
+                saw_sep = true;
+                p += 1;
+            }
+            if !saw_sep {
+                break;
+            }
+            if let Some(next_end) = consume_auth_param(input, p) {
+                auth_end = next_end;
+            } else {
+                break;
+            }
+        }
+        return Some(auth_end);
+    }
+    None
+}
+
 /// Redact `Bearer/Basic/Token <cred>` and inline `sensitive_key=value` / `sensitive_key: value`
-/// (including `pairing/connect/phone code: <value>`) anywhere inside prose, headers, or JSON values.
+/// (including `Authorization` scheme + credential/params and `pairing/connect/phone code: <value>`)
+/// anywhere inside prose, headers, or JSON values.
 fn redact_auth_and_inline_kv(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
@@ -1527,7 +1826,11 @@ fn redact_auth_and_inline_kv(input: &str) -> String {
             let start = i;
             let mut end = i + 1;
             while end < bytes.len()
-                && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'_' | b'-'))
+                && (bytes[end].is_ascii_alphanumeric()
+                    || matches!(bytes[end], b'_' | b'-')
+                    || (bytes[end] == b'.'
+                        && end + 1 < bytes.len()
+                        && bytes[end + 1].is_ascii_alphanumeric()))
             {
                 end += 1;
             }
@@ -1565,11 +1868,9 @@ fn redact_auth_and_inline_kv(input: &str) -> String {
             }
 
             // 2. Unquoted `<sensitive_key>=<val>` or `<sensitive_key>: <val>`
-            let not_json_quoted_key = start == 0 || !matches!(bytes[start - 1], b'"' | b'\'');
             let code_label = lower == "code"
                 && matches!(prev_word.as_str(), "pairing" | "connect" | "phone");
-            if not_json_quoted_key
-                && end < bytes.len()
+            if end < bytes.len()
                 && matches!(bytes[end], b'=' | b':')
                 && (is_sensitive_key_name(ident) || code_label)
             {
@@ -1586,6 +1887,15 @@ fn redact_auth_and_inline_kv(input: &str) -> String {
                         out.push_str(&input[q_end..after_q]);
                         prev_word.clear();
                         i = after_q;
+                        continue;
+                    }
+                }
+                if is_auth_header_key(ident) {
+                    if let Some(auth_end) = consume_auth_header_value(input, v_start) {
+                        out.push_str(&input[start..v_start]);
+                        out.push_str("<redacted>");
+                        prev_word.clear();
+                        i = auth_end;
                         continue;
                     }
                 }
@@ -1735,8 +2045,20 @@ fn scrub_json_value(v: &mut Value) {
             }
         }
         Value::Object(map) => {
-            for val in map.values_mut() {
-                scrub_json_value(val);
+            for (k, val) in map.iter_mut() {
+                if is_sensitive_key_name(k) {
+                    if let Value::String(s) = val {
+                        if !s.is_empty() {
+                            *s = "<redacted>".to_string();
+                        }
+                    } else if val.is_number() {
+                        *val = Value::String("<redacted>".to_string());
+                    } else {
+                        scrub_json_value(val);
+                    }
+                } else {
+                    scrub_json_value(val);
+                }
             }
         }
         Value::Null | Value::Bool(_) | Value::Number(_) => {}
