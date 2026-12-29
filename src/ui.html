@@ -602,23 +602,119 @@ async function openFileReader(link) {
     if (fileReaderRequest === request) fileReaderRequest = null;
   }
 }
-function redactClientPath(raw) {
-  return String(raw || "")
-    .replaceAll(location.origin, "")
-    .replace(/\/files\/[^\s"'`)]+/g, "/files/:file")
-    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, "<email>")
-    .split("/")
-    .reduce((acc, part, idx, arr) => {
-      if (acc.skip) { acc.skip = false; return acc; }
-      const lower = part.toLowerCase();
-      if ((lower === "users" || lower === "home") && idx + 1 < arr.length && arr[idx + 1] && !/\s/.test(arr[idx + 1])) {
-        acc.out.push("~");
-        acc.skip = true;
-        return acc;
+const BIP39_WORDS = new Set("abandon ability able about above absent absorb abstract absurd abuse access accident account accuse achieve acid acoustic acquire across act action actor actress actual adapt add addict address adjust admit adult advance advice aerobic affair afford afraid again age agent agree ahead aim air airport aisle alarm album alcohol alert alien all alley allow almost alone alpha already also alter always amateur amazing among amount amused analyst anchor ancient anger angle angry animal ankle announce annual another answer antenna antique anxiety any apart apology appear apple approve april arch arctic area arena argue arm armed armor army around arrange arrest arrive arrow art artefact artist artwork ask aspect assault asset assist assume asthma athlete atom attack attend attitude attract auction audit august aunt author auto autumn average avocado avoid awake aware away awesome awful awkward axis baby bachelor bacon badge bag balance balcony ball bamboo banana banner bar barely bargain barrel base basic basket battle beach bean beauty because become beef before begin behave behind believe below belt bench benefit best betray better between beyond bicycle bid bike bind biology bird birth bitter black blade blame blanket blast bleak bless blind blood blossom blouse blue blur blush board boat body boil bomb bone bonus book boost border boring borrow boss bottom bounce box boy bracket brain brand brass brave bread breeze brick bridge brief bright bring brisk broccoli broken bronze broom brother brown brush bubble buddy budget buffalo build bulb bulk bullet bundle bunker burden burger burst bus business busy butter buyer buzz cabbage cabin cable cactus cage cake call calm camera camp can canal cancel candy cannon canoe canvas canyon capable capital captain car carbon card cargo carpet carry cart case cash casino castle casual cat catalog catch category cattle caught cause caution cave ceiling celery cement census century cereal certain chair chalk champion change chaos chapter charge chase chat cheap check cheese chef cherry chest chicken chief child chimney choice choose chronic chuckle chunk churn cigar cinnamon circle citizen city civil claim clap clarify claw clay clean clerk clever click client cliff climb clinic clip clock clog close cloth cloud clown club clump cluster clutch coach coast coconut code coffee coil coin collect color column combine come comfort comic common company concert conduct confirm congress connect consider control convince cook cool copper copy coral core corn correct cost cotton couch country couple course cousin cover coyote crack cradle craft cram crane crash crater crawl crazy cream credit creek crew cricket crime crisp critic crop cross crouch crowd crucial cruel cruise crumble crunch crush cry crystal cube culture cup cupboard curious current curtain curve cushion custom cute cycle dad damage damp dance danger daring dash daughter dawn day deal debate debris decade december decide decline decorate decrease deer defense define defy degree delay deliver demand demise denial dentist deny depart depend deposit depth deputy derive describe desert design desk despair destroy detail detect develop device devote diagram dial diamond diary dice diesel diet differ digital dignity dilemma dinner dinosaur direct dirt disagree discover disease dish dismiss disorder display distance divert divide divorce dizzy doctor document dog doll dolphin domain donate donkey donor door dose double dove draft dragon drama drastic draw dream dress drift drill drink drip drive drop drum dry duck dumb dune during dust dutch duty dwarf dynamic eager eagle early earn earth easily east easy echo ecology economy edge edit educate effort egg eight either elbow elder electric elegant element elephant elevator elite else embark embody embrace emerge emotion employ empower empty enable enact end endless endorse enemy energy enforce engage engine enhance enjoy enlist enough enrich enroll ensure enter entire entry envelope episode equal equip era erase erode erosion error erupt escape essay essence estate eternal ethics evidence evil evoke evolve exact example excess exchange excite exclude excuse execute exercise exhaust exhibit exile exist exit exotic expand expect expire explain expose express extend extra eye eyebrow fabric face faculty fade faint faith fall false fame family famous fan fancy fantasy farm fashion fat fatal father fatigue fault favorite feature february federal fee feed feel female fence festival fetch fever few fiber fiction field figure file film filter final find fine finger finish fire firm first fiscal fish fit fitness fix flag flame flash flat flavor flee flight flip float flock floor flower fluid flush fly foam focus fog foil fold follow food foot force forest forget fork fortune forum forward fossil foster found fox fragile frame frequent fresh friend fringe frog front frost frown frozen fruit fuel fun funny furnace fury future gadget gain galaxy gallery game gap garage garbage garden garlic garment gas gasp gate gather gauge gaze general genius genre gentle genuine gesture ghost giant gift giggle ginger giraffe girl give glad glance glare glass glide glimpse globe gloom glory glove glow glue goat goddess gold good goose gorilla gospel gossip govern gown grab grace grain grant grape grass gravity great green grid grief grit grocery group grow grunt guard guess guide guilt guitar gun gym habit hair half hammer hamster hand happy harbor hard harsh harvest hat have hawk hazard head health heart heavy hedgehog height hello helmet help hen hero hidden high hill hint hip hire history hobby hockey hold hole holiday hollow home honey hood hope horn horror horse hospital host hotel hour hover hub huge human humble humor hundred hungry hunt hurdle hurry hurt husband hybrid ice icon idea identify idle ignore ill illegal illness image imitate immense immune impact impose improve impulse inch include income increase index indicate indoor industry infant inflict inform inhale inherit initial inject injury inmate inner innocent input inquiry insane insect inside inspire install intact interest into invest invite involve iron island isolate issue item ivory jacket jaguar jar jazz jealous jeans jelly jewel job join joke journey joy judge juice jump jungle junior junk just kangaroo keen keep ketchup key kick kid kidney kind kingdom kiss kit kitchen kite kitten kiwi knee knife knock know lab label labor ladder lady lake lamp language laptop large later latin laugh laundry lava law lawn lawsuit layer lazy leader leaf learn leave lecture left leg legal legend leisure lemon lend length lens leopard lesson letter level liar liberty library license life lift light like limb limit link lion liquid list little live lizard load loan lobster local lock logic lonely long loop lottery loud lounge love loyal lucky luggage lumber lunar lunch luxury lyrics machine mad magic magnet maid mail main major make mammal man manage mandate mango mansion manual maple marble march margin marine market marriage mask mass master match material math matrix matter maximum maze meadow mean measure meat mechanic medal media melody melt member memory mention menu mercy merge merit merry mesh message metal method middle midnight milk million mimic mind minimum minor minute miracle mirror misery miss mistake mix mixed mixture mobile model modify mom moment monitor monkey monster month moon moral more morning mosquito mother motion motor mountain mouse move movie much muffin mule multiply muscle museum mushroom music must mutual myself mystery myth naive name napkin narrow nasty nation nature near neck need negative neglect neither nephew nerve nest net network neutral never news next nice night noble noise nominee noodle normal north nose notable note nothing notice novel now nuclear number nurse nut oak obey object oblige obscure observe obtain obvious occur ocean october odor off offer office often oil okay old olive olympic omit once one onion online only open opera opinion oppose option orange orbit orchard order ordinary organ orient original orphan ostrich other outdoor outer output outside oval oven over own owner oxygen oyster ozone pact paddle page pair palace palm panda panel panic panther paper parade parent park parrot party pass patch path patient patrol pattern pause pave payment peace peanut pear peasant pelican pen penalty pencil people pepper perfect permit person pet phone photo phrase physical piano picnic picture piece pig pigeon pill pilot pink pioneer pipe pistol pitch pizza place planet plastic plate play please pledge pluck plug plunge poem poet point polar pole police pond pony pool popular portion position possible post potato pottery poverty powder power practice praise predict prefer prepare present pretty prevent price pride primary print priority prison private prize problem process produce profit program project promote proof property prosper protect proud provide public pudding pull pulp pulse pumpkin punch pupil puppy purchase purity purpose purse push put puzzle pyramid quality quantum quarter question quick quit quiz quote rabbit raccoon race rack radar radio rail rain raise rally ramp ranch random range rapid rare rate rather raven raw razor ready real reason rebel rebuild recall receive recipe record recycle reduce reflect reform refuse region regret regular reject relax release relief rely remain remember remind remove render renew rent reopen repair repeat replace report require rescue resemble resist resource response result retire retreat return reunion reveal review reward rhythm rib ribbon rice rich ride ridge rifle right rigid ring riot ripple risk ritual rival river road roast robot robust rocket romance roof rookie room rose rotate rough round route royal rubber rude rug rule run runway rural sad saddle sadness safe sail salad salmon salon salt salute same sample sand satisfy satoshi sauce sausage save say scale scan scare scatter scene scheme school science scissors scorpion scout scrap screen script scrub sea search season seat second secret section security seed seek segment select sell seminar senior sense sentence series service session settle setup seven shadow shaft shallow share shed shell sheriff shield shift shine ship shiver shock shoe shoot shop short shoulder shove shrimp shrug shuffle shy sibling sick side siege sight sign silent silk silly silver similar simple since sing siren sister situate six size skate sketch ski skill skin skirt skull slab slam sleep slender slice slide slight slim slogan slot slow slush small smart smile smoke smooth snack snake snap sniff snow soap soccer social sock soda soft solar soldier solid solution solve someone song soon sorry sort soul sound soup source south space spare spatial spawn speak special speed spell spend sphere spice spider spike spin spirit split spoil sponsor spoon sport spot spray spread spring spy square squeeze squirrel stable stadium staff stage stairs stamp stand start state stay steak steel stem step stereo stick still sting stock stomach stone stool story stove strategy street strike strong struggle student stuff stumble style subject submit subway success such sudden suffer sugar suggest suit summer sun sunny sunset super supply supreme sure surface surge surprise surround survey suspect sustain swallow swamp swap swarm swear sweet swift swim swing switch sword symbol symptom syrup system table tackle tag tail talent talk tank tape target task taste tattoo taxi teach team tell ten tenant tennis tent term test text thank that theme then theory there they thing this thought three thrive throw thumb thunder ticket tide tiger tilt timber time tiny tip tired tissue title toast tobacco today toddler toe together toilet token tomato tomorrow tone tongue tonight tool tooth top topic topple torch tornado tortoise toss total tourist toward tower town toy track trade traffic tragic train transfer trap trash travel tray treat tree trend trial tribe trick trigger trim trip trophy trouble truck true truly trumpet trust truth try tube tuition tumble tuna tunnel turkey turn turtle twelve twenty twice twin twist two type typical ugly umbrella unable unaware uncle uncover under undo unfair unfold unhappy uniform unique unit universe unknown unlock until unusual unveil update upgrade uphold upon upper upset urban urge usage use used useful useless usual utility vacant vacuum vague valid valley valve van vanish vapor various vast vault vehicle velvet vendor venture venue verb verify version very vessel veteran viable vibrant vicious victory video view village vintage violin virtual virus visa visit visual vital vivid vocal voice void volcano volume vote voyage wage wagon wait walk wall walnut want warfare warm warrior wash wasp waste water wave way wealth weapon wear weasel weather web wedding weekend weird welcome west wet whale what wheat wheel when where whip whisper wide width wife wild will win window wine wing wink winner winter wire wisdom wise wish witness wolf woman wonder wood wool word work world worry worth wrap wreck wrestle wrist write wrong yard year yellow you young youth zebra zero zone zoo".split(" "));
+const BIP39_PROSE_WORDS = new Set(["when", "you", "this", "that", "will", "have", "please", "nothing", "because", "click", "page", "board", "card", "project", "agent"]);
+const HOME_PATH_RE = new RegExp("(?:^|(?<=[^A-Za-z0-9_.~]))(?:[A-Za-z]:)?(\\/|\\\\{1,2}|\\\\\\/)(?:u" + "sers|h" + "ome)(?:\\/|\\\\{1,2}|\\\\\\/)[^\\/\\\\\\s\"'`<>()[\\]{},;:?&#=]+", "gi");
+const SENSITIVE_KEY_EXACT = new Set([
+  "token", "secret", "password", "passwd", "pwd", "api_key", "apikey", "private_key",
+  "secret_key", "access_key", "client_key", "signing_key", "master_key", "auth_key",
+  "encryption_key", "pairing_code", "connect_code", "phone_code", "auth_code", "device_code",
+  "recovery_code", "backup_code", "recovery_phrase", "seed_phrase", "mnemonic", "seed",
+  "authorization", "proxy_authorization", "cookie", "set_cookie", "session", "session_id",
+  "sessionid", "sig", "signature", "credentials", "credential", "bearer", "x_amz_credential"
+]);
+function normalizeClientKey(raw) {
+  return String(raw || "").replace(/^[^A-Za-z0-9_-]+|[^A-Za-z0-9_-]+$/g, "").toLowerCase().replace(/-/g, "_");
+}
+function isSensitiveClientKey(raw) {
+  const k = normalizeClientKey(raw);
+  if (!k) return false;
+  return SENSITIVE_KEY_EXACT.has(k) ||
+    k.endsWith("_token") || k.endsWith("_secret") || k.endsWith("_password") ||
+    k.endsWith("_passwd") || k.endsWith("_api_key") || k.endsWith("_apikey") ||
+    k.endsWith("_private_key") || k.endsWith("_secret_key") || k.endsWith("_access_key") ||
+    k.endsWith("_signature");
+}
+function isSensitiveClientQueryKey(raw) {
+  const k = normalizeClientKey(raw);
+  return isSensitiveClientKey(raw) || k === "key" || k === "code" || k === "auth";
+}
+function looksLikeLongClientSecret(tok) {
+  if (!tok || tok.length < 32 || tok.startsWith("/") || tok.includes("//") || /^(?:https?|wss?):\/\//i.test(tok)) return false;
+  if (/^[0-9a-f]{32,}$/i.test(tok)) return true;
+  if (!/^[A-Za-z0-9+/_-]+={0,2}$/.test(tok)) return false;
+  if (tok.includes("/") && !tok.includes("+") && !tok.endsWith("=")) {
+    return tok.split("/").some((seg) => seg.length >= 20 && /[A-Z]/.test(seg) && /[a-z]/.test(seg) && /[0-9]/.test(seg));
+  }
+  const up = /[A-Z]/.test(tok), lo = /[a-z]/.test(tok), dg = /[0-9]/.test(tok), sym = /[+/=]/.test(tok);
+  return (up && lo && dg) || (sym && (up || dg));
+}
+function shouldRedactClientBip39(words, numbered) {
+  if (words.length >= 24) return true;
+  if (words.length < 12) return false;
+  if (numbered) return true;
+  let proseHits = 0;
+  for (const w of words) if (BIP39_PROSE_WORDS.has(w)) proseHits++;
+  return proseHits < 2;
+}
+function redactClientBip39(raw) {
+  let s = String(raw || "").replace(/(\\"|")([A-Za-z]{3,8})\1(?:\s*,\s*\1[A-Za-z]{3,8}\1){11,}/g, (full, q) => {
+    const words = [...full.matchAll(/\\?"([A-Za-z]{3,8})\\?"/g)].map((m) => m[1].toLowerCase());
+    return words.every((w) => BIP39_WORDS.has(w)) && shouldRedactClientBip39(words, false) ? `${q}<redacted>${q}` : full;
+  });
+  const items = [];
+  const tokenRe = /\\[nrt]|\\["'\\]|\s+|,|[0-9]{1,2}[.)](?=[A-Za-z\s]|\\[nrt])|[A-Za-z]+|[^]/g;
+  let m;
+  while ((m = tokenRe.exec(s)) !== null) {
+    const t = m[0], start = m.index, end = start + t.length;
+    if (t === "\\n" || t === "\\r" || t === "\\t" || /^\s+$/.test(t)) items.push({ kind: "sep", start, end });
+    else if (t === ",") items.push({ kind: "comma", start, end });
+    else if (/^[0-9]{1,2}[.)]$/.test(t)) items.push({ kind: "ord", start, end });
+    else if (/^[A-Za-z]+$/.test(t)) {
+      const lower = t.toLowerCase();
+      items.push({ kind: "word", start, end, word: BIP39_WORDS.has(lower) ? lower : null });
+    } else items.push({ kind: "break", start, end });
+  }
+  const edits = [];
+  for (let i = 0; i < items.length;) {
+    let cur = i, ordStart = -1;
+    if (items[cur].kind === "ord") {
+      ordStart = items[cur].start;
+      cur++;
+      while (cur < items.length && items[cur].kind === "sep") cur++;
+    }
+    if (cur >= items.length || items[cur].kind !== "word" || !items[cur].word) { i++; continue; }
+    const runStart = ordStart >= 0 ? ordStart : items[cur].start;
+    let lastEnd = items[cur].end, numbered = ordStart >= 0, nextCur = cur + 1;
+    const words = [items[cur].word];
+    while (nextCur < items.length) {
+      let p = nextCur, sawSep = false, sawComma = false, sawOrd = false;
+      while (p < items.length) {
+        if (items[p].kind === "sep") { sawSep = true; p++; }
+        else if (items[p].kind === "comma" && !sawComma) { sawSep = true; sawComma = true; p++; }
+        else if (items[p].kind === "ord" && sawSep && !sawOrd) { sawOrd = true; p++; }
+        else break;
       }
-      acc.out.push(part);
-      return acc;
-    }, { out: [], skip: false }).out.join("/");
+      if (!sawSep || p >= items.length || items[p].kind !== "word" || !items[p].word) break;
+      if (sawOrd) numbered = true;
+      words.push(items[p].word);
+      lastEnd = items[p].end;
+      nextCur = p + 1;
+    }
+    if (shouldRedactClientBip39(words, numbered)) {
+      edits.push([runStart, lastEnd]);
+      i = nextCur;
+    } else i = cur + 1;
+  }
+  if (!edits.length) return s;
+  let out = "", cursor = 0;
+  for (const [start, end] of edits) {
+    out += s.slice(cursor, start) + "<redacted>";
+    cursor = end;
+  }
+  return out + s.slice(cursor);
+}
+function redactClientPath(raw) {
+  let s = String(raw || "");
+  if (typeof location !== "undefined" && location.origin && location.origin !== "null") {
+    s = s.replaceAll(location.origin, "");
+  }
+  return s
+    .replace(HOME_PATH_RE, "~")
+    .replace(/\/files\/[0-9a-f]{32,}/gi, "/files/<redacted>")
+    .replace(/\/files\/[^\s"'`),;\]]+/g, "/files/:file")
+    .replace(/<[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,16}>/g, "<email>")
+    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,16}/g, "<email>");
 }
 // Reports are public, so what LastCorp writes in them names no agent.
 function hideAgentNames(text) {
@@ -627,10 +723,51 @@ function hideAgentNames(text) {
   const names = agents.flatMap((a) => [a.id, a.name, a.short_name]).filter((n) => n?.trim().length > 1).sort((a, b) => b.length - a.length);
   return names.reduce((out, name) => out.replace(new RegExp(`(?<![\\p{L}\\p{N}])${name.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\p{L}\\p{N}])`, "gu"), "<agent>"), text);
 }
+function scrubClientScalars(raw) {
+  const withUrls = redactClientBip39(String(raw || ""))
+    .replace(/\b((?:https?|wss?):\/\/)([^\s"'`<>/@\\]+@)/gi, "$1<redacted>@")
+    .replace(/([?&])([A-Za-z0-9_.-]+)=([^&#\s"'`<>)\]},;\\]+)/g, (full, sep, k, v) =>
+      v && v !== "<redacted>" && (isSensitiveClientQueryKey(k) || looksLikeLongClientSecret(v)) ? `${sep}${k}=<redacted>` : full);
+  return redactClientPath(withUrls)
+    .replace(/\b(Bearer)[ \t]+([^\s"'`,;)\]}<>\\]+)/gi, (full, scheme, cred) => {
+      const m = cred.match(/^(.*?)([.!?]*)$/), core = m[1], tail = m[2];
+      if (!core || core === "<redacted>" || core.length < 4 || /^(?:of|is|was|bond|bonds|shares|check|checks)$/i.test(core)) return full;
+      return `${scheme} <redacted>${tail}`;
+    })
+    .replace(/\b(Basic|Token)[ \t]+([^\s"'`,;)\]}<>\\]+)/gi, (full, scheme, cred) => {
+      const m = cred.match(/^(.*?)([.!?]*)$/), core = m[1], tail = m[2];
+      if (!core || core === "<redacted>" || core.length < 8) return full;
+      if (/[0-9+/=_.-]/.test(core) || (/[A-Z]/.test(core) && /[a-z]/.test(core)) || looksLikeLongClientSecret(core)) return `${scheme} <redacted>${tail}`;
+      return full;
+    })
+    .replace(/(^|[^A-Za-z0-9_."'?&/-])((?:(?:pairing|connect|phone)[ \t]+code)|[A-Za-z][A-Za-z0-9_-]*)([ \t]*[=:][ \t]*)([^\s"'`,;)\]}<>\\]+)/gi, (full, pre, key, sep, val) => {
+      const isCodeLabel = /^(?:pairing|connect|phone)[ \t]+code$/i.test(key);
+      if (!isCodeLabel && !isSensitiveClientKey(key)) return full;
+      const m = val.match(/^(.*?)([.!?]*)$/), core = m[1], tail = m[2];
+      return core ? `${pre}${key}${sep}<redacted>${tail}` : full;
+    })
+    .replace(/(?:lastcorp-connect-[A-Za-z0-9._~+/=-]+|(?:ghp|gho|ghs|ghu|ghr)_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,}|sk-[A-Za-z0-9_-]{8,}|xox[bpars]-[A-Za-z0-9-]{8,}|glpat-[A-Za-z0-9_=-]{8,}|xai-[A-Za-z0-9_-]{8,}|npm_[A-Za-z0-9]{8,}|AIza[A-Za-z0-9_-]{12,}|A(?:KIA|SIA)[A-Z0-9]{12,}|eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,})/gi, (tok) =>
+      /^a(?:kia|sia)/i.test(tok) && !/^A(?:KIA|SIA)[A-Z0-9]{12,}$/.test(tok) ? tok : "<redacted>")
+    .replace(/(?<![A-Za-z0-9_+=/\\-])[A-Za-z0-9+/_-]{32,}={0,2}(?![A-Za-z0-9_+=-])/g, (tok) =>
+      looksLikeLongClientSecret(tok) ? "<redacted>" : tok);
+}
+function scrubClientProse(raw, depth = 0) {
+  let s = depth === 0 ? hideAgentNames(String(raw || "")) : String(raw || "");
+  s = s.replace(/-----BEGIN [^-]+-----[\s\S]*?(?:-----END [^-]+-----|(?=")|$)/g, "<redacted>");
+  if (depth < 2) {
+    s = s.replace(/(\\"|")([A-Za-z0-9_.-]+)\1(\s*:\s*)(?:(\\"|")((?:\\.|(?!\4)[^\\])*)\4|(-?[0-9][A-Za-z0-9._+-]*))/g, (full, q1, key, colon, q2, strVal, numVal) => {
+      if (isSensitiveClientKey(key)) {
+        if (q2 !== undefined) return strVal ? `${q1}${key}${q1}${colon}${q2}<redacted>${q2}` : full;
+        if (numVal !== undefined) return `${q1}${key}${q1}${colon}${q1}<redacted>${q1}`;
+      }
+      if (q2 !== undefined && strVal) return `${q1}${key}${q1}${colon}${q2}${scrubClientProse(strVal, depth + 1)}${q2}`;
+      return full;
+    });
+  }
+  return scrubClientScalars(s);
+}
 function cleanWatchText(raw, max = 120) {
-  return redactClientPath(hideAgentNames(String(raw || "")))
-    .replace(/\b(?:lastcorp-connect-[^\s"'`]+|(?:ghp|gho|ghs|ghu|ghr)_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|sk-[A-Za-z0-9_-]+|AIza[A-Za-z0-9_-]+|[a-f0-9]{32,})\b/gi, "<redacted>")
-    .replace(/\bBearer\s+[^\s"'`]+/gi, "Bearer <redacted>")
+  return scrubClientProse(raw)
     .replace(/\s+/g, " ")
     .trim()
     .slice(0, max);
@@ -734,6 +871,12 @@ function avatar(a) {
 }
 const firstLine = (s) => String(s || "").split("\n").find((x) => x.trim()) || "";
 const stamp = (text) => Date.parse(text) / 1000 || 0;
+function restingLabel(a, b = a?.board) {
+  if (!a?.on_break) return "Resting";
+  if (b && b.open > 0 && b.waiting === b.open && !b.waits_for_owner) return "On hold";
+  if (!b || (!b.open && !b.waits_for_owner)) return "On a break";
+  return "Resting";
+}
 // One line under the name: the state, then what the agent says it is doing.
 function statusLine(a) {
   const said = firstLine(a.in_turn ? a.doing || a.headline || a.summary : a.headline || a.summary);
@@ -742,7 +885,7 @@ function statusLine(a) {
   if (a.waiting) return "Waits for a place · the others use them all";
   if (working(a)) return "<b>Working</b>" + tail;
   if (a.state === "left") return "Finished" + tail;
-  return "Resting" + tail;
+  return restingLabel(a, a.board) + tail;
 }
 function when(secs) {
   if (!secs) return "";
@@ -910,7 +1053,8 @@ function topLine() {
   if (l.failure) return { text: "Cannot work right now" };
   if (l.in_turn && current && !current.ended) return { on: true, text: `Working · ${span(l.now - current.started)}` };
   if (l.in_turn) return { on: true, text: l.waiting ? "Waits for a place" : "Starting" };
-  const state = a.state === "left" ? "Finished its job" : a.state === "working" ? "Working" : "Resting";
+  const b = d.board || company.agents.find((x) => x.id === a.id)?.board || a.board;
+  const state = a.state === "left" ? "Finished its job" : a.state === "working" ? "Working" : restingLabel(a, b);
   return { on: a.state === "working", text: done ? `${state} · last worked ${span(done.ended - done.started)}, until ${day(done.ended)}${clock(done.ended)}` : state };
 }
 function renderTop() {
@@ -1180,10 +1324,10 @@ async function renderAgent(id) {
   document.getElementById("msg").setAttribute("aria-label", "Message " + a.name);
   renderChatContext(id);
   setHtml(document.getElementById("job"), `<b>${a.employee ? "Responsibilities" : "Job"}</b><pre>${prose(a.instructions)}</pre>${wake ? `<div class="row">Wakes up ${esc(wake.when)}</div>` : ""}`);
-  const b = d.board || {}, unread = (d.talk || []).filter((m) => m.from !== "owner" && m.unread).length;
+  const b = d.board || company.agents.find((x) => x.id === a.id)?.board || {}, unread = (d.talk || []).filter((m) => m.from !== "owner" && m.unread).length;
   const board = showTab();
   document.getElementById("chatTab").textContent = "Chat" + (board && unread ? ` · ${unread} new` : "");
-  document.getElementById("boardTab").textContent = "Board" + (b.waits_for_owner ? ` · ${b.waits_for_owner} for you` : b.waiting ? ` · ${b.waiting} waiting` : b.open ? ` · ${b.open} open` : "");
+  document.getElementById("boardTab").textContent = "Board" + (b.waits_for_owner > 0 ? ` · ${b.waits_for_owner} for you` : b.open > 0 && b.waiting === b.open ? ` · ${b.open} on hold` : b.open > 0 ? ` · ${b.open} open` : "");
   const stop = document.getElementById("stopBtn");
   stop.hidden = a.state === "left";
   stop.textContent = `Stop ${a.name} and everyone under it`;
@@ -1422,22 +1566,103 @@ function factText(name, x) {
 const factList = (facts) => `<dl class="facts">${facts.filter(([, x]) => x).map(([n, x]) => `<dt>${esc(n)}</dt><dd>${factText(n, x)}</dd>`).join("")}</dl>`;
 const foldOf = (key, cls, summary, body, attrs = "") => `<details class="${cls}" data-card="${esc(key)}"${attrs}${openCards.has(key) ? " open" : ""}><summary>${summary}</summary>${body}</details>`;
 // The open project that a card waits for, when it names one.
-const awaited = (c, d) => c.state === "waiting" ? d.awaited.projects.find((p) => p.driver !== c.board && (p.state === "active" || p.state === "review") && c.waiting_on.includes(p.project_id)) : null;
-// What a card waits for, short: the employee when it names one, else its first words.
-function waiting(c, d) {
-  const text = c.waiting_on;
-  if (text === "owner") return "Waiting for you";
+const awaited = (c, d) => c.state === "waiting" ? (d?.awaited?.projects || []).find((p) => p.driver !== c.board && (p.state === "active" || p.state === "review") && String(c.waiting_on || "").includes(p.project_id)) : null;
+function allBoardCards(d) {
+  const map = new Map();
+  for (const c of d?.awaited?.cards || []) if (c?.card_id) map.set(c.card_id, c);
+  for (const c of d?.cards || []) if (c?.card_id) map.set(c.card_id, c);
+  return [...map.values()];
+}
+function allBoardProjects(d) {
+  const map = new Map();
+  for (const p of d?.awaited?.projects || []) if (p?.project_id) map.set(p.project_id, p);
+  for (const p of d?.projects || []) if (p?.project_id) map.set(p.project_id, p);
+  for (const p of d?.owner_reviews || []) if (p?.project_id) map.set(p.project_id, p);
+  return [...map.values()];
+}
+function resolveWaitTarget(c, d) {
+  const text = String(c?.waiting_on || "");
   const words = text.replace(/\s*\b[cp]-[0-9a-f]{8}\b/g, "").split(/[;.]\s/)[0].trim();
   // The first agent's id, "ceo", is too short to look for inside other words.
-  const other = company.agents.find((a) => a.id !== c.board && (text === a.id || (a.id.length > 8 && text.includes(a.id)) || [a.name, face(a).label].some((n) => (words + " ").startsWith(n + " "))));
-  if (other) return "Waiting for " + nameOf(other.id);
-  const project = awaited(c, d);
-  if (project) return "Waiting for " + nameOf(project.driver);
-  const named = d.awaited.cards.filter((x) => x.card_id !== c.card_id && text.includes(x.card_id)), card = named.find((x) => x.state !== "done") || (words ? null : named[0]);
-  if (card) return `Waiting for “${card.title}”`;
-  // Only an id: say its title, or keep the id when nothing has it any more.
-  const own = d.awaited.projects.find((p) => text.includes(p.project_id));
-  if (!words) return own ? `Waiting for “${own.title}”` : "Waiting: " + text;
+  const other = company.agents.find((a) => a.id !== c.board && (
+    text === a.id ||
+    (a.id.length > 8 && text.includes(a.id)) ||
+    [a.name, face(a).label].some((n) => n && (words + " ").startsWith(n + " "))
+  ));
+  const cards = allBoardCards(d).filter((x) => x.card_id !== c.card_id && text.includes(x.card_id));
+  const openCard = cards.find((x) => x.state !== "done");
+  if (openCard) return { kind: "card", card: openCard, label: other ? nameOf(other.id) : `“${openCard.title}”`, words };
+  const crossProject = awaited(c, d);
+  if (crossProject) return { kind: "project", project: crossProject, label: nameOf(crossProject.driver), words };
+  if (other) return { kind: "agent", agent: other, label: nameOf(other.id), words };
+  if (cards[0]) return { kind: "card", card: cards[0], label: !words ? `“${cards[0].title}”` : "", words };
+  const ownProject = allBoardProjects(d).find((p) => p.project_id !== c.project && text.includes(p.project_id))
+    || (!words ? allBoardProjects(d).find((p) => text.includes(p.project_id)) : null);
+  if (ownProject) return { kind: "project", project: ownProject, label: !words ? `“${ownProject.title}”` : nameOf(ownProject.driver), words };
+  return { kind: "external", text, words };
+}
+function isHeldAgent(ag, d, seen = new Set()) {
+  if (!ag) return true;
+  const key = "a:" + ag.id;
+  if (seen.has(key)) return true;
+  if (working(ag) || ag.waiting) return false;
+  if (ag.board && (ag.board.open > ag.board.waiting || ag.board.waits_for_owner > 0)) return false;
+  const agCards = (d?.cards || []).filter((x) => x.board === ag.id && x.state !== "done");
+  if (agCards.some((x) => x.state === "doing" || x.state === "next" || x.waiting_on === "owner")) return false;
+  if ((d?.projects || []).some((p) => p.driver === ag.id && (p.state === "review" || p.reviewer === "owner"))) return false;
+  if (!ag.on_break && ag.state !== "left" && !ag.board && !agCards.length) return false;
+  if (agCards.length) {
+    const next = new Set(seen);
+    next.add(key);
+    if (agCards.some((x) => !isHeldCard(x, d, next))) return false;
+  }
+  return true;
+}
+function isHeldCard(c, d, seen = new Set()) {
+  if (!c || c.state !== "waiting" || c.waiting_on === "owner") return false;
+  const key = "c:" + c.card_id;
+  if (seen.has(key)) return true;
+  const next = new Set(seen);
+  next.add(key);
+  const target = resolveWaitTarget(c, d);
+  if (target.kind === "card") {
+    const x = target.card;
+    if (x.state !== "waiting" || x.waiting_on === "owner") return false;
+    return isHeldCard(x, d, next);
+  }
+  if (target.kind === "project") return isHeldProject(target.project, d, next);
+  if (target.kind === "agent") return isHeldAgent(target.agent, d, next);
+  return true;
+}
+function isHeldProject(p, d, seen = new Set()) {
+  if (!p || !isOpen(p) || p.state === "review" || p.reviewer === "owner") return false;
+  const key = "p:" + p.project_id;
+  if (seen.has(key)) return true;
+  const next = new Set(seen);
+  next.add(key);
+  const open = allBoardCards(d).filter((c) => c.project === p.project_id && c.state !== "done");
+  if (!open.length) {
+    const inLoadedProjects = (d?.projects || []).some((x) => x.project_id === p.project_id);
+    if (!inLoadedProjects) {
+      const driver = company.agents.find((a) => a.id === p.driver);
+      if (driver) return isHeldAgent(driver, d, next);
+    }
+    return false;
+  }
+  return open.every((c) => isHeldCard(c, d, next));
+}
+// What a card waits for, short: On hold when externally or transitively held, else Waiting.
+function waiting(c, d) {
+  const text = String(c.waiting_on || "").trim();
+  if (text === "owner") return "Waiting for you";
+  const target = resolveWaitTarget(c, d);
+  if (isHeldCard(c, d)) {
+    if (target.kind !== "external" && target.label) return `On hold · waiting for ${target.label}`;
+    return text ? "On hold: " + text : "On hold";
+  }
+  if (target.kind !== "external" && target.label) return "Waiting for " + target.label;
+  const words = target.words ?? text;
+  if (!words) return "Waiting: " + text;
   return "Waiting: " + (words.length > 100 ? words.slice(0, 99).trimEnd() + "…" : words);
 }
 function ageOf(c) {
@@ -1488,8 +1713,8 @@ function workCard(c, d) {
 function cardGroups(key, cards, done, d) {
   const group = (label, html) => `<div class="group"><span>${label}</span><div>${html}</div></div>`;
   const finished = cards.filter((c) => c.state === "done");
-  return COLUMNS.map(([state, label]) => [label, cards.filter((c) => c.state === state)]).filter(([, x]) => x.length)
-    .map(([label, x]) => group(label, x.map((c) => workCard(c, d)).join(""))).join("") +
+  return COLUMNS.map(([state, label]) => [state, label, cards.filter((c) => c.state === state)]).filter(([, , x]) => x.length)
+    .map(([state, label, x]) => group(state === "waiting" && x.every((c) => isHeldCard(c, d)) ? "On hold" : label, x.map((c) => workCard(c, d)).join(""))).join("") +
     (done ? group("Done", foldOf("done:" + key, "more", many(done, "card"), finished.map((c) => workCard(c, d)).join(""))) : "");
 }
 function progress(p, d) {
@@ -1721,25 +1946,37 @@ function nowOf(p, d) {
   const doing = of("doing"), busy = doing.find((c) => c.workers.length || c.result_in) || doing[0];
   if (busy) return [busy.nobody_on_it ? "alert" : "", `${busy.nobody_on_it ? "Nobody on it" : "Working on"}: ${busy.title}`];
   const waits = of("waiting").sort((x, y) => stamp(x.moved_at) - stamp(y.moved_at));
-  if (waits.length) { const age = ageOf(waits[0]); return [waits[0].waiting_on === "owner" ? "alert" : "", waiting(waits[0], d) + (age ? ", " + age : "")]; }
+  const activeWait = waits.find((c) => c.waiting_on === "owner") || waits.find((c) => !isHeldCard(c, d));
+  if (activeWait) { const age = ageOf(activeWait); return [activeWait.waiting_on === "owner" ? "alert" : "", waiting(activeWait, d) + (age ? ", " + age : "")]; }
   const next = of("next")[0];
-  return ["", next ? `Next: ${next.title}` : "No open cards"];
+  if (next) return ["", `Next: ${next.title}`];
+  if (waits.length) { const age = ageOf(waits[0]); return ["", waiting(waits[0], d) + (age ? ", " + age : "")]; }
+  return ["", "No open cards"];
 }
-// The whole company: what needs the owner, then one line for each project and each other card.
+// The whole company: what needs the owner, then active work, then items on hold.
 async function renderBoards() {
   const d = await api("/api/boards");
   if (view.kind !== "boards") return;
   const row = (id, title, [cls, sub], side, attrs = "") => { const a = company.agents.find((x) => x.id === id); return `<button type="button" class="line1" data-board="${esc(id)}"${attrs}>${a ? avatar(a) : "<span></span>"}<span><b>${esc(title)}</b><span class="sub ${cls}">${esc(nameOf(id))} · ${esc(sub)}</span></span><span class="state">${side}</span></button>`; };
   const projects = d.projects.filter((p) => isOpen(p) && p.reviewer !== "owner"), over = d.projects.filter((p) => !isOpen(p));
+  const activeProjects = projects.filter((p) => !isHeldProject(p, d)), heldProjects = projects.filter((p) => isHeldProject(p, d));
   const shown = new Set(projects.map((p) => p.project_id));
+  const listedProjects = new Set([...projects, ...(d.owner_reviews || [])].map((p) => p.project_id));
   // A card that waits for a project listed here only repeats that project.
-  const others = d.cards.filter((c) => c.state !== "done" && !shown.has(c.project) && c.waiting_on !== "owner" && !awaited(c, d));
+  const others = d.cards.filter((c) => c.state !== "done" && !shown.has(c.project) && c.waiting_on !== "owner" && !listedProjects.has(awaited(c, d)?.project_id));
+  const activeOthers = others.filter((c) => !isHeldCard(c, d)), heldOthers = others.filter((c) => isHeldCard(c, d));
+  const heldCount = heldProjects.length + heldOthers.length;
+  const hasActive = Boolean(d.owner_reviews.length || d.waiting_for_owner.length || activeProjects.length || activeOthers.length);
   const about = (c) => c.state === "waiting" ? ["", waiting(c, d)] : c.nobody_on_it ? ["alert", "Nobody on it"] : ["", c.state === "doing" ? "Working on it" : "Next"];
+  const projectRow = (p) => { const g = progress(p, d); return row(p.driver, p.title, nowOf(p, d), (g.all ? `<span class="bar"><i style="width:${Math.round(100 * p.cards_done / g.all)}%"></i></span>` : "") + esc(g.text), ` data-project-id="${esc(p.project_id)}" data-project-state="${esc(p.state)}"`); };
+  const cardRow = (c) => row(c.board, c.title, about(c), esc(ageOf(c)), ` data-card-id="${esc(c.card_id)}" data-card-state="${esc(c.state)}"${c.project ? ` data-project-id="${esc(c.project)}"` : ""}`);
   const none = company.agents.filter((a) => a.employee && a.state !== "left" && !d.cards.some((c) => c.board === a.id && c.state !== "done") && !d.projects.some((p) => isOpen(p) && p.driver === a.id));
   const html = `<h2>Work</h2>` + forYou(d.owner_reviews, d.waiting_for_owner) +
-    (projects.length ? `<h3>Projects · ${projects.length}</h3><div class="list">${projects.map((p) => { const g = progress(p, d); return row(p.driver, p.title, nowOf(p, d), (g.all ? `<span class="bar"><i style="width:${Math.round(100 * p.cards_done / g.all)}%"></i></span>` : "") + esc(g.text), ` data-project-id="${esc(p.project_id)}" data-project-state="${esc(p.state)}"`); }).join("")}</div>` : "") +
-    (others.length ? `<h3>Other work · ${others.length}</h3><div class="list">${others.map((c) => row(c.board, c.title, about(c), esc(ageOf(c)), ` data-card-id="${esc(c.card_id)}" data-card-state="${esc(c.state)}"${c.project ? ` data-project-id="${esc(c.project)}"` : ""}`)).join("")}</div>` : "") +
-    (projects.length || others.length ? "" : emptyState("No open work", "Tell the CEO in the chat what you want the company to do.")) +
+    (activeProjects.length ? `<h3>Projects · ${activeProjects.length}</h3><div class="list">${activeProjects.map(projectRow).join("")}</div>` : "") +
+    (activeOthers.length ? `<h3>Other work · ${activeOthers.length}</h3><div class="list">${activeOthers.map(cardRow).join("")}</div>` : "") +
+    (!hasActive && heldCount ? emptyState("No active work right now", "The items on hold below wait on external events or decisions.") : "") +
+    (heldCount ? `<h3>On hold · ${heldCount}</h3><div class="list">${heldProjects.map(projectRow).join("")}${heldOthers.map(cardRow).join("")}</div>` : "") +
+    (!hasActive && !heldCount ? emptyState("No open work", "Tell the CEO in the chat what you want the company to do.") : "") +
     (over.length ? foldOf("over", "fold", `Finished · ${many(over.length, "project")}`, `<div class="list">${over.slice(0, 20).map((p) => row(p.driver, p.title, ["", p.state === "dropped" ? "Dropped" : "Complete"], esc(when(stamp(p.moved_at))), ` data-project-id="${esc(p.project_id)}" data-project-state="${esc(p.state)}"`)).join("")}</div>`) : "") +
     (none.length ? emptyState("Available for work", `${none.map((a) => face(a).label).join(", ")}. Message one in Chat to give it work.`) : "");
   const detail = document.getElementById("detail");
@@ -2057,8 +2294,9 @@ async function renderSettings() {
 }
 function saveReports() {
   const automatic = !ai.reports.automatic;
+  window.lastcorpWatch?.resetCooldown?.();
   // The answer is not the list of providers, so that list stays as it is.
-  aiSave(async () => { ai.reports = await api("/api/settings/reports", { automatic }); return ai.data; }, automatic ? "Problems are sent automatically." : "Nothing is sent unless you press Bug Report.");
+  aiSave(async () => { ai.reports = await api("/api/settings/reports", { automatic }); window.lastcorpWatch?.resetCooldown?.(); return ai.data; }, automatic ? "Problems are sent automatically." : "Nothing is sent unless you press Bug Report.");
 }
 async function aiSave(send, done) {
   if (ai.busy) return;
@@ -2322,8 +2560,12 @@ const captureWatchState = () => captureState();
   const trail = [];
   const faults = [];
   const once = new Set();
+  const inFlight = new Set();
+  const sessionTold = new Set();
+  const cooldownUntil = new Map();
   const buttons = {};
   let sent = 0;
+  const RETRY_COOLDOWN_MS = 60000;
 
   const read = (key, or) => {
     try { return JSON.parse(localStorage.getItem(key)) || or; } catch (e) { return or; }
@@ -2340,7 +2582,11 @@ const captureWatchState = () => captureState();
     if (Array.isArray(v)) return v.slice(0, 10).map((item) => sanitizeFacts(item, depth - 1));
     if (typeof v === "object") {
       const out = {};
-      for (const k of Object.keys(v).slice(0, 10)) out[cleanWatchText(k, 32)] = sanitizeFacts(v[k], depth - 1);
+      for (const k of Object.keys(v).slice(0, 10)) {
+        const cleanKey = cleanWatchText(k, 32);
+        if (!cleanKey) continue;
+        out[cleanKey] = isSensitiveClientKey(k) ? "<redacted>" : sanitizeFacts(v[k], depth - 1);
+      }
       return out;
     }
     return "";
@@ -2379,35 +2625,70 @@ const captureWatchState = () => captureState();
   }
 
   async function send(f, force) {
-    const target = f || faults[faults.length - 1];
-    if (!target || (!force && quiet())) return false;
-    // Reports are public: off until the owner turns them on in AI Settings.
-    const allowed = await fetch("/api/settings/reports").then((r) => r.json(), () => null);
-    if (allowed?.automatic !== true) return false;
-    if (!force && sent >= 3) return false;
+    const rawTarget = f || faults[faults.length - 1];
+    if (!rawTarget || (!force && quiet())) return false;
+    const cleanKind = cleanWatchText(rawTarget.kind || "error", 24) || "error";
+    const cleanMark = cleanWatchText(rawTarget.mark || cleanKind, 120) || cleanKind;
+    const id = cleanKind + ":" + cleanMark;
+    if (inFlight.has(id)) return false;
+    if (!force && (sent + inFlight.size >= 3 || sessionTold.has(id))) return false;
+    if (!force && (cooldownUntil.get(id) || 0) > now()) return false;
     const dayKey = new Date().toISOString().slice(0, 10);
     const told = read(KEY + ":told", {});
-    const id = target.kind + ":" + target.mark;
     if (!force && told[id] === dayKey) return false;
-    sent++;
-    told[id] = dayKey;
-    write(KEY + ":told", Object.fromEntries(Object.entries(told).filter((e) => e[1] === dayKey)));
-    let text = JSON.stringify(target);
-    const baseTrail = Array.isArray(target.trail) ? target.trail : [];
-    for (let keep = baseTrail.length; text.length > 3900 && keep > 0; keep -= 5) {
-      text = JSON.stringify({ ...target, trail: baseTrail.slice(-keep) });
+    inFlight.add(id);
+    try {
+      // Reports are public: off until the owner turns them on in AI Settings.
+      const allowed = await fetch("/api/settings/reports").then((r) => r.ok ? r.json() : null, () => null);
+      if (allowed?.automatic !== true) {
+        if (!force) cooldownUntil.set(id, now() + RETRY_COOLDOWN_MS);
+        return false;
+      }
+      const latestTold = read(KEY + ":told", {});
+      if (!force && (sent >= 3 || sessionTold.has(id) || latestTold[id] === dayKey)) return false;
+      const target = {
+        ...rawTarget,
+        kind: cleanKind,
+        mark: cleanMark,
+        facts: sanitizeFacts(rawTarget.facts ?? {}),
+      };
+      let text = scrubClientProse(JSON.stringify(target));
+      const baseTrail = Array.isArray(target.trail) ? target.trail : [];
+      for (let keep = baseTrail.length; text.length > 3900 && keep > 0; keep -= 5) {
+        text = scrubClientProse(JSON.stringify({ ...target, trail: baseTrail.slice(-keep) }));
+      }
+      if (text.length > 3900) {
+        text = scrubClientProse(JSON.stringify({ ...target, trail: [] }));
+      }
+      const r = await fetch("/api/feedback", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          kind: "watch",
+          message: `${cleanKind}: ${cleanMark}\n${text}`.slice(0, 4000),
+          where: feedbackWhere(),
+          state: captureWatchState(),
+          website: "",
+        }),
+      });
+      const j = r.ok ? await r.json().catch(() => ({ ok: true })) : null;
+      if (!r.ok || j?.ok === false) {
+        if (!force) cooldownUntil.set(id, now() + RETRY_COOLDOWN_MS);
+        return false;
+      }
+      sent++;
+      sessionTold.add(id);
+      cooldownUntil.delete(id);
+      const savedTold = read(KEY + ":told", {});
+      savedTold[id] = dayKey;
+      write(KEY + ":told", Object.fromEntries(Object.entries(savedTold).filter((e) => e[1] === dayKey)));
+      return true;
+    } catch (e) {
+      if (!force) cooldownUntil.set(id, now() + RETRY_COOLDOWN_MS);
+      return false;
+    } finally {
+      inFlight.delete(id);
     }
-    return fetch("/api/feedback", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        kind: "watch",
-        message: `${target.kind}: ${target.mark}\n${text}`.slice(0, 4000),
-        where: feedbackWhere(),
-        state: captureWatchState(),
-        website: "",
-      }),
-    }).then((r) => r.ok, () => false);
   }
 
   let errors = 0;
@@ -2539,9 +2820,14 @@ const captureWatchState = () => captureState();
       faults: faults.map((f) => `${f.kind}: ${f.mark}`),
     }),
     send: (f) => send(f || faults[faults.length - 1], true),
+    resetCooldown: () => {
+      cooldownUntil.clear();
+    },
     clear: () => {
       faults.length = 0;
       once.clear();
+      sessionTold.clear();
+      cooldownUntil.clear();
       write(KEY, []);
     },
   });
