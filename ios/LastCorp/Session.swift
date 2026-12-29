@@ -88,7 +88,14 @@ final class PhoneSession: @unchecked Sendable {
         return total
     }
 
-    private static func homeLocation() throws -> URL {
+    static func devicesDirectory() throws -> URL {
+        try FileManager.default.url(
+            for: .applicationSupportDirectory, in: .userDomainMask,
+            appropriateFor: nil, create: true
+        ).appendingPathComponent("LastCorp-device", isDirectory: true)
+    }
+
+    private static func legacyHome() throws -> URL {
         try FileManager.default.url(
             for: .applicationSupportDirectory,
             in: .userDomainMask,
@@ -97,6 +104,14 @@ final class PhoneSession: @unchecked Sendable {
         )
         .appendingPathComponent("LastCorp", isDirectory: true)
         .appendingPathComponent("node", isDirectory: true)
+    }
+
+    private static func homeLocation() throws -> URL {
+        let directory = try devicesDirectory()
+        if FileManager.default.fileExists(atPath: directory.path) {
+            return directory.appendingPathComponent("node", isDirectory: true)
+        }
+        return try legacyHome()
     }
 
     static func homeURL() throws -> URL {
@@ -185,7 +200,12 @@ final class PhoneSession: @unchecked Sendable {
         try await core.run { [self] in
             let db = try opened()
             let rows = try Self.redacted { try db.listDatabases() }
-            return rows.first(where: { $0.name == Self.databaseName })?.id
+            if let named = rows.first(where: { $0.name == Self.databaseName }) { return named.id }
+            let list = try Self.devicesDirectory().appendingPathComponent("databases.json")
+            guard let data = try? Data(contentsOf: list),
+                  let databases = try? JSONDecoder().decode([LastDBDevice.Database].self, from: data),
+                  let first = databases.first, rows.contains(where: { $0.id == first.id }) else { return nil }
+            return first.id
         }
     }
 
@@ -268,27 +288,5 @@ final class PhoneSession: @unchecked Sendable {
             return "an error included a secret and was redacted"
         }
         return text
-    }
-}
-
-/// The setup of the Devices library works on this node.
-extension PhoneSession: DeviceNode {
-    func begin(seed: Data) async throws {
-        try await closeAndDeleteHome()
-        try PhoneSeedStore().save(seed)
-        try await open(seed: seed)
-    }
-
-    func register() async throws {
-        try await connect()
-    }
-
-    /// The database keeps the name this app looks for, whatever the Mac calls it.
-    func join(link: String, name: String?) async throws -> String {
-        try await join(link: link)
-    }
-
-    func sync() async throws {
-        _ = try await syncTick()
     }
 }

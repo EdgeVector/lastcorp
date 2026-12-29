@@ -87,7 +87,9 @@ final class AppModel: ObservableObject {
     private var firstConnect = false
     /// The setup of the code scanned in this run, until it is done. "Try again" goes on
     /// with it, so a lost connection does not cost the code.
-    private var setup: DeviceSetup?
+    private var setup: DeviceCode?
+    private var setupDevice: LastDBDevice?
+    private var setupComplete = false
     private var helloPresent = false
     private var proofWritten = false
     private var openAgent: String?
@@ -226,9 +228,10 @@ final class AppModel: ObservableObject {
         do {
             let decoded = try ConnectCode.decode(code)
             forget()
-            setup = DeviceSetup(code: decoded, node: session, patience: Self.accessWait) { [weak self] progress in
-                Task { @MainActor in self?.noteSetup(progress) }
-            }
+            await session.close()
+            setupDevice = LastDBDevice(app: "LastCorp", relayURL: PhoneSession.relayURL,
+                                       directory: try PhoneSession.devicesDirectory(), seedStore: PhoneSeedStore())
+            setup = decoded
         } catch {
             stopConnecting(error.localizedDescription)
             return
@@ -245,14 +248,22 @@ final class AppModel: ObservableObject {
     /// Open the node of the scanned code, join the conversations and wait for the Mac's
     /// grant. It can run again after a failure and goes on where it stopped.
     private func runSetup() async {
-        guard let setup else { return }
+        guard let setup, let setupDevice else { return }
         stage = .connecting
         connectError = ""
         lastError = ""
         let progress = noteProgress()
         defer { progress.cancel() }
         do {
-            database = try await setup.run().first
+            if !setupComplete {
+                database = try await setupDevice.connect(setup, patience: Self.accessWait) { [weak self] progress in
+                    Task { @MainActor in self?.noteSetup(progress) }
+                }.first?.id
+                setupComplete = true
+            }
+            try await setupDevice.close()
+            guard let seed = try PhoneSeedStore().load() else { throw PhoneError("The phone key is missing.") }
+            try await session.open(seed: seed)
             nodeKey = try await session.nodeKey()
         } catch let error as DeviceSetup.NoAccess {
             stopConnecting(error.problem
@@ -263,6 +274,7 @@ final class AppModel: ObservableObject {
             return
         }
         self.setup = nil
+        self.setupDevice = nil
         registrationPending = false
         registrationError = ""
         lastError = ""
@@ -283,6 +295,8 @@ final class AppModel: ObservableObject {
         ConnectedState.clear()
         database = nil
         setup = nil
+        setupDevice = nil
+        setupComplete = false
         nodeKey = ""
         role = ""
         chat = ChatState()
@@ -345,7 +359,12 @@ final class AppModel: ObservableObject {
     }
 
     private func discard() async {
+        try? await setupDevice?.close()
         try? await session.closeAndDeleteHome()
+        if let device = try? LastDBDevice(app: "LastCorp", relayURL: PhoneSession.relayURL,
+                                          directory: PhoneSession.devicesDirectory(), seedStore: PhoneSeedStore()) {
+            try? await device.disconnect()
+        }
         PhoneSeedStore().delete()
         forget()
         firstConnect = false
