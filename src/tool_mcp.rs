@@ -80,12 +80,12 @@ fn valid_id(id: &Value) -> bool {
 fn tool_catalog() -> Value {
     json!({"tools":[{
         "name":TOOL_NAME,
-        "description":"Call one LastCorp company tool as the current agent. Use the operation and JSON arguments in the company guide. Never repeat an uncertain effect without checking its outcome.",
+        "description":"Call one LastCorp company tool as the current agent. Use the operation and JSON arguments in the company guide. send {to, subject?, body, priority?, needs_answer?} requires \"needs_answer\": false when to is \"owner\"; questions to the owner use ask_owner. Never repeat an uncertain effect without checking its outcome.",
         "inputSchema":{
             "type":"object",
             "properties":{
                 "operation":{"type":"string","minLength":1},
-                "arguments":{"type":"object"}
+                "arguments":{"type":"object","description":"JSON arguments for the operation. send to \"owner\" requires \"needs_answer\": false; questions use ask_owner."}
             },
             "required":["operation","arguments"],
             "additionalProperties":false
@@ -196,7 +196,7 @@ pub async fn serve() -> io::Result<()> {
                             "protocolVersion":version,
                             "capabilities":{"tools":{"listChanged":false}},
                             "serverInfo":{"name":"lastcorp-scoped-tools","version":env!("CARGO_PKG_VERSION")},
-                            "instructions":"Use manage for company tools. Finish your turn after rest or leave. Verify external effects before repeating an interrupted call."
+                            "instructions":"Use manage for company tools. Finish your turn after rest or leave. Verify external effects before repeating an interrupted call. send {to, subject?, body, priority?, needs_answer?} requires \"needs_answer\": false when to is \"owner\"; questions to the owner use ask_owner."
                         }),
                     )
                 }

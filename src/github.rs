@@ -346,6 +346,50 @@ fn refused(what: &str, out: &Output) -> LastDbError {
     error(502, "github_refused", format!("{what} failed: {detail}"))
 }
 
+fn refused_push(out: &Output) -> LastDbError {
+    let stderr = out.stderr.trim();
+    let porcelain: String = out
+        .stdout
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut detail = String::new();
+    if !stderr.is_empty() {
+        detail.push_str(stderr);
+    }
+    if !porcelain.is_empty() {
+        if !detail.is_empty() {
+            detail.push('\n');
+        }
+        detail.push_str(&porcelain);
+    }
+    let detail: String = if detail.is_empty() {
+        "no output".into()
+    } else {
+        detail.chars().take(2000).collect()
+    };
+    error(502, "github_refused", format!("git push failed: {detail}"))
+}
+
+fn remote_head_names(stdout: &str) -> Vec<String> {
+    stdout
+        .lines()
+        .filter_map(|line| {
+            let (_, rref) = line.split_once('\t')?;
+            rref.trim()
+                .strip_prefix("refs/heads/")
+                .filter(|name| !name.is_empty())
+                .map(str::to_string)
+        })
+        .collect()
+}
+
+fn is_git_oid(value: &str) -> bool {
+    matches!(value.len(), 40 | 64) && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// A path the agent named must be inside its desk.
 fn inside(desk: &Path, raw: &str) -> Result<PathBuf, LastDbError> {
     let path = if Path::new(raw).is_absolute() {
@@ -464,6 +508,28 @@ pub async fn push(desk: &Path, args: &Value) -> Result<Value, LastDbError> {
         ));
     }
     let head = head.stdout.trim().to_string();
+    let remote_push_url = format!("https://github.com/{repo}.git");
+    let ls_heads = git(
+        &path,
+        &[
+            "ls-remote".into(),
+            "--heads".into(),
+            remote_push_url.clone(),
+        ],
+        Some(&token),
+    )
+    .await?;
+    if !ls_heads.ok {
+        return Err(refused("git ls-remote", &ls_heads));
+    }
+    let remote_heads = remote_head_names(&ls_heads.stdout);
+    if branch != "main" && branch != "master" && remote_heads.is_empty() {
+        return Err(error(
+            409,
+            "empty_repository",
+            "The remote repository has no base/default branch yet, so pushing a feature branch first would make it GitHub's default branch with no pull-request base.",
+        ));
+    }
     let scratch =
         std::env::temp_dir().join(format!("lastcorp-push-{}", uuid::Uuid::new_v4().simple()));
     std::fs::create_dir_all(&scratch).map_err(|e| error(500, "scratch", e.to_string()))?;
@@ -477,32 +543,115 @@ pub async fn push(desk: &Path, args: &Value) -> Result<Value, LastDbError> {
         if !init.ok {
             return Err(refused("git init", &init));
         }
-        let fetch = git(
+        let shallow_repo = git(
+            &path,
+            &["rev-parse".into(), "--is-shallow-repository".into()],
+            None,
+        )
+        .await?;
+        let mut fetch = vec![
+            "fetch".into(),
+            "--quiet".into(),
+            "--no-tags".into(),
+        ];
+        if shallow_repo.ok && shallow_repo.stdout.trim() == "true" {
+            let git_path = git(
+                &path,
+                &[
+                    "rev-parse".into(),
+                    "--git-path".into(),
+                    "shallow".into(),
+                ],
+                None,
+            )
+            .await?;
+            if git_path.ok {
+                let reported = PathBuf::from(git_path.stdout.trim());
+                let shallow_file = if reported.is_absolute() {
+                    reported
+                } else {
+                    path.join(reported)
+                };
+                if shallow_file.is_file() {
+                    std::fs::copy(&shallow_file, scratch.join("shallow"))
+                        .map_err(|e| error(500, "shallow", e.to_string()))?;
+                    fetch.push("--update-shallow".into());
+                }
+            }
+        }
+        fetch.push(path.display().to_string());
+        fetch.push(format!("refs/heads/{branch}:refs/heads/{branch}"));
+        let fetched = git(&scratch, &fetch, None).await?;
+        if !fetched.ok {
+            return Err(refused("git fetch from the desk", &fetched));
+        }
+        let scratch_head = git(
             &scratch,
             &[
-                "fetch".into(),
-                "--quiet".into(),
-                "--no-tags".into(),
-                path.display().to_string(),
-                format!("refs/heads/{branch}:refs/heads/{branch}"),
+                "rev-parse".into(),
+                "--verify".into(),
+                format!("refs/heads/{branch}"),
             ],
             None,
         )
         .await?;
-        if !fetch.ok {
-            return Err(refused("git fetch from the desk", &fetch));
+        if !scratch_head.ok || scratch_head.stdout.trim() != head {
+            return Err(error(
+                500,
+                "scratch_ref",
+                format!(
+                    "The scratch copy does not have {branch} at {head} after fetch from the desk (got {}). A shallow desk clone can make git fetch exit 0 while rejecting the shallow root; seed scratch/shallow and fetch with --update-shallow.",
+                    scratch_head.stdout.trim()
+                ),
+            ));
         }
         let force = args["force"].as_bool() == Some(true);
         let mut cmd = vec!["push".into(), "--porcelain".into()];
         if force {
-            cmd.push("--force-with-lease".into());
+            let tracking = git(
+                &path,
+                &[
+                    "rev-parse".into(),
+                    "--verify".into(),
+                    "--quiet".into(),
+                    format!("refs/remotes/origin/{branch}"),
+                ],
+                None,
+            )
+            .await?;
+            let expected_oid = tracking.stdout.trim();
+            if tracking.ok && is_git_oid(expected_oid) {
+                cmd.push(format!(
+                    "--force-with-lease=refs/heads/{branch}:{expected_oid}"
+                ));
+            } else if remote_heads.iter().any(|name| name == &branch) {
+                return Err(error(
+                    409,
+                    "missing_remote_lease",
+                    format!(
+                        "Force-push of `{branch}` needs a local remote-tracking lease. Fetch origin first (`git fetch origin {branch}:refs/remotes/origin/{branch}` or github_clone) so the remote lease is explicit."
+                    ),
+                ));
+            } else {
+                cmd.push(format!("--force-with-lease=refs/heads/{branch}:"));
+            }
         }
-        cmd.push(format!("https://github.com/{repo}.git"));
+        cmd.push(remote_push_url);
         cmd.push(format!("refs/heads/{branch}:refs/heads/{branch}"));
         let pushed = git(&scratch, &cmd, Some(&token)).await?;
         if !pushed.ok {
-            return Err(refused("git push", &pushed));
+            return Err(refused_push(&pushed));
         }
+        let _ = git(
+            &path,
+            &[
+                "update-ref".into(),
+                format!("refs/remotes/origin/{branch}"),
+                head.clone(),
+            ],
+            None,
+        )
+        .await;
         Ok(json!({"repo": repo, "branch": branch, "head": head, "pushed": true}))
     }
     .await;

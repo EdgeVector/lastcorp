@@ -16,7 +16,7 @@ use crate::time_util::{now_epoch_secs, parse_rfc3339_secs};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -142,27 +142,152 @@ pub fn env_number(name: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
+fn abandon_socket_dir(dir: &Path, socket: Option<&Path>) {
+    if let Some(socket) = socket {
+        let _ = std::fs::remove_file(socket);
+    }
+    let _ = std::fs::remove_dir(dir);
+}
+
+fn is_lc_tmp_dir_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("lc-") else {
+        return false;
+    };
+    rest.len() == 12 && rest.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Remove dead LastCorp control-socket folders under `root`. Live runtime sockets
+/// and live Claude/Grok turn directories (same `lc-<12 hex>` name, no `control.sock`)
+/// are left untouched.
+fn sweep_dead_socket_dirs(root: &Path) {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    // SAFETY: geteuid only returns this process's effective user id.
+    let uid = unsafe { libc::geteuid() };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !is_lc_tmp_dir_name(name) {
+            continue;
+        }
+        let entry_path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&entry_path) else {
+            continue;
+        };
+        if !meta.file_type().is_dir() || meta.uid() != uid {
+            continue;
+        }
+        let sock = entry_path.join("control.sock");
+        match std::fs::symlink_metadata(&sock) {
+            Ok(sock_meta) => {
+                if !sock_meta.file_type().is_socket() {
+                    continue;
+                }
+                match std::os::unix::net::UnixStream::connect(&sock) {
+                    Ok(_) => {}
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+                        ) =>
+                    {
+                        let _ = std::fs::remove_file(&sock);
+                        let _ = std::fs::remove_dir(&entry_path);
+                    }
+                    Err(_) => {}
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let stale = meta
+                    .modified()
+                    .ok()
+                    .and_then(|modified| modified.elapsed().ok())
+                    .is_some_and(|age| age > Duration::from_secs(2 * 3600));
+                if stale {
+                    let _ = std::fs::remove_dir(&entry_path);
+                }
+            }
+            Err(_) => {}
+        }
+    }
+}
+
+const fn bytes_contains(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let mut i = 0;
+    while i + needle.len() <= haystack.len() {
+        let mut j = 0;
+        while j < needle.len() && haystack[i + j] == needle[j] {
+            j += 1;
+        }
+        if j == needle.len() {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+pub(crate) fn tool_guide() -> String {
+    const SEND_LINE: &[u8] =
+        b"- send {to, subject?, body, priority?} : mail to an agent id, \"parent\" or \"owner\".";
+    const _: () = assert!(
+        bytes_contains(crate::tools::GUIDE.as_bytes(), SEND_LINE),
+        "tools::GUIDE must still contain the send line tool_guide replaces"
+    );
+    crate::tools::GUIDE.replace(
+        "- send {to, subject?, body, priority?} : mail to an agent id, \"parent\" or \"owner\".",
+        "- send {to, subject?, body, priority?, needs_answer?} : mail to an agent id, \"parent\" or \"owner\" (mail to \"owner\" requires \"needs_answer\": false; questions to the owner use ask_owner).",
+    )
+}
+
 impl Runtime {
+    pub fn cleanup_socket_dir(&self) {
+        let _ = std::fs::remove_file(&self.socket);
+        if let Some(dir) = self.socket.parent() {
+            let _ = std::fs::remove_dir(dir);
+        }
+    }
+
     pub async fn start(db: LastDbClient, router: Arc<Router>) -> Result<Arc<Self>, LastDbError> {
         use std::os::unix::fs::PermissionsExt;
+        sweep_dead_socket_dirs(Path::new("/tmp"));
         // /tmp, not TMPDIR: an app sandbox TMPDIR is too long for a socket path.
-        let dir = std::path::Path::new("/tmp").join(format!(
+        let dir = Path::new("/tmp").join(format!(
             "lc-{}",
             &uuid::Uuid::new_v4().simple().to_string()[..12]
         ));
         std::fs::create_dir_all(&dir).map_err(|e| error(500, "runtime_socket", e.to_string()))?;
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
-            .map_err(|e| error(500, "runtime_socket", e.to_string()))?;
+        if let Err(e) = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)) {
+            abandon_socket_dir(&dir, None);
+            return Err(error(500, "runtime_socket", e.to_string()));
+        }
         let dir = dir.canonicalize().unwrap_or(dir);
         let socket = dir.join("control.sock");
-        let listener =
-            UnixListener::bind(&socket).map_err(|e| error(500, "runtime_socket", e.to_string()))?;
-        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| error(500, "runtime_socket", e.to_string()))?;
-        let tool_bin = crate::provider_host::startup_executable()
-            .map_err(|e| error(500, "runtime_binary", e))?
-            .display()
-            .to_string();
+        let listener = match UnixListener::bind(&socket) {
+            Ok(listener) => listener,
+            Err(e) => {
+                abandon_socket_dir(&dir, Some(&socket));
+                return Err(error(500, "runtime_socket", e.to_string()));
+            }
+        };
+        if let Err(e) = std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)) {
+            abandon_socket_dir(&dir, Some(&socket));
+            return Err(error(500, "runtime_socket", e.to_string()));
+        }
+        let tool_bin = match crate::provider_host::startup_executable() {
+            Ok(path) => path.display().to_string(),
+            Err(e) => {
+                abandon_socket_dir(&dir, Some(&socket));
+                return Err(error(500, "runtime_binary", e));
+            }
+        };
         let places =
             (env_number("LASTCORP_MAX_ACTIVE", MAX_ACTIVE as u64) as usize).min(MAX_ACTIVE);
         let runtime = Arc::new(Self {
@@ -195,7 +320,10 @@ impl Runtime {
             failures: Default::default(),
             told_failure: Default::default(),
         });
-        company::ensure_ceo(&runtime.db).await?;
+        if let Err(e) = company::ensure_ceo(&runtime.db).await {
+            runtime.cleanup_socket_dir();
+            return Err(e);
+        }
         let listen = runtime.clone();
         tokio::spawn(async move { listen.listen(listener).await });
         let waker = runtime.clone();
@@ -1238,6 +1366,7 @@ Create deliverables with save_file. For binary or long files use publish_file on
 {asking}\
 Call company tools with the LastCorp MCP tool `manage`, passing operation and arguments. For example:\n\
   {{\"operation\":\"send\",\"arguments\":{{\"to\":\"owner\",\"subject\":\"Status\",\"body\":\"...\",\"needs_answer\":false}}}}\n\
+send to \"owner\" requires \"needs_answer\": false; questions to the owner use ask_owner.\n\
 Tools:\n{guide}\n\
 Apps you can call with the `app` tool: {apps}.\n\
 {reach}\n\n\
@@ -1254,7 +1383,7 @@ Apps you can call with the `app` tool: {apps}.\n\
             asking = DECIDE,
             reach = reach(),
             instructions = agent.instructions,
-            guide = crate::tools::GUIDE,
+            guide = tool_guide(),
             apps = if apps.is_empty() { "none".to_string() } else { apps.join(", ") },
             alarms = if alarms.is_empty() { "(none)\n".to_string() } else { alarms },
             notes = if note_text.is_empty() { "(none yet)\n".to_string() } else { note_text },
@@ -1356,6 +1485,12 @@ Apps you can call with the `app` tool: {apps}.\n\
     }
 }
 
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        self.cleanup_socket_dir();
+    }
+}
+
 /// Every agent, worker or employee, looks up what the owner already decided before it asks.
 /// Every agent decides what it can. The `ask_owner` tool enforces the look-up.
 const DECIDE: &str = "\
@@ -1450,7 +1585,7 @@ pub async fn tool_client(args: &[String]) -> Result<Value, LastDbError> {
         )
     })?;
     if operation == "help" || operation == "--help" {
-        return Ok(json!({"guide": crate::tools::GUIDE}));
+        return Ok(json!({"guide": tool_guide()}));
     }
     let mut bytes = Vec::new();
     tokio::io::stdin()
