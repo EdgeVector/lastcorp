@@ -149,55 +149,6 @@ fn abandon_socket_dir(dir: &Path, socket: Option<&Path>) {
     let _ = std::fs::remove_dir(dir);
 }
 
-fn is_lc_tmp_dir_name(name: &str) -> bool {
-    let Some(rest) = name.strip_prefix("lc-") else {
-        return false;
-    };
-    rest.len() == 12 && rest.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-/// Remove dead LastCorp control-socket folders under `root`. Live runtime sockets
-/// and live Claude/Grok turn directories (same `lc-<12 hex>` name, no `control.sock`)
-/// are left untouched.
-fn sweep_dead_socket_dirs(root: &Path) {
-    use std::os::unix::fs::{FileTypeExt, MetadataExt};
-    let Ok(entries) = std::fs::read_dir(root) else {
-        return;
-    };
-    // SAFETY: geteuid only returns this process's effective user id.
-    let uid = unsafe { libc::geteuid() };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        if !is_lc_tmp_dir_name(name) {
-            continue;
-        }
-        let entry_path = entry.path();
-        let Ok(meta) = std::fs::symlink_metadata(&entry_path) else {
-            continue;
-        };
-        if !meta.file_type().is_dir() || meta.uid() != uid {
-            continue;
-        }
-        let sock = entry_path.join("control.sock");
-        if let Ok(sock_meta) = std::fs::symlink_metadata(&sock) {
-            if !sock_meta.file_type().is_socket() {
-                continue;
-            }
-            match std::os::unix::net::UnixStream::connect(&sock) {
-                Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
-                    let _ = std::fs::remove_file(&sock);
-                    let _ = std::fs::remove_dir(&entry_path);
-                }
-                Err(_) => {}
-            }
-        }
-    }
-}
-
 const fn bytes_contains(haystack: &[u8], needle: &[u8]) -> bool {
     if needle.is_empty() {
         return true;
@@ -239,13 +190,12 @@ impl Runtime {
 
     pub async fn start(db: LastDbClient, router: Arc<Router>) -> Result<Arc<Self>, LastDbError> {
         use std::os::unix::fs::PermissionsExt;
-        sweep_dead_socket_dirs(Path::new("/tmp"));
         // /tmp, not TMPDIR: an app sandbox TMPDIR is too long for a socket path.
         let dir = Path::new("/tmp").join(format!(
             "lc-{}",
             &uuid::Uuid::new_v4().simple().to_string()[..12]
         ));
-        std::fs::create_dir_all(&dir).map_err(|e| error(500, "runtime_socket", e.to_string()))?;
+        std::fs::create_dir(&dir).map_err(|e| error(500, "runtime_socket", e.to_string()))?;
         if let Err(e) = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)) {
             abandon_socket_dir(&dir, None);
             return Err(error(500, "runtime_socket", e.to_string()));
@@ -255,7 +205,7 @@ impl Runtime {
         let listener = match UnixListener::bind(&socket) {
             Ok(listener) => listener,
             Err(e) => {
-                abandon_socket_dir(&dir, Some(&socket));
+                abandon_socket_dir(&dir, None);
                 return Err(error(500, "runtime_socket", e.to_string()));
             }
         };
