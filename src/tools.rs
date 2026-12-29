@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 pub const GUIDE: &str = "\
 - whoami {} : your own record.
-- agents {} : everyone in the company.
+- agents {include_left?, limit?} : everyone in the company, and how many finished workers were left out (left_workers). include_left: true includes the newest workers that left (limit default 100, at most 200).
 - inspect {id} : one agent, with its notes and latest mail.
 - spawn {name, short_name, instructions, card?, desk?, employee?, wake?} : start a new agent under you; it starts working at once. short_name is what the owner's phone lists it as: 1 to 18 characters, plain words for its role, different from every other agent's. employee: true hires a permanent employee: instructions are its responsibilities, and it wakes up regularly (wake, default \"every 4h\") to ask what it can do next. Default false starts a worker for one job, which leaves when the job is done. An employee names the card on its board that the worker is for, and the card moves to Doing; several workers may share one card, and helpers of a worker are on the same card. desk: \"own\" (default, a new empty directory) or \"mine\" (share your desk).
 - assign {id, responsibilities?, wake?, short_name?} : change an employee under you, or the short_name of any agent under you. responsibilities replaces the whole text and is mailed to it. wake is how often it wakes up by itself (\"every 2h\", \"every day 9am\"), or \"off\" to give it a break: it then works only when mail arrives. New responsibilities or a new wake end a break. The first agent also assigns its own.
@@ -164,29 +164,73 @@ pub async fn handle(
     match op {
         "whoami" => Ok(agent.view()),
         "agents" => {
+            // Keep 16 KiB headroom below the 256 KiB native wire and MCP stdio frame limits,
+            // counting JSON string escaping when the native reply is embedded in MCP text.
+            const AGENTS_BYTE_BUDGET: usize = 240 * 1024;
+            let include_left = args["include_left"].as_bool().unwrap_or(false);
+            let max_left = limit(args, 100, 200);
+            let all_agents = company::list_agents(db).await?;
             let active = rt.active().await;
-            let list: Vec<Value> = company::list_agents(db)
-                .await?
-                .iter()
-                .map(|a| {
-                    let summary: String = a.summary.chars().take(300).collect();
-                    let result_truncated = a
-                        .result
-                        .as_ref()
-                        .is_some_and(|result| result.chars().count() > 300);
-                    let result = a
-                        .result
-                        .as_ref()
-                        .map(|result| result.chars().take(300).collect::<String>());
-                    json!({"id": a.id, "name": a.name, "short_name": a.short_name,
-                        "parent": a.parent, "state": a.state,
-                        "in_turn": active.contains(&a.id), "summary": summary, "result": result,
-                        "result_truncated": result_truncated,
-                        "employee": a.is_employee(), "on_break": a.on_break,
-                        "wake": a.wake().map(|w| w.when.as_str())})
-                })
-                .collect();
-            Ok(json!({"agents": list}))
+            let wire_cost = |v: &Value| -> usize {
+                let raw = v.to_string();
+                raw.len() + raw.bytes().filter(|&b| b == b'"' || b == b'\\').count() + 1
+            };
+            let entry_of = |a: &company::Agent| -> Value {
+                let summary: String = a.summary.chars().take(300).collect();
+                let result_truncated = a
+                    .result
+                    .as_ref()
+                    .is_some_and(|result| result.chars().count() > 300);
+                let result = a
+                    .result
+                    .as_ref()
+                    .map(|result| result.chars().take(300).collect::<String>());
+                json!({"id": a.id, "name": a.name, "short_name": a.short_name,
+                    "parent": a.parent, "state": a.state,
+                    "in_turn": active.contains(&a.id), "summary": summary, "result": result,
+                    "result_truncated": result_truncated,
+                    "employee": a.is_employee(), "on_break": a.on_break,
+                    "wake": a.wake().map(|w| w.when.as_str())})
+            };
+            let mut entries: Vec<Option<Value>> = Vec::with_capacity(all_agents.len());
+            let mut left_worker_indices: Vec<usize> = Vec::new();
+            let mut used_bytes: usize = 0;
+            for (idx, a) in all_agents.iter().enumerate() {
+                if a.state != LEFT || a.is_employee() {
+                    let v = entry_of(a);
+                    used_bytes = used_bytes.saturating_add(wire_cost(&v));
+                    entries.push(Some(v));
+                } else {
+                    left_worker_indices.push(idx);
+                    entries.push(None);
+                }
+            }
+            let total_left_workers = left_worker_indices.len();
+            let mut included_left_count = 0usize;
+            if include_left {
+                left_worker_indices.sort_by(|&i, &j| {
+                    let a = &all_agents[i];
+                    let b = &all_agents[j];
+                    (&b.updated_at, &b.created_at, &b.id).cmp(&(
+                        &a.updated_at,
+                        &a.created_at,
+                        &a.id,
+                    ))
+                });
+                for idx in left_worker_indices.into_iter().take(max_left) {
+                    let v = entry_of(&all_agents[idx]);
+                    let cost = wire_cost(&v);
+                    if used_bytes.saturating_add(cost) > AGENTS_BYTE_BUDGET {
+                        break;
+                    }
+                    used_bytes += cost;
+                    entries[idx] = Some(v);
+                    included_left_count += 1;
+                }
+            }
+            let list: Vec<Value> = entries.into_iter().flatten().collect();
+            let omitted_count = total_left_workers - included_left_count;
+            Ok(json!({"agents": list, "left_workers": omitted_count}))
         }
         "inspect" => {
             let id = text(args, "id", 64)?;
