@@ -559,6 +559,7 @@ pub async fn stop_tree(db: &LastDbClient, id: &str, by: &str) -> Result<Vec<Stri
             stopped.push(target);
         }
     }
+    crate::work::agents_left(db, &stopped);
     Ok(stopped)
 }
 
