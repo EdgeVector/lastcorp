@@ -182,21 +182,18 @@ fn sweep_dead_socket_dirs(root: &Path) {
             continue;
         }
         let sock = entry_path.join("control.sock");
-        match std::fs::symlink_metadata(&sock) {
-            Ok(sock_meta) => {
-                if !sock_meta.file_type().is_socket() {
-                    continue;
-                }
-                match std::os::unix::net::UnixStream::connect(&sock) {
-                    Ok(_) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
-                        let _ = std::fs::remove_file(&sock);
-                        let _ = std::fs::remove_dir(&entry_path);
-                    }
-                    Err(_) => {}
-                }
+        if let Ok(sock_meta) = std::fs::symlink_metadata(&sock) {
+            if !sock_meta.file_type().is_socket() {
+                continue;
             }
-            Err(_) => {}
+            match std::os::unix::net::UnixStream::connect(&sock) {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+                    let _ = std::fs::remove_file(&sock);
+                    let _ = std::fs::remove_dir(&entry_path);
+                }
+                Err(_) => {}
+            }
         }
     }
 }
