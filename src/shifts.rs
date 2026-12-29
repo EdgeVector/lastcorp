@@ -12,7 +12,6 @@ use crate::agent_role::AgentRole;
 use crate::company::{self, error, Agent, Alarm, Mail, LEFT, RESTING, WORKING};
 use crate::lastdb::{LastDbClient, LastDbError};
 use crate::router::AgentRouter as Router;
-use crate::schemas::{SCHEMA_AGENT_DOC, SCHEMA_COMM_MESSAGE};
 use crate::time_util::{now_epoch_secs, parse_rfc3339_secs};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -23,6 +22,8 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{watch, Mutex, Notify, Semaphore};
+
+mod roster;
 
 const MAX_WIRE_BYTES: u64 = 64 * 1024;
 const MAX_REPLY_BYTES: usize = 256 * 1024;
@@ -93,7 +94,6 @@ pub struct Runtime {
     tool_bin: String,
     turns: Mutex<HashMap<String, Turn>>,
     dirty: Mutex<HashSet<String>>,
-    all_dirty: Mutex<bool>,
     continues: Mutex<HashMap<String, u32>>,
     wake: Notify,
     slots: Arc<Semaphore>,
@@ -103,9 +103,8 @@ pub struct Runtime {
     owner_slot: Arc<Semaphore>,
     /// Agents that would start a turn now but found every slot taken.
     waiting: Mutex<HashSet<String>>,
-    own_cursor: Mutex<Option<u64>>,
-    /// The agents as the last tick listed them. Read again after an agent record changed.
-    roster: Mutex<Option<Vec<Agent>>>,
+    roster: tokio::sync::OnceCell<Mutex<roster::Roster>>,
+    pub sidebar: crate::web::sidebar::Badges,
     watch_cursor: Mutex<Option<u64>>,
     /// The secretary's verdict on each unread message it has sorted, by message id.
     verdicts: Mutex<HashMap<String, crate::secretary::Decision>>,
@@ -175,15 +174,14 @@ impl Runtime {
             tool_bin,
             turns: Mutex::new(HashMap::new()),
             dirty: Mutex::new(HashSet::new()),
-            all_dirty: Mutex::new(true),
             continues: Mutex::new(HashMap::new()),
             wake: Notify::new(),
             slots: Arc::new(Semaphore::new(places)),
             for_workers: places.saturating_sub(FOR_EMPLOYEES).max(1),
             owner_slot: Arc::new(Semaphore::new(1)),
             waiting: Mutex::new(HashSet::new()),
-            own_cursor: Mutex::new(None),
-            roster: Mutex::new(None),
+            roster: Default::default(),
+            sidebar: Default::default(),
             watch_cursor: Mutex::new(None),
             verdicts: Mutex::new(HashMap::new()),
             lookups: Default::default(),
@@ -379,62 +377,12 @@ impl Runtime {
         }
     }
 
-    /// Mark the inboxes written since the last tick, from the change list of our own schemas.
-    /// True when an agent record may have been written.
-    async fn read_own_changes(&self) -> bool {
-        let schemas = [SCHEMA_COMM_MESSAGE, SCHEMA_AGENT_DOC];
-        let mut cursor = self.own_cursor.lock().await;
-        let after = cursor.unwrap_or(0);
-        let reply = match self.db.changes(after, Some(&schemas), 500).await {
-            Ok(reply) => reply,
-            Err(_) => {
-                *self.all_dirty.lock().await = true;
-                self.chat.note_all();
-                return true;
-            }
-        };
-        if cursor.is_none() || reply.gap {
-            *self.all_dirty.lock().await = true;
-            self.chat.note_all();
-            *cursor = Some(reply.head);
-            return true;
-        }
-        let mut agents_changed = false;
-        let mut dirty = self.dirty.lock().await;
-        for change in &reply.changes {
-            if change.schema == SCHEMA_COMM_MESSAGE {
-                if let Some(hash) = &change.key.hash {
-                    dirty.insert(hash.clone());
-                    if !change.deleted {
-                        self.chat.note_mail(hash, change.key.range.as_deref());
-                    }
-                }
-            } else if change.schema == SCHEMA_AGENT_DOC {
-                let (hash, range) = (change.key.hash.as_deref(), change.key.range.as_deref());
-                if !change.deleted && crate::files::is_entry_key(hash, range) {
-                    self.chat.note_files();
-                }
-                // Notes, files and the charter live in the same schema and are not agents.
-                agents_changed |= company::may_be_agent_key(hash, range);
-            }
-        }
-        *cursor = Some(reply.through);
-        if agents_changed {
-            self.chat.note_agents();
-        }
-        agents_changed
-    }
-
     async fn tick(self: &Arc<Self>) -> Result<(), LastDbError> {
-        // Taken out, so that a failed read leaves nothing and the next tick reads again.
-        let known = self.roster.lock().await.take();
-        let changed = self.read_own_changes().await;
-        let mut agents = match known {
-            Some(agents) if !changed => agents,
-            _ => company::list_agents(&self.db).await?,
-        };
-        self.fire_alarms(&mut agents).await;
-        *self.roster.lock().await = Some(agents.clone());
+        let everyone = self.read_own_changes().await?;
+        let active = self.active().await;
+        let mut agents = self.scheduled_agents(&active).await?;
+        let alarms = self.fire_alarms(&mut agents).await;
+        self.publish_alarms(&alarms).await?;
         self.deliver_watches(&agents).await;
         {
             // An agent that left does not fail any more. The owner hears about failures again
@@ -446,12 +394,11 @@ impl Runtime {
                     .store(false, std::sync::atomic::Ordering::SeqCst);
             }
         }
-        let everyone = std::mem::take(&mut *self.all_dirty.lock().await);
         let dirty: HashSet<String> = std::mem::take(&mut *self.dirty.lock().await);
         let mut retry = HashSet::new();
         let mut waiting = HashSet::new();
         let active = self.active().await;
-        take_turns(&mut agents, |id| active.contains(id));
+        self.take_turns(&mut agents, &active).await?;
         let mut workers = agents
             .iter()
             .filter(|a| !a.is_employee() && active.contains(&a.id))
@@ -459,6 +406,28 @@ impl Runtime {
         for agent in agents {
             let check = everyone || dirty.contains(&agent.id);
             let mut turns = self.turns.lock().await;
+            // Only this loop starts turns. A turn can finish during the read,
+            // in which case its completion already requests another tick.
+            let unread = if check
+                && turns.get(&agent.id).is_some_and(|turn| {
+                    !turn.interrupted && (agent.state != LEFT || turn.left_itself)
+                }) {
+                drop(turns);
+                let mail = company::unread_mail(&self.db, &agent.id, 50).await;
+                turns = self.turns.lock().await;
+                if !turns.contains_key(&agent.id) {
+                    continue;
+                }
+                match mail {
+                    Ok(mail) => mail,
+                    Err(_) => {
+                        retry.insert(agent.id.clone());
+                        continue;
+                    }
+                }
+            } else {
+                Vec::new()
+            };
             if let Some(turn) = turns.get_mut(&agent.id) {
                 if agent.state == LEFT && !turn.left_itself {
                     turn.stopped = true;
@@ -475,9 +444,6 @@ impl Runtime {
                     };
                     let mut interrupt = false;
                     if check {
-                        let unread = company::unread_mail(&self.db, &agent.id, 50)
-                            .await
-                            .unwrap_or_default();
                         let new: Vec<&company::Mail> = unread
                             .iter()
                             .filter(|m| !turn.batch.contains(&m.id))
@@ -632,7 +598,8 @@ impl Runtime {
         Ok(())
     }
 
-    async fn fire_alarms(&self, agents: &mut [Agent]) {
+    async fn fire_alarms(&self, agents: &mut [Agent]) -> Vec<Agent> {
+        let mut changed = Vec::new();
         let now = now_epoch_secs();
         let active = self.active().await;
         for agent in agents.iter_mut().filter(|a| a.state != LEFT) {
@@ -676,6 +643,7 @@ impl Runtime {
             })
             .await;
             if let Ok(updated) = updated {
+                changed.push(updated.clone());
                 *agent = updated;
                 for alarm in due {
                     if alarm.id == company::WAKE && busy {
@@ -702,6 +670,7 @@ impl Runtime {
                 self.dirty.lock().await.insert(agent.id.clone());
             }
         }
+        changed
     }
 
     async fn deliver_watches(&self, agents: &[Agent]) {
@@ -1162,10 +1131,10 @@ impl Runtime {
         let notes = company::recent_notes(&self.db, &agent.id, 25)
             .await
             .unwrap_or_default();
-        let agents = company::list_agents(&self.db).await.unwrap_or_default();
+        let (agents, _) = self.active_roster().await.unwrap_or_default();
         let parent = agent.parent.clone().unwrap_or_else(|| "the owner".into());
         let mut team = String::new();
-        for a in agents.iter().filter(|a| a.state != LEFT).take(60) {
+        for a in agents.iter().take(60) {
             let rel = if Some(&a.id) == agent.parent.as_ref() {
                 " (your parent)"
             } else if a.parent.as_deref() == Some(agent.id.as_str()) {
@@ -1385,39 +1354,6 @@ Apps you can call with the `app` tool: {apps}.\n\
         let cards = crate::board::hand_over(&self.db, &stopped, by).await?;
         Ok(json!({"stopped": stopped, "cards_moved": cards}))
     }
-}
-
-/// The order in which agents get a free place: employees first, then the workers of whoever has
-/// the fewest running, so that one employee with many workers does not hold up the others. A
-/// helper of a worker counts for the employee above them.
-fn take_turns(agents: &mut [Agent], running: impl Fn(&str) -> bool) {
-    let mut ahead: HashMap<String, usize> = HashMap::new();
-    let mut place: HashMap<String, usize> = HashMap::new();
-    for waits in [false, true] {
-        for a in agents.iter().filter(|a| !a.is_employee()) {
-            if running(&a.id) == waits || waits && a.state != WORKING {
-                continue;
-            }
-            let n = ahead.entry(employee_of(agents, a)).or_default();
-            *n += 1;
-            if waits {
-                place.insert(a.id.clone(), *n);
-            }
-        }
-    }
-    agents.sort_by_key(|a| (!a.is_employee(), place.get(&a.id).copied().unwrap_or(0)));
-}
-
-/// The nearest employee above a worker.
-fn employee_of(agents: &[Agent], worker: &Agent) -> String {
-    let mut above = worker.parent.as_deref();
-    while let Some(a) = above.and_then(|id| agents.iter().find(|a| a.id == id)) {
-        if a.is_employee() {
-            return a.id.clone();
-        }
-        above = a.parent.as_deref();
-    }
-    String::new()
 }
 
 /// Every agent, worker or employee, looks up what the owner already decided before it asks.

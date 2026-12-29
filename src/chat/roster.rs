@@ -121,7 +121,8 @@ impl Bridge {
         self.sync_roster(st, None).await?;
         let stale: Vec<(String, Status)> = st
             .agents
-            .iter()
+            .as_deref()
+            .into_iter()
             .flatten()
             .map(|a| (a.id.clone(), selected_status(a, Some(live))))
             .filter(|(id, want)| st.status.get(id) != Some(want))

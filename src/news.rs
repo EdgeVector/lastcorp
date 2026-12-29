@@ -72,11 +72,15 @@ async fn look(rt: &Runtime) -> Result<(), LastDbError> {
     else {
         return Ok(());
     };
-    let agents = company::list_agents(&rt.db).await?;
+    let (agents, _) = rt.active_roster().await?;
     // A first agent on a break means that the owner paused the company. It catches up later.
-    let Some(first) = agents
-        .iter()
-        .find(|a| a.parent.is_none() && a.state != company::LEFT && !a.on_break)
+    let Some(root) = agents.iter().find(|a| a.parent.is_none()) else {
+        return Ok(());
+    };
+    // Check the pause and the last delivery directly before gathering news.
+    let Some((first, _)) = company::read_agent(&rt.db, &root.id)
+        .await?
+        .filter(|(a, _)| a.parent.is_none() && a.state != company::LEFT && !a.on_break)
     else {
         return Ok(());
     };

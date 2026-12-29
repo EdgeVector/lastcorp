@@ -10,6 +10,8 @@ mod deps;
 mod feedback;
 mod files;
 mod github;
+#[cfg(target_os = "macos")]
+mod interactive;
 mod lastdb;
 mod live;
 mod log_prune;
@@ -114,9 +116,8 @@ fn requested_help(args: &[String]) -> Option<&'static str> {
     }
 }
 
-#[tokio::main]
-async fn main() {
-    if let Err(e) = run().await {
+fn main() {
+    if let Err(e) = start() {
         // One readable line, not a debug dump: `lastcorp: <code>: <message>`.
         match e.downcast_ref::<LastDbError>() {
             Some(e) => eprintln!("lastcorp: {}: {}", e.code, e.message),
@@ -124,6 +125,19 @@ async fn main() {
         }
         std::process::exit(1);
     }
+}
+
+fn start() -> Result<(), Box<dyn std::error::Error>> {
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    #[cfg(target_os = "macos")]
+    if supervised() && env::args_os().nth(1).is_none_or(|cmd| cmd == "serve") {
+        interactive::background_workers(&mut builder);
+    }
+    builder.enable_all().build()?.block_on(run())
+}
+
+fn supervised() -> bool {
+    env::var("LAST_CORP_SUPERVISED").ok().as_deref() == Some("1")
 }
 
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -492,14 +506,18 @@ async fn serve(db: LastDbClient, args: &[String]) -> Result<(), Box<dyn std::err
     log_prune::spawn(db.clone());
     spawn_rollover_watchdog(db.socket_path(), pid_file);
     println!("LastCorp is live at http://127.0.0.1:{port}");
-    axum::serve(listener, web::build_router(runtime, port)).await?;
+    let page = web::build_router(runtime, port);
+    #[cfg(target_os = "macos")]
+    interactive::serve(listener, page).await?;
+    #[cfg(not(target_os = "macos"))]
+    axum::serve(listener, page).await?;
     Ok(())
 }
 
 /// Exit when the LastDB socket goes away or (under a supervisor) a new release is installed,
 /// so the supervisor starts the right binary. Agents resume from their records.
 fn spawn_rollover_watchdog(socket_path: String, pid_file: std::path::PathBuf) {
-    let supervised = env::var("LAST_CORP_SUPERVISED").ok().as_deref() == Some("1");
+    let supervised = supervised();
     let boot_source = provider_host::startup_executable()
         .ok()
         .and_then(|p| p.parent().and_then(|d| d.parent()).map(|s| s.to_path_buf()));

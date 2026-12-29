@@ -24,7 +24,7 @@ pub const OWNER: &str = "owner";
 /// The most bytes of one message that the owner writes.
 pub const OWNER_MAIL_BYTES: usize = 60_000;
 pub const CEO: &str = "ceo";
-const AGENT_PREFIX: &str = "agent/";
+pub(crate) const AGENT_PREFIX: &str = "agent/";
 const NOTE_PREFIX: &str = "note/";
 const CHARTER: &str = "charter";
 
@@ -310,6 +310,28 @@ pub async fn first_writer(db: &LastDbClient) -> Result<Option<String>, LastDbErr
 /// Whether a written AgentDoc key can be an agent's record. A key without both parts may be.
 pub fn may_be_agent_key(hash: Option<&str>, range: Option<&str>) -> bool {
     hash.is_none_or(|h| h == COMPANY) && range.is_none_or(|r| r.starts_with(AGENT_PREFIX))
+}
+
+/// Resolve changed keys in one batch, including deletes that may already have been
+/// followed by a new record. Missing rows are absent, as in a fresh listing.
+pub(crate) async fn changed_agents(
+    db: &LastDbClient,
+    ids: &std::collections::HashSet<&str>,
+) -> Result<Vec<Agent>, LastDbError> {
+    let ranges: Vec<_> = ids.iter().map(|id| format!("{AGENT_PREFIX}{id}")).collect();
+    let keys: Vec<_> = ranges
+        .iter()
+        .map(|key| (SCHEMA_AGENT_DOC, COMPANY, Some(key.as_str())))
+        .collect();
+    let rows = db.read_keys(&keys).await?;
+    if rows.len() != keys.len() {
+        return Err(error(500, "agent_batch", "Incomplete agent read"));
+    }
+    Ok(rows
+        .iter()
+        .flatten()
+        .filter_map(|row| agent_from(row).ok())
+        .collect())
 }
 
 pub async fn list_agents(db: &LastDbClient) -> Result<Vec<Agent>, LastDbError> {
