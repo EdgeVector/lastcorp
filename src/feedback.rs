@@ -531,15 +531,17 @@ fn accept_checksum_subwindow(
     w: usize,
     win_len: usize,
     structured: bool,
-    total_clause_hits: usize,
-) -> Option<(usize, usize, usize)> {
-    let n = indices.len();
+    has_internal_break: bool,
+) -> Option<(usize, usize, usize, usize)> {
     let sub = &indices[w..w + win_len];
     if !has_valid_bip39_checksum(sub) {
         return None;
     }
     let prose_hits = count_prose_bip39(sub);
     let clause_hits = count_clause_bip39(sub);
+    if !structured && has_internal_break && clause_hits > 0 {
+        return None;
+    }
     let edge_clause = is_clause_bip39_idx(sub[0]) || is_clause_bip39_idx(sub[win_len - 1]);
     let edge_prose_count =
         usize::from(is_prose_bip39_idx(sub[0])) + usize::from(is_prose_bip39_idx(sub[win_len - 1]));
@@ -550,15 +552,23 @@ fn accept_checksum_subwindow(
         } else {
             prose_hits <= 2 && clause_hits <= 1 && !edge_clause && !(prose_hits == 2 && edge_prose)
         }
+    } else if win_len == 15 {
+        if structured {
+            prose_hits <= 2 && clause_hits <= 1 && !edge_clause
+        } else {
+            prose_hits <= 2 && clause_hits <= 1 && !edge_clause && !(prose_hits == 2 && edge_prose)
+        }
     } else if structured {
         prose_hits <= 2 && clause_hits <= 1 && !edge_clause
     } else {
-        clause_hits == 0
-            && prose_hits <= 1
-            && !edge_prose
-            && (total_clause_hits < 2 || (prose_hits == 0 && (w == 0 || w + win_len == n)))
+        prose_hits <= 1 && !edge_prose
     };
-    ok.then_some((clause_hits, prose_hits, edge_prose_count))
+    ok.then_some((
+        usize::from(!structured),
+        clause_hits,
+        prose_hits,
+        edge_prose_count,
+    ))
 }
 
 fn find_bip39_subwindows(
@@ -575,7 +585,13 @@ fn find_bip39_subwindows(
             || (sep_breaks.get(start).copied().unwrap_or(false)
                 && sep_breaks.get(end).copied().unwrap_or(false))
     };
-    let total_clause_hits = count_clause_bip39(indices);
+    let has_mixed_internal_break = |start: usize, end: usize| -> bool {
+        if is_array || end <= start + 1 || sep_breaks.len() < end {
+            return false;
+        }
+        let inner = &sep_breaks[start + 1..end];
+        inner.iter().any(|&b| b) && !inner.iter().all(|&b| b)
+    };
     let mut covered = vec![false; n];
     let mut ranges: Vec<(usize, usize)> = Vec::new();
 
@@ -594,7 +610,7 @@ fn find_bip39_subwindows(
                 w,
                 win_len,
                 is_structured(w, w + win_len),
-                total_clause_hits,
+                has_mixed_internal_break(w, w + win_len),
             ) {
                 let mut best_w = w;
                 let max_overlap = (w + win_len).min(n - win_len + 1);
@@ -607,7 +623,7 @@ fn find_bip39_subwindows(
                         probe,
                         win_len,
                         is_structured(probe, probe + win_len),
-                        total_clause_hits,
+                        has_mixed_internal_break(probe, probe + win_len),
                     ) {
                         if score < best_score {
                             best_w = probe;
@@ -695,9 +711,13 @@ fn find_bip39_subwindows(
                 ranges.push((s_idx, e_idx));
                 w = e_idx;
             } else {
-                let allowed = prose_hits == 0
-                    && (is_structured(w, w + win_len)
-                        || ((w == 0 || w + win_len == n) && total_clause_hits <= 2));
+                let left_bound = w == 0
+                    || sep_breaks.get(w).copied().unwrap_or(false)
+                    || is_prose_bip39_idx(indices[w - 1]);
+                let right_bound = w + win_len == n
+                    || sep_breaks.get(w + win_len).copied().unwrap_or(false)
+                    || is_prose_bip39_idx(indices[w + win_len]);
+                let allowed = prose_hits == 0 && (is_array || (left_bound && right_bound));
                 if !allowed {
                     w += 1;
                     continue;
