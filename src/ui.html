@@ -171,6 +171,8 @@
   #topName { font-weight:700; font-size:16px; letter-spacing:-.01em; }
   #topLine { font-size:12px; color:var(--muted); }
   #topLine.on { color:var(--ink); font-weight:600; }
+  #chatSync { padding:5px 18px; font-size:12px; color:var(--muted); }
+  #chatSync button { font-size:12px; padding:2px 8px; margin-left:8px; }
   #talkWrap { flex:1; min-height:0; position:relative; }
   #talk { height:100%; overflow:auto; padding:22px max(34px, calc((100% - 860px) / 2)); display:flex; flex-direction:column; gap:12px; }
   #talk:focus-visible { outline:2px solid var(--teal); outline-offset:-2px; }
@@ -443,13 +445,11 @@ if (location.pathname === "/settings") {
 let lastTab = "chat";
 try { if (localStorage.getItem("tab") === "board") lastTab = "board"; } catch (e) { /* no storage: start with the conversation */ }
 function openAgent(id, tab) {
-  const a = company.agents.find((x) => x.id === id);
+  const a = agentById(id);
   const nextTab = tab || (a?.unread ? "chat" : lastTab);
   if (nextTab === "chat") installOpenBoardReplyContext(id);
   view = { kind: "agent", id, tab: nextTab };
   window.lastcorpWatch?.note("view", ["agent", nextTab]);
-  renderTree();
-  showViewLoading();
   render();
 }
 // Unsent text survives the 3-second refresh, keyed by its exact conversation context.
@@ -482,7 +482,7 @@ function viewTitle(target = view) {
   if (target.kind === "charter") return "Company charter";
   if (target.kind === "phone") return "Connect a phone";
   if (target.kind === "settings") return "AI Settings";
-  return company.agents.find((a) => a.id === target.id)?.name || "Conversation";
+  return agentById(target.id)?.name || "Conversation";
 }
 const infoState = (title, detail, cls = "", action = "") => `<div class="infoState${cls ? " " + cls : ""}"><b>${esc(title)}</b><span>${esc(detail)}</span>${action}</div>`;
 const emptyState = (title, detail) => infoState(title, detail);
@@ -1189,7 +1189,7 @@ async function renderModels(id) {
       throw new Error("LastCorp returned an invalid response");
     }
     setHtml(info, `<b>Current models</b><dl>${models.map((model) => {
-      const agent = company.agents.find((candidate) => candidate.id === model.agent_id);
+      const agent = agentById(model.agent_id);
       return `<dt>${esc(agent?.name || model.agent_id)}</dt><dd>Provider: <b>${esc(model.provider)}</b><br>Model: <b>${esc(model.model)}</b></dd>`;
     }).join("")}</dl>`);
   } catch (error) {
@@ -1209,8 +1209,11 @@ const SHAPES = [
 // What the lists call each agent, its color and its shape. Two agents never show the same short name:
 // the later one goes by its full name, as on the phone.
 let faces = new Map();
+let present = new Map(), departed = new Map();
+const agentById = (id) => present.get(id) || departed.get(id);
 function setFaces() {
   faces = new Map();
+  present = new Map(company.agents.map((a) => [a.id, a]));
   const taken = new Set();
   let place = 0;
   for (const a of company.agents) {
@@ -1260,40 +1263,65 @@ function when(secs) {
   const d = new Date(secs * 1000);
   return d.toDateString() === new Date().toDateString() ? clock(secs) : d.toLocaleDateString([], { month: "short", day: "numeric" });
 }
-// The workers an employee is responsible for: agents it started that are not employees,
-// and the workers those started in turn.
-function workersOf(id) {
-  const out = [];
-  const walk = (parent) => {
-    for (const a of company.agents) {
-      if (a.parent === parent && !a.employee) { out.push(a); walk(a.id); }
-    }
-  };
-  walk(id);
-  return out;
+let includeLeft = false, loadingHistory = null, historyError = "";
+async function loadHistory() {
+  if (loadingHistory) return loadingHistory;
+  historyError = "";
+  loadingHistory = api("/api/company/history").then(({ agents }) => {
+    if (!Array.isArray(agents)) throw new Error("History is unavailable");
+    departed = new Map(agents.filter((a) => !present.has(a.id)).map((a) => [a.id, a]));
+  }).catch((e) => {
+    historyError = e.message;
+  }).finally(() => {
+    loadingHistory = null;
+    if (includeLeft) renderTree();
+  });
+  return loadingHistory;
 }
-let includeLeft = false;
+
+// Each worker is visited once. A worker whose manager is absent still gets a row.
 function renderTree() {
-  // One flat list of employees, whoever hired them, oldest first so the CEO leads.
-  // Workers (agents started for one job) appear under their employee.
   const node = (x, cls) => {
-    const sel = view.kind === "agent" && view.id === x.id;
-    return `<button type="button" class="node${cls}${sel ? " sel" : ""}" data-id="${esc(x.id)}" title="${esc(x.name)}"${sel ? ' aria-current="true"' : ""}>${avatar(x)}<span class="who"><span class="first"><span class="name">${esc(face(x).label)}</span><span class="time">${esc(when(stamp(x.updated_at)))}</span></span><span class="line">${statusLine(x)}</span></span>${x.unread ? `<span class="badge" aria-label="${x.unread} unread">${x.unread}</span>` : ""}</button>`;
+    return `<button type="button" class="node${cls}" data-id="${esc(x.id)}" title="${esc(x.name)}">${avatar(x)}<span class="who"><span class="first"><span class="name">${esc(face(x).label)}</span><span class="time">${esc(when(stamp(x.updated_at)))}</span></span><span class="line">${statusLine(x)}</span></span>${x.unread ? `<span class="badge" aria-label="${x.unread} unread">${x.unread}</span>` : ""}</button>`;
   };
-  const shown = [];
-  const rows = company.agents
-    .filter((a) => a.employee && (includeLeft || a.state !== "left"))
-    .slice()
-    .sort((x, y) => String(x.created_at).localeCompare(String(y.created_at)))
-    .map((a) => {
-      const under = workersOf(a.id).filter((w) => w.state !== "left" || includeLeft);
-      shown.push(a, ...under);
-      return node(a, "") + under.map((w) => node(w, " under")).join("");
-    }).join("");
-  const left = company.agents.filter((a) => a.employee && a.state === "left").length;
-  setHtml(document.getElementById("tree"), rows +
-    (left ? `<label class="row" style="margin:12px 8px"><input type="checkbox" id="showLeft" style="width:auto" ${includeLeft ? "checked" : ""}> show ${left} that left</label>` : ""));
-  renderPulse(shown.filter((a) => a.state !== "left"));
+  const agents = includeLeft ? company.agents.concat([...departed.values()]) : company.agents;
+  const children = new Map(), seen = new Set(), rows = [];
+  for (const a of agents) {
+    if (a.employee) continue;
+    if (!children.has(a.parent)) children.set(a.parent, []);
+    children.get(a.parent).push(a);
+  }
+  function append(root) {
+    const stack = [root];
+    while (stack.length) {
+      const a = stack.pop();
+      if (seen.has(a.id)) continue;
+      seen.add(a.id);
+      rows.push(node(a, a === root ? "" : " under"));
+      const under = children.get(a.id) || [];
+      for (let i = under.length - 1; i >= 0; i--) stack.push(under[i]);
+    }
+  }
+  for (const a of agents) if (a.employee) append(a);
+  for (const a of agents) if (!seen.has(a.id)) append(a);
+  if (company.left || includeLeft) {
+    rows.push(`<label class="row" style="margin:12px 8px"><input type="checkbox" id="showLeft" style="width:auto" ${includeLeft ? "checked" : ""}> Show ${company.left || 0} who left</label>`);
+    if (includeLeft && loadingHistory) rows.push('<div class="row" role="status">Loading history…</div>');
+    if (includeLeft && historyError) rows.push(`<div class="row" role="alert">${esc(historyError)} <button id="retryHistory">Retry</button></div>`);
+  }
+  setHtml(document.getElementById("tree"), rows.join(""));
+  renderPulse(company.agents);
+  selectView();
+}
+function selectView() {
+  const old = document.querySelector("#tree .sel");
+  const next = view.kind === "agent" ? document.querySelector(`#tree [data-id="${CSS.escape(view.id)}"]`) : null;
+  if (next !== old) {
+    old?.classList.remove("sel");
+    old?.removeAttribute("aria-current");
+    next?.classList.add("sel");
+    next?.setAttribute("aria-current", "true");
+  }
   for (const b of document.querySelectorAll("#tools button")) {
     const selected = b.id === view.kind + "Btn";
     b.classList.toggle("sel", selected);
@@ -1313,7 +1341,7 @@ function renderPulse(here) {
 function mailCards(mail, owner = false) {
   if (!mail.length) return emptyState("No mail", "New messages to the owner will appear here.");
   return mail.map((m) => {
-    const writer = company.agents.find((a) => a.id === m.from);
+    const writer = agentById(m.from);
     const who = writer ? `${avatar({ ...writer, state: "", in_turn: false, failure: null })}<b>${esc(face(writer).label)}</b>` : `<b>${esc(m.from)}</b>`;
     const sender = owner && m.kind === "notice" && m.from !== "runtime" ? `runtime notice for ${who}` : `${who} · ${esc(m.kind)}`;
     const flag = owner ? '<button class="readMail" type="button" title="Mark as read">unread</button>' : "unread";
@@ -1348,8 +1376,21 @@ function setHtml(el, html) {
   return true;
 }
 
-// The page of one agent is one conversation: `page.d` is its record (every 3 s), `page.live` what it does (every second).
+// Keep recent conversations in this window only. A fresh page object on every
+// switch also rejects late replies when the owner jumps from A to B and back.
 let page = { id: null };
+const conversations = new Map();
+function closeAgent() {
+  page.request?.abort();
+  page.liveRequest?.abort();
+  page.boardRequest?.abort();
+  page = { id: null };
+}
+function rememberChat(current) {
+  conversations.delete(current.id);
+  conversations.set(current.id, current.d);
+  if (conversations.size > 12) conversations.delete(conversations.keys().next().value);
+}
 const opened = new Set();
 function stepList(steps) {
   return steps.filter((s) => s.id !== "start").slice(-60).map((s) =>
@@ -1410,7 +1451,7 @@ function conversation() {
     items.push({ key: "now", cls: "did err", html: `<b>${esc(a.name)} stopped because of a problem.</b> A message starts it again. Reason: ${esc(a.last_error)}` });
   } else if (a.state === "left") {
     items.push({ key: "now", cls: "did", html: `${esc(a.name)} finished its job. A message brings it back.` });
-  } else if (!items.length) {
+  } else if (!items.length && page.d.talk) {
     items.push({ key: "now", cls: "did", html: "Nothing yet. Write a message to start." });
   }
   return items;
@@ -1421,12 +1462,12 @@ function topLine() {
   if (l.failure) return { text: "Cannot work right now" };
   if (l.in_turn && current && !current.ended) return { on: true, text: `Working · ${span(l.now - current.started)}` };
   if (l.in_turn) return { on: true, text: l.waiting ? "Waits for a place" : "Starting" };
-  const b = d.board || company.agents.find((x) => x.id === a.id)?.board || a.board;
+  const b = agentById(a.id)?.board || a.board;
   const state = a.state === "left" ? "Finished its job" : a.state === "working" ? "Working" : restingLabel(a, b);
   return { on: a.state === "working", text: done ? `${state} · last worked ${span(done.ended - done.started)}, until ${day(done.ended)}${clock(done.ended)}` : state };
 }
 function renderTop() {
-  const a = page.d.agent, listed = company.agents.find((x) => x.id === a.id) || a;
+  const a = page.d.agent, listed = agentById(a.id) || a;
   const line = topLine(), el = document.getElementById("topLine");
   setHtml(document.getElementById("topAv"), avatar({ ...listed, failure: page.live.failure, in_turn: page.live.in_turn }));
   setHtml(document.getElementById("topName"), esc(a.name));
@@ -1466,10 +1507,12 @@ function updateNewest(box) {
 }
 // What the owner sees at the end of the open conversation is read; it leaves the inbox count.
 async function markSeen(box) {
-  if (document.getElementById("chatPane").hidden) return;
-  if (!document.hasFocus() || box.scrollTop + box.clientHeight < box.scrollHeight - 40) return;
-  for (const m of page.d.talk || []) {
+  const current = page;
+  if (!current.verified) return;
+  for (const m of current.d.talk || []) {
     if (m.from === "owner" || !m.unread || pendingReads.has(m.id)) continue;
+    if (page !== current || !box.isConnected || document.getElementById("chatPane").hidden ||
+        !document.hasFocus() || box.scrollTop + box.clientHeight < box.scrollHeight - 40) return;
     pendingReads.add(m.id);
     try { await api(`/api/owner/mail/${encodeURIComponent(m.id)}/read`, { range: m.range }); m.unread = false; } catch (e) { /* the next refresh tries again */ }
     pendingReads.delete(m.id);
@@ -1481,31 +1524,38 @@ function isValidLivePayload(live) {
   return Boolean(live && typeof live === "object" && typeof live.now === "number" && (live.turns == null || Array.isArray(live.turns)));
 }
 async function pollLive() {
-  if (view.kind !== "agent" || document.hidden) return;
-  const id = view.id;
+  const current = page;
+  if (view.kind !== "agent" || current.id !== view.id || document.hidden || current.liveRequest) return;
+  const ctl = current.liveRequest = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 10000);
   try {
-    const live = await api(`/api/agents/${encodeURIComponent(id)}/live`);
+    const live = await api(`/api/agents/${encodeURIComponent(current.id)}/live`, undefined, "GET", ctl.signal);
+    if (page !== current) return;
     if (!isValidLivePayload(live)) {
       window.lastcorpWatch?.fault("sync", "/api/agents/:id/live malformed payload", { has_now: typeof live?.now, has_turns: Array.isArray(live?.turns) });
       return;
     }
     liveFailures = 0;
-    if (view.kind !== "agent" || view.id !== id || page.id !== id) return;
     page.live = live;
     renderTalk();
   } catch (e) {
+    if (page !== current) return;
     liveFailures++;
     if (liveFailures === 3) {
       window.lastcorpWatch?.fault("sync", "/api/agents/:id/live failed 3 times in a row", { failures: liveFailures });
     }
+  } finally {
+    clearTimeout(timer);
+    current.liveRequest = null;
   }
 }
 function buildAgent(id) {
+  delete document.getElementById("detail").dataset.html;
   document.getElementById("detail").innerHTML = `<div id="chat">
     <div id="top" data-tauri-drag-region><span id="topAv"></span><div><div id="topName"></div><div id="topLine"></div></div>
       <details id="menu"><summary aria-label="About this agent" title="About this agent"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="8"/><path d="M10 9.2v4.6M10 6.3v.2"/></svg></summary><div class="card"><div id="job"></div><div id="modelsInfo" role="status" aria-live="polite"></div><button class="danger" id="stopBtn"></button></div></details></div>
     <div id="tabs" role="tablist" aria-label="Conversation and board" hidden><button type="button" role="tab" id="chatTab" aria-controls="chatPane" data-tab="chat">Chat</button><button type="button" role="tab" id="boardTab" aria-controls="boardPane" data-tab="board">Board</button></div>
-    <div id="chatPane"><div id="talkWrap"><div id="talk" tabindex="0" role="log"></div>
+    <div id="chatPane"><div id="chatSync" role="status" hidden></div><div id="talkWrap"><div id="talk" tabindex="0" role="log"></div>
       <button id="newest" type="button" title="Move to the end of this conversation" hidden></button></div>
     <div id="chatContext" hidden></div>
     <form id="write"><textarea id="msg" rows="1"></textarea><button id="send" type="submit" aria-label="Send" title="Send"><svg viewBox="0 0 18 18" aria-hidden="true"><path d="M9 15V3.5M4 8.2l5-5 5 5"/></svg></button><span class="err" role="alert"></span></form></div>
@@ -1676,38 +1726,95 @@ function renderChatContext(id) {
   };
   connectChatComposer(id);
 }
-async function renderAgent(id) {
-  const path = `/api/agents/${encodeURIComponent(id)}`;
-  const [d, live] = await Promise.all([api(path), api(path + "/live")]);
-  if (!d || typeof d !== "object" || !d.agent || typeof d.agent.id !== "string" || !isValidLivePayload(live)) {
-    window.lastcorpWatch?.fault("sync", "/api/agents/:id malformed payload", { has_agent: Boolean(d?.agent), valid_live: isValidLivePayload(live) });
-    throw new Error("LastCorp returned an invalid agent response");
-  }
-  if (view.kind !== "agent" || view.id !== id) return;
-  const fresh = page.id !== id || !document.getElementById("chat");
-  if (fresh) { opened.clear(); buildAgent(id); }
-  page = { id, d, live, fresh: fresh || page.fresh };
+function paintAgent(fresh = false) {
+  const { id, d } = page;
   const a = d.agent, wake = (a.alarms || []).find((x) => x.id === "wake");
   document.getElementById("msg").placeholder = "Message " + a.name;
   document.getElementById("msg").setAttribute("aria-label", "Message " + a.name);
-  renderChatContext(id);
+  if (fresh) renderChatContext(id);
   setHtml(document.getElementById("job"), `<b>${a.employee ? "Responsibilities" : "Job"}</b><pre>${prose(a.instructions)}</pre>${wake ? `<div class="row">Wakes up ${esc(wake.when)}</div>` : ""}`);
-  const b = d.board || company.agents.find((x) => x.id === a.id)?.board || {}, unread = (d.talk || []).filter((m) => m.from !== "owner" && m.unread).length;
+  const b = agentById(id)?.board || {}, unread = (d.talk || []).filter((m) => m.from !== "owner" && m.unread).length;
   const board = showTab();
   document.getElementById("chatTab").textContent = "Chat" + (board && unread ? ` · ${unread} new` : "");
   document.getElementById("boardTab").textContent = "Board" + (b.waits_for_owner > 0 ? ` · ${b.waits_for_owner} for you` : b.open > 0 && b.waiting === b.open ? ` · ${b.open} on hold` : b.open > 0 ? ` · ${b.open} open` : "");
   const stop = document.getElementById("stopBtn");
-  stop.hidden = a.state === "left";
+  stop.hidden = !page.verified || a.state === "left";
   stop.textContent = `Stop ${a.name} and everyone under it`;
   if (document.getElementById("menu").open) renderModels(id);
   renderTalk();
-  if (board) await renderBoard(id);
+}
+
+// A conversation owns its request and cursor. Board and live responses never
+// block rendering messages, and a temporary failure leaves the draft intact.
+async function renderAgent(id) {
+  const fresh = page.id !== id || !document.getElementById("chat");
+  if (fresh) {
+    closeAgent();
+    opened.clear();
+    const cached = conversations.get(id);
+    const agent = agentById(id) || cached?.agent || { id, name: id };
+    const live = { now: Date.now() / 1000, in_turn: agent.in_turn, failure: agent.failure, waiting: agent.waiting };
+    page = { id, d: cached || { agent }, live, fresh: true, verified: false };
+    buildAgent(id);
+    paintAgent(true);
+    const status = document.getElementById("chatSync");
+    status.hidden = false;
+    status.textContent = cached ? "Updating…" : "Loading messages…";
+    pollLive();
+  }
+  const current = page;
+  const wantsBoard = view.tab === "board" && current.d.agent.employee;
+  const boardReady = wantsBoard && !current.boardRequest ? renderBoard(id) : null;
+  if (current.request) {
+    current.again = true;
+    return boardReady;
+  }
+  const ctl = current.request = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 12000);
+  const status = document.getElementById("chatSync");
+  const token = current.d.token;
+  const path = `/api/agents/${encodeURIComponent(id)}/conversation`;
+  try {
+    const data = await api(path + (token ? "?since=" + encodeURIComponent(token) : ""), undefined, "GET", ctl.signal);
+    if (page !== current) return;
+    const d = data?.unchanged && token ? { ...current.d, ...data } : data;
+    if (d?.agent?.id !== id || !Array.isArray(d.talk) || typeof d.token !== "string") {
+      window.lastcorpWatch?.fault("sync", "/api/agents/:id/conversation malformed payload", {});
+      throw new Error("LastCorp returned an invalid conversation");
+    }
+    current.d = d;
+    current.verified = true;
+    rememberChat(current);
+    status.hidden = true;
+    paintAgent();
+    if (view.tab === "board" && !data.unchanged && current.board) paintBoard(id, current.board);
+  } catch (e) {
+    if (page !== current) return;
+    current.verified = false;
+    document.getElementById("stopBtn").hidden = true;
+    status.hidden = false;
+    status.textContent = ctl.signal.aborted ? "Message refresh timed out." : "Couldn't refresh messages. " + e.message;
+    const retry = document.createElement("button");
+    retry.textContent = "Retry";
+    retry.onclick = () => renderAgent(id);
+    status.append(retry);
+  } finally {
+    clearTimeout(timer);
+    current.request = null;
+  }
+  if (page !== current) return;
+  if (current.again) {
+    current.again = false;
+    return renderAgent(id);
+  }
+  if (boardReady) await boardReady;
+  else if (!wantsBoard && view.tab === "board" && current.d.agent.employee) await renderBoard(id);
 }
 // Older runtime notices identified the affected agent only in their text.
 function replyRecipient(m) {
-  if (m.from !== "runtime") return company.agents.find(a => a.id === m.from);
+  if (m.from !== "runtime") return agentById(m.from);
   if (m.kind !== "notice") return;
-  const matches = company.agents.filter(a =>
+  const matches = [...company.agents, ...departed.values()].filter(a =>
     m.subject === a.name + " needs attention" ||
     (m.subject === a.name + " rests" && m.body.startsWith(a.name + " (" + a.id + ") ")));
   if (matches.length === 1) return matches[0];
@@ -1720,7 +1827,13 @@ function setupReply(card, m) {
     const state = replies.get(m.id);
     if (!state?.open) {
       box.innerHTML = `<div class="row"><button type="button" class="replyBtn">Reply</button><span role="status">${esc(state?.sent)}</span></div>`;
-      box.querySelector("button").onclick = () => {
+      box.querySelector("button").onclick = async () => {
+        // A reply to a former employee can bring them back. Resolve historical
+        // senders only when a reply actually needs one.
+        if (!agentById(m.from) && company.left && departed.size !== company.left) {
+          await loadHistory();
+          if (!card.isConnected) return;
+        }
         const to = replyRecipient(m)?.id;
         replies.set(m.id, { open: true, to, choose: !to, text: "" });
         renderBox();
@@ -1729,9 +1842,9 @@ function setupReply(card, m) {
       };
       return;
     }
-    const agent = company.agents.find(a => a.id === state.to);
+    const agent = agentById(state.to);
     const recipient = agent && !state.choose ? `<b>${esc(agent.name)}</b> (${esc(agent.id)})` :
-      `<select required aria-label="Reply recipient"><option value="">Choose an agent</option>${company.agents.map(a =>
+      `<select required aria-label="Reply recipient"><option value="">Choose an agent</option>${[...company.agents, ...departed.values()].map(a =>
         `<option value="${esc(a.id)}">${esc(a.name)} (${esc(a.id)})</option>`).join("")}</select>`;
     box.innerHTML = `<form>
       <div class="row">Reply to ${recipient}</div>
@@ -1923,7 +2036,7 @@ function restoreProjectReviewFocus(pane, saved) {
   control.focus({ preventScroll: true });
   control.setSelectionRange(...saved.selection);
 }
-const nameOf = (id) => { const a = company.agents.find((x) => x.id === id); return id === "owner" ? "you" : a ? face(a).label : id; };
+const nameOf = (id) => { const a = agentById(id); return id === "owner" ? "you" : a ? face(a).label : id; };
 const many = (n, one) => `${n} ${one}${n === 1 ? "" : "s"}`;
 // A pull request and a saved file open; every other link stays text, as in the conversations.
 function factText(name, x) {
@@ -2012,7 +2125,7 @@ function isHeldProject(p, d, seen = new Set()) {
   if (!open.length) {
     const inLoadedProjects = (d?.projects || []).some((x) => x.project_id === p.project_id);
     if (!inLoadedProjects) {
-      const driver = company.agents.find((a) => a.id === p.driver);
+      const driver = agentById(p.driver);
       if (driver) return isHeldAgent(driver, d, next);
     }
     return false;
@@ -2045,7 +2158,7 @@ function boardContextText(c) {
   return "Board context\n" + boardContextFacts(c).filter(([, value]) => value).map(([name, value]) => `${name}: ${value}`).join("\n");
 }
 function boardTalk(c) {
-  if (page.id !== c.board || !page.d) return `<div class="muted">Opening the real conversation…</div>`;
+  if (page.id !== c.board || !page.d?.talk) return `<div class="muted">Loading messages…</div>`;
   if (page.d.talk_error) return `<div class="did err" role="alert"><b>The conversation cannot be read.</b> Reason: ${esc(page.d.talk_error)}</div>`;
   const talk = page.d.talk || [];
   if (!talk.length) return `<div class="muted">No messages yet. This reply starts the conversation.</div>`;
@@ -2256,11 +2369,16 @@ function bindWork(box) {
 const isOpen = (p) => p.state === "active" || p.state === "review";
 // The board of one employee: its projects with their cards, then the cards without a project.
 async function renderBoard(id) {
+  const current = page;
+  current.boardRequest?.abort();
+  const ctl = current.boardRequest = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 15000);
   const pane = document.getElementById("boardPane");
-  const here = () => view.kind === "agent" && view.id === id && view.tab === "board" && document.getElementById("boardPane") === pane;
+  const here = () => page === current && current.boardRequest === ctl && view.tab === "board";
   let d;
-  try { d = await api(`/api/boards/${encodeURIComponent(id)}`); } catch (e) {
+  try { d = await api(`/api/boards/${encodeURIComponent(id)}`, undefined, "GET", ctl.signal); } catch (e) {
     if (here()) {
+      current.board = null;
       setHtml(pane, `<div role="alert">${infoState("The board could not be opened", e.message, "err", '<button type="button" data-retry-board>Try again</button>')}</div>`);
       const retry = pane.querySelector("[data-retry-board]");
       if (retry) retry.onclick = () => {
@@ -2269,11 +2387,20 @@ async function renderBoard(id) {
       };
     }
     return;
+  } finally {
+    clearTimeout(timer);
+    if (current.boardRequest === ctl) current.boardRequest = null;
   }
+  if (page !== current || ctl.signal.aborted || view.tab !== "board") return;
+  current.board = d;
+  paintBoard(id, d);
+}
+function paintBoard(id, d) {
+  const pane = document.getElementById("boardPane");
   // What the owner writes or sends here stays until that interaction settles.
   const sending = [...pane.querySelectorAll("form[data-board-reply]")]
     .some((form) => boardReplies.get(form.dataset.boardReply)?.sending);
-  if (!here() || sending) return;
+  if (sending) return;
   const savedThreadScrolls = boardThreadScrolls(pane);
   const savedReplyFocus = boardReplyFocus(pane);
   const savedReviewFocus = savedReplyFocus ? null : projectReviewFocus(pane);
@@ -2713,7 +2840,7 @@ async function aiSignIn(p) {
 async function render() {
   // Leaving the Phone view drops the code.
   phoneLeft();
-  renderTree();
+  selectView();
   const target = { ...view };
   try {
     if (view.kind === "inbox") await renderInbox();
@@ -2733,6 +2860,8 @@ let refreshFailures = 0;
 let refreshing = 0;
 async function refresh() {
   const request = ++refreshRequest;
+  // Fetch the open conversation immediately, even if the sidebar is still loading.
+  const drawing = view.kind === "agent" ? render() : null;
   try {
     let data;
     const ctl = typeof AbortController === "function" ? new AbortController() : null;
@@ -2754,8 +2883,13 @@ async function refresh() {
     if (wasFirst) window.lastcorpWatch?.note("ready", { agents: data.agents.length });
     else if (refreshFailures > 0) window.lastcorpWatch?.note("reconnected", { after: refreshFailures });
     refreshFailures = 0;
+    const leftChanged = data.left !== company.left;
     company = data;
     setFaces();
+    let returned = false;
+    for (const id of present.keys()) if (departed.delete(id)) returned = true;
+    if (includeLeft && (leftChanged || returned)) loadHistory();
+    renderTree();
     const failing = company.agents.filter((a) => a.failure && a.failure.times > 1);
     const trouble = document.getElementById("trouble");
     trouble.hidden = !failing.length;
@@ -2776,13 +2910,20 @@ async function refresh() {
   const typing = document.activeElement && ["TEXTAREA", "INPUT"].includes(document.activeElement.tagName);
   // The charter view has nothing live in it: leave it alone while it is open.
   // An agent's page keeps its text box, so it stays live while the owner types.
-  if (view.kind === "agent" || (!typing && view.kind !== "charter")) await render(); else renderTree();
+  if (drawing) await drawing;
+  else if (!typing && view.kind !== "charter" && view.kind !== "agent") await render();
 }
 document.getElementById("tree").onclick = (e) => {
+  if (e.target.id === "retryHistory") { loadHistory(); renderTree(); return; }
   const n = e.target.closest(".node");
   if (n) openAgent(n.dataset.id);
 };
-document.getElementById("tree").onchange = (e) => { if (e.target.id === "showLeft") { includeLeft = e.target.checked; renderTree(); } };
+document.getElementById("tree").onchange = (e) => {
+  if (e.target.id !== "showLeft") return;
+  includeLeft = e.target.checked;
+  if (includeLeft) loadHistory();
+  renderTree();
+};
 document.addEventListener("click", (e) => {
   const link = e.target.closest("a.fileLink");
   if (!link || e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
@@ -2810,9 +2951,9 @@ document.addEventListener("click", (e) => {
   if (m?.open && !m.contains(e.target) && !e.target.closest("#bugBtn, #feedback")) m.open = false;
 });
 function openUtility(kind) {
+  closeAgent();
   view = { kind };
   window.lastcorpWatch?.note("view", kind);
-  renderTree();
   showViewLoading();
   render();
 }
@@ -3401,7 +3542,8 @@ const captureWatchState = () => captureState();
 })();
 
 refresh();
-setInterval(() => { if (!refreshing) refresh(); }, 3000);
+setInterval(() => { if (!document.hidden && !refreshing) refresh(); }, 3000);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
 pollLights();
 setInterval(pollLights, 10000);
 document.addEventListener("visibilitychange", pollLights);

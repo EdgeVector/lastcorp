@@ -112,7 +112,7 @@ impl Bridge {
             if st.done.contains(&m.id) {
                 continue;
             }
-            match place(st.agents.as_deref(), &m) {
+            match place(st.agents.as_deref().map(Vec::as_slice), &m) {
                 Place::Thread(agent, side) => threads.entry((agent, side)).or_default().push(m),
                 Place::Never => st.remember(m.id),
                 Place::Unknown => {}
@@ -222,7 +222,13 @@ impl Bridge {
         let mut revision = row.map(|r| r.revision);
         if revision.is_none() && side == SIDE_AGENT {
             // A new side `a` thread starts with the agent's state.
-            if let Some(a) = st.agents.iter().flatten().find(|a| a.id == agent) {
+            if let Some(a) = st
+                .agents
+                .as_deref()
+                .into_iter()
+                .flatten()
+                .find(|a| a.id == agent)
+            {
                 status_of(a).put(&mut thread);
             }
         }

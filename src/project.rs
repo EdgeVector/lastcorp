@@ -479,6 +479,11 @@ pub async fn one(db: &LastDbClient, id: &str, done: usize) -> Result<Vec<Project
     projects(db, "driver", &reads).await
 }
 
+/// Only open projects contribute to the sidebar counts.
+pub async fn open(db: &LastDbClient) -> Result<Vec<Project>, LastDbError> {
+    projects(db, "state", &[(REVIEW, None, None), (ACTIVE, None, None)]).await
+}
+
 /// Every open project of the company, then the newest finished ones.
 pub async fn all(db: &LastDbClient) -> Result<Vec<Project>, LastDbError> {
     let reads = [

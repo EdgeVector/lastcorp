@@ -361,3 +361,9 @@ The page has a Bug Report button, which posts what the owner writes, and a state
 ## 0.23.6
 
 The buttons at the bottom of the sidebar are one small row of icons; each names itself when the pointer rests on it. At the right of that row is an icon for each AI provider with a light: green is available, a check on the green is the one new work goes to, red is signed out, out of credits or not answering, and a gray ring is not connected. The new route `GET /api/ai/status` gives the page these lights. Schemas and stored records are unchanged.
+
+## 0.24.0
+
+The Mac and web sidebar shows the people still here, including those resting. “Show who left” opens the history on demand. The company reads the roster at startup and keeps it current from LastDB changes. The window keeps the last twelve conversations in memory, checks for changes when opening one, and displays live activity independently. The full inspection endpoint and CLI remain available. No records, keys, or permissions change.
+
+On macOS the local web server requests user-initiated priority on its own threads. Supervised agent work stays at background priority. A launchd job configured with ProcessType Background caps the entire process, including its web threads.

@@ -23,7 +23,7 @@ mod records;
 mod roster;
 mod talk;
 
-use crate::company::{self, Agent, LEFT, OWNER};
+use crate::company::{Agent, LEFT, OWNER};
 use crate::lastdb::{LastDbClient, LastDbError};
 use crate::shifts::Runtime;
 use std::collections::{HashMap, HashSet};
@@ -79,7 +79,7 @@ struct Changed {
 #[derive(Default)]
 struct State {
     /// The agents as last listed, those that left included.
-    agents: Option<Vec<Agent>>,
+    agents: Option<Arc<Vec<Agent>>>,
     /// Ids of mail that needs no more work: mirrored, or never part of a conversation.
     done: HashSet<String>,
     /// Inboxes whose history was mirrored since this start.
@@ -178,19 +178,19 @@ impl Bridge {
 
     /// Mirror the history of `inbox` unless that was done since this start. The first pass
     /// leaves out the agents that left; the owner's page asks for one of them here.
-    pub async fn backfill(&self, rt: &Runtime, inbox: &str) {
+    pub async fn backfill(&self, rt: &Runtime, inbox: &str) -> Result<(), LastDbError> {
         let mut st = self.state.lock().await;
         if st.synced.contains(inbox) {
-            return;
+            return Ok(());
         }
-        if let Err(e) = self.mirror_inbox(rt, &mut st, inbox).await {
-            self.log("mirror", &e);
-        }
+        self.mirror_inbox(rt, &mut st, inbox)
+            .await
+            .inspect_err(|e| self.log("mirror", e))
     }
 
     async fn pass(&self, rt: &Runtime, changed: &mut Changed) -> Result<(), LastDbError> {
         if changed.all || changed.agents {
-            let agents = company::list_agents(&rt.db).await?;
+            let agents = rt.roster_snapshot().await?;
             let mut st = self.state.lock().await;
             st.agents = Some(agents);
             changed.agents = false;
@@ -205,7 +205,12 @@ impl Bridge {
             let mut st = self.state.lock().await;
             st.synced.clear();
             changed.inboxes.insert(OWNER.to_string());
-            let present = st.agents.iter().flatten().filter(|a| a.state != LEFT);
+            let present = st
+                .agents
+                .as_deref()
+                .into_iter()
+                .flatten()
+                .filter(|a| a.state != LEFT);
             changed.inboxes.extend(present.map(|a| a.id.clone()));
         }
         // One thread that fails does not stop the others. What failed stays in `changed`.

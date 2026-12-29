@@ -1,5 +1,8 @@
 //! The owner's page: the company as a tree of agents, each with its mail and notes, and the
 //! owner's own inbox. The owner writes to any agent, stops any agent and edits the charter.
+mod conversation;
+pub(crate) mod sidebar;
+
 use crate::board;
 use crate::company::{self, OWNER};
 use crate::lastdb::LastDbError;
@@ -29,7 +32,8 @@ pub fn build_router(rt: Arc<Runtime>, port: u16) -> Router {
         .route("/", get(|| async { Html(UI) }))
         // The page reads its address: this one opens it on AI Settings.
         .route("/settings", get(|| async { Html(UI) }))
-        .route("/api/company", get(company_view))
+        .route("/api/company", get(sidebar::view))
+        .route("/api/company/history", get(sidebar::history))
         .route("/api/models", get(models_view))
         .route("/api/ai/status", get(ai_status))
         .route("/api/settings/ai", get(ai_settings))
@@ -45,6 +49,7 @@ pub fn build_router(rt: Arc<Runtime>, port: u16) -> Router {
             get(crate::feedback::settings).post(crate::feedback::save_settings),
         )
         .route("/api/agents/{id}", get(agent_view))
+        .route("/api/agents/{id}/conversation", get(conversation::view))
         .route("/api/agents/{id}/live", get(live_view))
         .route("/api/agents/{id}/send", post(send))
         .route("/api/agents/{id}/stop", post(stop))
@@ -130,110 +135,6 @@ pub(crate) fn fail(e: LastDbError) -> Response {
 
 pub(crate) fn ok(v: Value) -> Response {
     ([(header::CACHE_CONTROL, "no-store")], Json(v)).into_response()
-}
-
-async fn company_view(State(rt): App) -> Response {
-    let result = async {
-        let (agents_res, unread_res, boards_res, projects_res) = tokio::join!(
-            company::list_agents(&rt.db),
-            company::unread_mail(&rt.db, OWNER, usize::MAX),
-            board::all(&rt.db, 0),
-            project::all(&rt.db),
-        );
-        let agents = agents_res?;
-        let unread = unread_res?;
-        let active = rt.active().await;
-        let held = rt.held().await;
-        let waiting = rt.waiting().await;
-        let failures = rt.failures().await;
-        let owner_unread = unread.len();
-        // The unread mail of each sender, for the mark on its row.
-        let mut unread_from: std::collections::HashMap<&str, usize> = Default::default();
-        for mail in &unread {
-            *unread_from.entry(mail.from.as_str()).or_default() += 1;
-        }
-        // Lightweight per-employee open-board counts for the sidebar status line. If either
-        // board or project read fails, fail open so `/api/company` still answers.
-        let board_counts = match boards_res {
-            Ok(open) => {
-                let mut counts: std::collections::HashMap<String, (usize, usize, usize)> =
-                    Default::default();
-                for c in &open {
-                    if !c.is_open() {
-                        continue;
-                    }
-                    let entry = counts.entry(c.board.clone()).or_default();
-                    entry.0 += 1;
-                    if c.state == board::WAITING {
-                        entry.1 += 1;
-                    }
-                    if c.waiting_on == OWNER {
-                        entry.2 += 1;
-                    }
-                }
-                if let Ok(projects) = projects_res {
-                    for p in projects {
-                        if p.is_open() && p.reviewer == OWNER {
-                            counts.entry(p.driver).or_default().2 += 1;
-                        }
-                    }
-                }
-                Some(counts)
-            }
-            Err(_) => None,
-        };
-        let list: Vec<Value> = agents
-            .iter()
-            .map(|a| {
-                let summary = if a.headline.is_empty() {
-                    a.summary
-                        .lines()
-                        .find(|line| !line.trim().is_empty())
-                        .map(|line| line.chars().take(240).collect::<String>())
-                        .unwrap_or_default()
-                } else {
-                    String::new()
-                };
-                let mut v = json!({
-                    "id": a.id,
-                    "name": a.name,
-                    "short_name": a.short_name,
-                    "parent": a.parent,
-                    "state": a.state,
-                    "employee": a.is_employee(),
-                    "on_break": a.on_break,
-                    "card": a.card,
-                    "created_at": a.created_at,
-                    "updated_at": a.updated_at,
-                    "headline": a.headline,
-                    "summary": summary,
-                    "in_turn": active.contains(&a.id),
-                    "waiting": waiting.contains(&a.id),
-                    "held": held.get(&a.id).copied().unwrap_or(0),
-                    "doing": rt.live.headline(&a.id),
-                    "failure": failures.get(&a.id),
-                    "unread": unread_from.get(a.id.as_str()).copied().unwrap_or(0),
-                });
-                if a.is_employee() {
-                    if let Some(counts) = &board_counts {
-                        let (open_count, waiting_count, owner_wait_count) =
-                            counts.get(a.id.as_str()).copied().unwrap_or_default();
-                        v["board"] = json!({
-                            "open": open_count,
-                            "waiting": waiting_count,
-                            "waits_for_owner": owner_wait_count,
-                        });
-                    }
-                }
-                v
-            })
-            .collect();
-        // No provider state here: reading it runs every program's sign-in check, and this
-        // answer is asked for every few seconds. `lastcorp router status` gives it.
-        Ok::<_, LastDbError>(json!({"agents": list, "owner_unread": owner_unread}))
-    }
-    .await;
-    result.map(ok).unwrap_or_else(fail)
 }
 
 /// Model identities selected for provider calls that are active right now. This is deliberately
@@ -357,8 +258,10 @@ async fn agent_view(State(rt): App, Path(id): Path<String>) -> Response {
         let owner_mail = company::recent_mail(&rt.db, OWNER, 200).await?;
         // What the owner and this agent wrote to each other, oldest first, from the chat
         // records. The two inboxes only say what is still unread.
-        rt.chat.backfill(&rt, &id).await;
-        let talk = rt.chat.talk(&id, &mail, &owner_mail, TALK).await;
+        let talk = match rt.chat.backfill(&rt, &id).await {
+            Ok(()) => rt.chat.talk(&id, &mail, &owner_mail, TALK).await,
+            Err(e) => Err(e),
+        };
         mail.truncate(50);
         let mut v = agent.view();
         v["in_turn"] = json!(rt.active().await.contains(&id));
@@ -455,7 +358,7 @@ async fn stop(State(rt): App, Path(id): Path<String>) -> Response {
 /// the owner.
 async fn boards(State(rt): App) -> Response {
     let result = async {
-        let agents = company::list_agents(&rt.db).await?;
+        let agents = rt.roster_snapshot().await?;
         let views = |cards: Vec<board::Card>| -> Vec<Value> {
             cards.iter().map(|c| board::view(c, &agents)).collect()
         };
@@ -478,9 +381,11 @@ async fn boards(State(rt): App) -> Response {
 /// One employee's cards and projects.
 async fn board_view(State(rt): App, Path(id): Path<String>) -> Response {
     let result = async {
-        let agents = company::list_agents(&rt.db).await?;
-        let mut cards = board::one(&rt.db, &id, board::DONE_SHOWN).await?;
-        let projects = project::one(&rt.db, &id, project::DONE_SHOWN).await?;
+        let (agents, mut cards, projects) = tokio::try_join!(
+            rt.roster_snapshot(),
+            board::one(&rt.db, &id, board::DONE_SHOWN),
+            project::one(&rt.db, &id, project::DONE_SHOWN),
+        )?;
         let done = board::finished_of(&rt.db, &projects).await?;
         let newest: HashSet<String> = cards.iter().map(|c| c.card_id.clone()).collect();
         cards.extend(
@@ -516,6 +421,7 @@ async fn review_project(
         let decision = project::Decision::parse(&said.decision)?;
         let why = project::reason(&said.why)?;
         let decided = project::review(&rt.db, OWNER, &id, decision, why).await?;
+        rt.sidebar.invalidate_boards();
         rt.nudge(Some(&decided.driver));
         // The decision is also a message in the owner's conversation with the driver.
         rt.chat.mirror(&rt, &decided.driver).await;
@@ -566,7 +472,10 @@ async fn owner_read_one(
 ) -> Response {
     company::mark_owner_mail_read(&rt.db, &key.range, &id)
         .await
-        .map(|changed| ok(json!({"read": usize::from(changed)})))
+        .map(|changed| {
+            rt.sidebar.invalidate_mail();
+            ok(json!({"read": usize::from(changed)}))
+        })
         .unwrap_or_else(fail)
 }
 
@@ -576,6 +485,7 @@ async fn owner_read(State(rt): App) -> Response {
         // One write list holds a bounded number of writes.
         for batch in unread.chunks(500) {
             company::mark_read(&rt.db, batch).await?;
+            rt.sidebar.invalidate_mail();
         }
         Ok::<_, LastDbError>(json!({"read": unread.len()}))
     }
