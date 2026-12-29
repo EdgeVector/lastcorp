@@ -1653,6 +1653,12 @@ function connectChatComposer(id) {
       const current = document.getElementById("write");
       return current?.dataset.draftKey === key ? current : null;
     };
+    const paintAfterSend = () => {
+      // Switching away and back can replace this form while the send is pending.
+      const current = submittedForm();
+      if (current && current !== form) connectChatComposer(id);
+      else paint();
+    };
     state.sending = true;
     state.error = "";
     state.sent = "";
@@ -1665,7 +1671,7 @@ function connectChatComposer(id) {
     } catch (err) {
       state.sending = false;
       state.error = "Not sent: " + err.message;
-      paint();
+      paintAfterSend();
       restoreSubmitFocus(submittedFocus, submittedForm());
       return;
     }
@@ -1674,7 +1680,7 @@ function connectChatComposer(id) {
     state.sent = submittedContext ? "Sent. You can keep talking here." : "";
     state.text = "";
     delete drafts[key];
-    paint();
+    paintAfterSend();
     if (page.id === id) page.fresh = true;
     try { await refresh(); } catch (e) { /* the send settled; normal polling reconnects the view */ }
     restoreSubmitFocus(submittedFocus, submittedForm());
