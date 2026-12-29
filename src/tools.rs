@@ -928,7 +928,7 @@ pub async fn handle(
                 Ok(())
             })
             .await?;
-            crate::work::agents_left(&[me.to_string()]);
+            crate::work::agents_left(db, &[me.to_string()]);
             for child in company::list_agents(db)
                 .await?
                 .into_iter()

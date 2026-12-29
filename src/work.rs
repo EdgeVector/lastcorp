@@ -171,24 +171,22 @@ async fn end_claim(claim: &Value) -> bool {
 }
 
 /// End every claim of agents that just left, in the background: the owner's other agents on
-/// this machine are free to go on at once. What this misses, `on_this_machine` ends later.
-pub fn agents_left(ids: &[String]) {
+/// this machine are free to go on at once. An agent that came back meanwhile keeps its claims.
+/// What this misses, `on_this_machine` ends later.
+pub fn agents_left(db: &LastDbClient, ids: &[String]) {
     let gone: Vec<String> = ids.iter().map(|id| session(id)).collect();
     if gone.is_empty() || work_program().is_none() {
         return;
     }
+    let db = db.clone();
     tokio::spawn(async move {
         let Ok(Some(out)) = host(&["status".into(), "--json".into()]).await else {
             return;
         };
-        let reply: Value = serde_json::from_str(&out.stdout).unwrap_or_default();
-        for claim in reply["claims"].as_array().into_iter().flatten() {
-            if gone
-                .iter()
-                .any(|g| claim["owner"].as_str() == Some(g.as_str()))
-            {
-                end_claim(claim).await;
-            }
+        let mut reply: Value = serde_json::from_str(&out.stdout).unwrap_or_default();
+        if let Some(claims) = reply["claims"].as_array_mut() {
+            claims.retain(|c| gone.iter().any(|g| c["owner"].as_str() == Some(g.as_str())));
+            end_left_behind(&db, claims).await;
         }
     });
 }
