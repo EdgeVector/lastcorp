@@ -66,8 +66,9 @@ struct ChatsView: View {
         }
         .task {
             // Sync while the chats are on screen, more often during the first wait for the Mac.
+            // A permanent Direct Sync saved-link refusal cannot recover by polling faster.
             while !Task.isCancelled {
-                let seconds: UInt64 = model.waitingForMac && !model.canConnectAgain ? 5 : 15
+                let seconds: UInt64 = !model.requiresReconnect && model.waitingForMac && !model.canConnectAgain ? 5 : 15
                 try? await Task.sleep(nanoseconds: seconds * 1_000_000_000)
                 await model.refresh()
             }
@@ -272,7 +273,24 @@ struct ChatsView: View {
                 }
                 .padding(.horizontal, inset)
             }
-            if model.waitingForMac {
+            if model.requiresReconnect {
+                VStack(alignment: .leading, spacing: 0) {
+                    Text("This phone's saved connection predates Direct Sync and is out of date. Connect again with a new code from your Mac.")
+                        .font(.footnote)
+                        .foregroundStyle(onCharcoal ? Palette.dim : Palette.secondary)
+                    Button("Connect again") {
+                        askingToConnectAgain = true
+                    }
+                    .buttonStyle(.plain)
+                    .font(.footnote.weight(.semibold))
+                    .underline()
+                    .foregroundStyle(onCharcoal ? Palette.paper : Palette.ink)
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                .padding(.horizontal, inset)
+                .padding(.bottom, 6)
+            } else if model.waitingForMac {
                 VStack(alignment: .leading, spacing: 0) {
                     Text("Waiting for your Mac. Messages will send when it is back.")
                         .font(.footnote)
@@ -742,5 +760,20 @@ private struct AgentPicker: View {
         }
         .tint(Palette.ink)
         .preferredColorScheme(.light)
+    }
+}
+
+extension AppModel {
+    /// True when the saved share link is a permanent Direct Sync refusal. A new code from
+    /// the Mac is the way forward. Transient network, offline, and cloud errors stay false.
+    var requiresReconnect: Bool {
+        let error = lastError.lowercased()
+        guard !error.isEmpty else { return false }
+        return error.contains("missing an owner locator")
+            || error.contains("direct r2 share link")
+            || error.contains("direct r2 owner_locator")
+            || error.contains("direct r2 owner key")
+            || error.contains("direct r2 requires a received share link")
+            || error.contains("stored share link")
     }
 }
