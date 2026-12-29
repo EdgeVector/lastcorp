@@ -143,7 +143,7 @@ final class AppModel: ObservableObject {
             try await identify()
             database = try await session.joinedDatabase()
             guard let database else {
-                throw PhoneError("Phone setup was interrupted before the chat database was available. Its data has been kept. Try again or choose Connect again to remove it.")
+                throw PhoneError("Phone setup was interrupted before the chat database was available and cannot resume after restart. Its data has been kept. Connect again removes the retained phone data and requires a new code from your Mac.")
             }
             firstConnect = FileManager.default.fileExists(atPath: try PhoneSession.devicesDirectory().path)
                 && !ConnectedState.has(database)
@@ -361,10 +361,8 @@ final class AppModel: ObservableObject {
                 await openChats()
                 return
             }
-            if !firstConnect {
-                await enter()
-                return
-            }
+            await enter()
+            return
         }
         do {
             if try PhoneSeedStore().load() == nil,
@@ -372,7 +370,7 @@ final class AppModel: ObservableObject {
                !FileManager.default.fileExists(atPath: try PhoneSession.legacyHome().path) {
                 showWelcome()
             } else {
-                stage = .failed("Phone setup is incomplete. Its data has been kept. Try again or choose Connect again to remove it.")
+                stage = .failed("Phone setup is incomplete and cannot resume without its original code. Its data has been kept. Connect again removes the retained phone data and requires a new code from your Mac.")
             }
         } catch {
             stage = .failed(error.localizedDescription)
