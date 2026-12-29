@@ -1147,10 +1147,14 @@ function normalizeApiPath(rawPath) {
     .replace(/^\/api\/settings\/ai\/providers\/[^/]+(\/.*)?$/, "/api/settings/ai/providers/:id$1")
     .replace(/^\/files\/[^/]+(\/.*)?$/, "/files/:id$1");
 }
-async function api(path, body, method = "POST") {
+async function api(path, body, method = "POST", signal) {
   const init = body === undefined ? {} : { method, headers: { "content-type": "application/json" }, body: JSON.stringify(body) };
+  if (signal) init.signal = signal;
   const res = await fetch(path, init);
-  const data = await res.json().catch(() => ({}));
+  const data = await res.json().catch((err) => {
+    if (signal?.aborted || err?.name === "AbortError") throw err;
+    return {};
+  });
   if (!res.ok) {
     if (!String(path).startsWith("/api/feedback") && res.status >= 500 && !(res.status === 503 && data?.error === "unset")) {
       const verb = body === undefined ? "GET" : method;
@@ -2730,8 +2734,16 @@ let refreshing = 0;
 async function refresh() {
   const request = ++refreshRequest;
   try {
+    let data;
+    const ctl = typeof AbortController === "function" ? new AbortController() : null;
+    const timer = ctl ? setTimeout(() => ctl.abort(), 10000) : 0;
     refreshing++;
-    const data = await api("/api/company").finally(() => { refreshing--; });
+    try {
+      data = await api("/api/company", undefined, "POST", ctl?.signal);
+    } finally {
+      if (timer) clearTimeout(timer);
+      refreshing--;
+    }
     if (!data || typeof data !== "object" || !Array.isArray(data.agents) || data.agents.some((a) => !a || typeof a.id !== "string")) {
       window.lastcorpWatch?.fault("sync", "/api/company malformed payload", { kind: typeof data, has_agents: Array.isArray(data?.agents) });
       throw new Error("LastCorp returned an invalid company response");
@@ -2759,7 +2771,7 @@ async function refresh() {
     if (refreshFailures === 3) window.lastcorpWatch?.fault("sync", "/api/company failed 3 times in a row", { failures: refreshFailures, view: view.kind });
     const trouble = document.getElementById("trouble");
     trouble.hidden = false;
-    trouble.textContent = "No connection to LastCorp: " + e.message;
+    trouble.textContent = "No connection to LastCorp: " + (e?.name === "AbortError" ? "request timed out" : e.message);
   }
   const typing = document.activeElement && ["TEXTAREA", "INPUT"].includes(document.activeElement.tagName);
   // The charter view has nothing live in it: leave it alone while it is open.

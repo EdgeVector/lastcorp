@@ -134,12 +134,18 @@ pub(crate) fn ok(v: Value) -> Response {
 
 async fn company_view(State(rt): App) -> Response {
     let result = async {
-        let agents = company::list_agents(&rt.db).await?;
+        let (agents_res, unread_res, boards_res, projects_res) = tokio::join!(
+            company::list_agents(&rt.db),
+            company::unread_mail(&rt.db, OWNER, usize::MAX),
+            board::all(&rt.db, 0),
+            project::all(&rt.db),
+        );
+        let agents = agents_res?;
+        let unread = unread_res?;
         let active = rt.active().await;
         let held = rt.held().await;
         let waiting = rt.waiting().await;
         let failures = rt.failures().await;
-        let unread = company::unread_mail(&rt.db, OWNER, usize::MAX).await?;
         let owner_unread = unread.len();
         // The unread mail of each sender, for the mark on its row.
         let mut unread_from: std::collections::HashMap<&str, usize> = Default::default();
@@ -148,7 +154,7 @@ async fn company_view(State(rt): App) -> Response {
         }
         // Lightweight per-employee open-board counts for the sidebar status line. If either
         // board or project read fails, fail open so `/api/company` still answers.
-        let board_counts = match board::all(&rt.db, 0).await {
+        let board_counts = match boards_res {
             Ok(open) => {
                 let mut counts: std::collections::HashMap<String, (usize, usize, usize)> =
                     Default::default();
@@ -165,7 +171,7 @@ async fn company_view(State(rt): App) -> Response {
                         entry.2 += 1;
                     }
                 }
-                if let Ok(projects) = project::all(&rt.db).await {
+                if let Ok(projects) = projects_res {
                     for p in projects {
                         if p.is_open() && p.reviewer == OWNER {
                             counts.entry(p.driver).or_default().2 += 1;
@@ -179,13 +185,35 @@ async fn company_view(State(rt): App) -> Response {
         let list: Vec<Value> = agents
             .iter()
             .map(|a| {
-                let mut v = a.view();
-                v["in_turn"] = json!(active.contains(&a.id));
-                v["waiting"] = json!(waiting.contains(&a.id));
-                v["held"] = json!(held.get(&a.id).copied().unwrap_or(0));
-                v["doing"] = json!(rt.live.headline(&a.id));
-                v["failure"] = json!(failures.get(&a.id));
-                v["unread"] = json!(unread_from.get(a.id.as_str()).copied().unwrap_or(0));
+                let summary = if a.headline.is_empty() {
+                    a.summary
+                        .lines()
+                        .find(|line| !line.trim().is_empty())
+                        .map(|line| line.chars().take(240).collect::<String>())
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                let mut v = json!({
+                    "id": a.id,
+                    "name": a.name,
+                    "short_name": a.short_name,
+                    "parent": a.parent,
+                    "state": a.state,
+                    "employee": a.is_employee(),
+                    "on_break": a.on_break,
+                    "card": a.card,
+                    "created_at": a.created_at,
+                    "updated_at": a.updated_at,
+                    "headline": a.headline,
+                    "summary": summary,
+                    "in_turn": active.contains(&a.id),
+                    "waiting": waiting.contains(&a.id),
+                    "held": held.get(&a.id).copied().unwrap_or(0),
+                    "doing": rt.live.headline(&a.id),
+                    "failure": failures.get(&a.id),
+                    "unread": unread_from.get(a.id.as_str()).copied().unwrap_or(0),
+                });
                 if a.is_employee() {
                     if let Some(counts) = &board_counts {
                         let (open_count, waiting_count, owner_wait_count) =

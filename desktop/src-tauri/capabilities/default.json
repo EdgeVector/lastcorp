@@ -1,12 +1,13 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "The setup page that ships inside the app may call the app's own commands, and move the window by its top edge.",
+  "description": "The setup page that ships inside the app may call the app's own commands, move the window by its top edge, and read notification permission state for the webview polyfill.",
   "windows": [
     "main"
   ],
   "permissions": [
     "core:default",
-    "core:window:allow-start-dragging"
+    "core:window:allow-start-dragging",
+    "notification:allow-is-permission-granted"
   ]
 }
