@@ -850,27 +850,35 @@ function findClientBip39Subwindows(indices, sepBreaks, isArray) {
   if (n > 24) {
     const winLen = 24;
     for (let w = 0; w + winLen <= n;) {
-      if (!hasUncoveredNonProse(w, w + winLen)) { w++; continue; }
       const sub = indices.slice(w, w + winLen);
+      const subValid = hasValidClientBip39Checksum(sub);
+      let anyUncovered = false;
+      for (let k = w; k < w + winLen; k++) {
+        if (!covered[k]) { anyUncovered = true; break; }
+      }
+      if (!anyUncovered || (!hasUncoveredNonProse(w, w + winLen) && !subValid)) { w++; continue; }
       const proseHits = countClientBip39Prose(sub);
       const clauseHits = countClientBip39Clause(sub);
       if (!(proseHits < 3 && clauseHits <= 1)) { w++; continue; }
       let bestW = w;
       let bestScore = [
+        subValid ? 0 : 1,
         clauseHits,
         proseHits,
         (isClientBip39ProseIdx(sub[0]) ? 1 : 0) + (isClientBip39ProseIdx(sub[winLen - 1]) ? 1 : 0)
       ];
-      if (bestScore[1] > 0) {
+      if (proseHits > 0 || !subValid) {
         const maxOverlap = Math.min(w + winLen, n - winLen + 1);
         for (let probe = w + 1; probe < maxOverlap; probe++) {
-          if (!hasUncoveredNonProse(probe, probe + winLen)) continue;
           const pSub = indices.slice(probe, probe + winLen);
+          const pValid = hasValidClientBip39Checksum(pSub);
+          if (!hasUncoveredNonProse(probe, probe + winLen) && !pValid) continue;
           const pClause = countClientBip39Clause(pSub);
           const pProse = countClientBip39Prose(pSub);
-          if (pClause === 0 && pProse < 3) {
+          if ((pClause === 0 || (pValid && pClause <= 1)) && pProse < 3) {
             const score = [
-              0,
+              pValid ? 0 : 1,
+              pClause,
               pProse,
               (isClientBip39ProseIdx(pSub[0]) ? 1 : 0) + (isClientBip39ProseIdx(pSub[winLen - 1]) ? 1 : 0)
             ];
@@ -881,7 +889,8 @@ function findClientBip39Subwindows(indices, sepBreaks, isArray) {
           }
         }
       }
-      let sIdx = bestW, eIdx = bestW + winLen;
+      let sIdx = subValid ? Math.min(bestW, w) : bestW;
+      let eIdx = bestW + winLen;
       if (isStructured(bestW, bestW + winLen)) {
         while (sIdx > 0 && !covered[sIdx - 1] && !isClientBip39ProseIdx(indices[sIdx - 1])) sIdx--;
         while (eIdx < n && !covered[eIdx] && !isClientBip39ProseIdx(indices[eIdx])) eIdx++;

@@ -615,11 +615,14 @@ fn find_bip39_subwindows(
         let win_len = 24usize;
         let mut w = 0usize;
         while w + win_len <= n {
-            if !has_uncovered_non_prose(&covered, w, w + win_len) {
+            let sub = &indices[w..w + win_len];
+            let sub_valid = has_valid_bip39_checksum(sub);
+            let any_uncovered = covered[w..w + win_len].iter().any(|&c| !c);
+            if !any_uncovered || (!has_uncovered_non_prose(&covered, w, w + win_len) && !sub_valid)
+            {
                 w += 1;
                 continue;
             }
-            let sub = &indices[w..w + win_len];
             let prose_hits = count_prose_bip39(sub);
             let clause_hits = count_clause_bip39(sub);
             if !(prose_hits < 3 && clause_hits <= 1) {
@@ -628,23 +631,26 @@ fn find_bip39_subwindows(
             }
             let mut best_w = w;
             let mut best_score = (
+                usize::from(!sub_valid),
                 clause_hits,
                 prose_hits,
                 usize::from(is_prose_bip39_idx(sub[0]))
                     + usize::from(is_prose_bip39_idx(sub[win_len - 1])),
             );
-            if best_score.1 > 0 {
+            if prose_hits > 0 || !sub_valid {
                 let max_overlap = (w + win_len).min(n - win_len + 1);
                 for probe in (w + 1)..max_overlap {
-                    if !has_uncovered_non_prose(&covered, probe, probe + win_len) {
+                    let p_sub = &indices[probe..probe + win_len];
+                    let p_valid = has_valid_bip39_checksum(p_sub);
+                    if !has_uncovered_non_prose(&covered, probe, probe + win_len) && !p_valid {
                         continue;
                     }
-                    let p_sub = &indices[probe..probe + win_len];
                     let p_clause = count_clause_bip39(p_sub);
                     let p_prose = count_prose_bip39(p_sub);
-                    if p_clause == 0 && p_prose < 3 {
+                    if (p_clause == 0 || (p_valid && p_clause <= 1)) && p_prose < 3 {
                         let score = (
-                            0usize,
+                            usize::from(!p_valid),
+                            p_clause,
                             p_prose,
                             usize::from(is_prose_bip39_idx(p_sub[0]))
                                 + usize::from(is_prose_bip39_idx(p_sub[win_len - 1])),
@@ -656,7 +662,7 @@ fn find_bip39_subwindows(
                     }
                 }
             }
-            let mut s_idx = best_w;
+            let mut s_idx = if sub_valid { best_w.min(w) } else { best_w };
             let mut e_idx = best_w + win_len;
             if is_structured(best_w, best_w + win_len) {
                 while s_idx > 0 && !covered[s_idx - 1] && !is_prose_bip39_idx(indices[s_idx - 1]) {
