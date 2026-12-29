@@ -509,39 +509,49 @@ pub async fn push(desk: &Path, args: &Value) -> Result<Value, LastDbError> {
     }
     let head = head.stdout.trim().to_string();
     let remote_push_url = format!("https://github.com/{repo}.git");
-    let ls_heads = git(
-        &path,
-        &[
-            "ls-remote".into(),
-            "--heads".into(),
-            remote_push_url.clone(),
-        ],
-        Some(&token),
-    )
-    .await?;
-    if !ls_heads.ok {
-        return Err(refused("git ls-remote", &ls_heads));
-    }
-    let remote_heads = remote_head_names(&ls_heads.stdout);
-    if branch != "main" && branch != "master" && remote_heads.is_empty() {
-        return Err(error(
-            409,
-            "empty_repository",
-            "The remote repository has no base/default branch yet, so pushing a feature branch first would make it GitHub's default branch with no pull-request base.",
-        ));
-    }
     let scratch =
         std::env::temp_dir().join(format!("lastcorp-push-{}", uuid::Uuid::new_v4().simple()));
-    std::fs::create_dir_all(&scratch).map_err(|e| error(500, "scratch", e.to_string()))?;
+    #[cfg(unix)]
+    use std::os::unix::fs::DirBuilderExt;
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder
+        .create(&scratch)
+        .map_err(|e| error(500, "scratch", e.to_string()))?;
     let result = async {
         let init = git(
             &scratch,
-            &["init".into(), "--quiet".into(), "--bare".into(), ".".into()],
+            &[
+                "init".into(),
+                "--quiet".into(),
+                "--bare".into(),
+                "--template=".into(),
+                ".".into(),
+            ],
             None,
         )
         .await?;
         if !init.ok {
             return Err(refused("git init", &init));
+        }
+        // All authenticated Git commands run in this private repository, never in the desk.
+        let ls_heads = git(
+            &scratch,
+            &["ls-remote".into(), "--heads".into(), remote_push_url.clone()],
+            Some(&token),
+        )
+        .await?;
+        if !ls_heads.ok {
+            return Err(refused("git ls-remote", &ls_heads));
+        }
+        let remote_heads = remote_head_names(&ls_heads.stdout);
+        if branch != "main" && branch != "master" && remote_heads.is_empty() {
+            return Err(error(
+                409,
+                "empty_repository",
+                "The remote repository has no base/default branch yet, so pushing a feature branch first would make it GitHub's default branch with no pull-request base.",
+            ));
         }
         let shallow_repo = git(
             &path,
