@@ -569,23 +569,37 @@ async fn serve(db: LastDbClient, args: &[String]) -> Result<(), Box<dyn std::err
     }
     let router = Arc::new(router::AgentRouter::new(db.clone()));
     router.bootstrap().await?;
+    // Register before startup can create its socket, so a signal during an await
+    // cancels startup and drops its socket directory guard.
+    #[cfg(unix)]
+    let (mut interrupt, mut terminate) = {
+        use tokio::signal::unix::{signal, SignalKind};
+        (
+            signal(SignalKind::interrupt())?,
+            signal(SignalKind::terminate())?,
+        )
+    };
+    #[cfg(unix)]
+    let runtime = tokio::select! {
+        result = shifts::Runtime::start(db.clone(), router) => result?,
+        _ = interrupt.recv() => {
+            let _ = std::fs::remove_file(&pid_file);
+            return Ok(());
+        }
+        _ = terminate.recv() => {
+            let _ = std::fs::remove_file(&pid_file);
+            return Ok(());
+        }
+    };
+    #[cfg(not(unix))]
     let runtime = shifts::Runtime::start(db.clone(), router).await?;
     log_prune::spawn(db.clone());
     spawn_rollover_watchdog(runtime.clone(), db.socket_path(), pid_file.clone());
     #[cfg(unix)]
     {
-        use tokio::signal::unix::{signal, SignalKind};
         let runtime = runtime.clone();
         let pid_file = pid_file.clone();
         tokio::spawn(async move {
-            let mut interrupt = match signal(SignalKind::interrupt()) {
-                Ok(s) => s,
-                Err(_) => return,
-            };
-            let mut terminate = match signal(SignalKind::terminate()) {
-                Ok(s) => s,
-                Err(_) => return,
-            };
             tokio::select! {
                 _ = interrupt.recv() => {}
                 _ = terminate.recv() => {}
