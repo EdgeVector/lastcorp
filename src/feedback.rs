@@ -480,14 +480,171 @@ fn is_prose_clause_bip39_word(lower: &str) -> bool {
             | "card"
             | "project"
             | "agent"
+            | "until"
+            | "before"
+            | "since"
+            | "where"
+            | "what"
+            | "they"
+            | "can"
+            | "must"
+            | "there"
+            | "error"
+            | "message"
+            | "screen"
+            | "window"
+            | "panel"
     )
 }
 
+fn is_prose_bip39_idx(idx: usize) -> bool {
+    is_prose_clause_bip39_word(BIP39_ENGLISH[idx])
+}
+
 fn count_prose_bip39(indices: &[usize]) -> usize {
-    indices
-        .iter()
-        .filter(|&&i| is_prose_clause_bip39_word(BIP39_ENGLISH[i]))
-        .count()
+    indices.iter().filter(|&&i| is_prose_bip39_idx(i)).count()
+}
+
+fn find_bip39_subwindows(indices: &[usize]) -> Vec<(usize, usize)> {
+    let n = indices.len();
+    if n <= 12 {
+        return Vec::new();
+    }
+    let mut covered = vec![false; n];
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+
+    for win_len in [24usize, 21, 18, 15, 12] {
+        if win_len >= n {
+            continue;
+        }
+        let mut w = 0usize;
+        while w + win_len <= n {
+            if covered[w..w + win_len].iter().any(|&c| c) {
+                w += 1;
+                continue;
+            }
+            let prose_hits = count_prose_bip39(&indices[w..w + win_len]);
+            if prose_hits <= 4 && has_valid_bip39_checksum(&indices[w..w + win_len]) {
+                let mut best_w = w;
+                let mut best_prose = prose_hits;
+                let mut best_edge = usize::from(is_prose_bip39_idx(indices[w]))
+                    + usize::from(is_prose_bip39_idx(indices[w + win_len - 1]));
+                let max_overlap = (w + win_len).min(n - win_len + 1);
+                for probe in (w + 1)..max_overlap {
+                    if covered[probe..probe + win_len].iter().any(|&c| c) {
+                        continue;
+                    }
+                    let p_hits = count_prose_bip39(&indices[probe..probe + win_len]);
+                    if p_hits <= 4 && has_valid_bip39_checksum(&indices[probe..probe + win_len]) {
+                        let edge = usize::from(is_prose_bip39_idx(indices[probe]))
+                            + usize::from(is_prose_bip39_idx(indices[probe + win_len - 1]));
+                        if p_hits < best_prose || (p_hits == best_prose && edge < best_edge) {
+                            best_w = probe;
+                            best_prose = p_hits;
+                            best_edge = edge;
+                        }
+                    }
+                }
+                let mut s_idx = best_w;
+                let mut e_idx = best_w + win_len;
+                while s_idx > 0 && !covered[s_idx - 1] && !is_prose_bip39_idx(indices[s_idx - 1]) {
+                    s_idx -= 1;
+                }
+                while e_idx < n && !covered[e_idx] && !is_prose_bip39_idx(indices[e_idx]) {
+                    e_idx += 1;
+                }
+                for slot in &mut covered[s_idx..e_idx] {
+                    *slot = true;
+                }
+                ranges.push((s_idx, e_idx));
+                w = e_idx;
+            } else {
+                w += 1;
+            }
+        }
+    }
+
+    for win_len in [24usize, 21, 18, 15, 12] {
+        if win_len >= n || (win_len < 24 && n >= 24) {
+            continue;
+        }
+        let mut w = 0usize;
+        while w + win_len <= n {
+            if covered[w..w + win_len].iter().any(|&c| c) {
+                w += 1;
+                continue;
+            }
+            let prose_hits = count_prose_bip39(&indices[w..w + win_len]);
+            let low_prose = if win_len == 24 {
+                prose_hits < 3
+            } else {
+                prose_hits == 0
+            };
+            if !low_prose {
+                w += 1;
+                continue;
+            }
+            let mut best_w = w;
+            let mut best_prose = prose_hits;
+            let mut best_edge = usize::from(is_prose_bip39_idx(indices[w]))
+                + usize::from(is_prose_bip39_idx(indices[w + win_len - 1]));
+            if best_prose > 0 {
+                let max_overlap = (w + win_len).min(n - win_len + 1);
+                for probe in (w + 1)..max_overlap {
+                    if covered[probe..probe + win_len].iter().any(|&c| c) {
+                        continue;
+                    }
+                    let p_hits = count_prose_bip39(&indices[probe..probe + win_len]);
+                    if p_hits < 3 {
+                        let edge = usize::from(is_prose_bip39_idx(indices[probe]))
+                            + usize::from(is_prose_bip39_idx(indices[probe + win_len - 1]));
+                        if p_hits < best_prose || (p_hits == best_prose && edge < best_edge) {
+                            best_w = probe;
+                            best_prose = p_hits;
+                            best_edge = edge;
+                        }
+                    }
+                }
+            }
+            let mut s_idx = best_w;
+            let mut e_idx = best_w + win_len;
+            while s_idx > 0 && !covered[s_idx - 1] && !is_prose_bip39_idx(indices[s_idx - 1]) {
+                s_idx -= 1;
+            }
+            while e_idx < n && !covered[e_idx] && !is_prose_bip39_idx(indices[e_idx]) {
+                e_idx += 1;
+            }
+            while e_idx - s_idx > win_len && is_prose_bip39_idx(indices[s_idx]) {
+                s_idx += 1;
+            }
+            while e_idx - s_idx > win_len && is_prose_bip39_idx(indices[e_idx - 1]) {
+                e_idx -= 1;
+            }
+            for slot in &mut covered[s_idx..e_idx] {
+                *slot = true;
+            }
+            ranges.push((s_idx, e_idx));
+            w = e_idx;
+        }
+    }
+
+    if ranges.is_empty() {
+        return ranges;
+    }
+    ranges.sort_unstable_by_key(|r| r.0);
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (s, e) in ranges {
+        if let Some(last) = merged.last_mut() {
+            if s <= last.1 {
+                if e > last.1 {
+                    last.1 = e;
+                }
+                continue;
+            }
+        }
+        merged.push((s, e));
+    }
+    merged
 }
 
 fn should_redact_bip39_run(indices: &[usize], numbered: bool) -> bool {
@@ -531,7 +688,10 @@ fn redact_quoted_bip39_arrays(input: &str) -> String {
             word_end += 1;
         }
         let Some(first_idx) = bip39_index(&input[after_open..word_end]) else {
-            i = after_open;
+            i = match consume_json_quote(bytes, word_end) {
+                Some((after_close, close_d)) if close_d == delim => after_close,
+                _ => after_open,
+            };
             continue;
         };
         let Some((mut pos, close_delim)) = consume_json_quote(bytes, word_end) else {
@@ -543,6 +703,7 @@ fn redact_quoted_bip39_arrays(input: &str) -> String {
             continue;
         }
         let mut indices = vec![first_idx];
+        let mut elem_spans = vec![(i, pos)];
         let mut last_end = pos;
         loop {
             let mut p = pos;
@@ -556,6 +717,7 @@ fn redact_quoted_bip39_arrays(input: &str) -> String {
             while p < bytes.len() && bytes[p].is_ascii_whitespace() {
                 p += 1;
             }
+            let elem_start = p;
             let Some((next_word_start, next_open)) = consume_json_quote(bytes, p) else {
                 break;
             };
@@ -576,6 +738,7 @@ fn redact_quoted_bip39_arrays(input: &str) -> String {
                 break;
             }
             indices.push(w_idx);
+            elem_spans.push((elem_start, after_close));
             pos = after_close;
             last_end = pos;
         }
@@ -585,6 +748,17 @@ fn redact_quoted_bip39_arrays(input: &str) -> String {
             out.push_str("<redacted>");
             out.push_str(delim);
             cursor = last_end;
+            i = last_end;
+        } else if indices.len() > 12 {
+            for (s_idx, e_idx) in find_bip39_subwindows(&indices) {
+                let rep_start = elem_spans[s_idx].0;
+                let rep_end = elem_spans[e_idx - 1].1;
+                out.push_str(&input[cursor..rep_start]);
+                out.push_str(delim);
+                out.push_str("<redacted>");
+                out.push_str(delim);
+                cursor = rep_end;
+            }
             i = last_end;
         } else {
             i = last_end;
@@ -764,32 +938,9 @@ fn redact_bip39_phrases(input: &str) -> String {
 
         if should_redact_bip39_run(&run_indices, numbered) {
             replacements.push((run_start, last_word_end));
-        } else if run_indices.len() > 24 {
-            let mut w = 0usize;
-            while w + 24 <= run_indices.len() {
-                if should_redact_bip39_run(&run_indices[w..w + 24], false) {
-                    let mut s_idx = w;
-                    let mut e_idx = w + 24;
-                    while e_idx < run_indices.len()
-                        && !is_prose_clause_bip39_word(BIP39_ENGLISH[run_indices[e_idx]])
-                    {
-                        e_idx += 1;
-                    }
-                    while e_idx - s_idx > 24
-                        && is_prose_clause_bip39_word(BIP39_ENGLISH[run_indices[s_idx]])
-                    {
-                        s_idx += 1;
-                    }
-                    while e_idx - s_idx > 24
-                        && is_prose_clause_bip39_word(BIP39_ENGLISH[run_indices[e_idx - 1]])
-                    {
-                        e_idx -= 1;
-                    }
-                    replacements.push((run_spans[s_idx].0, run_spans[e_idx - 1].1));
-                    w = e_idx;
-                } else {
-                    w += 1;
-                }
+        } else if run_indices.len() > 12 {
+            for (s_idx, e_idx) in find_bip39_subwindows(&run_indices) {
+                replacements.push((run_spans[s_idx].0, run_spans[e_idx - 1].1));
             }
         }
         idx = next_cur;
