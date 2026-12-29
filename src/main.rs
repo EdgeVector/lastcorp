@@ -133,7 +133,12 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
     if supervised() && env::args_os().nth(1).is_none_or(|cmd| cmd == "serve") {
         interactive::background_workers(&mut builder);
     }
-    builder.enable_all().build()?.block_on(run())
+    let runtime = builder.enable_all().build()?;
+    let result = runtime.block_on(run());
+    // Database calls already running on blocking threads cannot be cancelled.
+    // Do not let runtime destruction hold the process open indefinitely.
+    runtime.shutdown_timeout(std::time::Duration::from_secs(1));
+    result
 }
 
 fn supervised() -> bool {
@@ -523,6 +528,14 @@ fn pid_file() -> std::path::PathBuf {
     }
 }
 
+struct PidFileGuard(std::path::PathBuf);
+
+impl Drop for PidFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 async fn serve(db: LastDbClient, args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let pid_file = pid_file();
     if let Ok(raw) = std::fs::read_to_string(&pid_file) {
@@ -548,7 +561,9 @@ async fn serve(db: LastDbClient, args: &[String]) -> Result<(), Box<dyn std::err
     };
     // With `--port 0` the system picks the port.
     let port = listener.local_addr()?.port();
-    let _ = std::fs::write(&pid_file, format!("{}\n", std::process::id()));
+    let _pid_guard = std::fs::write(&pid_file, format!("{}\n", std::process::id()))
+        .ok()
+        .map(|()| PidFileGuard(pid_file.clone()));
     if db.has_own_database() {
         if let Err(e) = db.place_schemas().await {
             // The company works on with the schemas that are there; a new one comes later.
