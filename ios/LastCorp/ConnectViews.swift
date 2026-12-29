@@ -48,7 +48,7 @@ extension View {
             Button("Remove and connect again", role: .destructive, action: confirm)
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("The conversations on this phone will be removed. You will need a new code from your Mac.")
+            Text("The conversations on this phone will be removed, and messages that have not been sent will be lost. Copy those first. You will need a new code from your Mac.")
         }
     }
 }
