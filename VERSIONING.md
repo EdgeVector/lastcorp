@@ -385,3 +385,9 @@ The provider host's LaunchAgent has ProcessType Standard instead of Background, 
 ## 0.24.3
 
 A pinned Codex model that OpenAI has retired no longer stops every Codex turn. When the model is gone from the list of models that the Codex sign-in can use, turns run on the newest one for that tier. The owner's choice stays stored, and AI Settings marks it as retired and names the model in use. A turn that a provider refuses because of its model now says so. Schemas and stored records are unchanged.
+
+## 0.24.4
+
+- `github_merge_plan` and `github_merge` now say what the agent can do next instead of sending it to a "native integration owner" that no agent is. A pull request that fell behind its base waited there while agents looked for that owner; the plan now tells the agent to update its own branch.
+- Agents still cannot merge: both calls stay read-only and refuse as before, with the same `code`.
+- No schema, key, stored data format, access grant or dependency changes.
