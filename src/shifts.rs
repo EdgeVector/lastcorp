@@ -252,10 +252,7 @@ impl Runtime {
             failures: Default::default(),
             told_failure: Default::default(),
         });
-        if let Err(e) = company::ensure_ceo(&runtime.db).await {
-            runtime.cleanup_socket_dir();
-            return Err(e);
-        }
+        company::ensure_ceo(&runtime.db).await?;
         let listen = runtime.clone();
         tokio::spawn(async move { listen.listen(listener).await });
         let waker = runtime.clone();
