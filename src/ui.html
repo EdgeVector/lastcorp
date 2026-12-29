@@ -2737,7 +2737,7 @@ function aiModel(p, [tier, label]) {
   if (!p.model_editable) return `<div><span>${label}</span><b>${esc(now || "No choice")}</b></div>`;
   const known = chosen === "auto" || p.catalog.includes(chosen);
   const option = (value, text, off) => `<option value="${esc(value)}"${value === chosen ? " selected" : ""}${off ? " disabled" : ""}>${esc(text)}</option>`;
-  return `<label><span>${label}</span><select data-ai="${esc(p.provider_id)}" data-tier="${tier}"${ai.busy ? " disabled" : ""}>${known ? "" : option(chosen, chosen, true)}${option("auto", chosen === "auto" ? `Newest (${now})` : "Newest")}${p.catalog.map((m) => option(m, m)).join("")}</select></label>`;
+  return `<label><span>${label}</span><select data-ai="${esc(p.provider_id)}" data-tier="${tier}"${ai.busy ? " disabled" : ""}>${known ? "" : option(chosen, p.selected[tier].retired ? `${chosen} (retired, uses ${now})` : chosen, true)}${option("auto", chosen === "auto" ? `Newest (${now})` : "Newest")}${p.catalog.map((m) => option(m, m)).join("")}</select></label>`;
 }
 function aiCards() {
   const mine = ai.data.providers.filter((p) => p.configurable);

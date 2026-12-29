@@ -495,7 +495,7 @@ async fn fetch_codex_catalog() -> Vec<CodexModel> {
 /// The model a call will actually use for `tier`: the user's pinned model, or
 /// for `auto` the newest one the provider offers.
 pub async fn effective_model(provider_id: &str, tier: &str, record: &Value) -> String {
-    let catalog = if provider_id == "codex" && stored_model_is_auto(provider_id, tier, record) {
+    let catalog = if provider_id == "codex" {
         codex_catalog().await
     } else {
         Vec::new()
@@ -503,8 +503,27 @@ pub async fn effective_model(provider_id: &str, tier: &str, record: &Value) -> S
     model_from(provider_id, tier, record, &catalog)
 }
 
+/// Whether the owner's pinned Codex model is gone from the models this login can use. OpenAI
+/// refuses every turn on such a model. An empty list is no answer, so it retires nothing.
+fn codex_model_retired(
+    provider_id: &str,
+    tier: &str,
+    record: &Value,
+    catalog: &[CodexModel],
+) -> bool {
+    let pinned = record[tier_model_key(tier)].as_str().unwrap_or("").trim();
+    provider_id == "codex"
+        && !stored_model_is_auto(provider_id, tier, record)
+        && !catalog.is_empty()
+        && !catalog.iter().any(|model| model.slug == pinned)
+}
+
+/// The owner's pinned model, or the newest one for `auto` and in place of a retired one. The
+/// stored choice stays as it is.
 fn model_from(provider_id: &str, tier: &str, record: &Value, catalog: &[CodexModel]) -> String {
-    if !stored_model_is_auto(provider_id, tier, record) {
+    if !stored_model_is_auto(provider_id, tier, record)
+        && !codex_model_retired(provider_id, tier, record, catalog)
+    {
         return record[tier_model_key(tier)]
             .as_str()
             .unwrap_or("")
@@ -956,7 +975,11 @@ impl AgentRouter {
                 };
                 selected.insert(
                     tier.to_owned(),
-                    json!({"value": value, "mode": if automatic { "auto" } else { "pinned" }}),
+                    json!({
+                        "value": value,
+                        "mode": if automatic { "auto" } else { "pinned" },
+                        "retired": codex_model_retired(seed.id, tier, record, &catalog),
+                    }),
                 );
                 effective.insert(
                     tier.to_owned(),
@@ -3331,6 +3354,10 @@ async fn invoke_tracked_operational(
             Some(CallFailureKind::AuthError(_)) => {
                 CallFailureKind::AuthError(format!("Operational {name} authentication failed"))
             }
+            _ if model_refused(&said) => CallFailureKind::Transient(format!(
+                "Operational {name} does not offer the model {}",
+                truncate_clean(model, 80)
+            )),
             _ => CallFailureKind::Transient(otherwise),
         })
     };
@@ -3590,6 +3617,12 @@ async fn invoke_provider_cli(
     }
 
     Ok(strip_spinner_noise(&final_reply))
+}
+
+/// Whether the program says that the account cannot use the chosen model.
+fn model_refused(said: &str) -> bool {
+    let said = said.to_ascii_lowercase();
+    said.contains("model is not supported") || said.contains("model_not_found")
 }
 
 fn classify_cli_failure(combined: &str, exit_ok: bool) -> Option<CallFailureKind> {
