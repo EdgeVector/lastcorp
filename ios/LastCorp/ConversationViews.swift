@@ -27,6 +27,7 @@ struct ConversationView: View {
     @State private var showingAbout = false
     /// A file a message names, while it is open.
     @State private var openedFile: ChatFileEntry?
+    @State private var askingToConnectAgain = false
 
     /// True while the newest message is in view. The conversation then stays there when the
     /// phone is folded or turned, the keyboard opens or a message arrives.
@@ -226,6 +227,9 @@ struct ConversationView: View {
         .fullScreenCover(item: $openedFile) { entry in
             FileViewer(entry: entry, pushed: false)
         }
+        .connectAgainQuestion(isPresented: $askingToConnectAgain) {
+            Task { await model.connectAgain() }
+        }
     }
 
     /// "Working · 12 min", or the state and how long ago it was written.
@@ -287,7 +291,25 @@ struct ConversationView: View {
 
     private var composer: some View {
         VStack(alignment: .leading, spacing: 6) {
-            if model.waitingForMac {
+            if model.requiresReconnect {
+                Text("This phone's saved connection predates Direct Sync and is out of date. Connect again with a new code from your Mac.")
+                    .font(.footnote)
+                    .foregroundStyle(Palette.secondary)
+                Button("Connect again") {
+                    askingToConnectAgain = true
+                }
+                .buttonStyle(.plain)
+                .font(.footnote.weight(.semibold))
+                .underline()
+                .foregroundStyle(Palette.ink)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+                if !model.lastError.isEmpty && sendError != model.lastError {
+                    Text(verbatim: model.lastError)
+                        .font(.footnote)
+                        .foregroundStyle(Palette.secondary)
+                }
+            } else if model.waitingForMac {
                 Text("Waiting for your Mac. Messages will send when it is back.")
                     .font(.footnote)
                     .foregroundStyle(Palette.secondary)
