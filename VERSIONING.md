@@ -391,3 +391,9 @@ A pinned Codex model that OpenAI has retired no longer stops every Codex turn. W
 - `github_merge_plan` and `github_merge` now say what the agent can do next instead of sending it to a "native integration owner" that no agent is. A pull request that fell behind its base waited there while agents looked for that owner; the plan now tells the agent to update its own branch.
 - Agents still cannot merge: both calls stay read-only and refuse as before, with the same `code`.
 - No schema, key, stored data format, access grant or dependency changes.
+
+## 0.24.5
+
+- When an agent leaves or is stopped, LastCorp ends its claims on files. Before, they kept refusing everyone, also the agent's own boss, until they expired up to two hours later. `work`, `claim` and `release` also end a claim that an agent which left still holds.
+- `release` with a topic that the agent does not hold now fails and names the claims it does hold. Before, it answered as if the claim had been released.
+- Claims of the owner's other agents and of agents that are still here are not touched. No schema, key, stored data format, access grant or dependency changes.
