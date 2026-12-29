@@ -1,9 +1,9 @@
 name: LastDB iOS cascade
 
 # Syncs ios/LastCorp.xcodeproj/project.pbxproj daily (or on manual dispatch) to the
-# latest published LastDB `swift-v*` release and matching EdgeVector/devices main SHA.
-# Waits until EdgeVector/devices main already pins the same `swift-v*` tag so SPM never
-# sees a version conflict. Merging triggers `iOS simulator` -> `TestFlight`.
+# latest published LastDB `swift-v*` release and any companion Swift package pin
+# declared in project.pbxproj once that package pins the same `swift-v*` tag.
+# Merging triggers `iOS simulator` -> `TestFlight`.
 
 on:
   schedule:
@@ -25,7 +25,7 @@ concurrency:
 
 jobs:
   cascade:
-    name: Sync LastCorp iOS pins to latest LastDB + Devices
+    name: Sync LastCorp iOS pins to latest LastDB Swift SDK
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -36,7 +36,7 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - name: Check LastDB swift-v* + Devices main and open/update PR
+      - name: Check LastDB swift-v* + companion Swift package pins and open/update PR
         env:
           GH_TOKEN: ${{ github.token }}
           CASCADE_GIT_TOKEN: ${{ secrets.GH_PAT }}
@@ -76,41 +76,48 @@ jobs:
               print("No published swift-v* release found; skipping.")
               raise SystemExit(0)
 
-          devices_pkg = base64.b64decode(run(["gh", "api", "repos/EdgeVector/devices/contents/Package.swift", "--jq", ".content"])).decode("utf-8")
-          if f'revision: "{tag}"' not in devices_pkg:
-              print(f"EdgeVector/devices main does not pin {tag} yet; waiting to avoid SPM conflict.")
-              raise SystemExit(0)
-          devices_sha = run(["gh", "api", "repos/EdgeVector/devices/commits/main", "--jq", ".sha"])
-
           pbx_path = Path("ios/LastCorp.xcodeproj/project.pbxproj")
           pbx = pbx_path.read_text(encoding="utf-8")
           m_lastdb = re.search(r'(repositoryURL = "https://github\.com/EdgeVector/lastdb";\s*requirement = \{\s*kind = revision;\s*revision = ")(swift-v\d+\.\d+\.\d+)(";)', pbx)
-          m_dev = re.search(r'(repositoryURL = "https://github\.com/EdgeVector/devices";\s*requirement = \{\s*kind = revision;\s*revision = )([0-9a-f]{40})(;)', pbx)
-          if not m_lastdb or not m_dev:
-              raise RuntimeError("Expected lastdb and devices Swift package pins in project.pbxproj")
-          cur_tag, cur_dev = m_lastdb.group(2), m_dev.group(2)
-          if cur_tag == tag and cur_dev == devices_sha:
-              print(f"LastCorp iOS is already at {tag} and devices {devices_sha[:9]}.")
+          if not m_lastdb:
+              raise RuntimeError("Expected EdgeVector/lastdb Swift package pin in project.pbxproj")
+          cur_tag = m_lastdb.group(2)
+
+          # Discover companion GitHub Swift packages declared in project.pbxproj dynamically.
+          comp_re = re.compile(r'repositoryURL = "https://github\.com/([^"/]+/[^"/]+)";\s*requirement = \{\s*kind = revision;\s*revision = ([0-9a-f]{40});')
+          companions = [(m.group(1), m.group(2)) for m in comp_re.finditer(pbx) if m.group(1) != "EdgeVector/lastdb"]
+          updates = []
+          for comp_repo, cur_sha in companions:
+              pkg_text = base64.b64decode(run(["gh", "api", f"repos/{comp_repo}/contents/Package.swift", "--jq", ".content"])).decode("utf-8")
+              if f'revision: "{tag}"' not in pkg_text:
+                  print(f"{comp_repo} main does not pin {tag} yet; waiting to avoid SPM conflict.")
+                  raise SystemExit(0)
+              head_sha = run(["gh", "api", f"repos/{comp_repo}/commits/main", "--jq", ".sha"])
+              if head_sha != cur_sha:
+                  updates.append((comp_repo, cur_sha, head_sha))
+
+          if cur_tag == tag and not updates:
+              print(f"LastCorp iOS is already up to date ({tag}).")
               raise SystemExit(0)
-          print(f"LastCorp iOS bump: lastdb {cur_tag} -> {tag}, devices {cur_dev[:9]} -> {devices_sha[:9]}")
+          print(f"LastCorp iOS bump: lastdb {cur_tag} -> {tag}, companion updates: {len(updates)}")
           if DRY_RUN:
               print("DRY_RUN=true: skipping PR.")
               raise SystemExit(0)
 
           run(["git", "checkout", "-B", BRANCH, "origin/main"])
           updated = pbx[:m_lastdb.start(2)] + tag + pbx[m_lastdb.end(2):]
-          m_dev2 = re.search(r'(repositoryURL = "https://github\.com/EdgeVector/devices";\s*requirement = \{\s*kind = revision;\s*revision = )([0-9a-f]{40})(;)', updated)
-          updated = updated[:m_dev2.start(2)] + devices_sha + updated[m_dev2.end(2):]
+          for _, cur_sha, head_sha in updates:
+              updated = updated.replace(f"revision = {cur_sha};", f"revision = {head_sha};", 1)
           pbx_path.write_text(updated, encoding="utf-8")
           run(["git", "config", "user.name", "EdgeVector Cascade"])
           run(["git", "config", "user.email", "187236420+edgevector-bot@users.noreply.github.com"])
           run(["git", "add", str(pbx_path)])
-          title = f"Bump LastCorp iOS to {tag} and LastDBDevices {devices_sha[:9]}"
+          title = f"Bump LastCorp iOS to {tag}"
           run(["git", "commit", "-m", title])
           run(["git", "push", "--force-with-lease", "origin", f"HEAD:refs/heads/{BRANCH}"], env=push_env())
 
           existing = json.loads(run(["gh", "pr", "list", "-R", REPO, "--head", BRANCH, "--state", "open", "--json", "number,url"]))
-          body = f"Automated cascade: updates `LastDB` (`{cur_tag}` -> `{tag}`) and `LastDBDevices` (`{cur_dev[:9]}` -> `{devices_sha[:9]}`)."
+          body = f"Automated cascade: updates `LastDB` (`{cur_tag}` -> `{tag}`) and declared companion Swift package pin(s)."
           if existing:
               url = existing[0]["url"]
               run(["gh", "pr", "edit", str(existing[0]["number"]), "-R", REPO, "--title", title, "--body", body])
