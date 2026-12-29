@@ -450,7 +450,7 @@ function openAgent(id, tab) {
   if (nextTab === "chat") installOpenBoardReplyContext(id);
   view = { kind: "agent", id, tab: nextTab };
   window.lastcorpWatch?.note("view", ["agent", nextTab]);
-  render();
+  render(true);
 }
 // Unsent text survives the 3-second refresh, keyed by its exact conversation context.
 const drafts = {};
@@ -496,7 +496,7 @@ function showViewError(error, target = view) {
   const title = viewTitle(target);
   setHtml(document.getElementById("detail"), `<h2>${esc(title)}</h2><div role="alert">${infoState(`${title} could not be opened`, error.message, "err", '<button type="button" data-retry-view>Try again</button>')}</div>`);
   const retry = document.querySelector("[data-retry-view]");
-  if (retry) retry.onclick = () => { showViewLoading(target); render(); };
+  if (retry) retry.onclick = () => { showViewLoading(target); render(true); };
 }
 // Only local, content-addressed LastCorp file links are interactive.
 function prose(s) {
@@ -1147,8 +1147,12 @@ function normalizeApiPath(rawPath) {
     .replace(/^\/api\/settings\/ai\/providers\/[^/]+(\/.*)?$/, "/api/settings/ai/providers/:id$1")
     .replace(/^\/files\/[^/]+(\/.*)?$/, "/files/:id$1");
 }
-async function api(path, body, method = "POST", signal) {
+function readView(path, foreground, signal) {
+  return api(path, undefined, "GET", signal, foreground);
+}
+async function api(path, body, method = "POST", signal, foreground = false) {
   const init = body === undefined ? {} : { method, headers: { "content-type": "application/json" }, body: JSON.stringify(body) };
+  if (foreground && body === undefined) init.headers = { "X-LastCorp-Foreground": "1" };
   if (signal) init.signal = signal;
   const res = await fetch(path, init);
   const data = await res.json().catch((err) => {
@@ -1592,7 +1596,7 @@ function buildAgent(id) {
     try { localStorage.setItem("tab", tab); } catch (e) { /* no storage: only until the page closes */ }
     if (tab === "chat") renderChatContext(id);
     showTab();
-    render();
+    render(true);
   };
   tabs.onclick = (e) => { const b = e.target.closest("[data-tab]"); if (b) choose(b.dataset.tab); };
   tabs.onkeydown = (e) => {
@@ -1752,7 +1756,7 @@ function paintAgent(fresh = false) {
 
 // A conversation owns its request and cursor. Board and live responses never
 // block rendering messages, and a temporary failure leaves the draft intact.
-async function renderAgent(id) {
+async function renderAgent(id, foreground = false) {
   const fresh = page.id !== id || !document.getElementById("chat");
   if (fresh) {
     closeAgent();
@@ -1770,7 +1774,7 @@ async function renderAgent(id) {
   }
   const current = page;
   const wantsBoard = view.tab === "board" && current.d.agent.employee;
-  const boardReady = wantsBoard && !current.boardRequest ? renderBoard(id) : null;
+  const boardReady = wantsBoard && !current.boardRequest ? renderBoard(id, foreground) : null;
   if (current.request) {
     current.again = true;
     return boardReady;
@@ -1781,7 +1785,7 @@ async function renderAgent(id) {
   const token = current.d.token;
   const path = `/api/agents/${encodeURIComponent(id)}/conversation`;
   try {
-    const data = await api(path + (token ? "?since=" + encodeURIComponent(token) : ""), undefined, "GET", ctl.signal);
+    const data = await readView(path + (token ? "?since=" + encodeURIComponent(token) : ""), foreground, ctl.signal);
     if (page !== current) return;
     const d = data?.unchanged && token ? { ...current.d, ...data } : data;
     if (d?.agent?.id !== id || !Array.isArray(d.talk) || typeof d.token !== "string") {
@@ -1802,7 +1806,7 @@ async function renderAgent(id) {
     status.textContent = ctl.signal.aborted ? "Message refresh timed out." : "Couldn't refresh messages. " + e.message;
     const retry = document.createElement("button");
     retry.textContent = "Retry";
-    retry.onclick = () => renderAgent(id);
+    retry.onclick = () => renderAgent(id, true);
     status.append(retry);
   } finally {
     clearTimeout(timer);
@@ -1814,7 +1818,7 @@ async function renderAgent(id) {
     return renderAgent(id);
   }
   if (boardReady) await boardReady;
-  else if (!wantsBoard && view.tab === "board" && current.d.agent.employee) await renderBoard(id);
+  else if (!wantsBoard && view.tab === "board" && current.d.agent.employee) await renderBoard(id, foreground);
 }
 // Older runtime notices identified the affected agent only in their text.
 function replyRecipient(m) {
@@ -2374,7 +2378,7 @@ function bindWork(box) {
 }
 const isOpen = (p) => p.state === "active" || p.state === "review";
 // The board of one employee: its projects with their cards, then the cards without a project.
-async function renderBoard(id) {
+async function renderBoard(id, foreground = false) {
   const current = page;
   current.boardRequest?.abort();
   const ctl = current.boardRequest = new AbortController();
@@ -2382,14 +2386,14 @@ async function renderBoard(id) {
   const pane = document.getElementById("boardPane");
   const here = () => page === current && current.boardRequest === ctl && view.tab === "board";
   let d;
-  try { d = await api(`/api/boards/${encodeURIComponent(id)}`, undefined, "GET", ctl.signal); } catch (e) {
+  try { d = await readView(`/api/boards/${encodeURIComponent(id)}`, foreground, ctl.signal); } catch (e) {
     if (here()) {
       current.board = null;
       setHtml(pane, `<div role="alert">${infoState("The board could not be opened", e.message, "err", '<button type="button" data-retry-board>Try again</button>')}</div>`);
       const retry = pane.querySelector("[data-retry-board]");
       if (retry) retry.onclick = () => {
         setHtml(pane, `<div role="status">${loadingState("the board")}</div>`);
-        renderBoard(id);
+        renderBoard(id, true);
       };
     }
     return;
@@ -2455,8 +2459,8 @@ function nowOf(p, d) {
   return ["", "No open cards"];
 }
 // The whole company: what needs the owner, then active work, then items on hold.
-async function renderBoards() {
-  const d = await api("/api/boards");
+async function renderBoards(foreground = false) {
+  const d = await readView("/api/boards", foreground);
   if (view.kind !== "boards") return;
   const row = (id, title, [cls, sub], side, attrs = "") => { const a = company.agents.find((x) => x.id === id); return `<button type="button" class="line1" data-board="${esc(id)}"${attrs}>${a ? avatar(a) : "<span></span>"}<span><b>${esc(title)}</b><span class="sub ${cls}">${esc(nameOf(id))} · ${esc(sub)}</span></span><span class="state">${side}</span></button>`; };
   const projects = d.projects.filter((p) => isOpen(p) && p.reviewer !== "owner"), over = d.projects.filter((p) => !isOpen(p));
@@ -2490,9 +2494,9 @@ async function renderBoards() {
 
 const pendingReads = new Set();
 let inboxRequest = 0;
-async function renderInbox() {
+async function renderInbox(foreground = false) {
   const request = ++inboxRequest;
-  const d = await api("/api/owner/mail?limit=100");
+  const d = await readView("/api/owner/mail?limit=100", foreground);
   if (view.kind !== "inbox" || request !== inboxRequest) return;
   const detail = document.getElementById("detail");
   if (document.activeElement?.closest(".reply form")) return;
@@ -2533,8 +2537,8 @@ async function renderInbox() {
     };
   }
 }
-async function renderCharter() {
-  const d = await api("/api/charter");
+async function renderCharter(foreground = false) {
+  const d = await readView("/api/charter", foreground);
   if (view.kind !== "charter") return;
   document.getElementById("detail").innerHTML = `<h2>Company charter</h2><div class="row">Agents read this whenever they start work.</div><h3>Charter</h3><textarea id="charter" style="min-height:320px">${esc(d.charter)}</textarea><div class="row" style="margin-top:6px"><button class="primary" id="saveBtn">Save</button><span id="status"></span></div>`;
   keepDraft(document.getElementById("charter"), "charter");
@@ -2780,13 +2784,13 @@ function paintSettings() {
     aiSave(() => api(aiPath(p), { revision: p.revision, models: { [s.dataset.tier]: s.value } }, "PATCH"), `${aiName(p)} uses this model from the next turn.`);
   };
 }
-async function renderSettings() {
+async function renderSettings(foreground = false) {
   // A change that is being saved, or an open list of models, stays as it is.
   if (!ai.busy && Date.now() - ai.at > 15000 && document.activeElement?.tagName !== "SELECT") {
     ai.at = Date.now();
     const saves = ai.saves;
     try {
-      const [data, reports] = await Promise.all([api("/api/settings/ai"), api("/api/settings/reports")]);
+      const [data, reports] = await Promise.all([readView("/api/settings/ai", foreground), readView("/api/settings/reports", foreground)]);
       // An answer from before a change must not replace what that change saved.
       if (saves === ai.saves) { ai.data = data; ai.reports = reports; }
     } catch (e) { ai.at = 0; if (!ai.data) throw e; ai.note = e.message; ai.failed = true; }
@@ -2843,18 +2847,19 @@ async function aiSignIn(p) {
   if (view.kind === "settings") await render();
   pollLights();
 }
-async function render() {
+// Only direct user actions mark a read as foreground. Timer refreshes use the default.
+async function render(foreground = false) {
   // Leaving the Phone view drops the code.
   phoneLeft();
   selectView();
   const target = { ...view };
   try {
-    if (view.kind === "inbox") await renderInbox();
-    else if (view.kind === "boards") await renderBoards();
-    else if (view.kind === "charter") await renderCharter();
+    if (view.kind === "inbox") await renderInbox(foreground);
+    else if (view.kind === "boards") await renderBoards(foreground);
+    else if (view.kind === "charter") await renderCharter(foreground);
     else if (view.kind === "phone") await renderPhone();
-    else if (view.kind === "settings") await renderSettings();
-    else await renderAgent(view.id);
+    else if (view.kind === "settings") await renderSettings(foreground);
+    else await renderAgent(view.id, foreground);
   } catch (e) {
     showViewError(e, target);
   }
@@ -2961,7 +2966,7 @@ function openUtility(kind) {
   view = { kind };
   window.lastcorpWatch?.note("view", kind);
   showViewLoading();
-  render();
+  render(true);
 }
 document.getElementById("inboxBtn").onclick = () => openUtility("inbox");
 document.getElementById("boardsBtn").onclick = () => openUtility("boards");

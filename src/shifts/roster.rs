@@ -1,15 +1,18 @@
 //! The waker is the single writer after startup. HTTP requests and the chat
 //! bridge take a snapshot without waiting for change reads or an alarm write.
 use super::{company, Agent, LastDbError, Mutex, Runtime, LEFT, WORKING};
-use crate::schemas::{SCHEMA_AGENT_DOC, SCHEMA_CARD, SCHEMA_COMM_MESSAGE, SCHEMA_PROJECT};
+use crate::schemas::{
+    SCHEMA_AGENT_DOC, SCHEMA_CARD, SCHEMA_COMM_MESSAGE, SCHEMA_PROJECT, SCHEMA_PROVIDER_CREDIT,
+};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-const SCHEMAS: [&str; 4] = [
+const SCHEMAS: [&str; 5] = [
     SCHEMA_COMM_MESSAGE,
     SCHEMA_AGENT_DOC,
     SCHEMA_CARD,
     SCHEMA_PROJECT,
+    SCHEMA_PROVIDER_CREDIT,
 ];
 
 type Cursor = Option<(String, u64)>;
@@ -202,6 +205,7 @@ impl Runtime {
                 reply
             }
             other => {
+                self.router.observe_providers(None);
                 let head = other.ok().map(|r| (r.id, r.head));
                 self.sidebar.invalidate_boards();
                 self.sidebar.invalidate_mail();
@@ -211,6 +215,7 @@ impl Runtime {
                 return Ok(true);
             }
         };
+        self.router.observe_providers(Some(&reply));
         let mut ids = HashSet::new();
         let mut reload = false;
         let mut mail = false;

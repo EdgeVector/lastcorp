@@ -24,9 +24,16 @@ use std::time::Duration;
 #[derive(Clone, Debug)]
 pub struct LastDbClient {
     client: Client,
+    foreground: Client,
     /// The database that holds the company's records. `None`: the default database of the
     /// socket. Every read, write and changes call of this facade names it.
     database: Option<DatabaseName>,
+}
+
+// This follows the request future across executor threads. Polls and separately
+// spawned tasks do not inherit the priority of a concurrent window action.
+tokio::task_local! {
+    pub(crate) static FOREGROUND: ();
 }
 
 /// The variable that names the company's database.
@@ -378,6 +385,7 @@ impl LastDbClient {
         let socket = lastdb_app_client::socket_path().unwrap_or_default();
         Self {
             client: Client::at(&socket, "lastcorp"),
+            foreground: Client::at(&socket, "lastcorp.foreground"),
             database: company_database(),
         }
     }
@@ -387,6 +395,7 @@ impl LastDbClient {
     pub fn chat(&self) -> Self {
         Self {
             client: self.client.clone(),
+            foreground: self.foreground.clone(),
             database: named_database(CHAT_DATABASE_ENV, CHAT_DATABASE_FILE)
                 .or_else(|| self.database.clone()),
         }
@@ -410,9 +419,14 @@ impl LastDbClient {
         self.client.socket().display().to_string()
     }
 
+    fn read_client(&self) -> &Client {
+        FOREGROUND
+            .try_with(|_| &self.foreground)
+            .unwrap_or(&self.client)
+    }
+
     /// A read list of any length: 64 reads per call, up to `READ_CONCURRENCY` calls in flight,
-    /// one answer per read in order. last-corp keeps no copy of records: every read goes to
-    /// LastDB, whose warm set is the only cache.
+    /// one answer per read in order. Consumers decide when a snapshot needs a new read.
     async fn read_list(&self, reads: Vec<ReadItem>) -> Result<Vec<ReadResult>, LastDbError> {
         let reads: Vec<ReadItem> = reads
             .into_iter()
@@ -428,7 +442,7 @@ impl LastDbClient {
                 .iter()
                 .cloned()
                 .map(|chunk| {
-                    let client = self.client.clone();
+                    let client = self.read_client().clone();
                     tokio::task::spawn_blocking(move || {
                         read_blocking(&client, chunk, Retry::DEFAULT.attempts)
                     })
@@ -701,7 +715,7 @@ impl LastDbClient {
 
     async fn read_range_item(&self, read: ReadItem) -> Result<RangePage, LastDbError> {
         let read = in_database(read, self.database.as_ref());
-        let page = blocking(&self.client, move |c| {
+        let page = blocking(self.read_client(), move |c| {
             match read_blocking(&c, vec![read], KEY_FILLING_ATTEMPTS)?
                 .into_iter()
                 .next()
@@ -940,7 +954,7 @@ impl LastDbClient {
         request.after = Some(after);
         request.limit = Some(limit.min(500));
         request.schemas = schemas.map(|list| list.iter().map(|s| s.to_string()).collect());
-        Ok(blocking(&self.client, move |c| {
+        Ok(blocking(self.read_client(), move |c| {
             c.changes(&request, &CallOptions::NONE)
         })
         .await?)

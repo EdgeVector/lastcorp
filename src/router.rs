@@ -1,6 +1,6 @@
 use crate::agent_role::AgentRole;
 use crate::lastdb::mutation;
-use crate::lastdb::{LastDbClient, LastDbError};
+use crate::lastdb::{ChangesReply, LastDbClient, LastDbError, StoredRecord};
 use crate::schemas::{SCHEMA_ACTION_LEDGER, SCHEMA_PROVIDER_CREDIT, SCHEMA_ROUTE_LOG};
 use crate::time_util::{
     format_rfc3339_secs, inv_ts_range_key, now_epoch_ms, now_epoch_secs, now_rfc3339,
@@ -12,10 +12,11 @@ use std::collections::HashMap;
 use std::env;
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
+use tokio::sync::OnceCell;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -388,10 +389,19 @@ pub async fn effective_model(provider_id: &str, tier: &str, record: &Value) -> S
     fallback_model(provider_id, tier)
 }
 
+/// Only the sidebar uses this snapshot. Admission and conditional writes read
+/// authoritative records, even if the change stream has fallen behind.
+#[derive(Default)]
+struct LightRows {
+    caught_up: Option<Instant>,
+    rows: Arc<OnceCell<Vec<Option<StoredRecord>>>>,
+}
+
 #[derive(Clone)]
 pub struct AgentRouter {
     pub db: LastDbClient,
-    models: std::sync::Arc<crate::live::Models>,
+    models: Arc<crate::live::Models>,
+    light_rows: Arc<Mutex<LightRows>>,
 }
 
 /// Provider health observed for admission or an owned failed turn, independently
@@ -613,6 +623,7 @@ impl AgentRouter {
         Self {
             db,
             models: Default::default(),
+            light_rows: Default::default(),
         }
     }
 
@@ -621,20 +632,71 @@ impl AgentRouter {
         self.models.view()
     }
 
+    /// Replace the cell so a slow read cannot repopulate an invalidated cache.
+    fn invalidate_lights(&self) {
+        self.light_rows
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .rows = Arc::default();
+    }
+
+    /// The company's existing change reader checks every two seconds. Only
+    /// reuse a snapshot while it has recently reached the head of that stream.
+    pub(crate) fn observe_providers(&self, page: Option<&ChangesReply>) {
+        let mut cache = self.light_rows.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(page) = page.filter(|p| !p.gap && p.through == p.head) else {
+            *cache = LightRows::default();
+            return;
+        };
+        if page
+            .changes
+            .iter()
+            .any(|c| c.schema == SCHEMA_PROVIDER_CREDIT)
+        {
+            cache.rows = Arc::default();
+        }
+        cache.caught_up = Some(Instant::now());
+    }
+
+    /// Lights and settings only show the named providers. Read those exact
+    /// keys together, including on a cold start and after a change.
+    async fn configured_rows(&self) -> Result<Vec<Option<StoredRecord>>, LastDbError> {
+        let keys: Vec<_> = DEFAULT_PROVIDERS
+            .iter()
+            .map(|seed| (SCHEMA_PROVIDER_CREDIT, seed.id, None))
+            .collect();
+        self.db.read_keys(&keys).await
+    }
+
     /// One light for each provider, in the order employees use them, from the last known state.
     /// `available` can take a turn, `down` worked before or is expected to and cannot now, and
     /// `off` is not connected. The first available provider is the active one: new work goes
     /// there. This starts no program, so a page may ask often.
     pub async fn lights(&self) -> Result<Value, LastDbError> {
-        let rows = self.db.read_all_in_schema(SCHEMA_PROVIDER_CREDIT).await?;
+        let snapshot = {
+            let cache = self.light_rows.lock().unwrap_or_else(|e| e.into_inner());
+            if cache
+                .caught_up
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(10))
+            {
+                cache.rows.clone()
+            } else {
+                Arc::default()
+            }
+        };
+        let rows = snapshot.get_or_try_init(|| self.configured_rows()).await?;
+        // Derive the lights again even on a cache hit. Time and access level
+        // can change without a ProviderCredit write.
         let now = now_rfc3339();
         let mut lights: Vec<(u32, Value)> = DEFAULT_PROVIDERS
             .iter()
-            .map(|seed| {
+            .enumerate()
+            .map(|(index, seed)| {
                 let record = rows
-                    .iter()
+                    .get(index)
+                    .and_then(Option::as_ref)
                     .map(|row| &row.record)
-                    .find(|record| record["provider_id"].as_str() == Some(seed.id));
+                    .filter(|record| record["provider_id"].as_str() == Some(seed.id));
                 let (state, reason, until) = record
                     .map_or(("off", "not_set_up".to_string(), String::new()), |record| {
                         provider_light(seed.id, record, &now)
@@ -684,7 +746,7 @@ impl AgentRouter {
     /// `binary_path`.
     pub async fn settings_view(&self) -> Result<Value, LastDbError> {
         let sign_ins = self.refresh_zero_token_auth_inner(false).await?;
-        let rows = self.db.read_all_in_schema(SCHEMA_PROVIDER_CREDIT).await?;
+        let rows = self.configured_rows().await?;
         let catalog = codex_catalog().await;
         let catalog_choices: Vec<String> = catalog
             .iter()
@@ -693,10 +755,11 @@ impl AgentRouter {
             .collect();
         let mut providers = Vec::with_capacity(DEFAULT_PROVIDERS.len() + 1);
 
-        for seed in DEFAULT_PROVIDERS {
+        for (index, seed) in DEFAULT_PROVIDERS.iter().enumerate() {
             let Some(row) = rows
-                .iter()
-                .find(|row| row.record["provider_id"].as_str() == Some(seed.id))
+                .get(index)
+                .and_then(Option::as_ref)
+                .filter(|row| row.record["provider_id"].as_str() == Some(seed.id))
             else {
                 providers.push(json!({
                     "provider_id": seed.id,
@@ -943,6 +1006,7 @@ impl AgentRouter {
                     error
                 }
             })?;
+        self.invalidate_lights();
         self.settings_view().await
     }
 
@@ -1017,6 +1081,7 @@ impl AgentRouter {
                 error
             }
         })?;
+        self.invalidate_lights();
         self.settings_view().await
     }
 
@@ -1050,11 +1115,7 @@ impl AgentRouter {
     /// Operational sessions do not bootstrap the legacy company. Seed only the
     /// providers that have no record, preserving every existing user choice unchanged.
     async fn ensure_operational_providers(&self) -> Result<(), LastDbError> {
-        let keys: Vec<_> = DEFAULT_PROVIDERS
-            .iter()
-            .map(|seed| (SCHEMA_PROVIDER_CREDIT, seed.id, None))
-            .collect();
-        let found = self.db.read_keys(&keys).await?;
+        let found = self.configured_rows().await?;
         if found.len() != DEFAULT_PROVIDERS.len() {
             return Ok(());
         }
@@ -1073,7 +1134,7 @@ impl AgentRouter {
                 )])
                 .await
             {
-                Ok(_) => {}
+                Ok(_) => self.invalidate_lights(),
                 // Another session won the conditional create. Never replace its model,
                 // enabled flag, or health state with defaults.
                 Err(error) if error.is_conflict() => {}
@@ -1093,6 +1154,7 @@ impl AgentRouter {
         // A check of every provider asks them side by side; the page waits for this.
         let mut checks = tokio::task::JoinSet::new();
         let mut checked = HashMap::new();
+        let mut current = HashMap::new();
         if !stop_after_first_ready {
             for row in &rows {
                 if let Some(id) = row["provider_id"].as_str().map(str::to_string) {
@@ -1106,6 +1168,16 @@ impl AgentRouter {
                 if let Ok((id, answer)) = done {
                     checked.insert(id, answer);
                 }
+            }
+            // Sign-in checks may have taken seconds. Compare their results with
+            // one fresh batch, leaving the write path to recheck any changed row.
+            let keys: Vec<_> = rows
+                .iter()
+                .filter_map(|row| row["provider_id"].as_str())
+                .map(|id| (SCHEMA_PROVIDER_CREDIT, id, None))
+                .collect();
+            for record in self.db.read_keys(&keys).await?.into_iter().flatten() {
+                current.insert(record.key.hash.clone(), record.record);
             }
         }
 
@@ -1176,9 +1248,20 @@ impl AgentRouter {
             };
             // Write only a change. A rewrite of the same record gives it a new revision, and
             // the settings page then cannot save what the owner chose.
-            let stored = self.db.read_one(SCHEMA_PROVIDER_CREDIT, &pid, None).await?;
-            let mut refreshed = stored.map(|row| row.record).unwrap_or_default();
-            if refreshed.is_null() || observed(Some(&refreshed)) != refreshed {
+            let stored = if stop_after_first_ready {
+                // Admission checks a single candidate at a time in owner order.
+                self.db
+                    .read_one(SCHEMA_PROVIDER_CREDIT, &pid, None)
+                    .await?
+                    .map(|row| row.record)
+            } else {
+                current.remove(&pid)
+            };
+            let Some(mut refreshed) = stored else {
+                // The provider disappeared during its check.
+                continue;
+            };
+            if observed(Some(&refreshed)) != refreshed {
                 refreshed = self
                     .db
                     .upsert_with(SCHEMA_PROVIDER_CREDIT, &pid, None, |existing| {
@@ -1187,6 +1270,7 @@ impl AgentRouter {
                     .await?
                     .0
                     .record;
+                self.invalidate_lights();
             }
             if stop_after_first_ready
                 && agent_cli_refusal(&pid).is_none()
@@ -1285,6 +1369,7 @@ impl AgentRouter {
                     })
                     .await
                 {
+                    self.invalidate_lights();
                     revision = healed.revision;
                     obj["enabled"] = healed
                         .record
@@ -1389,6 +1474,7 @@ impl AgentRouter {
                 error
             }
         })?;
+        self.invalidate_lights();
         Ok(order)
     }
 
@@ -1845,6 +1931,7 @@ impl AgentRouter {
                 rec
             })
             .await?;
+        self.invalidate_lights();
         Ok(())
     }
 
@@ -1907,6 +1994,7 @@ impl AgentRouter {
                 rec
             })
             .await?;
+        self.invalidate_lights();
 
         // Use the winning conditional write's returned record, not a fresh
         // read: another model's success may immediately clear its cooldown.
