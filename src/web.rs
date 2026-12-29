@@ -81,7 +81,17 @@ pub fn build_router(rt: Arc<Runtime>, port: u16) -> Router {
 /// led onto it.
 async fn own_page_only(State(port): State<u16>, request: Request, next: Next) -> Response {
     let mut response = if from_own_page(request.headers(), port) {
-        next.run(request).await
+        let foreground = request.method() == axum::http::Method::GET
+            && request
+                .headers()
+                .get("x-lastcorp-foreground")
+                .is_some_and(|v| v == "1");
+        let response = next.run(request);
+        if foreground {
+            crate::lastdb::FOREGROUND.scope((), response).await
+        } else {
+            response.await
+        }
     } else if request.uri().path() == "/api/feedback" {
         if request.method() != axum::http::Method::POST {
             crate::feedback::method_not_allowed().await

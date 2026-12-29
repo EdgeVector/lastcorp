@@ -367,3 +367,9 @@ The buttons at the bottom of the sidebar are one small row of icons; each names 
 The Mac and web sidebar shows the people still here, including those resting. “Show who left” opens the history on demand. The company reads the roster at startup and keeps it current from LastDB changes. The window keeps the last twelve conversations in memory, checks for changes when opening one, and displays live activity independently. The full inspection endpoint and CLI remain available. No records, keys, or permissions change.
 
 On macOS the local web server requests user-initiated priority on its own threads. Supervised agent work stays at background priority. A launchd job configured with ProcessType Background caps the entire process, including its web threads.
+
+## 0.24.1
+
+The sidebar reuses provider records while the company change feed is current. A provider change, a feed gap or a stale feed causes a fresh batched read. The lights still account for elapsed cooldowns and current access. Routing and edits continue to read the authoritative records.
+
+The owner page labels reads triggered by a selection or retry as `lastcorp.foreground`. Compatible macOS nodes can prioritize those reads. The label changes no permission, and older nodes still serve the same requests. Periodic refreshes and agent work keep the ordinary client label.
