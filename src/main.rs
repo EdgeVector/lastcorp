@@ -581,15 +581,17 @@ async fn serve(db: LastDbClient, args: &[String]) -> Result<(), Box<dyn std::err
     };
     #[cfg(unix)]
     let runtime = tokio::select! {
-        result = shifts::Runtime::start(db.clone(), router) => result?,
-        _ = interrupt.recv() => {
-            let _ = std::fs::remove_file(&pid_file);
-            return Ok(());
-        }
-        _ = terminate.recv() => {
-            let _ = std::fs::remove_file(&pid_file);
-            return Ok(());
-        }
+        result = shifts::Runtime::start(db.clone(), router) => Some(result?),
+        _ = interrupt.recv() => None,
+        _ = terminate.recv() => None,
+    };
+    #[cfg(unix)]
+    let Some(runtime) = runtime
+    else {
+        // The select has dropped the startup future and its socket guard. Exiting
+        // directly avoids waiting for any uncancellable blocking database call.
+        let _ = std::fs::remove_file(&pid_file);
+        std::process::exit(0);
     };
     #[cfg(not(unix))]
     let runtime = shifts::Runtime::start(db.clone(), router).await?;
