@@ -890,6 +890,18 @@ function findClientBip39Subwindows(indices, sepBreaks, isArray) {
       ranges.push([sIdx, eIdx]);
       w = eIdx;
     }
+    for (let w = 0; w <= n - winLen; w++) {
+      let anyUncovered = false;
+      for (let k = w; k < w + winLen; k++) {
+        if (!covered[k]) { anyUncovered = true; break; }
+      }
+      if (!anyUncovered) continue;
+      const sub = indices.slice(w, w + winLen);
+      if (countClientBip39Prose(sub) < 3 && countClientBip39Clause(sub) <= 1 && hasValidClientBip39Checksum(sub)) {
+        for (let k = w; k < w + winLen; k++) covered[k] = 1;
+        ranges.push([w, w + winLen]);
+      }
+    }
   } else if (n < 24) {
     let w = 0;
     while (w < n) {

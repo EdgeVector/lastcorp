@@ -672,6 +672,19 @@ fn find_bip39_subwindows(
             ranges.push((s_idx, e_idx));
             w = e_idx;
         }
+        for w in 0..=(n - win_len) {
+            let sub = &indices[w..w + win_len];
+            if covered[w..w + win_len].iter().any(|&c| !c)
+                && count_prose_bip39(sub) < 3
+                && count_clause_bip39(sub) <= 1
+                && has_valid_bip39_checksum(sub)
+            {
+                for slot in &mut covered[w..w + win_len] {
+                    *slot = true;
+                }
+                ranges.push((w, w + win_len));
+            }
+        }
     } else if n < 24 {
         let mut w = 0usize;
         while w < n {
