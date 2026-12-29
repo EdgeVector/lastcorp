@@ -531,7 +531,7 @@ fn accept_checksum_subwindow(
     w: usize,
     win_len: usize,
     structured: bool,
-    has_internal_break: bool,
+    cannibalizes_block: bool,
 ) -> Option<(usize, usize, usize, usize)> {
     let sub = &indices[w..w + win_len];
     if !has_valid_bip39_checksum(sub) {
@@ -539,7 +539,7 @@ fn accept_checksum_subwindow(
     }
     let prose_hits = count_prose_bip39(sub);
     let clause_hits = count_clause_bip39(sub);
-    if !structured && has_internal_break && clause_hits > 0 {
+    if !structured && cannibalizes_block && clause_hits > 0 {
         return None;
     }
     let edge_clause = is_clause_bip39_idx(sub[0]) || is_clause_bip39_idx(sub[win_len - 1]);
@@ -571,6 +571,78 @@ fn accept_checksum_subwindow(
     ))
 }
 
+fn has_mixed_internal_break(
+    sep_breaks: &[bool],
+    is_array: bool,
+    start: usize,
+    end: usize,
+) -> bool {
+    if is_array || end <= start + 1 || sep_breaks.len() < end {
+        return false;
+    }
+    let inner = &sep_breaks[start + 1..end];
+    inner.iter().any(|&b| b) && !inner.iter().all(|&b| b)
+}
+
+fn cannibalizes_clean_block(
+    indices: &[usize],
+    sep_breaks: &[bool],
+    covered: &[bool],
+    is_array: bool,
+    start: usize,
+    end: usize,
+) -> bool {
+    let n = indices.len();
+    let len = end - start;
+    if is_array || end <= start + 1 || sep_breaks.len() < end || (len < 24 && n >= 24) {
+        return false;
+    }
+    let total_clause = count_clause_bip39(&indices[start..end]);
+    if total_clause == 0 {
+        return false;
+    }
+    let is_clean_block = |s: usize, e: usize, unstructured_side_len: usize| -> bool {
+        if e > n || covered[s..e].iter().any(|&c| c) {
+            return false;
+        }
+        if has_mixed_internal_break(sep_breaks, is_array, s, e) {
+            return false;
+        }
+        if count_prose_bip39(&indices[s..e]) != 0 {
+            return false;
+        }
+        let structured = sep_breaks.get(s).copied().unwrap_or(false)
+            && sep_breaks.get(e).copied().unwrap_or(false);
+        if structured {
+            return true;
+        }
+        let lb = s == 0
+            || sep_breaks.get(s).copied().unwrap_or(false)
+            || is_prose_bip39_idx(indices[s - 1]);
+        let rb = e == n
+            || sep_breaks.get(e).copied().unwrap_or(false)
+            || is_prose_bip39_idx(indices[e]);
+        lb && rb && unstructured_side_len <= 3
+    };
+    for b in (start + 1)..end {
+        if !sep_breaks[b] {
+            continue;
+        }
+        if is_clean_block(b, b + len, b - start)
+            && count_clause_bip39(&indices[start..b]) == total_clause
+        {
+            return true;
+        }
+        if b >= len
+            && is_clean_block(b - len, b, end - b)
+            && count_clause_bip39(&indices[b..end]) == total_clause
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn find_bip39_subwindows(
     indices: &[usize],
     sep_breaks: &[bool],
@@ -584,13 +656,6 @@ fn find_bip39_subwindows(
         is_array
             || (sep_breaks.get(start).copied().unwrap_or(false)
                 && sep_breaks.get(end).copied().unwrap_or(false))
-    };
-    let has_mixed_internal_break = |start: usize, end: usize| -> bool {
-        if is_array || end <= start + 1 || sep_breaks.len() < end {
-            return false;
-        }
-        let inner = &sep_breaks[start + 1..end];
-        inner.iter().any(|&b| b) && !inner.iter().all(|&b| b)
     };
     let mut covered = vec![false; n];
     let mut ranges: Vec<(usize, usize)> = Vec::new();
@@ -610,7 +675,7 @@ fn find_bip39_subwindows(
                 w,
                 win_len,
                 is_structured(w, w + win_len),
-                has_mixed_internal_break(w, w + win_len),
+                cannibalizes_clean_block(indices, sep_breaks, &covered, is_array, w, w + win_len),
             ) {
                 let mut best_w = w;
                 let max_overlap = (w + win_len).min(n - win_len + 1);
@@ -623,7 +688,14 @@ fn find_bip39_subwindows(
                         probe,
                         win_len,
                         is_structured(probe, probe + win_len),
-                        has_mixed_internal_break(probe, probe + win_len),
+                        cannibalizes_clean_block(
+                            indices,
+                            sep_breaks,
+                            &covered,
+                            is_array,
+                            probe,
+                            probe + win_len,
+                        ),
                     ) {
                         if score < best_score {
                             best_w = probe;
