@@ -73,8 +73,10 @@ fn relevant(files: &[String], wanted: &[String]) -> Vec<String> {
         .collect()
 }
 
+const SESSION_PREFIX: &str = "lastcorp-";
+
 fn session(agent: &str) -> String {
-    format!("lastcorp-{agent}")
+    format!("{SESSION_PREFIX}{agent}")
 }
 
 /// The sessions of everyone above an agent, its own boss first. Their claims cover the agent.
@@ -111,19 +113,82 @@ async fn host(args: &[String]) -> Result<Option<crate::github::Output>, LastDbEr
         .map(Some)
 }
 
-async fn on_this_machine(repo: &str) -> Result<Option<Value>, LastDbError> {
+async fn on_this_machine(db: &LastDbClient, repo: &str) -> Result<Option<Value>, LastDbError> {
     let Some(out) = host(&["work".into(), repo.into()]).await? else {
         return Ok(None);
     };
     if !out.ok {
         return Err(error(502, "work_command", tail(&out.stderr)));
     }
-    let reply: Value = serde_json::from_str(&out.stdout)
+    let mut reply: Value = serde_json::from_str(&out.stdout)
         .map_err(|_| error(502, "work_command", "It printed no JSON"))?;
     if !reply["claims"].is_array() || !reply["worktrees"].is_array() {
         return Err(error(502, "work_command", "It printed an unknown form"));
     }
+    if let Some(claims) = reply["claims"].as_array_mut() {
+        end_left_behind(db, claims).await;
+    }
     Ok(Some(reply))
+}
+
+/// End the claims whose agent left the company, and take them off the list. Such an agent
+/// changes nothing any more, and nobody else can end its claim. Its unfinished work still
+/// shows as a worktree or a pull request.
+async fn end_left_behind(db: &LastDbClient, claims: &mut Vec<Value>) {
+    let owner = |claim: &Value| claim["owner"].as_str().unwrap_or_default().to_string();
+    if !claims.iter().any(|c| owner(c).starts_with(SESSION_PREFIX)) {
+        return;
+    }
+    // Read after the claims, so that an agent that came back in between keeps its own.
+    let Ok(agents) = company::list_agents(db).await else {
+        return;
+    };
+    let left: Vec<String> = agents
+        .iter()
+        .filter(|a| a.state == company::LEFT)
+        .map(|a| session(&a.id))
+        .collect();
+    let mut kept = Vec::new();
+    for claim in claims.drain(..) {
+        if !left.contains(&owner(&claim)) || !end_claim(&claim).await {
+            kept.push(claim);
+        }
+    }
+    *claims = kept;
+}
+
+/// True when the program ended this claim.
+async fn end_claim(claim: &Value) -> bool {
+    let (Some(owner), Some(repo), Some(topic)) = (
+        claim["owner"].as_str(),
+        claim["repo"].as_str(),
+        claim["topic"].as_str(),
+    ) else {
+        return false;
+    };
+    let argv = ["release", owner, repo, topic].map(str::to_string);
+    matches!(host(&argv).await, Ok(Some(out)) if out.ok)
+}
+
+/// End every claim of agents that just left, in the background: the owner's other agents on
+/// this machine are free to go on at once. An agent that came back meanwhile keeps its claims.
+/// What this misses, `on_this_machine` ends later.
+pub fn agents_left(db: &LastDbClient, ids: &[String]) {
+    let gone: Vec<String> = ids.iter().map(|id| session(id)).collect();
+    if gone.is_empty() || work_program().is_none() {
+        return;
+    }
+    let db = db.clone();
+    tokio::spawn(async move {
+        let Ok(Some(out)) = host(&["status".into(), "--json".into()]).await else {
+            return;
+        };
+        let mut reply: Value = serde_json::from_str(&out.stdout).unwrap_or_default();
+        if let Some(claims) = reply["claims"].as_array_mut() {
+            claims.retain(|c| gone.iter().any(|g| c["owner"].as_str() == Some(g.as_str())));
+            end_left_behind(&db, claims).await;
+        }
+    });
 }
 
 fn tail(text: &str) -> String {
@@ -184,7 +249,7 @@ pub async fn look(db: &LastDbClient, agent: &str, args: &Value) -> Result<Value,
     let above = bosses(db, agent).await?;
     let (situation, machine, pulls) = tokio::join!(
         situation(&repo),
-        on_this_machine(&repo),
+        on_this_machine(db, &repo),
         crate::github::open_pulls(&repo)
     );
     let now = now_epoch_secs();
@@ -378,7 +443,7 @@ pub async fn claim(db: &LastDbClient, agent: &str, args: &Value) -> Result<Value
     let mut argv = vec!["claim".into(), mine.clone(), repo.clone(), topic.clone()];
     argv.extend(wanted.iter().cloned());
     let mut next = "Release it when the change is merged or given up.".to_string();
-    if let Ok(Some(reply)) = on_this_machine(&repo).await {
+    if let Ok(Some(reply)) = on_this_machine(db, &repo).await {
         let claims = reply["claims"].as_array().cloned().unwrap_or_default();
         let covering = above.iter().find_map(|boss| {
             claims.iter().find(|c| {
@@ -417,7 +482,7 @@ pub async fn claim(db: &LastDbClient, agent: &str, args: &Value) -> Result<Value
         }
         // The program fails in the same way when someone else holds the claim and when it does
         // not work. The list of claims tells which it is.
-        let Ok(Some(reply)) = on_this_machine(&repo).await else {
+        let Ok(Some(reply)) = on_this_machine(db, &repo).await else {
             continue;
         };
         let held = reply["claims"].as_array().into_iter().flatten().any(|c| {
@@ -443,10 +508,33 @@ pub async fn claim(db: &LastDbClient, agent: &str, args: &Value) -> Result<Value
     )
 }
 
-/// `release {repo, topic}`.
-pub async fn release(agent: &str, args: &Value) -> Result<Value, LastDbError> {
+/// `release {repo, topic}`. The program also succeeds when nothing matches, so a wrong topic
+/// would look like a released claim. The agent hears which claims it does hold instead.
+pub async fn release(db: &LastDbClient, agent: &str, args: &Value) -> Result<Value, LastDbError> {
     let repo = crate::github::repository(args)?;
-    let argv = ["release".into(), session(agent), repo, topic(args)?];
+    let topic = topic(args)?;
+    let mine = session(agent);
+    if let Ok(Some(reply)) = on_this_machine(db, &repo).await {
+        let held: Vec<&str> = reply["claims"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|c| c["owner"].as_str() == Some(mine.as_str()))
+            .filter_map(|c| c["topic"].as_str())
+            .collect();
+        if held.is_empty() {
+            return Ok(json!({"released": false,
+                "note": format!("You hold no claim on {repo}. If you worked under the claim of someone above you, they release it.")}));
+        }
+        if !held.contains(&topic.as_str()) {
+            return Err(error(
+                404,
+                "no_such_claim",
+                format!("You hold no claim `{topic}` on {repo}. Your claims there: {}. Release them by that topic.", held.join(", ")),
+            ));
+        }
+    }
+    let argv = ["release".into(), mine, repo, topic];
     match host(&argv).await? {
         None => Ok(json!({"note": NO_CLAIMS})),
         Some(out) if out.ok => Ok(json!({"released": tail(&out.stdout)})),
