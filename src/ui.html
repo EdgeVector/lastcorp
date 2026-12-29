@@ -793,7 +793,7 @@ function isBetterBip39Score(a, b) {
   }
   return false;
 }
-function acceptClientBip39ChecksumSubwindow(indices, w, winLen, structured, hasMixedBreak, unboundedSides) {
+function acceptClientBip39ChecksumSubwindow(indices, w, winLen, structured, hasMixedBreak) {
   const sub = indices.slice(w, w + winLen);
   if (!hasValidClientBip39Checksum(sub)) return null;
   const proseHits = countClientBip39Prose(sub);
@@ -816,18 +816,12 @@ function acceptClientBip39ChecksumSubwindow(indices, w, winLen, structured, hasM
   } else {
     ok = proseHits <= 1 && !edgeProse;
   }
-  return ok ? [clauseHits, proseHits, edgeProseCount, structured ? 0 : 1, unboundedSides] : null;
+  return ok ? [clauseHits, proseHits, edgeProseCount] : null;
 }
 function findClientBip39Subwindows(indices, sepBreaks, isArray) {
   const n = indices.length;
   if (n <= 12) return [];
   const isStructured = (start, end) => Boolean(isArray || (sepBreaks && sepBreaks[start] && sepBreaks[end]));
-  const countUnboundedSides = (start, end) => {
-    if (isArray) return 0;
-    const lb = start === 0 || Boolean(sepBreaks && sepBreaks[start]) || isClientBip39ProseIdx(indices[start - 1]);
-    const rb = end === n || Boolean(sepBreaks && sepBreaks[end]) || isClientBip39ProseIdx(indices[end]);
-    return (lb ? 0 : 1) + (rb ? 0 : 1);
-  };
   const hasMixedInternalBreak = (start, end) => {
     if (isArray || !sepBreaks || end <= start + 1 || sepBreaks.length < end) return false;
     let sawTrue = false, sawFalse = false;
@@ -843,60 +837,65 @@ function findClientBip39Subwindows(indices, sepBreaks, isArray) {
     for (let k = s; k < e; k++) if (covered[k]) return true;
     return false;
   };
-  const allCovered = (s, e) => {
-    for (let k = s; k < e; k++) if (!covered[k]) return false;
-    return true;
-  };
   const cmpProseScore = (a, b) => {
     for (let k = 0; k < 3; k++) {
       if (a[k] !== b[k]) return a[k] < b[k] ? -1 : 1;
     }
     return 0;
   };
+  const edgeProseCandidates = [];
   for (const winLen of [24, 21, 18, 15, 12]) {
     if (winLen >= n) continue;
-    for (let w = 0; w + winLen <= n;) {
-      if (anyCovered(w, w + winLen)) { w++; continue; }
-      let bestScore = acceptClientBip39ChecksumSubwindow(
-        indices, w, winLen, isStructured(w, w + winLen), hasMixedInternalBreak(w, w + winLen), countUnboundedSides(w, w + winLen)
+    for (let w = 0; w <= n - winLen; w++) {
+      const proseScore = acceptClientBip39ChecksumSubwindow(
+        indices, w, winLen, isStructured(w, w + winLen), hasMixedInternalBreak(w, w + winLen)
       );
-      if (bestScore) {
-        let bestW = w;
-        let unionStart = w, unionEnd = w + winLen;
-        let maxOverlap = Math.min(bestW + winLen, n - winLen + 1);
-        for (let probe = w + 1; probe < maxOverlap; probe++) {
-          if (anyCovered(probe, probe + winLen)) continue;
-          const score = acceptClientBip39ChecksumSubwindow(
-            indices, probe, winLen, isStructured(probe, probe + winLen), hasMixedInternalBreak(probe, probe + winLen), countUnboundedSides(probe, probe + winLen)
-          );
-          if (score) {
-            const proseCmp = cmpProseScore(score, bestScore);
-            if (proseCmp < 0) {
-              bestW = probe;
-              bestScore = score;
-              unionStart = probe;
-              unionEnd = probe + winLen;
-              maxOverlap = Math.min(bestW + winLen, n - winLen + 1);
-            } else if (proseCmp === 0) {
-              if (probe < unionStart) unionStart = probe;
-              if (probe + winLen > unionEnd) unionEnd = probe + winLen;
-              if (isBetterBip39Score(score, bestScore)) {
-                bestW = probe;
-                bestScore = score;
-              }
-            }
-          }
+      if (proseScore) {
+        if (proseScore[2] === 0) {
+          for (let k = w; k < w + winLen; k++) covered[k] = 1;
+          ranges.push([w, w + winLen]);
+        } else {
+          edgeProseCandidates.push({ w, winLen, proseScore });
         }
-        for (let k = bestW; k < bestW + winLen; k++) covered[k] = 1;
-        ranges.push([unionStart, unionEnd]);
-        w = bestW + winLen;
-      } else w++;
+      }
     }
+  }
+  edgeProseCandidates.sort((a, b) =>
+    cmpProseScore(a.proseScore, b.proseScore) || (b.winLen - a.winLen) || (a.w - b.w)
+  );
+  for (let idx = 0; idx < edgeProseCandidates.length;) {
+    const tierScore = edgeProseCandidates[idx].proseScore;
+    let tierEnd = idx + 1;
+    while (
+      tierEnd < edgeProseCandidates.length &&
+      cmpProseScore(edgeProseCandidates[tierEnd].proseScore, tierScore) === 0
+    ) {
+      tierEnd++;
+    }
+    const acceptedInTier = [];
+    for (let t = idx; t < tierEnd; t++) {
+      const { w, winLen } = edgeProseCandidates[t];
+      let hasUncoveredNonProse = false;
+      for (let k = w; k < w + winLen; k++) {
+        if (!covered[k] && !isClientBip39ProseIdx(indices[k])) {
+          hasUncoveredNonProse = true;
+          break;
+        }
+      }
+      if (hasUncoveredNonProse) {
+        acceptedInTier.push([w, w + winLen]);
+      }
+    }
+    for (const [s, e] of acceptedInTier) {
+      for (let k = s; k < e; k++) covered[k] = 1;
+      ranges.push([s, e]);
+    }
+    idx = tierEnd;
   }
   for (const winLen of [24, 21, 18, 15, 12]) {
     if (winLen >= n || (winLen < 24 && n >= 24)) continue;
     for (let w = 0; w + winLen <= n;) {
-      if (allCovered(w, w + winLen)) { w++; continue; }
+      if (anyCovered(w, w + winLen)) { w++; continue; }
       const sub = indices.slice(w, w + winLen);
       const proseHits = countClientBip39Prose(sub);
       if (winLen === 24) {
@@ -911,7 +910,7 @@ function findClientBip39Subwindows(indices, sepBreaks, isArray) {
         if (bestScore[1] > 0) {
           const maxOverlap = Math.min(w + winLen, n - winLen + 1);
           for (let probe = w + 1; probe < maxOverlap; probe++) {
-            if (allCovered(probe, probe + winLen)) continue;
+            if (anyCovered(probe, probe + winLen)) continue;
             const pSub = indices.slice(probe, probe + winLen);
             const pClause = countClientBip39Clause(pSub);
             const pProse = countClientBip39Prose(pSub);
@@ -930,8 +929,8 @@ function findClientBip39Subwindows(indices, sepBreaks, isArray) {
         }
         let sIdx = bestW, eIdx = bestW + winLen;
         if (isStructured(bestW, bestW + winLen)) {
-          while (sIdx > 0 && !isClientBip39ProseIdx(indices[sIdx - 1])) sIdx--;
-          while (eIdx < n && !isClientBip39ProseIdx(indices[eIdx])) eIdx++;
+          while (sIdx > 0 && !covered[sIdx - 1] && !isClientBip39ProseIdx(indices[sIdx - 1])) sIdx--;
+          while (eIdx < n && !covered[eIdx] && !isClientBip39ProseIdx(indices[eIdx])) eIdx++;
         }
         for (let k = sIdx; k < eIdx; k++) covered[k] = 1;
         ranges.push([sIdx, eIdx]);

@@ -532,8 +532,7 @@ fn accept_checksum_subwindow(
     win_len: usize,
     structured: bool,
     has_mixed_break: bool,
-    unbounded_sides: usize,
-) -> Option<(usize, usize, usize, usize, usize)> {
+) -> Option<(usize, usize, usize)> {
     let sub = &indices[w..w + win_len];
     if !has_valid_bip39_checksum(sub) {
         return None;
@@ -564,13 +563,7 @@ fn accept_checksum_subwindow(
     } else {
         prose_hits <= 1 && !edge_prose
     };
-    ok.then_some((
-        clause_hits,
-        prose_hits,
-        edge_prose_count,
-        usize::from(!structured),
-        unbounded_sides,
-    ))
+    ok.then_some((clause_hits, prose_hits, edge_prose_count))
 }
 
 fn has_mixed_internal_break(sep_breaks: &[bool], is_array: bool, start: usize, end: usize) -> bool {
@@ -595,89 +588,60 @@ fn find_bip39_subwindows(
             || (sep_breaks.get(start).copied().unwrap_or(false)
                 && sep_breaks.get(end).copied().unwrap_or(false))
     };
-    let count_unbounded_sides = |start: usize, end: usize| -> usize {
-        if is_array {
-            return 0;
-        }
-        let lb = start == 0
-            || sep_breaks.get(start).copied().unwrap_or(false)
-            || is_prose_bip39_idx(indices[start - 1]);
-        let rb = end == n
-            || sep_breaks.get(end).copied().unwrap_or(false)
-            || is_prose_bip39_idx(indices[end]);
-        usize::from(!lb) + usize::from(!rb)
-    };
     let mut covered = vec![false; n];
     let mut ranges: Vec<(usize, usize)> = Vec::new();
 
+    let mut edge_prose_candidates: Vec<(usize, usize, (usize, usize, usize))> = Vec::new();
     for win_len in [24usize, 21, 18, 15, 12] {
         if win_len >= n {
             continue;
         }
-        let mut w = 0usize;
-        while w + win_len <= n {
-            if covered[w..w + win_len].iter().any(|&c| c) {
-                w += 1;
-                continue;
-            }
-            if let Some(mut best_score) = accept_checksum_subwindow(
+        for w in 0..=(n - win_len) {
+            if let Some(prose_score) = accept_checksum_subwindow(
                 indices,
                 w,
                 win_len,
                 is_structured(w, w + win_len),
                 has_mixed_internal_break(sep_breaks, is_array, w, w + win_len),
-                count_unbounded_sides(w, w + win_len),
             ) {
-                let mut best_w = w;
-                let mut union_start = w;
-                let mut union_end = w + win_len;
-                let mut max_overlap = (best_w + win_len).min(n - win_len + 1);
-                let mut probe = w + 1;
-                while probe < max_overlap {
-                    if covered[probe..probe + win_len].iter().any(|&c| c) {
-                        probe += 1;
-                        continue;
+                if prose_score.2 == 0 {
+                    for slot in &mut covered[w..w + win_len] {
+                        *slot = true;
                     }
-                    if let Some(score) = accept_checksum_subwindow(
-                        indices,
-                        probe,
-                        win_len,
-                        is_structured(probe, probe + win_len),
-                        has_mixed_internal_break(sep_breaks, is_array, probe, probe + win_len),
-                        count_unbounded_sides(probe, probe + win_len),
-                    ) {
-                        let best_prose = (best_score.0, best_score.1, best_score.2);
-                        let cur_prose = (score.0, score.1, score.2);
-                        match cur_prose.cmp(&best_prose) {
-                            std::cmp::Ordering::Less => {
-                                best_w = probe;
-                                best_score = score;
-                                union_start = probe;
-                                union_end = probe + win_len;
-                                max_overlap = (best_w + win_len).min(n - win_len + 1);
-                            }
-                            std::cmp::Ordering::Equal => {
-                                union_start = union_start.min(probe);
-                                union_end = union_end.max(probe + win_len);
-                                if score < best_score {
-                                    best_w = probe;
-                                    best_score = score;
-                                }
-                            }
-                            std::cmp::Ordering::Greater => {}
-                        }
-                    }
-                    probe += 1;
+                    ranges.push((w, w + win_len));
+                } else {
+                    edge_prose_candidates.push((w, win_len, prose_score));
                 }
-                for slot in &mut covered[best_w..best_w + win_len] {
-                    *slot = true;
-                }
-                ranges.push((union_start, union_end));
-                w = best_w + win_len;
-            } else {
-                w += 1;
             }
         }
+    }
+    edge_prose_candidates.sort_by_key(|&(w, win_len, prose_score)| {
+        (prose_score, std::cmp::Reverse(win_len), w)
+    });
+    let mut idx = 0usize;
+    while idx < edge_prose_candidates.len() {
+        let tier_score = edge_prose_candidates[idx].2;
+        let mut tier_end = idx + 1;
+        while tier_end < edge_prose_candidates.len()
+            && edge_prose_candidates[tier_end].2 == tier_score
+        {
+            tier_end += 1;
+        }
+        let mut accepted_in_tier: Vec<(usize, usize)> = Vec::new();
+        for &(w, win_len, _) in &edge_prose_candidates[idx..tier_end] {
+            let has_uncovered_non_prose = (w..w + win_len)
+                .any(|k| !covered[k] && !is_prose_bip39_idx(indices[k]));
+            if has_uncovered_non_prose {
+                accepted_in_tier.push((w, w + win_len));
+            }
+        }
+        for (s, e) in accepted_in_tier {
+            for slot in &mut covered[s..e] {
+                *slot = true;
+            }
+            ranges.push((s, e));
+        }
+        idx = tier_end;
     }
 
     for win_len in [24usize, 21, 18, 15, 12] {
@@ -686,7 +650,7 @@ fn find_bip39_subwindows(
         }
         let mut w = 0usize;
         while w + win_len <= n {
-            if covered[w..w + win_len].iter().all(|&c| c) {
+            if covered[w..w + win_len].iter().any(|&c| c) {
                 w += 1;
                 continue;
             }
@@ -708,7 +672,7 @@ fn find_bip39_subwindows(
                 if best_score.1 > 0 {
                     let max_overlap = (w + win_len).min(n - win_len + 1);
                     for probe in (w + 1)..max_overlap {
-                        if covered[probe..probe + win_len].iter().all(|&c| c) {
+                        if covered[probe..probe + win_len].iter().any(|&c| c) {
                             continue;
                         }
                         let p_sub = &indices[probe..probe + win_len];
@@ -731,10 +695,13 @@ fn find_bip39_subwindows(
                 let mut s_idx = best_w;
                 let mut e_idx = best_w + win_len;
                 if is_structured(best_w, best_w + win_len) {
-                    while s_idx > 0 && !is_prose_bip39_idx(indices[s_idx - 1]) {
+                    while s_idx > 0
+                        && !covered[s_idx - 1]
+                        && !is_prose_bip39_idx(indices[s_idx - 1])
+                    {
                         s_idx -= 1;
                     }
-                    while e_idx < n && !is_prose_bip39_idx(indices[e_idx]) {
+                    while e_idx < n && !covered[e_idx] && !is_prose_bip39_idx(indices[e_idx]) {
                         e_idx += 1;
                     }
                 }
