@@ -531,34 +531,44 @@ fn accept_checksum_subwindow(
     w: usize,
     win_len: usize,
     structured: bool,
-    total_clause_hits: usize,
-) -> Option<(usize, usize, usize)> {
-    let n = indices.len();
+    has_mixed_break: bool,
+) -> bool {
     let sub = &indices[w..w + win_len];
     if !has_valid_bip39_checksum(sub) {
-        return None;
+        return false;
     }
     let prose_hits = count_prose_bip39(sub);
     let clause_hits = count_clause_bip39(sub);
+    if !structured && win_len == 12 && has_mixed_break && clause_hits > 0 {
+        return false;
+    }
     let edge_clause = is_clause_bip39_idx(sub[0]) || is_clause_bip39_idx(sub[win_len - 1]);
-    let edge_prose_count =
-        usize::from(is_prose_bip39_idx(sub[0])) + usize::from(is_prose_bip39_idx(sub[win_len - 1]));
-    let edge_prose = edge_prose_count > 0;
-    let ok = if win_len >= 18 {
+    let edge_prose = is_prose_bip39_idx(sub[0]) || is_prose_bip39_idx(sub[win_len - 1]);
+    if win_len >= 18 {
         if structured {
             prose_hits <= 3 && clause_hits <= 1
+        } else {
+            prose_hits <= 2 && clause_hits <= 1 && !edge_clause && !(prose_hits == 2 && edge_prose)
+        }
+    } else if win_len == 15 {
+        if structured {
+            prose_hits <= 2 && clause_hits <= 1 && !edge_clause
         } else {
             prose_hits <= 2 && clause_hits <= 1 && !edge_clause && !(prose_hits == 2 && edge_prose)
         }
     } else if structured {
         prose_hits <= 2 && clause_hits <= 1 && !edge_clause
     } else {
-        clause_hits == 0
-            && prose_hits <= 1
-            && !edge_prose
-            && (total_clause_hits < 2 || (prose_hits == 0 && (w == 0 || w + win_len == n)))
-    };
-    ok.then_some((clause_hits, prose_hits, edge_prose_count))
+        prose_hits <= 1 && !edge_prose
+    }
+}
+
+fn has_mixed_internal_break(sep_breaks: &[bool], is_array: bool, start: usize, end: usize) -> bool {
+    if is_array || end <= start + 1 || sep_breaks.len() < end {
+        return false;
+    }
+    let inner = &sep_breaks[start + 1..end];
+    inner.iter().any(|&b| b) && !inner.iter().all(|&b| b)
 }
 
 fn find_bip39_subwindows(
@@ -575,141 +585,111 @@ fn find_bip39_subwindows(
             || (sep_breaks.get(start).copied().unwrap_or(false)
                 && sep_breaks.get(end).copied().unwrap_or(false))
     };
-    let total_clause_hits = count_clause_bip39(indices);
     let mut covered = vec![false; n];
     let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let has_uncovered_non_prose = |cov: &[bool], s: usize, e: usize| -> bool {
+        (s..e).any(|k| !cov[k] && !is_prose_bip39_idx(indices[k]))
+    };
 
     for win_len in [24usize, 21, 18, 15, 12] {
         if win_len >= n {
             continue;
         }
-        let mut w = 0usize;
-        while w + win_len <= n {
-            if covered[w..w + win_len].iter().any(|&c| c) {
-                w += 1;
-                continue;
-            }
-            if let Some(mut best_score) = accept_checksum_subwindow(
+        for w in 0..=(n - win_len) {
+            if accept_checksum_subwindow(
                 indices,
                 w,
                 win_len,
                 is_structured(w, w + win_len),
-                total_clause_hits,
+                has_mixed_internal_break(sep_breaks, is_array, w, w + win_len),
             ) {
-                let mut best_w = w;
+                for slot in &mut covered[w..w + win_len] {
+                    *slot = true;
+                }
+                ranges.push((w, w + win_len));
+            }
+        }
+    }
+
+    if n > 24 {
+        let win_len = 24usize;
+        let mut w = 0usize;
+        while w + win_len <= n {
+            if !has_uncovered_non_prose(&covered, w, w + win_len) {
+                w += 1;
+                continue;
+            }
+            let sub = &indices[w..w + win_len];
+            let prose_hits = count_prose_bip39(sub);
+            let clause_hits = count_clause_bip39(sub);
+            if !(prose_hits < 3 && clause_hits <= 1) {
+                w += 1;
+                continue;
+            }
+            let mut best_w = w;
+            let mut best_score = (
+                clause_hits,
+                prose_hits,
+                usize::from(is_prose_bip39_idx(sub[0]))
+                    + usize::from(is_prose_bip39_idx(sub[win_len - 1])),
+            );
+            if best_score.1 > 0 {
                 let max_overlap = (w + win_len).min(n - win_len + 1);
                 for probe in (w + 1)..max_overlap {
-                    if covered[probe..probe + win_len].iter().any(|&c| c) {
+                    if !has_uncovered_non_prose(&covered, probe, probe + win_len) {
                         continue;
                     }
-                    if let Some(score) = accept_checksum_subwindow(
-                        indices,
-                        probe,
-                        win_len,
-                        is_structured(probe, probe + win_len),
-                        total_clause_hits,
-                    ) {
+                    let p_sub = &indices[probe..probe + win_len];
+                    let p_clause = count_clause_bip39(p_sub);
+                    let p_prose = count_prose_bip39(p_sub);
+                    if p_clause == 0 && p_prose < 3 {
+                        let score = (
+                            0usize,
+                            p_prose,
+                            usize::from(is_prose_bip39_idx(p_sub[0]))
+                                + usize::from(is_prose_bip39_idx(p_sub[win_len - 1])),
+                        );
                         if score < best_score {
                             best_w = probe;
                             best_score = score;
                         }
                     }
                 }
-                let s_idx = best_w;
-                let e_idx = best_w + win_len;
-                for slot in &mut covered[s_idx..e_idx] {
-                    *slot = true;
-                }
-                ranges.push((s_idx, e_idx));
-                w = e_idx;
-            } else {
-                w += 1;
             }
+            let mut s_idx = best_w;
+            let mut e_idx = best_w + win_len;
+            if is_structured(best_w, best_w + win_len) {
+                while s_idx > 0 && !covered[s_idx - 1] && !is_prose_bip39_idx(indices[s_idx - 1]) {
+                    s_idx -= 1;
+                }
+                while e_idx < n && !covered[e_idx] && !is_prose_bip39_idx(indices[e_idx]) {
+                    e_idx += 1;
+                }
+            }
+            for slot in &mut covered[s_idx..e_idx] {
+                *slot = true;
+            }
+            ranges.push((s_idx, e_idx));
+            w = e_idx;
         }
-    }
-
-    for win_len in [24usize, 21, 18, 15, 12] {
-        if win_len >= n || (win_len < 24 && n >= 24) {
-            continue;
-        }
+    } else if n < 24 {
         let mut w = 0usize;
-        while w + win_len <= n {
-            if covered[w..w + win_len].iter().any(|&c| c) {
+        while w < n {
+            if is_prose_bip39_idx(indices[w]) {
                 w += 1;
                 continue;
             }
-            let sub = &indices[w..w + win_len];
-            let prose_hits = count_prose_bip39(sub);
-            if win_len == 24 {
-                let clause_hits = count_clause_bip39(sub);
-                if !(prose_hits < 3 && clause_hits <= 1) {
-                    w += 1;
-                    continue;
-                }
-                let mut best_w = w;
-                let mut best_score = (
-                    clause_hits,
-                    prose_hits,
-                    usize::from(is_prose_bip39_idx(sub[0]))
-                        + usize::from(is_prose_bip39_idx(sub[win_len - 1])),
-                );
-                if best_score.1 > 0 {
-                    let max_overlap = (w + win_len).min(n - win_len + 1);
-                    for probe in (w + 1)..max_overlap {
-                        if covered[probe..probe + win_len].iter().any(|&c| c) {
-                            continue;
-                        }
-                        let p_sub = &indices[probe..probe + win_len];
-                        let p_clause = count_clause_bip39(p_sub);
-                        let p_prose = count_prose_bip39(p_sub);
-                        if p_clause == 0 && p_prose < 3 {
-                            let score = (
-                                0usize,
-                                p_prose,
-                                usize::from(is_prose_bip39_idx(p_sub[0]))
-                                    + usize::from(is_prose_bip39_idx(p_sub[win_len - 1])),
-                            );
-                            if score < best_score {
-                                best_w = probe;
-                                best_score = score;
-                            }
-                        }
-                    }
-                }
-                let mut s_idx = best_w;
-                let mut e_idx = best_w + win_len;
-                if is_structured(best_w, best_w + win_len) {
-                    while s_idx > 0
-                        && !covered[s_idx - 1]
-                        && !is_prose_bip39_idx(indices[s_idx - 1])
-                    {
-                        s_idx -= 1;
-                    }
-                    while e_idx < n && !covered[e_idx] && !is_prose_bip39_idx(indices[e_idx]) {
-                        e_idx += 1;
-                    }
-                }
-                for slot in &mut covered[s_idx..e_idx] {
-                    *slot = true;
-                }
-                ranges.push((s_idx, e_idx));
-                w = e_idx;
-            } else {
-                let allowed = prose_hits == 0
-                    && (is_structured(w, w + win_len)
-                        || ((w == 0 || w + win_len == n) && total_clause_hits <= 2));
-                if !allowed {
-                    w += 1;
-                    continue;
-                }
-                let s_idx = w;
-                let e_idx = w + win_len;
-                for slot in &mut covered[s_idx..e_idx] {
-                    *slot = true;
-                }
-                ranges.push((s_idx, e_idx));
-                w = e_idx;
+            let mut e = w + 1;
+            while e < n && !is_prose_bip39_idx(indices[e]) {
+                e += 1;
             }
+            if e - w >= 12 && has_uncovered_non_prose(&covered, w, e) {
+                for slot in &mut covered[w..e] {
+                    *slot = true;
+                }
+                ranges.push((w, e));
+            }
+            w = e;
         }
     }
 
