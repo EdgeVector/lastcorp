@@ -97,7 +97,9 @@ jobs:
           updates = []
           for comp_repo, cur_sha in companions:
               pkg_text = base64.b64decode(run(["gh", "api", f"repos/{comp_repo}/contents/Package.swift", "--jq", ".content"])).decode("utf-8")
-              if f'revision: "{tag}"' not in pkg_text:
+              # A companion names LastDB by version or, before 0.1.18, by release tag.
+              version = tag.removeprefix("swift-v")
+              if f'from: "{version}"' not in pkg_text and f'revision: "{tag}"' not in pkg_text:
                   print(f"{comp_repo} main does not pin {tag} yet; waiting to avoid SPM conflict.")
                   raise SystemExit(0)
               head_sha = run(["gh", "api", f"repos/{comp_repo}/commits/main", "--jq", ".sha"])
