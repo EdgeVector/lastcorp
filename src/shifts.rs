@@ -91,6 +91,7 @@ pub struct Runtime {
     pub phones: crate::phone::Phones,
     pub router: Arc<Router>,
     socket: PathBuf,
+    socket_dir: SocketDir,
     tool_bin: String,
     turns: Mutex<HashMap<String, Turn>>,
     dirty: Mutex<HashSet<String>>,
@@ -126,6 +127,69 @@ pub struct Runtime {
     told_failure: std::sync::atomic::AtomicBool,
     /// The secretary's recent decisions for each agent, newest last.
     decisions: Mutex<HashMap<String, std::collections::VecDeque<crate::secretary::Decision>>>,
+}
+
+// Cleanup assumes other processes of the same user do not deliberately rename or replace
+// this private directory or its entries. Path checks and removal are not atomic against them.
+// Only our bound socket and the empty directory are removed; unexpected content is retained.
+// Process termination that skips destructors (including SIGKILL) can leave both behind; Unix
+// does not automatically unlink a pathname socket when its listener closes.
+struct SocketDir {
+    dir: PathBuf,
+    bound: bool,
+    cleanup_lock: std::sync::Mutex<()>,
+}
+
+impl SocketDir {
+    fn cleanup(&self) {
+        use std::os::unix::fs::FileTypeExt;
+        let _guard = self.cleanup_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let socket = self.dir.join("control.sock");
+        if self.bound {
+            match std::fs::symlink_metadata(&socket) {
+                Ok(metadata) if metadata.file_type().is_socket() => {
+                    if let Err(e) = std::fs::remove_file(&socket) {
+                        if e.kind() != std::io::ErrorKind::NotFound {
+                            eprintln!(
+                                "lastcorp serve: cannot remove socket {}: {e}",
+                                socket.display()
+                            );
+                            return;
+                        }
+                    }
+                }
+                Ok(_) => {
+                    eprintln!(
+                        "lastcorp serve: refusing to remove unexpected entry {}",
+                        socket.display()
+                    );
+                    return;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    eprintln!(
+                        "lastcorp serve: cannot inspect socket {}: {e}",
+                        socket.display()
+                    );
+                    return;
+                }
+            }
+        }
+        if let Err(e) = std::fs::remove_dir(&self.dir) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                eprintln!(
+                    "lastcorp serve: cannot remove socket directory {}: {e}",
+                    self.dir.display()
+                );
+            }
+        }
+    }
+}
+
+impl Drop for SocketDir {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
 }
 
 /// Agents that work at the same time. `LASTCORP_MAX_ACTIVE` lowers it.
@@ -175,8 +239,7 @@ pub(crate) fn tool_guide() -> String {
 
 impl Runtime {
     pub fn cleanup_socket_dir(&self) {
-        // Leave the pathname in place: checking its identity and unlinking it cannot
-        // be atomic against replacement by another process running as this user.
+        self.socket_dir.cleanup();
     }
 
     pub async fn start(db: LastDbClient, router: Arc<Router>) -> Result<Arc<Self>, LastDbError> {
@@ -190,10 +253,15 @@ impl Runtime {
             .mode(0o700)
             .create(&dir)
             .map_err(|e| error(500, "runtime_socket", e.to_string()))?;
-        let dir = dir.canonicalize().unwrap_or(dir);
-        let socket = dir.join("control.sock");
+        let mut socket_dir = SocketDir {
+            dir: dir.canonicalize().unwrap_or(dir),
+            bound: false,
+            cleanup_lock: std::sync::Mutex::new(()),
+        };
+        let socket = socket_dir.dir.join("control.sock");
         let listener =
             UnixListener::bind(&socket).map_err(|e| error(500, "runtime_socket", e.to_string()))?;
+        socket_dir.bound = true;
         let tool_bin = match crate::provider_host::startup_executable() {
             Ok(path) => path.display().to_string(),
             Err(e) => {
@@ -208,6 +276,7 @@ impl Runtime {
             db,
             router,
             socket,
+            socket_dir,
             tool_bin,
             turns: Mutex::new(HashMap::new()),
             dirty: Mutex::new(HashSet::new()),

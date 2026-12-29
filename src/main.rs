@@ -596,11 +596,13 @@ async fn serve(db: LastDbClient, args: &[String]) -> Result<(), Box<dyn std::err
         });
     }
     println!("LastCorp is live at http://127.0.0.1:{port}");
-    let page = web::build_router(runtime, port);
+    let page = web::build_router(runtime.clone(), port);
     #[cfg(target_os = "macos")]
-    interactive::serve(listener, page).await?;
+    let result = interactive::serve(listener, page).await;
     #[cfg(not(target_os = "macos"))]
-    axum::serve(listener, page).await?;
+    let result = axum::serve(listener, page).await;
+    runtime.cleanup_socket_dir();
+    result?;
     Ok(())
 }
 
