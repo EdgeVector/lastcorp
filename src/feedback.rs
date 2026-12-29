@@ -225,84 +225,87 @@ fn fenced(text: &str) -> String {
 }
 
 static BIP39_ENGLISH: [&str; 2048] = [
-    "abandon", "ability", "able", "about", "above", "absent", "absorb", "abstract", "absurd", "abuse",
-    "access", "accident", "account", "accuse", "achieve", "acid", "acoustic", "acquire", "across", "act",
-    "action", "actor", "actress", "actual", "adapt", "add", "addict", "address", "adjust", "admit",
-    "adult", "advance", "advice", "aerobic", "affair", "afford", "afraid", "again", "age", "agent",
-    "agree", "ahead", "aim", "air", "airport", "aisle", "alarm", "album", "alcohol", "alert",
-    "alien", "all", "alley", "allow", "almost", "alone", "alpha", "already", "also", "alter",
-    "always", "amateur", "amazing", "among", "amount", "amused", "analyst", "anchor", "ancient", "anger",
-    "angle", "angry", "animal", "ankle", "announce", "annual", "another", "answer", "antenna", "antique",
-    "anxiety", "any", "apart", "apology", "appear", "apple", "approve", "april", "arch", "arctic",
-    "area", "arena", "argue", "arm", "armed", "armor", "army", "around", "arrange", "arrest",
-    "arrive", "arrow", "art", "artefact", "artist", "artwork", "ask", "aspect", "assault", "asset",
-    "assist", "assume", "asthma", "athlete", "atom", "attack", "attend", "attitude", "attract", "auction",
-    "audit", "august", "aunt", "author", "auto", "autumn", "average", "avocado", "avoid", "awake",
-    "aware", "away", "awesome", "awful", "awkward", "axis", "baby", "bachelor", "bacon", "badge",
-    "bag", "balance", "balcony", "ball", "bamboo", "banana", "banner", "bar", "barely", "bargain",
-    "barrel", "base", "basic", "basket", "battle", "beach", "bean", "beauty", "because", "become",
-    "beef", "before", "begin", "behave", "behind", "believe", "below", "belt", "bench", "benefit",
-    "best", "betray", "better", "between", "beyond", "bicycle", "bid", "bike", "bind", "biology",
-    "bird", "birth", "bitter", "black", "blade", "blame", "blanket", "blast", "bleak", "bless",
-    "blind", "blood", "blossom", "blouse", "blue", "blur", "blush", "board", "boat", "body",
-    "boil", "bomb", "bone", "bonus", "book", "boost", "border", "boring", "borrow", "boss",
-    "bottom", "bounce", "box", "boy", "bracket", "brain", "brand", "brass", "brave", "bread",
-    "breeze", "brick", "bridge", "brief", "bright", "bring", "brisk", "broccoli", "broken", "bronze",
-    "broom", "brother", "brown", "brush", "bubble", "buddy", "budget", "buffalo", "build", "bulb",
-    "bulk", "bullet", "bundle", "bunker", "burden", "burger", "burst", "bus", "business", "busy",
-    "butter", "buyer", "buzz", "cabbage", "cabin", "cable", "cactus", "cage", "cake", "call",
-    "calm", "camera", "camp", "can", "canal", "cancel", "candy", "cannon", "canoe", "canvas",
-    "canyon", "capable", "capital", "captain", "car", "carbon", "card", "cargo", "carpet", "carry",
-    "cart", "case", "cash", "casino", "castle", "casual", "cat", "catalog", "catch", "category",
-    "cattle", "caught", "cause", "caution", "cave", "ceiling", "celery", "cement", "census", "century",
-    "cereal", "certain", "chair", "chalk", "champion", "change", "chaos", "chapter", "charge", "chase",
+    "abandon", "ability", "able", "about", "above", "absent", "absorb", "abstract", "absurd",
+    "abuse", "access", "accident", "account", "accuse", "achieve", "acid", "acoustic", "acquire",
+    "across", "act", "action", "actor", "actress", "actual", "adapt", "add", "addict", "address",
+    "adjust", "admit", "adult", "advance", "advice", "aerobic", "affair", "afford", "afraid",
+    "again", "age", "agent", "agree", "ahead", "aim", "air", "airport", "aisle", "alarm", "album",
+    "alcohol", "alert", "alien", "all", "alley", "allow", "almost", "alone", "alpha", "already",
+    "also", "alter", "always", "amateur", "amazing", "among", "amount", "amused", "analyst",
+    "anchor", "ancient", "anger", "angle", "angry", "animal", "ankle", "announce", "annual",
+    "another", "answer", "antenna", "antique", "anxiety", "any", "apart", "apology", "appear",
+    "apple", "approve", "april", "arch", "arctic", "area", "arena", "argue", "arm", "armed",
+    "armor", "army", "around", "arrange", "arrest", "arrive", "arrow", "art", "artefact", "artist",
+    "artwork", "ask", "aspect", "assault", "asset", "assist", "assume", "asthma", "athlete",
+    "atom", "attack", "attend", "attitude", "attract", "auction", "audit", "august", "aunt",
+    "author", "auto", "autumn", "average", "avocado", "avoid", "awake", "aware", "away", "awesome",
+    "awful", "awkward", "axis", "baby", "bachelor", "bacon", "badge", "bag", "balance", "balcony",
+    "ball", "bamboo", "banana", "banner", "bar", "barely", "bargain", "barrel", "base", "basic",
+    "basket", "battle", "beach", "bean", "beauty", "because", "become", "beef", "before", "begin",
+    "behave", "behind", "believe", "below", "belt", "bench", "benefit", "best", "betray", "better",
+    "between", "beyond", "bicycle", "bid", "bike", "bind", "biology", "bird", "birth", "bitter",
+    "black", "blade", "blame", "blanket", "blast", "bleak", "bless", "blind", "blood", "blossom",
+    "blouse", "blue", "blur", "blush", "board", "boat", "body", "boil", "bomb", "bone", "bonus",
+    "book", "boost", "border", "boring", "borrow", "boss", "bottom", "bounce", "box", "boy",
+    "bracket", "brain", "brand", "brass", "brave", "bread", "breeze", "brick", "bridge", "brief",
+    "bright", "bring", "brisk", "broccoli", "broken", "bronze", "broom", "brother", "brown",
+    "brush", "bubble", "buddy", "budget", "buffalo", "build", "bulb", "bulk", "bullet", "bundle",
+    "bunker", "burden", "burger", "burst", "bus", "business", "busy", "butter", "buyer", "buzz",
+    "cabbage", "cabin", "cable", "cactus", "cage", "cake", "call", "calm", "camera", "camp", "can",
+    "canal", "cancel", "candy", "cannon", "canoe", "canvas", "canyon", "capable", "capital",
+    "captain", "car", "carbon", "card", "cargo", "carpet", "carry", "cart", "case", "cash",
+    "casino", "castle", "casual", "cat", "catalog", "catch", "category", "cattle", "caught",
+    "cause", "caution", "cave", "ceiling", "celery", "cement", "census", "century", "cereal",
+    "certain", "chair", "chalk", "champion", "change", "chaos", "chapter", "charge", "chase",
     "chat", "cheap", "check", "cheese", "chef", "cherry", "chest", "chicken", "chief", "child",
-    "chimney", "choice", "choose", "chronic", "chuckle", "chunk", "churn", "cigar", "cinnamon", "circle",
-    "citizen", "city", "civil", "claim", "clap", "clarify", "claw", "clay", "clean", "clerk",
-    "clever", "click", "client", "cliff", "climb", "clinic", "clip", "clock", "clog", "close",
-    "cloth", "cloud", "clown", "club", "clump", "cluster", "clutch", "coach", "coast", "coconut",
-    "code", "coffee", "coil", "coin", "collect", "color", "column", "combine", "come", "comfort",
-    "comic", "common", "company", "concert", "conduct", "confirm", "congress", "connect", "consider", "control",
-    "convince", "cook", "cool", "copper", "copy", "coral", "core", "corn", "correct", "cost",
-    "cotton", "couch", "country", "couple", "course", "cousin", "cover", "coyote", "crack", "cradle",
-    "craft", "cram", "crane", "crash", "crater", "crawl", "crazy", "cream", "credit", "creek",
-    "crew", "cricket", "crime", "crisp", "critic", "crop", "cross", "crouch", "crowd", "crucial",
-    "cruel", "cruise", "crumble", "crunch", "crush", "cry", "crystal", "cube", "culture", "cup",
-    "cupboard", "curious", "current", "curtain", "curve", "cushion", "custom", "cute", "cycle", "dad",
-    "damage", "damp", "dance", "danger", "daring", "dash", "daughter", "dawn", "day", "deal",
-    "debate", "debris", "decade", "december", "decide", "decline", "decorate", "decrease", "deer", "defense",
-    "define", "defy", "degree", "delay", "deliver", "demand", "demise", "denial", "dentist", "deny",
-    "depart", "depend", "deposit", "depth", "deputy", "derive", "describe", "desert", "design", "desk",
-    "despair", "destroy", "detail", "detect", "develop", "device", "devote", "diagram", "dial", "diamond",
-    "diary", "dice", "diesel", "diet", "differ", "digital", "dignity", "dilemma", "dinner", "dinosaur",
-    "direct", "dirt", "disagree", "discover", "disease", "dish", "dismiss", "disorder", "display", "distance",
-    "divert", "divide", "divorce", "dizzy", "doctor", "document", "dog", "doll", "dolphin", "domain",
-    "donate", "donkey", "donor", "door", "dose", "double", "dove", "draft", "dragon", "drama",
-    "drastic", "draw", "dream", "dress", "drift", "drill", "drink", "drip", "drive", "drop",
-    "drum", "dry", "duck", "dumb", "dune", "during", "dust", "dutch", "duty", "dwarf",
-    "dynamic", "eager", "eagle", "early", "earn", "earth", "easily", "east", "easy", "echo",
-    "ecology", "economy", "edge", "edit", "educate", "effort", "egg", "eight", "either", "elbow",
-    "elder", "electric", "elegant", "element", "elephant", "elevator", "elite", "else", "embark", "embody",
-    "embrace", "emerge", "emotion", "employ", "empower", "empty", "enable", "enact", "end", "endless",
-    "endorse", "enemy", "energy", "enforce", "engage", "engine", "enhance", "enjoy", "enlist", "enough",
-    "enrich", "enroll", "ensure", "enter", "entire", "entry", "envelope", "episode", "equal", "equip",
-    "era", "erase", "erode", "erosion", "error", "erupt", "escape", "essay", "essence", "estate",
-    "eternal", "ethics", "evidence", "evil", "evoke", "evolve", "exact", "example", "excess", "exchange",
-    "excite", "exclude", "excuse", "execute", "exercise", "exhaust", "exhibit", "exile", "exist", "exit",
-    "exotic", "expand", "expect", "expire", "explain", "expose", "express", "extend", "extra", "eye",
-    "eyebrow", "fabric", "face", "faculty", "fade", "faint", "faith", "fall", "false", "fame",
-    "family", "famous", "fan", "fancy", "fantasy", "farm", "fashion", "fat", "fatal", "father",
-    "fatigue", "fault", "favorite", "feature", "february", "federal", "fee", "feed", "feel", "female",
+    "chimney", "choice", "choose", "chronic", "chuckle", "chunk", "churn", "cigar", "cinnamon",
+    "circle", "citizen", "city", "civil", "claim", "clap", "clarify", "claw", "clay", "clean",
+    "clerk", "clever", "click", "client", "cliff", "climb", "clinic", "clip", "clock", "clog",
+    "close", "cloth", "cloud", "clown", "club", "clump", "cluster", "clutch", "coach", "coast",
+    "coconut", "code", "coffee", "coil", "coin", "collect", "color", "column", "combine", "come",
+    "comfort", "comic", "common", "company", "concert", "conduct", "confirm", "congress",
+    "connect", "consider", "control", "convince", "cook", "cool", "copper", "copy", "coral",
+    "core", "corn", "correct", "cost", "cotton", "couch", "country", "couple", "course", "cousin",
+    "cover", "coyote", "crack", "cradle", "craft", "cram", "crane", "crash", "crater", "crawl",
+    "crazy", "cream", "credit", "creek", "crew", "cricket", "crime", "crisp", "critic", "crop",
+    "cross", "crouch", "crowd", "crucial", "cruel", "cruise", "crumble", "crunch", "crush", "cry",
+    "crystal", "cube", "culture", "cup", "cupboard", "curious", "current", "curtain", "curve",
+    "cushion", "custom", "cute", "cycle", "dad", "damage", "damp", "dance", "danger", "daring",
+    "dash", "daughter", "dawn", "day", "deal", "debate", "debris", "decade", "december", "decide",
+    "decline", "decorate", "decrease", "deer", "defense", "define", "defy", "degree", "delay",
+    "deliver", "demand", "demise", "denial", "dentist", "deny", "depart", "depend", "deposit",
+    "depth", "deputy", "derive", "describe", "desert", "design", "desk", "despair", "destroy",
+    "detail", "detect", "develop", "device", "devote", "diagram", "dial", "diamond", "diary",
+    "dice", "diesel", "diet", "differ", "digital", "dignity", "dilemma", "dinner", "dinosaur",
+    "direct", "dirt", "disagree", "discover", "disease", "dish", "dismiss", "disorder", "display",
+    "distance", "divert", "divide", "divorce", "dizzy", "doctor", "document", "dog", "doll",
+    "dolphin", "domain", "donate", "donkey", "donor", "door", "dose", "double", "dove", "draft",
+    "dragon", "drama", "drastic", "draw", "dream", "dress", "drift", "drill", "drink", "drip",
+    "drive", "drop", "drum", "dry", "duck", "dumb", "dune", "during", "dust", "dutch", "duty",
+    "dwarf", "dynamic", "eager", "eagle", "early", "earn", "earth", "easily", "east", "easy",
+    "echo", "ecology", "economy", "edge", "edit", "educate", "effort", "egg", "eight", "either",
+    "elbow", "elder", "electric", "elegant", "element", "elephant", "elevator", "elite", "else",
+    "embark", "embody", "embrace", "emerge", "emotion", "employ", "empower", "empty", "enable",
+    "enact", "end", "endless", "endorse", "enemy", "energy", "enforce", "engage", "engine",
+    "enhance", "enjoy", "enlist", "enough", "enrich", "enroll", "ensure", "enter", "entire",
+    "entry", "envelope", "episode", "equal", "equip", "era", "erase", "erode", "erosion", "error",
+    "erupt", "escape", "essay", "essence", "estate", "eternal", "ethics", "evidence", "evil",
+    "evoke", "evolve", "exact", "example", "excess", "exchange", "excite", "exclude", "excuse",
+    "execute", "exercise", "exhaust", "exhibit", "exile", "exist", "exit", "exotic", "expand",
+    "expect", "expire", "explain", "expose", "express", "extend", "extra", "eye", "eyebrow",
+    "fabric", "face", "faculty", "fade", "faint", "faith", "fall", "false", "fame", "family",
+    "famous", "fan", "fancy", "fantasy", "farm", "fashion", "fat", "fatal", "father", "fatigue",
+    "fault", "favorite", "feature", "february", "federal", "fee", "feed", "feel", "female",
     "fence", "festival", "fetch", "fever", "few", "fiber", "fiction", "field", "figure", "file",
     "film", "filter", "final", "find", "fine", "finger", "finish", "fire", "firm", "first",
-    "fiscal", "fish", "fit", "fitness", "fix", "flag", "flame", "flash", "flat", "flavor",
-    "flee", "flight", "flip", "float", "flock", "floor", "flower", "fluid", "flush", "fly",
-    "foam", "focus", "fog", "foil", "fold", "follow", "food", "foot", "force", "forest",
-    "forget", "fork", "fortune", "forum", "forward", "fossil", "foster", "found", "fox", "fragile",
-    "frame", "frequent", "fresh", "friend", "fringe", "frog", "front", "frost", "frown", "frozen",
-    "fruit", "fuel", "fun", "funny", "furnace", "fury", "future", "gadget", "gain", "galaxy",
-    "gallery", "game", "gap", "garage", "garbage", "garden", "garlic", "garment", "gas", "gasp",
-    "gate", "gather", "gauge", "gaze", "general", "genius", "genre", "gentle", "genuine", "gesture",
+    "fiscal", "fish", "fit", "fitness", "fix", "flag", "flame", "flash", "flat", "flavor", "flee",
+    "flight", "flip", "float", "flock", "floor", "flower", "fluid", "flush", "fly", "foam",
+    "focus", "fog", "foil", "fold", "follow", "food", "foot", "force", "forest", "forget", "fork",
+    "fortune", "forum", "forward", "fossil", "foster", "found", "fox", "fragile", "frame",
+    "frequent", "fresh", "friend", "fringe", "frog", "front", "frost", "frown", "frozen", "fruit",
+    "fuel", "fun", "funny", "furnace", "fury", "future", "gadget", "gain", "galaxy", "gallery",
+    "game", "gap", "garage", "garbage", "garden", "garlic", "garment", "gas", "gasp", "gate",
+    "gather", "gauge", "gaze", "general", "genius", "genre", "gentle", "genuine", "gesture",
     "ghost", "giant", "gift", "giggle", "ginger", "giraffe", "girl", "give", "glad", "glance",
     "glare", "glass", "glide", "glimpse", "globe", "gloom", "glory", "glove", "glow", "glue",
     "goat", "goddess", "gold", "good", "goose", "gorilla", "gospel", "gossip", "govern", "gown",
@@ -311,125 +314,128 @@ static BIP39_ENGLISH: [&str; 2048] = [
     "guitar", "gun", "gym", "habit", "hair", "half", "hammer", "hamster", "hand", "happy",
     "harbor", "hard", "harsh", "harvest", "hat", "have", "hawk", "hazard", "head", "health",
     "heart", "heavy", "hedgehog", "height", "hello", "helmet", "help", "hen", "hero", "hidden",
-    "high", "hill", "hint", "hip", "hire", "history", "hobby", "hockey", "hold", "hole",
-    "holiday", "hollow", "home", "honey", "hood", "hope", "horn", "horror", "horse", "hospital",
-    "host", "hotel", "hour", "hover", "hub", "huge", "human", "humble", "humor", "hundred",
-    "hungry", "hunt", "hurdle", "hurry", "hurt", "husband", "hybrid", "ice", "icon", "idea",
-    "identify", "idle", "ignore", "ill", "illegal", "illness", "image", "imitate", "immense", "immune",
-    "impact", "impose", "improve", "impulse", "inch", "include", "income", "increase", "index", "indicate",
-    "indoor", "industry", "infant", "inflict", "inform", "inhale", "inherit", "initial", "inject", "injury",
-    "inmate", "inner", "innocent", "input", "inquiry", "insane", "insect", "inside", "inspire", "install",
-    "intact", "interest", "into", "invest", "invite", "involve", "iron", "island", "isolate", "issue",
-    "item", "ivory", "jacket", "jaguar", "jar", "jazz", "jealous", "jeans", "jelly", "jewel",
-    "job", "join", "joke", "journey", "joy", "judge", "juice", "jump", "jungle", "junior",
-    "junk", "just", "kangaroo", "keen", "keep", "ketchup", "key", "kick", "kid", "kidney",
-    "kind", "kingdom", "kiss", "kit", "kitchen", "kite", "kitten", "kiwi", "knee", "knife",
-    "knock", "know", "lab", "label", "labor", "ladder", "lady", "lake", "lamp", "language",
-    "laptop", "large", "later", "latin", "laugh", "laundry", "lava", "law", "lawn", "lawsuit",
-    "layer", "lazy", "leader", "leaf", "learn", "leave", "lecture", "left", "leg", "legal",
-    "legend", "leisure", "lemon", "lend", "length", "lens", "leopard", "lesson", "letter", "level",
-    "liar", "liberty", "library", "license", "life", "lift", "light", "like", "limb", "limit",
-    "link", "lion", "liquid", "list", "little", "live", "lizard", "load", "loan", "lobster",
-    "local", "lock", "logic", "lonely", "long", "loop", "lottery", "loud", "lounge", "love",
-    "loyal", "lucky", "luggage", "lumber", "lunar", "lunch", "luxury", "lyrics", "machine", "mad",
-    "magic", "magnet", "maid", "mail", "main", "major", "make", "mammal", "man", "manage",
-    "mandate", "mango", "mansion", "manual", "maple", "marble", "march", "margin", "marine", "market",
-    "marriage", "mask", "mass", "master", "match", "material", "math", "matrix", "matter", "maximum",
-    "maze", "meadow", "mean", "measure", "meat", "mechanic", "medal", "media", "melody", "melt",
-    "member", "memory", "mention", "menu", "mercy", "merge", "merit", "merry", "mesh", "message",
-    "metal", "method", "middle", "midnight", "milk", "million", "mimic", "mind", "minimum", "minor",
-    "minute", "miracle", "mirror", "misery", "miss", "mistake", "mix", "mixed", "mixture", "mobile",
-    "model", "modify", "mom", "moment", "monitor", "monkey", "monster", "month", "moon", "moral",
-    "more", "morning", "mosquito", "mother", "motion", "motor", "mountain", "mouse", "move", "movie",
-    "much", "muffin", "mule", "multiply", "muscle", "museum", "mushroom", "music", "must", "mutual",
-    "myself", "mystery", "myth", "naive", "name", "napkin", "narrow", "nasty", "nation", "nature",
-    "near", "neck", "need", "negative", "neglect", "neither", "nephew", "nerve", "nest", "net",
-    "network", "neutral", "never", "news", "next", "nice", "night", "noble", "noise", "nominee",
-    "noodle", "normal", "north", "nose", "notable", "note", "nothing", "notice", "novel", "now",
-    "nuclear", "number", "nurse", "nut", "oak", "obey", "object", "oblige", "obscure", "observe",
-    "obtain", "obvious", "occur", "ocean", "october", "odor", "off", "offer", "office", "often",
-    "oil", "okay", "old", "olive", "olympic", "omit", "once", "one", "onion", "online",
-    "only", "open", "opera", "opinion", "oppose", "option", "orange", "orbit", "orchard", "order",
-    "ordinary", "organ", "orient", "original", "orphan", "ostrich", "other", "outdoor", "outer", "output",
-    "outside", "oval", "oven", "over", "own", "owner", "oxygen", "oyster", "ozone", "pact",
-    "paddle", "page", "pair", "palace", "palm", "panda", "panel", "panic", "panther", "paper",
-    "parade", "parent", "park", "parrot", "party", "pass", "patch", "path", "patient", "patrol",
-    "pattern", "pause", "pave", "payment", "peace", "peanut", "pear", "peasant", "pelican", "pen",
-    "penalty", "pencil", "people", "pepper", "perfect", "permit", "person", "pet", "phone", "photo",
-    "phrase", "physical", "piano", "picnic", "picture", "piece", "pig", "pigeon", "pill", "pilot",
-    "pink", "pioneer", "pipe", "pistol", "pitch", "pizza", "place", "planet", "plastic", "plate",
-    "play", "please", "pledge", "pluck", "plug", "plunge", "poem", "poet", "point", "polar",
-    "pole", "police", "pond", "pony", "pool", "popular", "portion", "position", "possible", "post",
-    "potato", "pottery", "poverty", "powder", "power", "practice", "praise", "predict", "prefer", "prepare",
-    "present", "pretty", "prevent", "price", "pride", "primary", "print", "priority", "prison", "private",
-    "prize", "problem", "process", "produce", "profit", "program", "project", "promote", "proof", "property",
-    "prosper", "protect", "proud", "provide", "public", "pudding", "pull", "pulp", "pulse", "pumpkin",
-    "punch", "pupil", "puppy", "purchase", "purity", "purpose", "purse", "push", "put", "puzzle",
-    "pyramid", "quality", "quantum", "quarter", "question", "quick", "quit", "quiz", "quote", "rabbit",
-    "raccoon", "race", "rack", "radar", "radio", "rail", "rain", "raise", "rally", "ramp",
-    "ranch", "random", "range", "rapid", "rare", "rate", "rather", "raven", "raw", "razor",
-    "ready", "real", "reason", "rebel", "rebuild", "recall", "receive", "recipe", "record", "recycle",
-    "reduce", "reflect", "reform", "refuse", "region", "regret", "regular", "reject", "relax", "release",
-    "relief", "rely", "remain", "remember", "remind", "remove", "render", "renew", "rent", "reopen",
-    "repair", "repeat", "replace", "report", "require", "rescue", "resemble", "resist", "resource", "response",
-    "result", "retire", "retreat", "return", "reunion", "reveal", "review", "reward", "rhythm", "rib",
-    "ribbon", "rice", "rich", "ride", "ridge", "rifle", "right", "rigid", "ring", "riot",
-    "ripple", "risk", "ritual", "rival", "river", "road", "roast", "robot", "robust", "rocket",
-    "romance", "roof", "rookie", "room", "rose", "rotate", "rough", "round", "route", "royal",
-    "rubber", "rude", "rug", "rule", "run", "runway", "rural", "sad", "saddle", "sadness",
-    "safe", "sail", "salad", "salmon", "salon", "salt", "salute", "same", "sample", "sand",
-    "satisfy", "satoshi", "sauce", "sausage", "save", "say", "scale", "scan", "scare", "scatter",
-    "scene", "scheme", "school", "science", "scissors", "scorpion", "scout", "scrap", "screen", "script",
-    "scrub", "sea", "search", "season", "seat", "second", "secret", "section", "security", "seed",
-    "seek", "segment", "select", "sell", "seminar", "senior", "sense", "sentence", "series", "service",
+    "high", "hill", "hint", "hip", "hire", "history", "hobby", "hockey", "hold", "hole", "holiday",
+    "hollow", "home", "honey", "hood", "hope", "horn", "horror", "horse", "hospital", "host",
+    "hotel", "hour", "hover", "hub", "huge", "human", "humble", "humor", "hundred", "hungry",
+    "hunt", "hurdle", "hurry", "hurt", "husband", "hybrid", "ice", "icon", "idea", "identify",
+    "idle", "ignore", "ill", "illegal", "illness", "image", "imitate", "immense", "immune",
+    "impact", "impose", "improve", "impulse", "inch", "include", "income", "increase", "index",
+    "indicate", "indoor", "industry", "infant", "inflict", "inform", "inhale", "inherit",
+    "initial", "inject", "injury", "inmate", "inner", "innocent", "input", "inquiry", "insane",
+    "insect", "inside", "inspire", "install", "intact", "interest", "into", "invest", "invite",
+    "involve", "iron", "island", "isolate", "issue", "item", "ivory", "jacket", "jaguar", "jar",
+    "jazz", "jealous", "jeans", "jelly", "jewel", "job", "join", "joke", "journey", "joy", "judge",
+    "juice", "jump", "jungle", "junior", "junk", "just", "kangaroo", "keen", "keep", "ketchup",
+    "key", "kick", "kid", "kidney", "kind", "kingdom", "kiss", "kit", "kitchen", "kite", "kitten",
+    "kiwi", "knee", "knife", "knock", "know", "lab", "label", "labor", "ladder", "lady", "lake",
+    "lamp", "language", "laptop", "large", "later", "latin", "laugh", "laundry", "lava", "law",
+    "lawn", "lawsuit", "layer", "lazy", "leader", "leaf", "learn", "leave", "lecture", "left",
+    "leg", "legal", "legend", "leisure", "lemon", "lend", "length", "lens", "leopard", "lesson",
+    "letter", "level", "liar", "liberty", "library", "license", "life", "lift", "light", "like",
+    "limb", "limit", "link", "lion", "liquid", "list", "little", "live", "lizard", "load", "loan",
+    "lobster", "local", "lock", "logic", "lonely", "long", "loop", "lottery", "loud", "lounge",
+    "love", "loyal", "lucky", "luggage", "lumber", "lunar", "lunch", "luxury", "lyrics", "machine",
+    "mad", "magic", "magnet", "maid", "mail", "main", "major", "make", "mammal", "man", "manage",
+    "mandate", "mango", "mansion", "manual", "maple", "marble", "march", "margin", "marine",
+    "market", "marriage", "mask", "mass", "master", "match", "material", "math", "matrix",
+    "matter", "maximum", "maze", "meadow", "mean", "measure", "meat", "mechanic", "medal", "media",
+    "melody", "melt", "member", "memory", "mention", "menu", "mercy", "merge", "merit", "merry",
+    "mesh", "message", "metal", "method", "middle", "midnight", "milk", "million", "mimic", "mind",
+    "minimum", "minor", "minute", "miracle", "mirror", "misery", "miss", "mistake", "mix", "mixed",
+    "mixture", "mobile", "model", "modify", "mom", "moment", "monitor", "monkey", "monster",
+    "month", "moon", "moral", "more", "morning", "mosquito", "mother", "motion", "motor",
+    "mountain", "mouse", "move", "movie", "much", "muffin", "mule", "multiply", "muscle", "museum",
+    "mushroom", "music", "must", "mutual", "myself", "mystery", "myth", "naive", "name", "napkin",
+    "narrow", "nasty", "nation", "nature", "near", "neck", "need", "negative", "neglect",
+    "neither", "nephew", "nerve", "nest", "net", "network", "neutral", "never", "news", "next",
+    "nice", "night", "noble", "noise", "nominee", "noodle", "normal", "north", "nose", "notable",
+    "note", "nothing", "notice", "novel", "now", "nuclear", "number", "nurse", "nut", "oak",
+    "obey", "object", "oblige", "obscure", "observe", "obtain", "obvious", "occur", "ocean",
+    "october", "odor", "off", "offer", "office", "often", "oil", "okay", "old", "olive", "olympic",
+    "omit", "once", "one", "onion", "online", "only", "open", "opera", "opinion", "oppose",
+    "option", "orange", "orbit", "orchard", "order", "ordinary", "organ", "orient", "original",
+    "orphan", "ostrich", "other", "outdoor", "outer", "output", "outside", "oval", "oven", "over",
+    "own", "owner", "oxygen", "oyster", "ozone", "pact", "paddle", "page", "pair", "palace",
+    "palm", "panda", "panel", "panic", "panther", "paper", "parade", "parent", "park", "parrot",
+    "party", "pass", "patch", "path", "patient", "patrol", "pattern", "pause", "pave", "payment",
+    "peace", "peanut", "pear", "peasant", "pelican", "pen", "penalty", "pencil", "people",
+    "pepper", "perfect", "permit", "person", "pet", "phone", "photo", "phrase", "physical",
+    "piano", "picnic", "picture", "piece", "pig", "pigeon", "pill", "pilot", "pink", "pioneer",
+    "pipe", "pistol", "pitch", "pizza", "place", "planet", "plastic", "plate", "play", "please",
+    "pledge", "pluck", "plug", "plunge", "poem", "poet", "point", "polar", "pole", "police",
+    "pond", "pony", "pool", "popular", "portion", "position", "possible", "post", "potato",
+    "pottery", "poverty", "powder", "power", "practice", "praise", "predict", "prefer", "prepare",
+    "present", "pretty", "prevent", "price", "pride", "primary", "print", "priority", "prison",
+    "private", "prize", "problem", "process", "produce", "profit", "program", "project", "promote",
+    "proof", "property", "prosper", "protect", "proud", "provide", "public", "pudding", "pull",
+    "pulp", "pulse", "pumpkin", "punch", "pupil", "puppy", "purchase", "purity", "purpose",
+    "purse", "push", "put", "puzzle", "pyramid", "quality", "quantum", "quarter", "question",
+    "quick", "quit", "quiz", "quote", "rabbit", "raccoon", "race", "rack", "radar", "radio",
+    "rail", "rain", "raise", "rally", "ramp", "ranch", "random", "range", "rapid", "rare", "rate",
+    "rather", "raven", "raw", "razor", "ready", "real", "reason", "rebel", "rebuild", "recall",
+    "receive", "recipe", "record", "recycle", "reduce", "reflect", "reform", "refuse", "region",
+    "regret", "regular", "reject", "relax", "release", "relief", "rely", "remain", "remember",
+    "remind", "remove", "render", "renew", "rent", "reopen", "repair", "repeat", "replace",
+    "report", "require", "rescue", "resemble", "resist", "resource", "response", "result",
+    "retire", "retreat", "return", "reunion", "reveal", "review", "reward", "rhythm", "rib",
+    "ribbon", "rice", "rich", "ride", "ridge", "rifle", "right", "rigid", "ring", "riot", "ripple",
+    "risk", "ritual", "rival", "river", "road", "roast", "robot", "robust", "rocket", "romance",
+    "roof", "rookie", "room", "rose", "rotate", "rough", "round", "route", "royal", "rubber",
+    "rude", "rug", "rule", "run", "runway", "rural", "sad", "saddle", "sadness", "safe", "sail",
+    "salad", "salmon", "salon", "salt", "salute", "same", "sample", "sand", "satisfy", "satoshi",
+    "sauce", "sausage", "save", "say", "scale", "scan", "scare", "scatter", "scene", "scheme",
+    "school", "science", "scissors", "scorpion", "scout", "scrap", "screen", "script", "scrub",
+    "sea", "search", "season", "seat", "second", "secret", "section", "security", "seed", "seek",
+    "segment", "select", "sell", "seminar", "senior", "sense", "sentence", "series", "service",
     "session", "settle", "setup", "seven", "shadow", "shaft", "shallow", "share", "shed", "shell",
     "sheriff", "shield", "shift", "shine", "ship", "shiver", "shock", "shoe", "shoot", "shop",
     "short", "shoulder", "shove", "shrimp", "shrug", "shuffle", "shy", "sibling", "sick", "side",
     "siege", "sight", "sign", "silent", "silk", "silly", "silver", "similar", "simple", "since",
-    "sing", "siren", "sister", "situate", "six", "size", "skate", "sketch", "ski", "skill",
-    "skin", "skirt", "skull", "slab", "slam", "sleep", "slender", "slice", "slide", "slight",
-    "slim", "slogan", "slot", "slow", "slush", "small", "smart", "smile", "smoke", "smooth",
-    "snack", "snake", "snap", "sniff", "snow", "soap", "soccer", "social", "sock", "soda",
-    "soft", "solar", "soldier", "solid", "solution", "solve", "someone", "song", "soon", "sorry",
-    "sort", "soul", "sound", "soup", "source", "south", "space", "spare", "spatial", "spawn",
-    "speak", "special", "speed", "spell", "spend", "sphere", "spice", "spider", "spike", "spin",
-    "spirit", "split", "spoil", "sponsor", "spoon", "sport", "spot", "spray", "spread", "spring",
-    "spy", "square", "squeeze", "squirrel", "stable", "stadium", "staff", "stage", "stairs", "stamp",
-    "stand", "start", "state", "stay", "steak", "steel", "stem", "step", "stereo", "stick",
-    "still", "sting", "stock", "stomach", "stone", "stool", "story", "stove", "strategy", "street",
-    "strike", "strong", "struggle", "student", "stuff", "stumble", "style", "subject", "submit", "subway",
-    "success", "such", "sudden", "suffer", "sugar", "suggest", "suit", "summer", "sun", "sunny",
-    "sunset", "super", "supply", "supreme", "sure", "surface", "surge", "surprise", "surround", "survey",
-    "suspect", "sustain", "swallow", "swamp", "swap", "swarm", "swear", "sweet", "swift", "swim",
-    "swing", "switch", "sword", "symbol", "symptom", "syrup", "system", "table", "tackle", "tag",
-    "tail", "talent", "talk", "tank", "tape", "target", "task", "taste", "tattoo", "taxi",
-    "teach", "team", "tell", "ten", "tenant", "tennis", "tent", "term", "test", "text",
-    "thank", "that", "theme", "then", "theory", "there", "they", "thing", "this", "thought",
-    "three", "thrive", "throw", "thumb", "thunder", "ticket", "tide", "tiger", "tilt", "timber",
-    "time", "tiny", "tip", "tired", "tissue", "title", "toast", "tobacco", "today", "toddler",
-    "toe", "together", "toilet", "token", "tomato", "tomorrow", "tone", "tongue", "tonight", "tool",
-    "tooth", "top", "topic", "topple", "torch", "tornado", "tortoise", "toss", "total", "tourist",
-    "toward", "tower", "town", "toy", "track", "trade", "traffic", "tragic", "train", "transfer",
-    "trap", "trash", "travel", "tray", "treat", "tree", "trend", "trial", "tribe", "trick",
-    "trigger", "trim", "trip", "trophy", "trouble", "truck", "true", "truly", "trumpet", "trust",
-    "truth", "try", "tube", "tuition", "tumble", "tuna", "tunnel", "turkey", "turn", "turtle",
-    "twelve", "twenty", "twice", "twin", "twist", "two", "type", "typical", "ugly", "umbrella",
-    "unable", "unaware", "uncle", "uncover", "under", "undo", "unfair", "unfold", "unhappy", "uniform",
-    "unique", "unit", "universe", "unknown", "unlock", "until", "unusual", "unveil", "update", "upgrade",
-    "uphold", "upon", "upper", "upset", "urban", "urge", "usage", "use", "used", "useful",
-    "useless", "usual", "utility", "vacant", "vacuum", "vague", "valid", "valley", "valve", "van",
-    "vanish", "vapor", "various", "vast", "vault", "vehicle", "velvet", "vendor", "venture", "venue",
-    "verb", "verify", "version", "very", "vessel", "veteran", "viable", "vibrant", "vicious", "victory",
-    "video", "view", "village", "vintage", "violin", "virtual", "virus", "visa", "visit", "visual",
-    "vital", "vivid", "vocal", "voice", "void", "volcano", "volume", "vote", "voyage", "wage",
-    "wagon", "wait", "walk", "wall", "walnut", "want", "warfare", "warm", "warrior", "wash",
-    "wasp", "waste", "water", "wave", "way", "wealth", "weapon", "wear", "weasel", "weather",
-    "web", "wedding", "weekend", "weird", "welcome", "west", "wet", "whale", "what", "wheat",
-    "wheel", "when", "where", "whip", "whisper", "wide", "width", "wife", "wild", "will",
-    "win", "window", "wine", "wing", "wink", "winner", "winter", "wire", "wisdom", "wise",
-    "wish", "witness", "wolf", "woman", "wonder", "wood", "wool", "word", "work", "world",
-    "worry", "worth", "wrap", "wreck", "wrestle", "wrist", "write", "wrong", "yard", "year",
-    "yellow", "you", "young", "youth", "zebra", "zero", "zone", "zoo",
+    "sing", "siren", "sister", "situate", "six", "size", "skate", "sketch", "ski", "skill", "skin",
+    "skirt", "skull", "slab", "slam", "sleep", "slender", "slice", "slide", "slight", "slim",
+    "slogan", "slot", "slow", "slush", "small", "smart", "smile", "smoke", "smooth", "snack",
+    "snake", "snap", "sniff", "snow", "soap", "soccer", "social", "sock", "soda", "soft", "solar",
+    "soldier", "solid", "solution", "solve", "someone", "song", "soon", "sorry", "sort", "soul",
+    "sound", "soup", "source", "south", "space", "spare", "spatial", "spawn", "speak", "special",
+    "speed", "spell", "spend", "sphere", "spice", "spider", "spike", "spin", "spirit", "split",
+    "spoil", "sponsor", "spoon", "sport", "spot", "spray", "spread", "spring", "spy", "square",
+    "squeeze", "squirrel", "stable", "stadium", "staff", "stage", "stairs", "stamp", "stand",
+    "start", "state", "stay", "steak", "steel", "stem", "step", "stereo", "stick", "still",
+    "sting", "stock", "stomach", "stone", "stool", "story", "stove", "strategy", "street",
+    "strike", "strong", "struggle", "student", "stuff", "stumble", "style", "subject", "submit",
+    "subway", "success", "such", "sudden", "suffer", "sugar", "suggest", "suit", "summer", "sun",
+    "sunny", "sunset", "super", "supply", "supreme", "sure", "surface", "surge", "surprise",
+    "surround", "survey", "suspect", "sustain", "swallow", "swamp", "swap", "swarm", "swear",
+    "sweet", "swift", "swim", "swing", "switch", "sword", "symbol", "symptom", "syrup", "system",
+    "table", "tackle", "tag", "tail", "talent", "talk", "tank", "tape", "target", "task", "taste",
+    "tattoo", "taxi", "teach", "team", "tell", "ten", "tenant", "tennis", "tent", "term", "test",
+    "text", "thank", "that", "theme", "then", "theory", "there", "they", "thing", "this",
+    "thought", "three", "thrive", "throw", "thumb", "thunder", "ticket", "tide", "tiger", "tilt",
+    "timber", "time", "tiny", "tip", "tired", "tissue", "title", "toast", "tobacco", "today",
+    "toddler", "toe", "together", "toilet", "token", "tomato", "tomorrow", "tone", "tongue",
+    "tonight", "tool", "tooth", "top", "topic", "topple", "torch", "tornado", "tortoise", "toss",
+    "total", "tourist", "toward", "tower", "town", "toy", "track", "trade", "traffic", "tragic",
+    "train", "transfer", "trap", "trash", "travel", "tray", "treat", "tree", "trend", "trial",
+    "tribe", "trick", "trigger", "trim", "trip", "trophy", "trouble", "truck", "true", "truly",
+    "trumpet", "trust", "truth", "try", "tube", "tuition", "tumble", "tuna", "tunnel", "turkey",
+    "turn", "turtle", "twelve", "twenty", "twice", "twin", "twist", "two", "type", "typical",
+    "ugly", "umbrella", "unable", "unaware", "uncle", "uncover", "under", "undo", "unfair",
+    "unfold", "unhappy", "uniform", "unique", "unit", "universe", "unknown", "unlock", "until",
+    "unusual", "unveil", "update", "upgrade", "uphold", "upon", "upper", "upset", "urban", "urge",
+    "usage", "use", "used", "useful", "useless", "usual", "utility", "vacant", "vacuum", "vague",
+    "valid", "valley", "valve", "van", "vanish", "vapor", "various", "vast", "vault", "vehicle",
+    "velvet", "vendor", "venture", "venue", "verb", "verify", "version", "very", "vessel",
+    "veteran", "viable", "vibrant", "vicious", "victory", "video", "view", "village", "vintage",
+    "violin", "virtual", "virus", "visa", "visit", "visual", "vital", "vivid", "vocal", "voice",
+    "void", "volcano", "volume", "vote", "voyage", "wage", "wagon", "wait", "walk", "wall",
+    "walnut", "want", "warfare", "warm", "warrior", "wash", "wasp", "waste", "water", "wave",
+    "way", "wealth", "weapon", "wear", "weasel", "weather", "web", "wedding", "weekend", "weird",
+    "welcome", "west", "wet", "whale", "what", "wheat", "wheel", "when", "where", "whip",
+    "whisper", "wide", "width", "wife", "wild", "will", "win", "window", "wine", "wing", "wink",
+    "winner", "winter", "wire", "wisdom", "wise", "wish", "witness", "wolf", "woman", "wonder",
+    "wood", "wool", "word", "work", "world", "worry", "worth", "wrap", "wreck", "wrestle", "wrist",
+    "write", "wrong", "yard", "year", "yellow", "you", "young", "youth", "zebra", "zero", "zone",
+    "zoo",
 ];
 
 fn bip39_index(word: &str) -> Option<usize> {
@@ -462,7 +468,7 @@ fn has_valid_bip39_checksum(indices: &[usize]) -> bool {
     actual_cs == expected_cs
 }
 
-fn is_prose_clause_bip39_word(lower: &str) -> bool {
+fn is_clause_bip39_word(lower: &str) -> bool {
     matches!(
         lower,
         "when"
@@ -474,12 +480,6 @@ fn is_prose_clause_bip39_word(lower: &str) -> bool {
             | "please"
             | "nothing"
             | "because"
-            | "click"
-            | "page"
-            | "board"
-            | "card"
-            | "project"
-            | "agent"
             | "until"
             | "before"
             | "since"
@@ -489,12 +489,33 @@ fn is_prose_clause_bip39_word(lower: &str) -> bool {
             | "can"
             | "must"
             | "there"
-            | "error"
-            | "message"
-            | "screen"
-            | "window"
-            | "panel"
     )
+}
+
+fn is_prose_clause_bip39_word(lower: &str) -> bool {
+    is_clause_bip39_word(lower)
+        || matches!(
+            lower,
+            "click"
+                | "page"
+                | "board"
+                | "card"
+                | "project"
+                | "agent"
+                | "error"
+                | "message"
+                | "screen"
+                | "window"
+                | "panel"
+        )
+}
+
+fn is_clause_bip39_idx(idx: usize) -> bool {
+    is_clause_bip39_word(BIP39_ENGLISH[idx])
+}
+
+fn count_clause_bip39(indices: &[usize]) -> usize {
+    indices.iter().filter(|&&i| is_clause_bip39_idx(i)).count()
 }
 
 fn is_prose_bip39_idx(idx: usize) -> bool {
@@ -505,11 +526,56 @@ fn count_prose_bip39(indices: &[usize]) -> usize {
     indices.iter().filter(|&&i| is_prose_bip39_idx(i)).count()
 }
 
-fn find_bip39_subwindows(indices: &[usize]) -> Vec<(usize, usize)> {
+fn accept_checksum_subwindow(
+    indices: &[usize],
+    w: usize,
+    win_len: usize,
+    structured: bool,
+    total_clause_hits: usize,
+) -> Option<(usize, usize, usize)> {
+    let n = indices.len();
+    let sub = &indices[w..w + win_len];
+    if !has_valid_bip39_checksum(sub) {
+        return None;
+    }
+    let prose_hits = count_prose_bip39(sub);
+    let clause_hits = count_clause_bip39(sub);
+    let edge_clause = is_clause_bip39_idx(sub[0]) || is_clause_bip39_idx(sub[win_len - 1]);
+    let edge_prose_count =
+        usize::from(is_prose_bip39_idx(sub[0])) + usize::from(is_prose_bip39_idx(sub[win_len - 1]));
+    let edge_prose = edge_prose_count > 0;
+    let ok = if win_len >= 18 {
+        if structured {
+            prose_hits <= 3 && clause_hits <= 1
+        } else {
+            prose_hits <= 2 && clause_hits <= 1 && !edge_clause && !(prose_hits == 2 && edge_prose)
+        }
+    } else if structured {
+        prose_hits <= 2 && clause_hits <= 1 && !edge_clause
+    } else {
+        clause_hits == 0
+            && prose_hits <= 1
+            && !edge_prose
+            && (total_clause_hits < 2 || (prose_hits == 0 && (w == 0 || w + win_len == n)))
+    };
+    ok.then_some((clause_hits, prose_hits, edge_prose_count))
+}
+
+fn find_bip39_subwindows(
+    indices: &[usize],
+    sep_breaks: &[bool],
+    is_array: bool,
+) -> Vec<(usize, usize)> {
     let n = indices.len();
     if n <= 12 {
         return Vec::new();
     }
+    let is_structured = |start: usize, end: usize| -> bool {
+        is_array
+            || (sep_breaks.get(start).copied().unwrap_or(false)
+                && sep_breaks.get(end).copied().unwrap_or(false))
+    };
+    let total_clause_hits = count_clause_bip39(indices);
     let mut covered = vec![false; n];
     let mut ranges: Vec<(usize, usize)> = Vec::new();
 
@@ -523,36 +589,34 @@ fn find_bip39_subwindows(indices: &[usize]) -> Vec<(usize, usize)> {
                 w += 1;
                 continue;
             }
-            let prose_hits = count_prose_bip39(&indices[w..w + win_len]);
-            if prose_hits <= 4 && has_valid_bip39_checksum(&indices[w..w + win_len]) {
+            if let Some(mut best_score) = accept_checksum_subwindow(
+                indices,
+                w,
+                win_len,
+                is_structured(w, w + win_len),
+                total_clause_hits,
+            ) {
                 let mut best_w = w;
-                let mut best_prose = prose_hits;
-                let mut best_edge = usize::from(is_prose_bip39_idx(indices[w]))
-                    + usize::from(is_prose_bip39_idx(indices[w + win_len - 1]));
                 let max_overlap = (w + win_len).min(n - win_len + 1);
                 for probe in (w + 1)..max_overlap {
                     if covered[probe..probe + win_len].iter().any(|&c| c) {
                         continue;
                     }
-                    let p_hits = count_prose_bip39(&indices[probe..probe + win_len]);
-                    if p_hits <= 4 && has_valid_bip39_checksum(&indices[probe..probe + win_len]) {
-                        let edge = usize::from(is_prose_bip39_idx(indices[probe]))
-                            + usize::from(is_prose_bip39_idx(indices[probe + win_len - 1]));
-                        if p_hits < best_prose || (p_hits == best_prose && edge < best_edge) {
+                    if let Some(score) = accept_checksum_subwindow(
+                        indices,
+                        probe,
+                        win_len,
+                        is_structured(probe, probe + win_len),
+                        total_clause_hits,
+                    ) {
+                        if score < best_score {
                             best_w = probe;
-                            best_prose = p_hits;
-                            best_edge = edge;
+                            best_score = score;
                         }
                     }
                 }
-                let mut s_idx = best_w;
-                let mut e_idx = best_w + win_len;
-                while s_idx > 0 && !covered[s_idx - 1] && !is_prose_bip39_idx(indices[s_idx - 1]) {
-                    s_idx -= 1;
-                }
-                while e_idx < n && !covered[e_idx] && !is_prose_bip39_idx(indices[e_idx]) {
-                    e_idx += 1;
-                }
+                let s_idx = best_w;
+                let e_idx = best_w + win_len;
                 for slot in &mut covered[s_idx..e_idx] {
                     *slot = true;
                 }
@@ -574,57 +638,78 @@ fn find_bip39_subwindows(indices: &[usize]) -> Vec<(usize, usize)> {
                 w += 1;
                 continue;
             }
-            let prose_hits = count_prose_bip39(&indices[w..w + win_len]);
-            let low_prose = if win_len == 24 {
-                prose_hits < 3
-            } else {
-                prose_hits == 0
-            };
-            if !low_prose {
-                w += 1;
-                continue;
-            }
-            let mut best_w = w;
-            let mut best_prose = prose_hits;
-            let mut best_edge = usize::from(is_prose_bip39_idx(indices[w]))
-                + usize::from(is_prose_bip39_idx(indices[w + win_len - 1]));
-            if best_prose > 0 {
-                let max_overlap = (w + win_len).min(n - win_len + 1);
-                for probe in (w + 1)..max_overlap {
-                    if covered[probe..probe + win_len].iter().any(|&c| c) {
-                        continue;
-                    }
-                    let p_hits = count_prose_bip39(&indices[probe..probe + win_len]);
-                    if p_hits < 3 {
-                        let edge = usize::from(is_prose_bip39_idx(indices[probe]))
-                            + usize::from(is_prose_bip39_idx(indices[probe + win_len - 1]));
-                        if p_hits < best_prose || (p_hits == best_prose && edge < best_edge) {
-                            best_w = probe;
-                            best_prose = p_hits;
-                            best_edge = edge;
+            let sub = &indices[w..w + win_len];
+            let prose_hits = count_prose_bip39(sub);
+            if win_len == 24 {
+                let clause_hits = count_clause_bip39(sub);
+                if !(prose_hits < 3 && clause_hits <= 1) {
+                    w += 1;
+                    continue;
+                }
+                let mut best_w = w;
+                let mut best_score = (
+                    clause_hits,
+                    prose_hits,
+                    usize::from(is_prose_bip39_idx(sub[0]))
+                        + usize::from(is_prose_bip39_idx(sub[win_len - 1])),
+                );
+                if best_score.1 > 0 {
+                    let max_overlap = (w + win_len).min(n - win_len + 1);
+                    for probe in (w + 1)..max_overlap {
+                        if covered[probe..probe + win_len].iter().any(|&c| c) {
+                            continue;
+                        }
+                        let p_sub = &indices[probe..probe + win_len];
+                        let p_clause = count_clause_bip39(p_sub);
+                        let p_prose = count_prose_bip39(p_sub);
+                        if p_clause == 0 && p_prose < 3 {
+                            let score = (
+                                0usize,
+                                p_prose,
+                                usize::from(is_prose_bip39_idx(p_sub[0]))
+                                    + usize::from(is_prose_bip39_idx(p_sub[win_len - 1])),
+                            );
+                            if score < best_score {
+                                best_w = probe;
+                                best_score = score;
+                            }
                         }
                     }
                 }
+                let mut s_idx = best_w;
+                let mut e_idx = best_w + win_len;
+                if is_structured(best_w, best_w + win_len) {
+                    while s_idx > 0
+                        && !covered[s_idx - 1]
+                        && !is_prose_bip39_idx(indices[s_idx - 1])
+                    {
+                        s_idx -= 1;
+                    }
+                    while e_idx < n && !covered[e_idx] && !is_prose_bip39_idx(indices[e_idx]) {
+                        e_idx += 1;
+                    }
+                }
+                for slot in &mut covered[s_idx..e_idx] {
+                    *slot = true;
+                }
+                ranges.push((s_idx, e_idx));
+                w = e_idx;
+            } else {
+                let allowed = prose_hits == 0
+                    && (is_structured(w, w + win_len)
+                        || ((w == 0 || w + win_len == n) && total_clause_hits <= 2));
+                if !allowed {
+                    w += 1;
+                    continue;
+                }
+                let s_idx = w;
+                let e_idx = w + win_len;
+                for slot in &mut covered[s_idx..e_idx] {
+                    *slot = true;
+                }
+                ranges.push((s_idx, e_idx));
+                w = e_idx;
             }
-            let mut s_idx = best_w;
-            let mut e_idx = best_w + win_len;
-            while s_idx > 0 && !covered[s_idx - 1] && !is_prose_bip39_idx(indices[s_idx - 1]) {
-                s_idx -= 1;
-            }
-            while e_idx < n && !covered[e_idx] && !is_prose_bip39_idx(indices[e_idx]) {
-                e_idx += 1;
-            }
-            while e_idx - s_idx > win_len && is_prose_bip39_idx(indices[s_idx]) {
-                s_idx += 1;
-            }
-            while e_idx - s_idx > win_len && is_prose_bip39_idx(indices[e_idx - 1]) {
-                e_idx -= 1;
-            }
-            for slot in &mut covered[s_idx..e_idx] {
-                *slot = true;
-            }
-            ranges.push((s_idx, e_idx));
-            w = e_idx;
         }
     }
 
@@ -656,10 +741,20 @@ fn should_redact_bip39_run(indices: &[usize], numbered: bool) -> bool {
         return true;
     }
     let prose_hits = count_prose_bip39(indices);
-    if prose_hits <= 4 && has_valid_bip39_checksum(indices) {
-        return true;
+    let clause_hits = count_clause_bip39(indices);
+    if has_valid_bip39_checksum(indices) {
+        let ok = if len >= 18 {
+            prose_hits <= 4 && clause_hits <= 2
+        } else if len == 15 {
+            prose_hits <= 3 && clause_hits <= 1
+        } else {
+            prose_hits <= 2 && clause_hits <= 1
+        };
+        if ok {
+            return true;
+        }
     }
-    prose_hits < if len >= 24 { 3 } else { 2 }
+    prose_hits < if len >= 24 { 3 } else { 2 } && clause_hits <= 1
 }
 
 fn consume_json_quote(bytes: &[u8], idx: usize) -> Option<(usize, &'static str)> {
@@ -750,7 +845,7 @@ fn redact_quoted_bip39_arrays(input: &str) -> String {
             cursor = last_end;
             i = last_end;
         } else if indices.len() > 12 {
-            for (s_idx, e_idx) in find_bip39_subwindows(&indices) {
+            for (s_idx, e_idx) in find_bip39_subwindows(&indices, &[], true) {
                 let rep_start = elem_spans[s_idx].0;
                 let rep_end = elem_spans[e_idx - 1].1;
                 out.push_str(&input[cursor..rep_start]);
@@ -770,7 +865,9 @@ fn redact_quoted_bip39_arrays(input: &str) -> String {
 
 #[derive(Clone, Copy)]
 enum MnemonicScanItem {
-    Sep,
+    Sep {
+        line_break: bool,
+    },
     Comma,
     Ordinal(usize),
     Word {
@@ -791,8 +888,13 @@ fn redact_bip39_phrases(input: &str) -> String {
     while i < bytes.len() {
         if bytes[i] == b'\\' && i + 1 < bytes.len() {
             match bytes[i + 1] {
-                b'n' | b'r' | b't' => {
-                    items.push(MnemonicScanItem::Sep);
+                b'n' | b'r' => {
+                    items.push(MnemonicScanItem::Sep { line_break: true });
+                    i += 2;
+                    continue;
+                }
+                b't' => {
+                    items.push(MnemonicScanItem::Sep { line_break: false });
                     i += 2;
                     continue;
                 }
@@ -806,16 +908,20 @@ fn redact_bip39_phrases(input: &str) -> String {
         }
         let ch = s[i..].chars().next().unwrap_or('\0');
         if ch.is_whitespace() {
+            let mut line_break = matches!(ch, '\n' | '\r');
             i += ch.len_utf8();
             while i < bytes.len() {
                 let next = s[i..].chars().next().unwrap_or('\0');
                 if next.is_whitespace() {
+                    if matches!(next, '\n' | '\r') {
+                        line_break = true;
+                    }
                     i += next.len_utf8();
                 } else {
                     break;
                 }
             }
-            items.push(MnemonicScanItem::Sep);
+            items.push(MnemonicScanItem::Sep { line_break });
             continue;
         }
         if ch == ',' {
@@ -830,7 +936,11 @@ fn redact_bip39_phrases(input: &str) -> String {
                 i += 1;
             }
             let bip39 = bip39_index(&s[start..i]);
-            items.push(MnemonicScanItem::Word { start, end: i, bip39 });
+            items.push(MnemonicScanItem::Word {
+                start,
+                end: i,
+                bip39,
+            });
             continue;
         }
         if ch.is_ascii_digit() {
@@ -873,7 +983,7 @@ fn redact_bip39_phrases(input: &str) -> String {
         if let MnemonicScanItem::Ordinal(o_start) = items[cur] {
             ord_start = Some(o_start);
             cur += 1;
-            while cur < items.len() && matches!(items[cur], MnemonicScanItem::Sep) {
+            while cur < items.len() && matches!(items[cur], MnemonicScanItem::Sep { .. }) {
                 cur += 1;
             }
         }
@@ -891,17 +1001,22 @@ fn redact_bip39_phrases(input: &str) -> String {
         let mut numbered = ord_start.is_some();
         let mut run_indices = vec![first_bip39];
         let mut run_spans = vec![(run_start, last_word_end)];
+        let mut sep_breaks = vec![true];
         let mut next_cur = cur + 1;
 
         loop {
             let mut probe = next_cur;
             let mut saw_sep_or_comma = false;
+            let mut saw_line_break = false;
             let mut saw_comma = false;
             let mut saw_ord = false;
             while probe < items.len() {
                 match items[probe] {
-                    MnemonicScanItem::Sep => {
+                    MnemonicScanItem::Sep { line_break } => {
                         saw_sep_or_comma = true;
+                        if line_break {
+                            saw_line_break = true;
+                        }
                         probe += 1;
                     }
                     MnemonicScanItem::Comma if !saw_comma => {
@@ -932,14 +1047,16 @@ fn redact_bip39_phrases(input: &str) -> String {
             }
             run_indices.push(w_idx);
             run_spans.push((w_start, end));
+            sep_breaks.push(saw_line_break || saw_comma || saw_ord);
             last_word_end = end;
             next_cur = probe + 1;
         }
+        sep_breaks.push(true);
 
         if should_redact_bip39_run(&run_indices, numbered) {
             replacements.push((run_start, last_word_end));
         } else if run_indices.len() > 12 {
-            for (s_idx, e_idx) in find_bip39_subwindows(&run_indices) {
+            for (s_idx, e_idx) in find_bip39_subwindows(&run_indices, &sep_breaks, false) {
                 replacements.push((run_spans[s_idx].0, run_spans[e_idx - 1].1));
             }
         }
@@ -1715,10 +1832,7 @@ fn redact_urls_and_queries(input: &str) -> String {
             continue;
         }
         if let Some(after) = rest.strip_prefix("/files/") {
-            let hex_len = after
-                .bytes()
-                .take_while(|b| b.is_ascii_hexdigit())
-                .count();
+            let hex_len = after.bytes().take_while(|b| b.is_ascii_hexdigit()).count();
             if hex_len >= 32 {
                 s.push_str("/files/<redacted>");
                 i += 7 + hex_len;
@@ -1741,9 +1855,7 @@ fn redact_urls_and_queries(input: &str) -> String {
                 let mut v_end = v_start;
                 while v_end < bytes.len() {
                     let c = input[v_end..].chars().next().unwrap_or('\0');
-                    if is_url_stop_char(c)
-                        || matches!(c, '&' | '#' | ')' | ']' | '}' | ',' | ';')
-                    {
+                    if is_url_stop_char(c) || matches!(c, '&' | '#' | ')' | ']' | '}' | ',' | ';') {
                         break;
                     }
                     v_end += c.len_utf8();
@@ -1782,7 +1894,11 @@ fn is_inline_val_stop(s: &str, idx: usize) -> bool {
         return true;
     }
     let c = s[idx..].chars().next().unwrap_or('\0');
-    c.is_whitespace() || matches!(c, '"' | '\'' | '`' | ',' | ';' | ')' | ']' | '}' | '<' | '>')
+    c.is_whitespace()
+        || matches!(
+            c,
+            '"' | '\'' | '`' | ',' | ';' | ')' | ']' | '}' | '<' | '>'
+        )
 }
 
 fn looks_like_auth_credential(scheme_lower: &str, cred: &str) -> bool {
@@ -2003,8 +2119,7 @@ fn redact_auth_and_inline_kv(input: &str) -> String {
                     v_end += c.len_utf8();
                 }
                 let mut trimmed_end = v_end;
-                while trimmed_end > v_start
-                    && matches!(bytes[trimmed_end - 1], b'.' | b'!' | b'?')
+                while trimmed_end > v_start && matches!(bytes[trimmed_end - 1], b'.' | b'!' | b'?')
                 {
                     trimmed_end -= 1;
                 }
@@ -2019,8 +2134,8 @@ fn redact_auth_and_inline_kv(input: &str) -> String {
             }
 
             // 2. Unquoted `<sensitive_key>=<val>` or `<sensitive_key>: <val>`
-            let code_label = lower == "code"
-                && matches!(prev_word.as_str(), "pairing" | "connect" | "phone");
+            let code_label =
+                lower == "code" && matches!(prev_word.as_str(), "pairing" | "connect" | "phone");
             if end < bytes.len()
                 && matches!(bytes[end], b'=' | b':')
                 && (is_sensitive_key_name(ident) || code_label)
@@ -2056,8 +2171,7 @@ fn redact_auth_and_inline_kv(input: &str) -> String {
                     v_end += c.len_utf8();
                 }
                 let mut trimmed_end = v_end;
-                while trimmed_end > v_start
-                    && matches!(bytes[trimmed_end - 1], b'.' | b'!' | b'?')
+                while trimmed_end > v_start && matches!(bytes[trimmed_end - 1], b'.' | b'!' | b'?')
                 {
                     trimmed_end -= 1;
                 }
@@ -2086,7 +2200,12 @@ fn redact_auth_and_inline_kv(input: &str) -> String {
 }
 
 fn scrub_atomic_span(span: &str, preceded_by_lt: bool, followed_by_gt: bool) -> String {
-    if span.is_empty() || matches!(span, "<redacted>" | "redacted" | "<email>" | "email" | "<agent>" | "agent") {
+    if span.is_empty()
+        || matches!(
+            span,
+            "<redacted>" | "redacted" | "<email>" | "email" | "<agent>" | "agent"
+        )
+    {
         return span.to_string();
     }
     let trim_end = |c: char| matches!(c, '.' | '!' | '?');
