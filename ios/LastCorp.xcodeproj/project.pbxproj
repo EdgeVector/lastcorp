@@ -387,16 +387,16 @@
 			isa = XCRemoteSwiftPackageReference;
 			repositoryURL = "https://github.com/EdgeVector/lastdb";
 			requirement = {
-				kind = revision;
-				revision = "swift-v0.1.18";
+				kind = upToNextMinorVersion;
+				minimumVersion = 0.1.18;
 			};
 		};
 		B30000000000000000000003 /* XCRemoteSwiftPackageReference "devices" */ = {
 			isa = XCRemoteSwiftPackageReference;
 			repositoryURL = "https://github.com/EdgeVector/devices";
 			requirement = {
-				kind = revision;
-				revision = fdf898771ba466348b4aeaa28f74739cc45ddbcf;
+				kind = upToNextMinorVersion;
+				minimumVersion = 0.2.1;
 			};
 		};
 /* End XCRemoteSwiftPackageReference section */

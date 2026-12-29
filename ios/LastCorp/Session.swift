@@ -88,7 +88,14 @@ final class PhoneSession: @unchecked Sendable {
         return total
     }
 
-    private static func homeLocation() throws -> URL {
+    static func devicesDirectory() throws -> URL {
+        try FileManager.default.url(
+            for: .applicationSupportDirectory, in: .userDomainMask,
+            appropriateFor: nil, create: true
+        ).appendingPathComponent("LastCorp-device", isDirectory: true)
+    }
+
+    static func legacyHome() throws -> URL {
         try FileManager.default.url(
             for: .applicationSupportDirectory,
             in: .userDomainMask,
@@ -97,6 +104,14 @@ final class PhoneSession: @unchecked Sendable {
         )
         .appendingPathComponent("LastCorp", isDirectory: true)
         .appendingPathComponent("node", isDirectory: true)
+    }
+
+    private static func homeLocation() throws -> URL {
+        let directory = try devicesDirectory()
+        if FileManager.default.fileExists(atPath: directory.path) {
+            return directory.appendingPathComponent("node", isDirectory: true)
+        }
+        return try legacyHome()
     }
 
     static func homeURL() throws -> URL {
@@ -134,23 +149,21 @@ final class PhoneSession: @unchecked Sendable {
     }
 
     /// Close the node and keep its home, so it can be opened again.
-    func close() async {
-        try? await core.run { [self] in
-            if let open = db {
-                try? open.close()
-            }
+    func closeChecked() async throws {
+        try await core.run { [self] in
+            if let open = db { try open.close() }
             db = nil
         }
     }
+
+    func close() async { try? await closeChecked() }
 
     /// Close the node and delete its home, so the next open starts clean. The node's
     /// lock on the home ends when the node is released.
     func closeAndDeleteHome() async throws {
         let home = try Self.homeLocation()
         try await core.run { [self] in
-            if let open = db {
-                try? open.close()
-            }
+            if let open = db { try open.close() }
             db = nil
             if FileManager.default.fileExists(atPath: home.path) {
                 try FileManager.default.removeItem(at: home)
@@ -185,7 +198,22 @@ final class PhoneSession: @unchecked Sendable {
         try await core.run { [self] in
             let db = try opened()
             let rows = try Self.redacted { try db.listDatabases() }
-            return rows.first(where: { $0.name == Self.databaseName })?.id
+            let list = try Self.devicesDirectory().appendingPathComponent("databases.json")
+            if FileManager.default.fileExists(atPath: list.path) {
+                let data = try Data(contentsOf: list)
+                let databases = try JSONDecoder().decode([LastDBDevice.Database].self, from: data)
+                let matches = databases.filter { $0.name == Self.databaseName }
+                guard matches.count == 1, let selected = matches.first,
+                      rows.contains(where: { $0.id == selected.id }) else {
+                    throw PhoneError("The phone's chat database is missing or ambiguous. Its data has been kept.")
+                }
+                return selected.id
+            }
+            let matches = rows.filter { $0.name == Self.databaseName }
+            guard matches.count <= 1 else {
+                throw PhoneError("More than one chat database was found. The phone's data has been kept.")
+            }
+            return matches.first?.id
         }
     }
 
@@ -268,27 +296,5 @@ final class PhoneSession: @unchecked Sendable {
             return "an error included a secret and was redacted"
         }
         return text
-    }
-}
-
-/// The setup of the Devices library works on this node.
-extension PhoneSession: DeviceNode {
-    func begin(seed: Data) async throws {
-        try await closeAndDeleteHome()
-        try PhoneSeedStore().save(seed)
-        try await open(seed: seed)
-    }
-
-    func register() async throws {
-        try await connect()
-    }
-
-    /// The database keeps the name this app looks for, whatever the Mac calls it.
-    func join(link: String, name: String?) async throws -> String {
-        try await join(link: link)
-    }
-
-    func sync() async throws {
-        _ = try await syncTick()
     }
 }
