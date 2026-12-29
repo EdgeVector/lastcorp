@@ -51,8 +51,8 @@ pub const GUIDE: &str = "\
 - github_push {path, branch, force?} : push a committed branch from a clone in your desk.
 - github_open_pr {repo, branch, title, body, base?, draft?} : open a pull request (returns the open one if it exists).
 - github_pr {repo, number} : state, mergeability, required checks, reviews, comments.
-- github_merge_plan {repo, number, expected_head?, acceptance_id?} : read-only, non-authoritative pull request snapshot; it never reports merge eligibility.
-- github_merge {repo, number, expected_head?, acceptance_id?, method?} : always refuses without a GitHub mutation; send accepted delivery to the repository's native integration owner.
+- github_merge_plan {repo, number, expected_head?, acceptance_id?} : read-only pull request snapshot, with what you still have to do in `next`; it never reports merge eligibility.
+- github_merge {repo, number, expected_head?, acceptance_id?, method?} : always refuses without a GitHub mutation. The owner, or the repository's own merge automation, merges outside this company; no agent does, so do not look for one. Your part is to keep the pull request ready: github_merge_plan says what is missing.
 - github_comment {repo, number, body} : comment on a pull request or issue.
 - github_search {text} : find files in all of the company's repositories that mention these words, to see what is already built or documented.\n\
 - github_read {path} : one GitHub API read, for example repos/owner/name/issues?state=open.
@@ -977,8 +977,8 @@ pub async fn handle(
         "github_push" => crate::github::push(&desk, args).await,
         "github_open_pr" => crate::github::open_pr(args).await,
         "github_pr" => crate::github::pr(args).await,
-        "github_merge_plan" => crate::github::merge_plan(args).await,
-        "github_merge" => crate::github::merge(args).await,
+        "github_merge_plan" => crate::github::merge_plan(args).await.map(merge_steps),
+        "github_merge" => crate::github::merge(args).await.map(merge_steps),
         "github_comment" => crate::github::comment(args).await,
         "github_read" => crate::github::read(args).await,
         "github_search" => crate::github::search(args).await,
@@ -988,6 +988,32 @@ pub async fn handle(
             format!("No tool `{op}`. Tools:\n{GUIDE}"),
         )),
     }
+}
+
+/// Say in a merge plan or refusal what the agent itself can do next. Merging happens outside
+/// the company, and a pull request that fell behind its base waits there until its own branch
+/// is brought up to date.
+fn merge_steps(mut reply: Value) -> Value {
+    let pr = &reply["snapshot"];
+    let next = if pr.is_null() {
+        "No agent merges. Call github_merge_plan to see what this pull request still needs from you."
+    } else if pr["merged"] == true {
+        "Merged. Nothing is left to do on this pull request."
+    } else if pr["state"] == "CLOSED" {
+        "Closed without a merge. Find out why before you open another one."
+    } else if pr["draft"] == true {
+        "Still a draft, which is not merged. Finish it, then have it marked ready for review."
+    } else {
+        match pr["merge_state"].as_str().unwrap_or("") {
+            "BEHIND" => "Behind its base branch, so it waits until you update it. If it is your team's pull request: github_clone fetches, then merge origin/<base> into the branch in your clone and github_push it without force. The checks run again on the new head.",
+            "DIRTY" => "Conflicts with its base branch. If it is your team's pull request: github_clone fetches, then merge origin/<base> into the branch in your clone, resolve the conflicts and github_push it without force.",
+            "CLEAN" => "Up to date, and GitHub reports nothing in the way. Once it is reviewed, the owner or the repository's merge automation merges it outside this company; no agent does. Set one alarm to look again and carry on with other work.",
+            "UNKNOWN" | "" => "GitHub is still working out whether it can merge. Look again in a minute.",
+            _ => "Not ready: a check or a review is pending or failing. Look in snapshot.checks and snapshot.reviews and fix what is yours.",
+        }
+    };
+    reply["next"] = json!(next);
+    reply
 }
 
 async fn app(rt: &Runtime, args: &Value) -> Result<Value, LastDbError> {
