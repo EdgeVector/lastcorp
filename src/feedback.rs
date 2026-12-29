@@ -532,7 +532,8 @@ fn accept_checksum_subwindow(
     win_len: usize,
     structured: bool,
     cannibalizes_block: bool,
-) -> Option<(usize, usize, usize, usize)> {
+    unbounded_sides: usize,
+) -> Option<(usize, usize, usize, usize, usize)> {
     let sub = &indices[w..w + win_len];
     if !has_valid_bip39_checksum(sub) {
         return None;
@@ -568,6 +569,7 @@ fn accept_checksum_subwindow(
         clause_hits,
         prose_hits,
         edge_prose_count,
+        unbounded_sides,
     ))
 }
 
@@ -594,7 +596,7 @@ fn cannibalizes_clean_block(
 ) -> bool {
     let n = indices.len();
     let len = end - start;
-    if is_array || end <= start + 1 || sep_breaks.len() < end || (len < 24 && n >= 24) {
+    if is_array || end <= start + 1 || sep_breaks.len() < end {
         return false;
     }
     let total_clause = count_clause_bip39(&indices[start..end]);
@@ -603,6 +605,9 @@ fn cannibalizes_clean_block(
     }
     let is_clean_block = |s: usize, e: usize, unstructured_side_len: usize| -> bool {
         if e > n || covered[s..e].iter().any(|&c| c) {
+            return false;
+        }
+        if !has_valid_bip39_checksum(&indices[s..e]) {
             return false;
         }
         if has_mixed_internal_break(sep_breaks, is_array, s, e) {
@@ -657,6 +662,18 @@ fn find_bip39_subwindows(
             || (sep_breaks.get(start).copied().unwrap_or(false)
                 && sep_breaks.get(end).copied().unwrap_or(false))
     };
+    let count_unbounded_sides = |start: usize, end: usize| -> usize {
+        if is_array {
+            return 0;
+        }
+        let lb = start == 0
+            || sep_breaks.get(start).copied().unwrap_or(false)
+            || is_prose_bip39_idx(indices[start - 1]);
+        let rb = end == n
+            || sep_breaks.get(end).copied().unwrap_or(false)
+            || is_prose_bip39_idx(indices[end]);
+        usize::from(!lb) + usize::from(!rb)
+    };
     let mut covered = vec![false; n];
     let mut ranges: Vec<(usize, usize)> = Vec::new();
 
@@ -676,6 +693,7 @@ fn find_bip39_subwindows(
                 win_len,
                 is_structured(w, w + win_len),
                 cannibalizes_clean_block(indices, sep_breaks, &covered, is_array, w, w + win_len),
+                count_unbounded_sides(w, w + win_len),
             ) {
                 let mut best_w = w;
                 let max_overlap = (w + win_len).min(n - win_len + 1);
@@ -696,6 +714,7 @@ fn find_bip39_subwindows(
                             probe,
                             probe + win_len,
                         ),
+                        count_unbounded_sides(probe, probe + win_len),
                     ) {
                         if score < best_score {
                             best_w = probe;
