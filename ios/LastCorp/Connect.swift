@@ -106,7 +106,11 @@ struct PhoneSeedStore: SeedStore {
 
     /// Replace the stored seed.
     func save(_ seed: Data) throws {
-        SecItemDelete(query as CFDictionary)
+        let updated = SecItemUpdate(query as CFDictionary, [kSecValueData as String: seed] as CFDictionary)
+        if updated == errSecSuccess { return }
+        guard updated == errSecItemNotFound else {
+            throw PhoneError("The Keychain did not update this phone's key (status \(updated)).")
+        }
         var item = query
         item[kSecValueData as String] = seed
         item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
@@ -116,7 +120,10 @@ struct PhoneSeedStore: SeedStore {
         }
     }
 
-    func delete() {
-        SecItemDelete(query as CFDictionary)
+    func delete() throws {
+        let status = SecItemDelete(query as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else {
+            throw PhoneError("The Keychain did not remove this phone's key (status \(status)).")
+        }
     }
 }

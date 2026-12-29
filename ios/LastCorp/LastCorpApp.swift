@@ -123,13 +123,19 @@ final class AppModel: ObservableObject {
 
     /// True under a connecting error when "Try again" keeps what is on this phone. The
     /// screen then also offers "Connect again", which asks first.
-    var keepsDataOnTryAgain: Bool { !firstConnect || setup != nil }
+    var keepsDataOnTryAgain: Bool { true }
 
     func start() async {
         guard !started else { return }
         started = true
         do {
             guard let seed = try PhoneSeedStore().load() else {
+                let devicePath = try PhoneSession.devicesDirectory().path
+                let legacyPath = try PhoneSession.legacyHome().path
+                if FileManager.default.fileExists(atPath: devicePath) ||
+                    FileManager.default.fileExists(atPath: legacyPath) {
+                    throw PhoneError("Phone data exists but its key is missing. The data has been kept.")
+                }
                 await welcomeOrEnvironmentCode()
                 return
             }
@@ -137,11 +143,10 @@ final class AppModel: ObservableObject {
             try await identify()
             database = try await session.joinedDatabase()
             guard let database else {
-                // A seed without the database: the app's data is new. A scan starts clean.
-                await welcomeOrEnvironmentCode()
-                return
+                throw PhoneError("Phone setup was interrupted before the chat database was available. Its data has been kept. Try again or choose Connect again to remove it.")
             }
-            firstConnect = false
+            firstConnect = FileManager.default.fileExists(atPath: try PhoneSession.devicesDirectory().path)
+                && !ConnectedState.has(database)
             if !ConnectedState.has(database),
                (try? await ChatStore.saidHello(session: session, database: database, phoneSide: side)) == true {
                 ConnectedState.mark(database)
@@ -227,8 +232,16 @@ final class AppModel: ObservableObject {
         firstConnect = true
         do {
             let decoded = try ConnectCode.decode(code)
+            guard decoded.databases.filter({ $0.name == PhoneSession.databaseName }).count == 1 else {
+                throw PhoneError("The code must contain exactly one LastCorp chat database.")
+            }
+            guard try PhoneSeedStore().load() == nil,
+                  !FileManager.default.fileExists(atPath: try PhoneSession.devicesDirectory().path),
+                  !FileManager.default.fileExists(atPath: try PhoneSession.legacyHome().path) else {
+                throw PhoneError("Phone data already exists and has been kept. Connect again only after confirming its removal.")
+            }
             forget()
-            await session.close()
+            try await session.closeChecked()
             setupDevice = LastDBDevice(app: "LastCorp", relayURL: PhoneSession.relayURL,
                                        directory: try PhoneSession.devicesDirectory(), seedStore: PhoneSeedStore())
             setup = decoded
@@ -256,14 +269,27 @@ final class AppModel: ObservableObject {
         defer { progress.cancel() }
         do {
             if !setupComplete {
-                database = try await setupDevice.connect(setup, patience: Self.accessWait) { [weak self] progress in
+                let databases = try await setupDevice.connect(setup, patience: Self.accessWait) { [weak self] progress in
                     Task { @MainActor in self?.noteSetup(progress) }
-                }.first?.id
+                }
+                let matches = databases.filter { $0.name == PhoneSession.databaseName }
+                guard matches.count == 1, let selected = matches.first else {
+                    throw PhoneError("The code must contain exactly one LastCorp chat database.")
+                }
+                database = selected.id
                 setupComplete = true
             }
             try await setupDevice.close()
+            try await session.closeChecked()
             guard let seed = try PhoneSeedStore().load() else { throw PhoneError("The phone key is missing.") }
             try await session.open(seed: seed)
+            guard let database, try await session.joinedDatabase() == database else {
+                throw PhoneError("The selected chat database could not be recovered.")
+            }
+            role = try await session.role(database: database) ?? ""
+            guard role == "write" else {
+                throw PhoneError("The phone does not have write access to the chat database. Its data has been kept.")
+            }
             nodeKey = try await session.nodeKey()
         } catch let error as DeviceSetup.NoAccess {
             stopConnecting(error.problem
@@ -278,7 +304,6 @@ final class AppModel: ObservableObject {
         registrationPending = false
         registrationError = ""
         lastError = ""
-        role = "write"
         if Self.proofMode {
             Proof.noteNodeKey(nodeKey)
         }
@@ -341,7 +366,17 @@ final class AppModel: ObservableObject {
                 return
             }
         }
-        await discard()
+        do {
+            if try PhoneSeedStore().load() == nil,
+               !FileManager.default.fileExists(atPath: try PhoneSession.devicesDirectory().path),
+               !FileManager.default.fileExists(atPath: try PhoneSession.legacyHome().path) {
+                showWelcome()
+            } else {
+                stage = .failed("Phone setup is incomplete. Its data has been kept. Try again or choose Connect again to remove it.")
+            }
+        } catch {
+            stage = .failed(error.localizedDescription)
+        }
     }
 
     /// Remove this phone's identity and its conversations, then ask for a new code. The
@@ -359,18 +394,26 @@ final class AppModel: ObservableObject {
     }
 
     private func discard() async {
-        try? await setupDevice?.close()
-        try? await session.closeAndDeleteHome()
-        if let device = try? LastDBDevice(app: "LastCorp", relayURL: PhoneSession.relayURL,
-                                          directory: PhoneSession.devicesDirectory(), seedStore: PhoneSeedStore()) {
-            try? await device.disconnect()
+        do {
+            try await setupDevice?.close()
+            try await session.closeChecked()
+            let directory = try PhoneSession.devicesDirectory()
+            let legacy = try PhoneSession.legacyHome()
+            let manager = FileManager.default
+            if manager.fileExists(atPath: directory.path), manager.fileExists(atPath: legacy.path) {
+                throw PhoneError("Both old and new phone data exist. Both and their key have been kept.")
+            }
+            try await session.closeAndDeleteHome()
+            if manager.fileExists(atPath: directory.path) { try manager.removeItem(at: directory) }
+            try PhoneSeedStore().delete()
+            forget()
+            firstConnect = false
+            lastError = ""
+            connectError = ""
+            showWelcome()
+        } catch {
+            stage = .failed("Could not remove phone data: \(error.localizedDescription). The phone key was kept unless removal had already completed.")
         }
-        PhoneSeedStore().delete()
-        forget()
-        firstConnect = false
-        lastError = ""
-        connectError = ""
-        showWelcome()
     }
 
     /// Show the conversations this phone holds, then sync. The Mac may be away: the chats
