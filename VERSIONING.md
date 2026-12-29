@@ -381,3 +381,7 @@ AI Settings opens at once with what LastCorp already knows. The sign-in checks r
 LastCorp reads how much of the Antigravity plan is left from `agy usage`. When a limit on the models it uses is spent, Antigravity is unavailable until the reset time that Antigravity gives, in the lights, in AI Settings and for new turns. More of Antigravity's own quota messages count as a spent limit instead of a short failure.
 
 The provider host's LaunchAgent has ProcessType Standard instead of Background, under which sign-in checks starved on a busy Mac. Agent turns still run in the background. An installed host rewrites its LaunchAgent once, when it first starts as this version. Schemas and stored records are unchanged.
+
+## 0.24.3
+
+A pinned Codex model that OpenAI has retired no longer stops every Codex turn. When the model is gone from the list of models that the Codex sign-in can use, turns run on the newest one for that tier. The owner's choice stays stored, and AI Settings marks it as retired and names the model in use. A turn that a provider refuses because of its model now says so. Schemas and stored records are unchanged.
