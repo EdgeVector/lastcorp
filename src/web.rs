@@ -146,6 +146,36 @@ async fn company_view(State(rt): App) -> Response {
         for mail in &unread {
             *unread_from.entry(mail.from.as_str()).or_default() += 1;
         }
+        // Lightweight per-employee open-board counts for the sidebar status line. If either
+        // board or project read fails, fail open so `/api/company` still answers.
+        let board_counts = match board::all(&rt.db, 0).await {
+            Ok(open) => {
+                let mut counts: std::collections::HashMap<String, (usize, usize, usize)> =
+                    Default::default();
+                for c in &open {
+                    if !c.is_open() {
+                        continue;
+                    }
+                    let entry = counts.entry(c.board.clone()).or_default();
+                    entry.0 += 1;
+                    if c.state == board::WAITING {
+                        entry.1 += 1;
+                    }
+                    if c.waiting_on == OWNER {
+                        entry.2 += 1;
+                    }
+                }
+                if let Ok(projects) = project::all(&rt.db).await {
+                    for p in projects {
+                        if p.is_open() && p.reviewer == OWNER {
+                            counts.entry(p.driver).or_default().2 += 1;
+                        }
+                    }
+                }
+                Some(counts)
+            }
+            Err(_) => None,
+        };
         let list: Vec<Value> = agents
             .iter()
             .map(|a| {
@@ -156,6 +186,17 @@ async fn company_view(State(rt): App) -> Response {
                 v["doing"] = json!(rt.live.headline(&a.id));
                 v["failure"] = json!(failures.get(&a.id));
                 v["unread"] = json!(unread_from.get(a.id.as_str()).copied().unwrap_or(0));
+                if a.is_employee() {
+                    if let Some(counts) = &board_counts {
+                        let (open_count, waiting_count, owner_wait_count) =
+                            counts.get(a.id.as_str()).copied().unwrap_or_default();
+                        v["board"] = json!({
+                            "open": open_count,
+                            "waiting": waiting_count,
+                            "waits_for_owner": owner_wait_count,
+                        });
+                    }
+                }
                 v
             })
             .collect();

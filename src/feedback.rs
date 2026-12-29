@@ -11,6 +11,7 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -102,17 +103,28 @@ fn parse_origin_host(origin: &str) -> Option<&str> {
 }
 
 fn same_origin(headers: &HeaderMap) -> bool {
+    let host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim);
     if let Some(raw_origin) = headers.get(header::ORIGIN) {
         let Ok(origin) = raw_origin.to_str() else {
             return false;
         };
-        let Some(origin_host) = parse_origin_host(origin) else {
+        let (Some(origin_host), Some(host)) = (parse_origin_host(origin), host) else {
             return false;
         };
-        let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+        if !origin_host.eq_ignore_ascii_case(host) {
+            return false;
+        }
+    } else if let Some(raw_referer) = headers.get(header::REFERER) {
+        let Ok(referer) = raw_referer.to_str() else {
             return false;
         };
-        if !origin_host.eq_ignore_ascii_case(host.trim()) {
+        let (Some(referer_host), Some(host)) = (parse_origin_host(referer), host) else {
+            return false;
+        };
+        if !referer_host.eq_ignore_ascii_case(host) {
             return false;
         }
     }
@@ -125,6 +137,14 @@ fn same_origin(headers: &HeaderMap) -> bool {
         }
     }
     true
+}
+
+fn has_json_content_type(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|ct| ct.split(';').next())
+        .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"))
 }
 
 fn too_many(client_key: &str) -> bool {
@@ -149,16 +169,8 @@ fn too_many(client_key: &str) -> bool {
     false
 }
 
-fn client_rate_key(headers: &HeaderMap) -> String {
-    headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(',').next())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| clip_str(s, 80))
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "loopback".to_string())
+fn client_rate_key(_headers: &HeaderMap) -> &'static str {
+    "loopback"
 }
 
 fn is_disallowed_control(c: char) -> bool {
@@ -212,6 +224,570 @@ fn fenced(text: &str) -> String {
     fenced_block(text, '`', "text")
 }
 
+static BIP39_ENGLISH: [&str; 2048] = [
+    "abandon", "ability", "able", "about", "above", "absent", "absorb", "abstract", "absurd", "abuse",
+    "access", "accident", "account", "accuse", "achieve", "acid", "acoustic", "acquire", "across", "act",
+    "action", "actor", "actress", "actual", "adapt", "add", "addict", "address", "adjust", "admit",
+    "adult", "advance", "advice", "aerobic", "affair", "afford", "afraid", "again", "age", "agent",
+    "agree", "ahead", "aim", "air", "airport", "aisle", "alarm", "album", "alcohol", "alert",
+    "alien", "all", "alley", "allow", "almost", "alone", "alpha", "already", "also", "alter",
+    "always", "amateur", "amazing", "among", "amount", "amused", "analyst", "anchor", "ancient", "anger",
+    "angle", "angry", "animal", "ankle", "announce", "annual", "another", "answer", "antenna", "antique",
+    "anxiety", "any", "apart", "apology", "appear", "apple", "approve", "april", "arch", "arctic",
+    "area", "arena", "argue", "arm", "armed", "armor", "army", "around", "arrange", "arrest",
+    "arrive", "arrow", "art", "artefact", "artist", "artwork", "ask", "aspect", "assault", "asset",
+    "assist", "assume", "asthma", "athlete", "atom", "attack", "attend", "attitude", "attract", "auction",
+    "audit", "august", "aunt", "author", "auto", "autumn", "average", "avocado", "avoid", "awake",
+    "aware", "away", "awesome", "awful", "awkward", "axis", "baby", "bachelor", "bacon", "badge",
+    "bag", "balance", "balcony", "ball", "bamboo", "banana", "banner", "bar", "barely", "bargain",
+    "barrel", "base", "basic", "basket", "battle", "beach", "bean", "beauty", "because", "become",
+    "beef", "before", "begin", "behave", "behind", "believe", "below", "belt", "bench", "benefit",
+    "best", "betray", "better", "between", "beyond", "bicycle", "bid", "bike", "bind", "biology",
+    "bird", "birth", "bitter", "black", "blade", "blame", "blanket", "blast", "bleak", "bless",
+    "blind", "blood", "blossom", "blouse", "blue", "blur", "blush", "board", "boat", "body",
+    "boil", "bomb", "bone", "bonus", "book", "boost", "border", "boring", "borrow", "boss",
+    "bottom", "bounce", "box", "boy", "bracket", "brain", "brand", "brass", "brave", "bread",
+    "breeze", "brick", "bridge", "brief", "bright", "bring", "brisk", "broccoli", "broken", "bronze",
+    "broom", "brother", "brown", "brush", "bubble", "buddy", "budget", "buffalo", "build", "bulb",
+    "bulk", "bullet", "bundle", "bunker", "burden", "burger", "burst", "bus", "business", "busy",
+    "butter", "buyer", "buzz", "cabbage", "cabin", "cable", "cactus", "cage", "cake", "call",
+    "calm", "camera", "camp", "can", "canal", "cancel", "candy", "cannon", "canoe", "canvas",
+    "canyon", "capable", "capital", "captain", "car", "carbon", "card", "cargo", "carpet", "carry",
+    "cart", "case", "cash", "casino", "castle", "casual", "cat", "catalog", "catch", "category",
+    "cattle", "caught", "cause", "caution", "cave", "ceiling", "celery", "cement", "census", "century",
+    "cereal", "certain", "chair", "chalk", "champion", "change", "chaos", "chapter", "charge", "chase",
+    "chat", "cheap", "check", "cheese", "chef", "cherry", "chest", "chicken", "chief", "child",
+    "chimney", "choice", "choose", "chronic", "chuckle", "chunk", "churn", "cigar", "cinnamon", "circle",
+    "citizen", "city", "civil", "claim", "clap", "clarify", "claw", "clay", "clean", "clerk",
+    "clever", "click", "client", "cliff", "climb", "clinic", "clip", "clock", "clog", "close",
+    "cloth", "cloud", "clown", "club", "clump", "cluster", "clutch", "coach", "coast", "coconut",
+    "code", "coffee", "coil", "coin", "collect", "color", "column", "combine", "come", "comfort",
+    "comic", "common", "company", "concert", "conduct", "confirm", "congress", "connect", "consider", "control",
+    "convince", "cook", "cool", "copper", "copy", "coral", "core", "corn", "correct", "cost",
+    "cotton", "couch", "country", "couple", "course", "cousin", "cover", "coyote", "crack", "cradle",
+    "craft", "cram", "crane", "crash", "crater", "crawl", "crazy", "cream", "credit", "creek",
+    "crew", "cricket", "crime", "crisp", "critic", "crop", "cross", "crouch", "crowd", "crucial",
+    "cruel", "cruise", "crumble", "crunch", "crush", "cry", "crystal", "cube", "culture", "cup",
+    "cupboard", "curious", "current", "curtain", "curve", "cushion", "custom", "cute", "cycle", "dad",
+    "damage", "damp", "dance", "danger", "daring", "dash", "daughter", "dawn", "day", "deal",
+    "debate", "debris", "decade", "december", "decide", "decline", "decorate", "decrease", "deer", "defense",
+    "define", "defy", "degree", "delay", "deliver", "demand", "demise", "denial", "dentist", "deny",
+    "depart", "depend", "deposit", "depth", "deputy", "derive", "describe", "desert", "design", "desk",
+    "despair", "destroy", "detail", "detect", "develop", "device", "devote", "diagram", "dial", "diamond",
+    "diary", "dice", "diesel", "diet", "differ", "digital", "dignity", "dilemma", "dinner", "dinosaur",
+    "direct", "dirt", "disagree", "discover", "disease", "dish", "dismiss", "disorder", "display", "distance",
+    "divert", "divide", "divorce", "dizzy", "doctor", "document", "dog", "doll", "dolphin", "domain",
+    "donate", "donkey", "donor", "door", "dose", "double", "dove", "draft", "dragon", "drama",
+    "drastic", "draw", "dream", "dress", "drift", "drill", "drink", "drip", "drive", "drop",
+    "drum", "dry", "duck", "dumb", "dune", "during", "dust", "dutch", "duty", "dwarf",
+    "dynamic", "eager", "eagle", "early", "earn", "earth", "easily", "east", "easy", "echo",
+    "ecology", "economy", "edge", "edit", "educate", "effort", "egg", "eight", "either", "elbow",
+    "elder", "electric", "elegant", "element", "elephant", "elevator", "elite", "else", "embark", "embody",
+    "embrace", "emerge", "emotion", "employ", "empower", "empty", "enable", "enact", "end", "endless",
+    "endorse", "enemy", "energy", "enforce", "engage", "engine", "enhance", "enjoy", "enlist", "enough",
+    "enrich", "enroll", "ensure", "enter", "entire", "entry", "envelope", "episode", "equal", "equip",
+    "era", "erase", "erode", "erosion", "error", "erupt", "escape", "essay", "essence", "estate",
+    "eternal", "ethics", "evidence", "evil", "evoke", "evolve", "exact", "example", "excess", "exchange",
+    "excite", "exclude", "excuse", "execute", "exercise", "exhaust", "exhibit", "exile", "exist", "exit",
+    "exotic", "expand", "expect", "expire", "explain", "expose", "express", "extend", "extra", "eye",
+    "eyebrow", "fabric", "face", "faculty", "fade", "faint", "faith", "fall", "false", "fame",
+    "family", "famous", "fan", "fancy", "fantasy", "farm", "fashion", "fat", "fatal", "father",
+    "fatigue", "fault", "favorite", "feature", "february", "federal", "fee", "feed", "feel", "female",
+    "fence", "festival", "fetch", "fever", "few", "fiber", "fiction", "field", "figure", "file",
+    "film", "filter", "final", "find", "fine", "finger", "finish", "fire", "firm", "first",
+    "fiscal", "fish", "fit", "fitness", "fix", "flag", "flame", "flash", "flat", "flavor",
+    "flee", "flight", "flip", "float", "flock", "floor", "flower", "fluid", "flush", "fly",
+    "foam", "focus", "fog", "foil", "fold", "follow", "food", "foot", "force", "forest",
+    "forget", "fork", "fortune", "forum", "forward", "fossil", "foster", "found", "fox", "fragile",
+    "frame", "frequent", "fresh", "friend", "fringe", "frog", "front", "frost", "frown", "frozen",
+    "fruit", "fuel", "fun", "funny", "furnace", "fury", "future", "gadget", "gain", "galaxy",
+    "gallery", "game", "gap", "garage", "garbage", "garden", "garlic", "garment", "gas", "gasp",
+    "gate", "gather", "gauge", "gaze", "general", "genius", "genre", "gentle", "genuine", "gesture",
+    "ghost", "giant", "gift", "giggle", "ginger", "giraffe", "girl", "give", "glad", "glance",
+    "glare", "glass", "glide", "glimpse", "globe", "gloom", "glory", "glove", "glow", "glue",
+    "goat", "goddess", "gold", "good", "goose", "gorilla", "gospel", "gossip", "govern", "gown",
+    "grab", "grace", "grain", "grant", "grape", "grass", "gravity", "great", "green", "grid",
+    "grief", "grit", "grocery", "group", "grow", "grunt", "guard", "guess", "guide", "guilt",
+    "guitar", "gun", "gym", "habit", "hair", "half", "hammer", "hamster", "hand", "happy",
+    "harbor", "hard", "harsh", "harvest", "hat", "have", "hawk", "hazard", "head", "health",
+    "heart", "heavy", "hedgehog", "height", "hello", "helmet", "help", "hen", "hero", "hidden",
+    "high", "hill", "hint", "hip", "hire", "history", "hobby", "hockey", "hold", "hole",
+    "holiday", "hollow", "home", "honey", "hood", "hope", "horn", "horror", "horse", "hospital",
+    "host", "hotel", "hour", "hover", "hub", "huge", "human", "humble", "humor", "hundred",
+    "hungry", "hunt", "hurdle", "hurry", "hurt", "husband", "hybrid", "ice", "icon", "idea",
+    "identify", "idle", "ignore", "ill", "illegal", "illness", "image", "imitate", "immense", "immune",
+    "impact", "impose", "improve", "impulse", "inch", "include", "income", "increase", "index", "indicate",
+    "indoor", "industry", "infant", "inflict", "inform", "inhale", "inherit", "initial", "inject", "injury",
+    "inmate", "inner", "innocent", "input", "inquiry", "insane", "insect", "inside", "inspire", "install",
+    "intact", "interest", "into", "invest", "invite", "involve", "iron", "island", "isolate", "issue",
+    "item", "ivory", "jacket", "jaguar", "jar", "jazz", "jealous", "jeans", "jelly", "jewel",
+    "job", "join", "joke", "journey", "joy", "judge", "juice", "jump", "jungle", "junior",
+    "junk", "just", "kangaroo", "keen", "keep", "ketchup", "key", "kick", "kid", "kidney",
+    "kind", "kingdom", "kiss", "kit", "kitchen", "kite", "kitten", "kiwi", "knee", "knife",
+    "knock", "know", "lab", "label", "labor", "ladder", "lady", "lake", "lamp", "language",
+    "laptop", "large", "later", "latin", "laugh", "laundry", "lava", "law", "lawn", "lawsuit",
+    "layer", "lazy", "leader", "leaf", "learn", "leave", "lecture", "left", "leg", "legal",
+    "legend", "leisure", "lemon", "lend", "length", "lens", "leopard", "lesson", "letter", "level",
+    "liar", "liberty", "library", "license", "life", "lift", "light", "like", "limb", "limit",
+    "link", "lion", "liquid", "list", "little", "live", "lizard", "load", "loan", "lobster",
+    "local", "lock", "logic", "lonely", "long", "loop", "lottery", "loud", "lounge", "love",
+    "loyal", "lucky", "luggage", "lumber", "lunar", "lunch", "luxury", "lyrics", "machine", "mad",
+    "magic", "magnet", "maid", "mail", "main", "major", "make", "mammal", "man", "manage",
+    "mandate", "mango", "mansion", "manual", "maple", "marble", "march", "margin", "marine", "market",
+    "marriage", "mask", "mass", "master", "match", "material", "math", "matrix", "matter", "maximum",
+    "maze", "meadow", "mean", "measure", "meat", "mechanic", "medal", "media", "melody", "melt",
+    "member", "memory", "mention", "menu", "mercy", "merge", "merit", "merry", "mesh", "message",
+    "metal", "method", "middle", "midnight", "milk", "million", "mimic", "mind", "minimum", "minor",
+    "minute", "miracle", "mirror", "misery", "miss", "mistake", "mix", "mixed", "mixture", "mobile",
+    "model", "modify", "mom", "moment", "monitor", "monkey", "monster", "month", "moon", "moral",
+    "more", "morning", "mosquito", "mother", "motion", "motor", "mountain", "mouse", "move", "movie",
+    "much", "muffin", "mule", "multiply", "muscle", "museum", "mushroom", "music", "must", "mutual",
+    "myself", "mystery", "myth", "naive", "name", "napkin", "narrow", "nasty", "nation", "nature",
+    "near", "neck", "need", "negative", "neglect", "neither", "nephew", "nerve", "nest", "net",
+    "network", "neutral", "never", "news", "next", "nice", "night", "noble", "noise", "nominee",
+    "noodle", "normal", "north", "nose", "notable", "note", "nothing", "notice", "novel", "now",
+    "nuclear", "number", "nurse", "nut", "oak", "obey", "object", "oblige", "obscure", "observe",
+    "obtain", "obvious", "occur", "ocean", "october", "odor", "off", "offer", "office", "often",
+    "oil", "okay", "old", "olive", "olympic", "omit", "once", "one", "onion", "online",
+    "only", "open", "opera", "opinion", "oppose", "option", "orange", "orbit", "orchard", "order",
+    "ordinary", "organ", "orient", "original", "orphan", "ostrich", "other", "outdoor", "outer", "output",
+    "outside", "oval", "oven", "over", "own", "owner", "oxygen", "oyster", "ozone", "pact",
+    "paddle", "page", "pair", "palace", "palm", "panda", "panel", "panic", "panther", "paper",
+    "parade", "parent", "park", "parrot", "party", "pass", "patch", "path", "patient", "patrol",
+    "pattern", "pause", "pave", "payment", "peace", "peanut", "pear", "peasant", "pelican", "pen",
+    "penalty", "pencil", "people", "pepper", "perfect", "permit", "person", "pet", "phone", "photo",
+    "phrase", "physical", "piano", "picnic", "picture", "piece", "pig", "pigeon", "pill", "pilot",
+    "pink", "pioneer", "pipe", "pistol", "pitch", "pizza", "place", "planet", "plastic", "plate",
+    "play", "please", "pledge", "pluck", "plug", "plunge", "poem", "poet", "point", "polar",
+    "pole", "police", "pond", "pony", "pool", "popular", "portion", "position", "possible", "post",
+    "potato", "pottery", "poverty", "powder", "power", "practice", "praise", "predict", "prefer", "prepare",
+    "present", "pretty", "prevent", "price", "pride", "primary", "print", "priority", "prison", "private",
+    "prize", "problem", "process", "produce", "profit", "program", "project", "promote", "proof", "property",
+    "prosper", "protect", "proud", "provide", "public", "pudding", "pull", "pulp", "pulse", "pumpkin",
+    "punch", "pupil", "puppy", "purchase", "purity", "purpose", "purse", "push", "put", "puzzle",
+    "pyramid", "quality", "quantum", "quarter", "question", "quick", "quit", "quiz", "quote", "rabbit",
+    "raccoon", "race", "rack", "radar", "radio", "rail", "rain", "raise", "rally", "ramp",
+    "ranch", "random", "range", "rapid", "rare", "rate", "rather", "raven", "raw", "razor",
+    "ready", "real", "reason", "rebel", "rebuild", "recall", "receive", "recipe", "record", "recycle",
+    "reduce", "reflect", "reform", "refuse", "region", "regret", "regular", "reject", "relax", "release",
+    "relief", "rely", "remain", "remember", "remind", "remove", "render", "renew", "rent", "reopen",
+    "repair", "repeat", "replace", "report", "require", "rescue", "resemble", "resist", "resource", "response",
+    "result", "retire", "retreat", "return", "reunion", "reveal", "review", "reward", "rhythm", "rib",
+    "ribbon", "rice", "rich", "ride", "ridge", "rifle", "right", "rigid", "ring", "riot",
+    "ripple", "risk", "ritual", "rival", "river", "road", "roast", "robot", "robust", "rocket",
+    "romance", "roof", "rookie", "room", "rose", "rotate", "rough", "round", "route", "royal",
+    "rubber", "rude", "rug", "rule", "run", "runway", "rural", "sad", "saddle", "sadness",
+    "safe", "sail", "salad", "salmon", "salon", "salt", "salute", "same", "sample", "sand",
+    "satisfy", "satoshi", "sauce", "sausage", "save", "say", "scale", "scan", "scare", "scatter",
+    "scene", "scheme", "school", "science", "scissors", "scorpion", "scout", "scrap", "screen", "script",
+    "scrub", "sea", "search", "season", "seat", "second", "secret", "section", "security", "seed",
+    "seek", "segment", "select", "sell", "seminar", "senior", "sense", "sentence", "series", "service",
+    "session", "settle", "setup", "seven", "shadow", "shaft", "shallow", "share", "shed", "shell",
+    "sheriff", "shield", "shift", "shine", "ship", "shiver", "shock", "shoe", "shoot", "shop",
+    "short", "shoulder", "shove", "shrimp", "shrug", "shuffle", "shy", "sibling", "sick", "side",
+    "siege", "sight", "sign", "silent", "silk", "silly", "silver", "similar", "simple", "since",
+    "sing", "siren", "sister", "situate", "six", "size", "skate", "sketch", "ski", "skill",
+    "skin", "skirt", "skull", "slab", "slam", "sleep", "slender", "slice", "slide", "slight",
+    "slim", "slogan", "slot", "slow", "slush", "small", "smart", "smile", "smoke", "smooth",
+    "snack", "snake", "snap", "sniff", "snow", "soap", "soccer", "social", "sock", "soda",
+    "soft", "solar", "soldier", "solid", "solution", "solve", "someone", "song", "soon", "sorry",
+    "sort", "soul", "sound", "soup", "source", "south", "space", "spare", "spatial", "spawn",
+    "speak", "special", "speed", "spell", "spend", "sphere", "spice", "spider", "spike", "spin",
+    "spirit", "split", "spoil", "sponsor", "spoon", "sport", "spot", "spray", "spread", "spring",
+    "spy", "square", "squeeze", "squirrel", "stable", "stadium", "staff", "stage", "stairs", "stamp",
+    "stand", "start", "state", "stay", "steak", "steel", "stem", "step", "stereo", "stick",
+    "still", "sting", "stock", "stomach", "stone", "stool", "story", "stove", "strategy", "street",
+    "strike", "strong", "struggle", "student", "stuff", "stumble", "style", "subject", "submit", "subway",
+    "success", "such", "sudden", "suffer", "sugar", "suggest", "suit", "summer", "sun", "sunny",
+    "sunset", "super", "supply", "supreme", "sure", "surface", "surge", "surprise", "surround", "survey",
+    "suspect", "sustain", "swallow", "swamp", "swap", "swarm", "swear", "sweet", "swift", "swim",
+    "swing", "switch", "sword", "symbol", "symptom", "syrup", "system", "table", "tackle", "tag",
+    "tail", "talent", "talk", "tank", "tape", "target", "task", "taste", "tattoo", "taxi",
+    "teach", "team", "tell", "ten", "tenant", "tennis", "tent", "term", "test", "text",
+    "thank", "that", "theme", "then", "theory", "there", "they", "thing", "this", "thought",
+    "three", "thrive", "throw", "thumb", "thunder", "ticket", "tide", "tiger", "tilt", "timber",
+    "time", "tiny", "tip", "tired", "tissue", "title", "toast", "tobacco", "today", "toddler",
+    "toe", "together", "toilet", "token", "tomato", "tomorrow", "tone", "tongue", "tonight", "tool",
+    "tooth", "top", "topic", "topple", "torch", "tornado", "tortoise", "toss", "total", "tourist",
+    "toward", "tower", "town", "toy", "track", "trade", "traffic", "tragic", "train", "transfer",
+    "trap", "trash", "travel", "tray", "treat", "tree", "trend", "trial", "tribe", "trick",
+    "trigger", "trim", "trip", "trophy", "trouble", "truck", "true", "truly", "trumpet", "trust",
+    "truth", "try", "tube", "tuition", "tumble", "tuna", "tunnel", "turkey", "turn", "turtle",
+    "twelve", "twenty", "twice", "twin", "twist", "two", "type", "typical", "ugly", "umbrella",
+    "unable", "unaware", "uncle", "uncover", "under", "undo", "unfair", "unfold", "unhappy", "uniform",
+    "unique", "unit", "universe", "unknown", "unlock", "until", "unusual", "unveil", "update", "upgrade",
+    "uphold", "upon", "upper", "upset", "urban", "urge", "usage", "use", "used", "useful",
+    "useless", "usual", "utility", "vacant", "vacuum", "vague", "valid", "valley", "valve", "van",
+    "vanish", "vapor", "various", "vast", "vault", "vehicle", "velvet", "vendor", "venture", "venue",
+    "verb", "verify", "version", "very", "vessel", "veteran", "viable", "vibrant", "vicious", "victory",
+    "video", "view", "village", "vintage", "violin", "virtual", "virus", "visa", "visit", "visual",
+    "vital", "vivid", "vocal", "voice", "void", "volcano", "volume", "vote", "voyage", "wage",
+    "wagon", "wait", "walk", "wall", "walnut", "want", "warfare", "warm", "warrior", "wash",
+    "wasp", "waste", "water", "wave", "way", "wealth", "weapon", "wear", "weasel", "weather",
+    "web", "wedding", "weekend", "weird", "welcome", "west", "wet", "whale", "what", "wheat",
+    "wheel", "when", "where", "whip", "whisper", "wide", "width", "wife", "wild", "will",
+    "win", "window", "wine", "wing", "wink", "winner", "winter", "wire", "wisdom", "wise",
+    "wish", "witness", "wolf", "woman", "wonder", "wood", "wool", "word", "work", "world",
+    "worry", "worth", "wrap", "wreck", "wrestle", "wrist", "write", "wrong", "yard", "year",
+    "yellow", "you", "young", "youth", "zebra", "zero", "zone", "zoo",
+];
+
+fn bip39_index(word: &str) -> Option<usize> {
+    if !(3..=8).contains(&word.len()) || !word.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return None;
+    }
+    let lower = word.to_ascii_lowercase();
+    BIP39_ENGLISH.binary_search(&lower.as_str()).ok()
+}
+
+fn has_valid_bip39_checksum(indices: &[usize]) -> bool {
+    if !matches!(indices.len(), 12 | 15 | 18 | 21 | 24) {
+        return false;
+    }
+    let cs_bits = indices.len() / 3;
+    let ent_bytes = (indices.len() * 11 - cs_bits) / 8;
+    let mut bytes = vec![0u8; ent_bytes + 1];
+    let mut bit_pos = 0usize;
+    for &idx in indices {
+        for shift in (0..11).rev() {
+            if (idx >> shift) & 1 == 1 {
+                bytes[bit_pos / 8] |= 1 << (7 - (bit_pos % 8));
+            }
+            bit_pos += 1;
+        }
+    }
+    let mask = (1u8 << cs_bits) - 1;
+    let actual_cs = bytes[ent_bytes] >> (8 - cs_bits);
+    let expected_cs = (Sha256::digest(&bytes[..ent_bytes])[0] >> (8 - cs_bits)) & mask;
+    actual_cs == expected_cs
+}
+
+fn is_prose_clause_bip39_word(lower: &str) -> bool {
+    matches!(
+        lower,
+        "when"
+            | "you"
+            | "this"
+            | "that"
+            | "will"
+            | "have"
+            | "please"
+            | "nothing"
+            | "because"
+            | "click"
+            | "page"
+            | "board"
+            | "card"
+            | "project"
+            | "agent"
+    )
+}
+
+fn should_redact_bip39_run(indices: &[usize], numbered: bool) -> bool {
+    if indices.len() >= 24 {
+        return true;
+    }
+    if indices.len() < 12 {
+        return false;
+    }
+    if numbered {
+        return true;
+    }
+    for len in [24usize, 21, 18, 15, 12] {
+        if indices.len() >= len {
+            for window in indices.windows(len) {
+                if has_valid_bip39_checksum(window) {
+                    return true;
+                }
+            }
+        }
+    }
+    let prose_hits = indices
+        .iter()
+        .filter(|&&i| is_prose_clause_bip39_word(BIP39_ENGLISH[i]))
+        .count();
+    prose_hits < 2
+}
+
+fn consume_json_quote(bytes: &[u8], idx: usize) -> Option<(usize, &'static str)> {
+    if idx < bytes.len() && bytes[idx] == b'"' {
+        Some((idx + 1, "\""))
+    } else if idx + 1 < bytes.len() && bytes[idx] == b'\\' && bytes[idx + 1] == b'"' {
+        Some((idx + 2, "\\\""))
+    } else {
+        None
+    }
+}
+
+/// Redact JSON string arrays of 12+ / 24+ BIP-39 words (`["abandon","ability",...]`) while keeping valid JSON.
+fn redact_quoted_bip39_arrays(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let Some((after_open, delim)) = consume_json_quote(bytes, i) else {
+            i += 1;
+            continue;
+        };
+        let mut word_end = after_open;
+        while word_end < bytes.len() && bytes[word_end].is_ascii_alphabetic() {
+            word_end += 1;
+        }
+        let Some(first_idx) = bip39_index(&input[after_open..word_end]) else {
+            i = after_open;
+            continue;
+        };
+        let Some((mut pos, close_delim)) = consume_json_quote(bytes, word_end) else {
+            i = after_open;
+            continue;
+        };
+        if close_delim != delim {
+            i = after_open;
+            continue;
+        }
+        let mut indices = vec![first_idx];
+        let mut last_end = pos;
+        loop {
+            let mut p = pos;
+            while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+                p += 1;
+            }
+            if p >= bytes.len() || bytes[p] != b',' {
+                break;
+            }
+            p += 1;
+            while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+                p += 1;
+            }
+            let Some((next_word_start, next_open)) = consume_json_quote(bytes, p) else {
+                break;
+            };
+            if next_open != delim {
+                break;
+            }
+            let mut next_word_end = next_word_start;
+            while next_word_end < bytes.len() && bytes[next_word_end].is_ascii_alphabetic() {
+                next_word_end += 1;
+            }
+            let Some(w_idx) = bip39_index(&input[next_word_start..next_word_end]) else {
+                break;
+            };
+            let Some((after_close, next_close)) = consume_json_quote(bytes, next_word_end) else {
+                break;
+            };
+            if next_close != delim {
+                break;
+            }
+            indices.push(w_idx);
+            pos = after_close;
+            last_end = pos;
+        }
+        if should_redact_bip39_run(&indices, false) {
+            out.push_str(&input[cursor..i]);
+            out.push_str(delim);
+            out.push_str("<redacted>");
+            out.push_str(delim);
+            cursor = last_end;
+            i = last_end;
+        } else {
+            i = last_end;
+        }
+    }
+    out.push_str(&input[cursor..]);
+    out
+}
+
+#[derive(Clone, Copy)]
+enum MnemonicScanItem {
+    Sep,
+    Comma,
+    Ordinal(usize),
+    Word {
+        start: usize,
+        end: usize,
+        bip39: Option<usize>,
+    },
+    Break,
+}
+
+/// Redact runs of 24 consecutive BIP-39 words (and unambiguous 12+ word BIP-39 recovery phrases)
+/// case-insensitively across whitespace, commas, newlines, JSON `\n` escapes, and `1.`/`1)` numbering.
+fn redact_bip39_phrases(input: &str) -> String {
+    let s = redact_quoted_bip39_arrays(input);
+    let bytes = s.as_bytes();
+    let mut items: Vec<MnemonicScanItem> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            match bytes[i + 1] {
+                b'n' | b'r' | b't' => {
+                    items.push(MnemonicScanItem::Sep);
+                    i += 2;
+                    continue;
+                }
+                b'"' | b'\'' | b'\\' => {
+                    items.push(MnemonicScanItem::Break);
+                    i += 2;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        let ch = s[i..].chars().next().unwrap_or('\0');
+        if ch.is_whitespace() {
+            i += ch.len_utf8();
+            while i < bytes.len() {
+                let next = s[i..].chars().next().unwrap_or('\0');
+                if next.is_whitespace() {
+                    i += next.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            items.push(MnemonicScanItem::Sep);
+            continue;
+        }
+        if ch == ',' {
+            items.push(MnemonicScanItem::Comma);
+            i += 1;
+            continue;
+        }
+        if ch.is_ascii_alphabetic() {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                i += 1;
+            }
+            let bip39 = bip39_index(&s[start..i]);
+            items.push(MnemonicScanItem::Word { start, end: i, bip39 });
+            continue;
+        }
+        if ch.is_ascii_digit() {
+            let start = i;
+            let mut d_end = i + 1;
+            while d_end < bytes.len() && bytes[d_end].is_ascii_digit() {
+                d_end += 1;
+            }
+            let digit_len = d_end - start;
+            if (1..=2).contains(&digit_len)
+                && d_end < bytes.len()
+                && matches!(bytes[d_end], b'.' | b')')
+            {
+                let after = d_end + 1;
+                let followed_by_word_or_sep = after < bytes.len()
+                    && (bytes[after].is_ascii_alphabetic()
+                        || s[after..].chars().next().is_some_and(char::is_whitespace)
+                        || (bytes[after] == b'\\'
+                            && after + 1 < bytes.len()
+                            && matches!(bytes[after + 1], b'n' | b'r' | b't')));
+                if followed_by_word_or_sep {
+                    items.push(MnemonicScanItem::Ordinal(start));
+                    i = after;
+                    continue;
+                }
+            }
+            i = d_end;
+            items.push(MnemonicScanItem::Break);
+            continue;
+        }
+        items.push(MnemonicScanItem::Break);
+        i += ch.len_utf8();
+    }
+
+    let mut replacements: Vec<(usize, usize)> = Vec::new();
+    let mut idx = 0usize;
+    while idx < items.len() {
+        let mut cur = idx;
+        let mut ord_start: Option<usize> = None;
+        if let MnemonicScanItem::Ordinal(o_start) = items[cur] {
+            ord_start = Some(o_start);
+            cur += 1;
+            while cur < items.len() && matches!(items[cur], MnemonicScanItem::Sep) {
+                cur += 1;
+            }
+        }
+        let Some(MnemonicScanItem::Word {
+            start: first_word_start,
+            end: mut last_word_end,
+            bip39: Some(first_bip39),
+        }) = items.get(cur).copied()
+        else {
+            idx += 1;
+            continue;
+        };
+
+        let run_start = ord_start.unwrap_or(first_word_start);
+        let mut numbered = ord_start.is_some();
+        let mut run_indices = vec![first_bip39];
+        let mut next_cur = cur + 1;
+
+        loop {
+            let mut probe = next_cur;
+            let mut saw_sep_or_comma = false;
+            let mut saw_comma = false;
+            let mut saw_ord = false;
+            while probe < items.len() {
+                match items[probe] {
+                    MnemonicScanItem::Sep => {
+                        saw_sep_or_comma = true;
+                        probe += 1;
+                    }
+                    MnemonicScanItem::Comma if !saw_comma => {
+                        saw_sep_or_comma = true;
+                        saw_comma = true;
+                        probe += 1;
+                    }
+                    MnemonicScanItem::Ordinal(_) if saw_sep_or_comma && !saw_ord => {
+                        saw_ord = true;
+                        probe += 1;
+                    }
+                    _ => break,
+                }
+            }
+            if !saw_sep_or_comma {
+                break;
+            }
+            let Some(MnemonicScanItem::Word {
+                end,
+                bip39: Some(w_idx),
+                ..
+            }) = items.get(probe).copied()
+            else {
+                break;
+            };
+            if saw_ord {
+                numbered = true;
+            }
+            run_indices.push(w_idx);
+            last_word_end = end;
+            next_cur = probe + 1;
+        }
+
+        if should_redact_bip39_run(&run_indices, numbered) {
+            replacements.push((run_start, last_word_end));
+            idx = next_cur;
+        } else {
+            idx = cur + 1;
+        }
+    }
+
+    if replacements.is_empty() {
+        return s;
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut cursor = 0usize;
+    for (start, end) in replacements {
+        if start >= cursor && end >= start {
+            out.push_str(&s[cursor..start]);
+            out.push_str("<redacted>");
+            cursor = end;
+        }
+    }
+    out.push_str(&s[cursor..]);
+    out
+}
+
 fn is_home_root_segment(seg: &str) -> bool {
     seg.eq_ignore_ascii_case("users") || seg.eq_ignore_ascii_case("home")
 }
@@ -235,28 +811,51 @@ fn is_path_segment_char(c: char) -> bool {
                 | '}'
                 | ','
                 | ';'
+                | '?'
+                | '#'
+                | '&'
+                | '='
         )
 }
 
-/// Redact configured home directory and POSIX/Windows home prefixes by scanning `/` and `\` segments.
+fn consume_path_sep(chars: &[char], idx: usize) -> Option<usize> {
+    if idx >= chars.len() {
+        return None;
+    }
+    if chars[idx] == '/' {
+        return Some(idx + 1);
+    }
+    if chars[idx] == '\\' {
+        if idx + 1 < chars.len() && (chars[idx + 1] == '\\' || chars[idx + 1] == '/') {
+            return Some(idx + 2);
+        }
+        return Some(idx + 1);
+    }
+    None
+}
+
+/// Redact configured home directory and POSIX/Windows/JSON-escaped home prefixes by scanning segments.
 fn redact_home_paths(input: &str) -> String {
     let mut s = input.to_string();
     let home = config_env::home_dir();
     let trimmed_home = home.trim_end_matches(['/', '\\']);
     if trimmed_home.len() > 1 && trimmed_home != "." {
         s = replace_ascii_case_insensitive(&s, trimmed_home, "~");
+        if trimmed_home.contains('\\') {
+            let escaped = trimmed_home.replace('\\', "\\\\");
+            s = replace_ascii_case_insensitive(&s, &escaped, "~");
+        }
+        if trimmed_home.contains('/') {
+            let escaped = trimmed_home.replace('/', "\\/");
+            s = replace_ascii_case_insensitive(&s, &escaped, "~");
+        }
     }
 
     let chars: Vec<char> = s.chars().collect();
     let mut out = String::with_capacity(s.len());
     let mut i = 0;
     while i < chars.len() {
-        // Windows drive prefix before `\users\<name>`
-        if i + 3 < chars.len()
-            && chars[i].is_ascii_alphabetic()
-            && chars[i + 1] == ':'
-            && (chars[i + 2] == '\\' || chars[i + 2] == '/')
-        {
+        if i + 3 < chars.len() && chars[i].is_ascii_alphabetic() && chars[i + 1] == ':' {
             if let Some(next_i) = consume_home_prefix(&chars, i + 2) {
                 out.push('~');
                 i = next_i;
@@ -265,9 +864,8 @@ fn redact_home_paths(input: &str) -> String {
         }
         if chars[i] == '/' || chars[i] == '\\' {
             let boundary_ok = i == 0
-                || !chars[i - 1].is_ascii_alphanumeric()
-                    && chars[i - 1] != '_'
-                    && chars[i - 1] != '.';
+                || (!chars[i - 1].is_ascii_alphanumeric()
+                    && !matches!(chars[i - 1], '_' | '.' | '~'));
             if boundary_ok {
                 if let Some(next_i) = consume_home_prefix(&chars, i) {
                     out.push('~');
@@ -282,23 +880,22 @@ fn redact_home_paths(input: &str) -> String {
     out
 }
 
-/// If `chars[slash_idx..]` begins with `/<users|home>/<user_segment>`, returns the index
-/// immediately after `<user_segment>` (leaving any trailing `/` intact so `/<root>/<name>/x` -> `~/x`).
+/// If `chars[slash_idx..]` begins with `<sep><users|home><sep><user_segment>`, returns the index
+/// immediately after `<user_segment>` (leaving any trailing separator intact so `/<root>/<name>/x` -> `~/x`).
 fn consume_home_prefix(chars: &[char], slash_idx: usize) -> Option<usize> {
-    let sep = chars[slash_idx];
-    let start1 = slash_idx + 1;
+    let start1 = consume_path_sep(chars, slash_idx)?;
     let mut end1 = start1;
     while end1 < chars.len() && chars[end1].is_ascii_alphabetic() {
         end1 += 1;
     }
-    if end1 == start1 || end1 >= chars.len() || (chars[end1] != '/' && chars[end1] != '\\') {
+    if end1 == start1 {
         return None;
     }
     let seg1: String = chars[start1..end1].iter().collect();
     if !is_home_root_segment(&seg1) {
         return None;
     }
-    let start2 = end1 + 1;
+    let start2 = consume_path_sep(chars, end1)?;
     let mut end2 = start2;
     while end2 < chars.len() && is_path_segment_char(chars[end2]) {
         end2 += 1;
@@ -306,7 +903,6 @@ fn consume_home_prefix(chars: &[char], slash_idx: usize) -> Option<usize> {
     if end2 == start2 {
         return None;
     }
-    let _ = sep;
     Some(end2)
 }
 
@@ -351,6 +947,30 @@ fn redact_pem_blocks(input: &str) -> String {
                 continue;
             }
         }
+        if start > 0 && s.as_bytes()[start - 1] == b'"' {
+            let bytes = s.as_bytes();
+            let mut p = start;
+            let mut end_quote = None;
+            while p < bytes.len() {
+                if bytes[p] == b'\\' && p + 1 < bytes.len() {
+                    if bytes[p + 1] == b'"' && start >= 2 && bytes[start - 2] == b'\\' {
+                        end_quote = Some(p);
+                        break;
+                    }
+                    p += 2;
+                    continue;
+                }
+                if bytes[p] == b'"' {
+                    end_quote = Some(p);
+                    break;
+                }
+                p += 1;
+            }
+            if let Some(q) = end_quote {
+                s.replace_range(start..q, "<redacted>");
+                continue;
+            }
+        }
         s.replace_range(start.., "<redacted>");
         break;
     }
@@ -390,7 +1010,7 @@ fn looks_like_email(token: &str) -> bool {
 
 fn has_secret_prefix(core: &str) -> bool {
     let lower = core.to_ascii_lowercase();
-    if lower.starts_with("lastcorp-connect-") {
+    if lower.starts_with("lastcorp-connect-") && core.len() > "lastcorp-connect-".len() {
         return true;
     }
     let prefixes = [
@@ -406,19 +1026,36 @@ fn has_secret_prefix(core: &str) -> bool {
         "xoxb-",
         "xoxp-",
         "xoxa-",
+        "xoxr-",
+        "xoxs-",
         "npm_",
     ];
     if prefixes.iter().any(|p| lower.starts_with(p)) && core.len() >= 10 {
         return true;
     }
-    if (core.starts_with("AIza") || core.starts_with("AKIA") || core.starts_with("ASIA"))
+    if core.starts_with("AIza") && core.len() >= 16 {
+        return true;
+    }
+    if (core.starts_with("AKIA") || core.starts_with("ASIA"))
         && core.len() >= 16
+        && core[4..]
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
     {
         return true;
     }
-    // JWT three-part base64url header prefix
-    if core.starts_with("eyJ") && core.matches('.').count() >= 2 && core.len() >= 24 {
-        return true;
+    if core.starts_with("eyJ") && core.len() >= 20 {
+        let mut parts = core.split('.');
+        let ok_part = |p: &str| {
+            p.len() >= 5
+                && p.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '='))
+        };
+        if let (Some(p1), Some(p2), Some(p3)) = (parts.next(), parts.next(), parts.next()) {
+            if ok_part(p1) && ok_part(p2) && ok_part(p3) {
+                return true;
+            }
+        }
     }
     false
 }
@@ -427,19 +1064,30 @@ fn looks_like_long_secret(core: &str) -> bool {
     if core.len() < 32 {
         return false;
     }
-    if core.starts_with("http://") || core.starts_with("https://") {
+    if core.starts_with("http://")
+        || core.starts_with("https://")
+        || core.starts_with("ws://")
+        || core.starts_with("wss://")
+        || core.starts_with('/')
+    {
         return false;
     }
-    // 32+ pure hex chars (SHA hashes, hex API keys, bearer digests)
     if core.chars().all(|c| c.is_ascii_hexdigit()) {
         return true;
     }
-    // High-entropy base64 / API key token: 32+ token chars mixing upper, lower, and digits/base64 symbols
     let valid_chars = core
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '_' | '-'));
-    if !valid_chars {
+    if !valid_chars || core.contains("//") {
         return false;
+    }
+    if core.contains('/') && !core.contains('+') && !core.ends_with('=') {
+        return core.split('/').any(|seg| {
+            seg.len() >= 20
+                && seg.chars().any(|c| c.is_ascii_uppercase())
+                && seg.chars().any(|c| c.is_ascii_lowercase())
+                && seg.chars().any(|c| c.is_ascii_digit())
+        });
     }
     let has_upper = core.chars().any(|c| c.is_ascii_uppercase());
     let has_lower = core.chars().any(|c| c.is_ascii_lowercase());
@@ -448,10 +1096,112 @@ fn looks_like_long_secret(core: &str) -> bool {
     (has_upper && has_lower && has_digit) || (has_b64_sym && (has_upper || has_digit))
 }
 
+fn normalize_key_name(key: &str) -> String {
+    key.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+        .to_ascii_lowercase()
+        .replace('-', "_")
+}
+
+fn is_sensitive_key_name(key: &str) -> bool {
+    let k = normalize_key_name(key);
+    if k.is_empty() {
+        return false;
+    }
+    matches!(
+        k.as_str(),
+        "token"
+            | "secret"
+            | "password"
+            | "passwd"
+            | "pwd"
+            | "api_key"
+            | "apikey"
+            | "private_key"
+            | "secret_key"
+            | "access_key"
+            | "client_key"
+            | "signing_key"
+            | "master_key"
+            | "auth_key"
+            | "encryption_key"
+            | "pairing_code"
+            | "connect_code"
+            | "phone_code"
+            | "auth_code"
+            | "device_code"
+            | "recovery_code"
+            | "backup_code"
+            | "recovery_phrase"
+            | "seed_phrase"
+            | "mnemonic"
+            | "seed"
+            | "authorization"
+            | "proxy_authorization"
+            | "cookie"
+            | "set_cookie"
+            | "session"
+            | "session_id"
+            | "sessionid"
+            | "sig"
+            | "signature"
+            | "credentials"
+            | "credential"
+            | "bearer"
+            | "x_amz_credential"
+    ) || k.ends_with("_token")
+        || k.ends_with("_secret")
+        || k.ends_with("_password")
+        || k.ends_with("_passwd")
+        || k.ends_with("_api_key")
+        || k.ends_with("_apikey")
+        || k.ends_with("_private_key")
+        || k.ends_with("_secret_key")
+        || k.ends_with("_access_key")
+        || k.ends_with("_signature")
+}
+
+fn is_sensitive_query_param(key: &str) -> bool {
+    let k = normalize_key_name(key);
+    is_sensitive_key_name(key) || matches!(k.as_str(), "key" | "code" | "auth")
+}
+
+fn scrub_query_pairs(query: &str) -> String {
+    query
+        .split('&')
+        .map(|pair| {
+            if let Some((k, v)) = pair.split_once('=') {
+                if !v.is_empty()
+                    && (is_sensitive_query_param(k)
+                        || has_secret_prefix(v)
+                        || looks_like_long_secret(v))
+                {
+                    return format!("{k}=<redacted>");
+                }
+            }
+            pair.to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+fn scrub_url_path_segments(path: &str) -> String {
+    path.split('/')
+        .map(|seg| {
+            if has_secret_prefix(seg) || looks_like_long_secret(seg) {
+                "<redacted>"
+            } else if looks_like_email(seg) {
+                "<email>"
+            } else {
+                seg
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 fn scrub_url_token(url: &str) -> String {
     let mut cleaned = url.to_string();
-    // Redact `scheme://user:pass@host` credentials
-    for scheme in ["https://", "http://"] {
+    for scheme in ["https://", "http://", "wss://", "ws://"] {
         if let Some(rest) = cleaned.strip_prefix(scheme) {
             let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
             if let Some(at_pos) = rest[..authority_end].find('@') {
@@ -460,330 +1210,520 @@ fn scrub_url_token(url: &str) -> String {
             }
         }
     }
-    // Redact content-addressed `/files/<64-hex>` hashes in URLs or paths
-    if let Some(idx) = cleaned.find("/files/") {
+    while let Some(idx) = cleaned.find("/files/") {
         let after = &cleaned[idx + 7..];
         let hex_len = after.chars().take_while(|c| c.is_ascii_hexdigit()).count();
         if hex_len >= 32 {
             cleaned = format!("{}<redacted>{}", &cleaned[..idx + 7], &after[hex_len..]);
-        }
-    }
-    // Redact sensitive query parameter values
-    if let Some(q_idx) = cleaned.find('?') {
-        let (base, query_and_frag) = cleaned.split_at(q_idx);
-        let (query, frag) = match query_and_frag[1..].find('#') {
-            Some(f) => (&query_and_frag[1..1 + f], &query_and_frag[1 + f..]),
-            None => (&query_and_frag[1..], ""),
-        };
-        let parts: Vec<String> = query
-            .split('&')
-            .map(|pair| {
-                if let Some((k, v)) = pair.split_once('=') {
-                    let kl = k.to_ascii_lowercase();
-                    if [
-                        "token",
-                        "access_token",
-                        "key",
-                        "api_key",
-                        "apikey",
-                        "secret",
-                        "password",
-                        "code",
-                        "sig",
-                        "signature",
-                        "x-amz-signature",
-                        "x-amz-credential",
-                        "x-amz-security-token",
-                    ]
-                    .iter()
-                    .any(|s| kl == *s || kl.ends_with(s))
-                        || has_secret_prefix(v)
-                        || looks_like_long_secret(v)
-                    {
-                        return format!("{k}=<redacted>");
-                    }
-                }
-                pair.to_string()
-            })
-            .collect();
-        cleaned = format!("{base}?{}{frag}", parts.join("&"));
-    }
-    cleaned
-}
-
-fn is_sensitive_key_name(key: &str) -> bool {
-    let k = key
-        .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
-        .to_ascii_lowercase();
-    matches!(
-        k.as_str(),
-        "token"
-            | "gh_token"
-            | "github_token"
-            | "lastcorp_github_token"
-            | "lastcorp_feedback_token"
-            | "access_token"
-            | "refresh_token"
-            | "secret"
-            | "client_secret"
-            | "password"
-            | "passwd"
-            | "api_key"
-            | "apikey"
-            | "private_key"
-            | "pairing_code"
-            | "connect_code"
-            | "recovery_phrase"
-            | "mnemonic"
-            | "seed"
-    )
-}
-
-fn scrub_single_token(token: &str) -> String {
-    let trim_start_char = |c: char| {
-        matches!(
-            c,
-            '"' | '\'' | '`' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | ',' | ';'
-        )
-    };
-    let trim_end_char = |c: char| trim_start_char(c) || matches!(c, '.' | ':' | '!' | '?');
-    let start = token
-        .char_indices()
-        .find(|(_, c)| !trim_start_char(*c))
-        .map(|(i, _)| i)
-        .unwrap_or(token.len());
-    let end = token[start..]
-        .char_indices()
-        .rev()
-        .find(|(_, c)| !trim_end_char(*c))
-        .map(|(i, c)| start + i + c.len_utf8())
-        .unwrap_or(start);
-    if start >= end {
-        return token.to_string();
-    }
-    let prefix = &token[..start];
-    let core = &token[start..end];
-    let suffix = &token[end..];
-
-    if core.starts_with("http://") || core.starts_with("https://") || core.starts_with("/files/") {
-        return format!("{prefix}{}{suffix}", scrub_url_token(core));
-    }
-
-    // `key=value` or `key:value` inline assignments
-    if let Some((k, v)) = core.split_once('=').or_else(|| core.split_once(':')) {
-        if !v.is_empty()
-            && (is_sensitive_key_name(k) || has_secret_prefix(v) || looks_like_long_secret(v))
-        {
-            let sep = if core.contains('=') && core.find('=') < core.find(':').or(Some(usize::MAX))
-            {
-                '='
-            } else {
-                ':'
-            };
-            return format!("{prefix}{k}{sep}<redacted>{suffix}");
-        }
-    }
-
-    if has_secret_prefix(core) || looks_like_long_secret(core) {
-        return format!("{prefix}<redacted>{suffix}");
-    }
-    if looks_like_email(core) {
-        if prefix.ends_with('<') && suffix.starts_with('>') {
-            return format!("{prefix}email{suffix}");
-        }
-        return format!("{prefix}<email>{suffix}");
-    }
-    token.to_string()
-}
-
-/// Words that can appear in a BIP-39 recovery phrase (standard BIP-39 English words are
-/// strictly 3..=8 lowercase ASCII letters, without sentence punctuation, and exclude
-/// non-BIP-39 English grammar/inflected words and LastCorp product terms below).
-fn is_candidate_mnemonic_word(token: &str) -> bool {
-    let trimmed = token.trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | ','));
-    let word = trimmed
-        .strip_prefix(|c: char| c.is_ascii_digit())
-        .and_then(|rest| {
-            rest.trim_start_matches(|c: char| c.is_ascii_digit())
-                .strip_prefix(['.', ')'])
-        })
-        .unwrap_or(trimmed);
-    if !(3..=8).contains(&word.len()) || !word.chars().all(|c| c.is_ascii_lowercase()) {
-        return false;
-    }
-    !matches!(
-        word,
-        "the"
-            | "and"
-            | "for"
-            | "are"
-            | "but"
-            | "not"
-            | "was"
-            | "has"
-            | "had"
-            | "his"
-            | "her"
-            | "him"
-            | "she"
-            | "its"
-            | "our"
-            | "out"
-            | "who"
-            | "how"
-            | "did"
-            | "does"
-            | "from"
-            | "with"
-            | "were"
-            | "been"
-            | "got"
-            | "let"
-            | "too"
-            | "said"
-            | "went"
-            | "came"
-            | "made"
-            | "took"
-            | "gave"
-            | "told"
-            | "knew"
-            | "felt"
-            | "kept"
-            | "sent"
-            | "lastcorp"
-            | "lastdb"
-            | "charter"
-            | "settings"
-            | "feedback"
-            | "snapshot"
-            | "provider"
-            | "inbox"
-            | "boards"
-            | "agents"
-            | "github"
-            | "claude"
-            | "codex"
-            | "grok"
-            | "button"
-            | "buttons"
-            | "because"
-            | "should"
-            | "would"
-            | "could"
-            | "clicking"
-            | "clicked"
-            | "pressing"
-            | "pressed"
-            | "working"
-            | "resting"
-            | "loading"
-            | "failing"
-            | "waiting"
-            | "opening"
-            | "opened"
-            | "closing"
-            | "closed"
-            | "sending"
-            | "showing"
-            | "stopped"
-            | "started"
-            | "messages"
-            | "projects"
-            | "workers"
-    )
-}
-
-/// Redact Bearer/Authorization headers, `key: value` pairs, tokens, emails, home paths, and 12+ word recovery phrases.
-pub(crate) fn scrub_text(raw: &str) -> String {
-    let s = redact_pem_blocks(raw);
-    let s = redact_home_paths(&s);
-
-    // Tokenize preserving exact whitespace runs so formatting inside fenced blocks stays intact.
-    let mut parts: Vec<(bool, String)> = Vec::new();
-    let mut cur = String::new();
-    let mut cur_ws: Option<bool> = None;
-    for c in s.chars() {
-        let ws = c.is_whitespace();
-        if cur_ws == Some(ws) {
-            cur.push(c);
         } else {
-            if let Some(was_ws) = cur_ws {
-                parts.push((was_ws, std::mem::take(&mut cur)));
-            }
-            cur.push(c);
-            cur_ws = Some(ws);
+            break;
         }
     }
-    if let Some(was_ws) = cur_ws {
-        parts.push((was_ws, cur));
+    let (base_and_path, query_and_frag) = match cleaned.find('?') {
+        Some(q_idx) => (&cleaned[..q_idx], Some(&cleaned[q_idx + 1..])),
+        None => (cleaned.as_str(), None),
+    };
+    let scrubbed_base = if let Some(scheme_end) = base_and_path.find("://") {
+        let after_scheme = &base_and_path[scheme_end + 3..];
+        if let Some(slash) = after_scheme.find('/') {
+            let authority_end = scheme_end + 3 + slash;
+            format!(
+                "{}{}",
+                &base_and_path[..authority_end],
+                scrub_url_path_segments(&base_and_path[authority_end..])
+            )
+        } else {
+            base_and_path.to_string()
+        }
+    } else {
+        scrub_url_path_segments(base_and_path)
+    };
+    if let Some(qf) = query_and_frag {
+        let (query, frag) = match qf.find('#') {
+            Some(f) => (&qf[..f], &qf[f..]),
+            None => (qf, ""),
+        };
+        format!("{scrubbed_base}?{}{frag}", scrub_query_pairs(query))
+    } else {
+        scrubbed_base
     }
+}
 
-    // Collect indices of non-whitespace tokens for multi-token checks (Bearer, key: value, 12+ word mnemonic).
-    let word_indices: Vec<usize> = parts
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, (ws, _))| (!*ws).then_some(idx))
-        .collect();
-
-    // 1. Redact 12+ consecutive mnemonic candidate words.
-    let mut w = 0;
-    while w < word_indices.len() {
-        if is_candidate_mnemonic_word(&parts[word_indices[w]].1) {
-            let mut end_w = w + 1;
-            while end_w < word_indices.len()
-                && is_candidate_mnemonic_word(&parts[word_indices[end_w]].1)
-            {
-                end_w += 1;
+/// Read the content of a quoted JSON string starting right after `delim` (`"` or `\"`),
+/// returning `(content_end_idx, after_closing_delim_idx)`.
+fn scan_quoted_content(bytes: &[u8], start: usize, delim: &str) -> Option<(usize, usize)> {
+    let mut p = start;
+    if delim == "\"" {
+        while p < bytes.len() {
+            if bytes[p] == b'\\' {
+                p += if p + 1 < bytes.len() { 2 } else { 1 };
+                continue;
             }
-            if end_w - w >= 12 {
-                let first_part = word_indices[w];
-                let last_part = word_indices[end_w - 1];
-                parts[first_part].1 = "<redacted>".to_string();
-                for p in parts.iter_mut().take(last_part + 1).skip(first_part + 1) {
-                    p.1.clear();
+            if bytes[p] == b'"' {
+                return Some((p, p + 1));
+            }
+            p += 1;
+        }
+    } else {
+        while p + 1 < bytes.len() {
+            if bytes[p] == b'\\' && bytes[p + 1] == b'"' {
+                return Some((p, p + 2));
+            }
+            if bytes[p] == b'\\' && p + 2 < bytes.len() && bytes[p + 1] == b'\\' {
+                p += 2;
+                continue;
+            }
+            if bytes[p] == b'"' {
+                return None;
+            }
+            p += 1;
+        }
+    }
+    None
+}
+
+/// Redact sensitive `"key": "value"` and `\"key\": \"value\"` pairs inside compact or formatted JSON
+/// while preserving benign keys and valid JSON syntax.
+fn redact_quoted_json_pairs(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let Some((key_start, delim)) = consume_json_quote(bytes, i) else {
+            i += 1;
+            continue;
+        };
+        let Some((key_end, after_key_quote)) = scan_quoted_content(bytes, key_start, delim) else {
+            i = key_start;
+            continue;
+        };
+        let key_str = &input[key_start..key_end];
+        let mut p = after_key_quote;
+        while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+            p += 1;
+        }
+        if p >= bytes.len() || bytes[p] != b':' {
+            i = key_start;
+            continue;
+        }
+        p += 1;
+        while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+            p += 1;
+        }
+        if !is_sensitive_key_name(key_str) {
+            i = p;
+            continue;
+        }
+        if let Some((val_start, val_delim)) = consume_json_quote(bytes, p) {
+            if val_delim == delim {
+                if let Some((val_end, after_val_quote)) =
+                    scan_quoted_content(bytes, val_start, delim)
+                {
+                    if val_end > val_start {
+                        out.push_str(&input[cursor..val_start]);
+                        out.push_str("<redacted>");
+                        cursor = val_end;
+                    }
+                    i = after_val_quote;
+                    continue;
                 }
-                w = end_w;
+            }
+        } else if p < bytes.len()
+            && (bytes[p].is_ascii_digit() || bytes[p] == b'-')
+            && !input[p..].starts_with("null")
+        {
+            let mut val_end = p + 1;
+            while val_end < bytes.len()
+                && (bytes[val_end].is_ascii_alphanumeric()
+                    || matches!(bytes[val_end], b'.' | b'_' | b'-' | b'+'))
+            {
+                val_end += 1;
+            }
+            out.push_str(&input[cursor..p]);
+            out.push_str(delim);
+            out.push_str("<redacted>");
+            out.push_str(delim);
+            cursor = val_end;
+            i = val_end;
+            continue;
+        }
+        i = p;
+    }
+    out.push_str(&input[cursor..]);
+    out
+}
+
+fn is_url_stop_char(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '<' | '>' | '\\')
+}
+
+/// Scrub URLs (`http(s)://`, `ws(s)://`), `/files/<32+hex>`, and standalone `?key=val` / `&key=val`
+/// query secrets wherever they appear inside prose, compound tokens, or JSON strings.
+fn redact_urls_and_queries(input: &str) -> String {
+    let mut s = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let rest = &input[i..];
+        if rest.starts_with("https://")
+            || rest.starts_with("http://")
+            || rest.starts_with("wss://")
+            || rest.starts_with("ws://")
+        {
+            let mut end = i;
+            let mut open_parens = 0usize;
+            let mut open_brackets = 0usize;
+            while end < bytes.len() {
+                let c = input[end..].chars().next().unwrap_or('\0');
+                if is_url_stop_char(c) {
+                    break;
+                }
+                if c == '(' {
+                    open_parens += 1;
+                } else if c == ')' {
+                    if open_parens == 0 {
+                        break;
+                    }
+                    open_parens -= 1;
+                } else if c == '[' {
+                    open_brackets += 1;
+                } else if c == ']' {
+                    if open_brackets == 0 {
+                        break;
+                    }
+                    open_brackets -= 1;
+                } else if c == '}' {
+                    break;
+                }
+                end += c.len_utf8();
+            }
+            while end > i {
+                let last = input[..end].chars().next_back().unwrap_or('\0');
+                if matches!(last, '.' | ',' | ';' | '!' | '?' | ':') {
+                    end -= last.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            s.push_str(&scrub_url_token(&input[i..end]));
+            i = end;
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix("/files/") {
+            let hex_len = after
+                .bytes()
+                .take_while(|b| b.is_ascii_hexdigit())
+                .count();
+            if hex_len >= 32 {
+                s.push_str("/files/<redacted>");
+                i += 7 + hex_len;
                 continue;
             }
         }
-        w += 1;
-    }
-
-    // 2. Redact `Bearer <secret>`, `<sensitive_key>: <secret>`, and `pairing/connect code: <secret>`.
-    for idx in 0..word_indices.len().saturating_sub(1) {
-        let first = parts[word_indices[idx]].1.clone();
-        let lower = first
-            .trim_matches(|c: char| !c.is_ascii_alphanumeric())
-            .to_ascii_lowercase();
-        let prev_lower = idx
-            .checked_sub(1)
-            .map(|p| {
-                parts[word_indices[p]]
-                    .1
-                    .trim_matches(|c: char| !c.is_ascii_alphanumeric())
-                    .to_ascii_lowercase()
-            })
-            .unwrap_or_default();
-        let code_label = (first.ends_with(':') || first.ends_with('='))
-            && lower == "code"
-            && matches!(prev_lower.as_str(), "pairing" | "connect" | "phone");
-        let redact_next = (lower == "bearer" && !parts[word_indices[idx + 1]].1.is_empty())
-            || ((first.ends_with(':') || first.ends_with('=')) && is_sensitive_key_name(&first))
-            || code_label;
-        if redact_next {
-            parts[word_indices[idx + 1]].1 = "<redacted>".to_string();
+        if matches!(bytes[i], b'?' | b'&') {
+            let sep = bytes[i] as char;
+            let k_start = i + 1;
+            let mut k_end = k_start;
+            while k_end < bytes.len()
+                && (bytes[k_end].is_ascii_alphanumeric()
+                    || matches!(bytes[k_end], b'_' | b'-' | b'.'))
+            {
+                k_end += 1;
+            }
+            if k_end > k_start && k_end < bytes.len() && bytes[k_end] == b'=' {
+                let key = &input[k_start..k_end];
+                let v_start = k_end + 1;
+                let mut v_end = v_start;
+                while v_end < bytes.len() {
+                    let c = input[v_end..].chars().next().unwrap_or('\0');
+                    if is_url_stop_char(c)
+                        || matches!(c, '&' | '#' | ')' | ']' | '}' | ',' | ';')
+                    {
+                        break;
+                    }
+                    v_end += c.len_utf8();
+                }
+                let val = &input[v_start..v_end];
+                if !val.is_empty()
+                    && val != "<redacted>"
+                    && (is_sensitive_query_param(key)
+                        || has_secret_prefix(val)
+                        || looks_like_long_secret(val))
+                {
+                    s.push(sep);
+                    s.push_str(key);
+                    s.push_str("=<redacted>");
+                    i = v_end;
+                    continue;
+                }
+            }
         }
+        let ch = rest.chars().next().unwrap_or('\0');
+        s.push(ch);
+        i += ch.len_utf8();
     }
+    s
+}
 
-    // 3. Scrub individual tokens (prefixes, long secrets, emails, URLs).
-    for (ws, text) in &mut parts {
-        if !*ws && !text.is_empty() {
-            *text = scrub_single_token(text);
+fn is_inline_val_stop(s: &str, idx: usize) -> bool {
+    let bytes = s.as_bytes();
+    if idx >= bytes.len() {
+        return true;
+    }
+    if bytes[idx] == b'\\'
+        && idx + 1 < bytes.len()
+        && matches!(bytes[idx + 1], b'n' | b'r' | b't' | b'"' | b'\'')
+    {
+        return true;
+    }
+    let c = s[idx..].chars().next().unwrap_or('\0');
+    c.is_whitespace() || matches!(c, '"' | '\'' | '`' | ',' | ';' | ')' | ']' | '}' | '<' | '>')
+}
+
+fn looks_like_auth_credential(scheme_lower: &str, cred: &str) -> bool {
+    if cred.is_empty() || cred == "<redacted>" {
+        return false;
+    }
+    if scheme_lower == "bearer" {
+        return cred.len() >= 4
+            && !matches!(
+                cred.to_ascii_lowercase().as_str(),
+                "of" | "is" | "was" | "bond" | "bonds" | "shares" | "check" | "checks"
+            );
+    }
+    if has_secret_prefix(cred) || looks_like_long_secret(cred) {
+        return true;
+    }
+    cred.len() >= 8
+        && (cred
+            .chars()
+            .any(|c| c.is_ascii_digit() || matches!(c, '+' | '/' | '=' | '_' | '-' | '.'))
+            || (cred.chars().any(|c| c.is_ascii_uppercase())
+                && cred.chars().any(|c| c.is_ascii_lowercase())))
+}
+
+/// Redact `Bearer/Basic/Token <cred>` and inline `sensitive_key=value` / `sensitive_key: value`
+/// (including `pairing/connect/phone code: <value>`) anywhere inside prose, headers, or JSON values.
+fn redact_auth_and_inline_kv(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    let mut prev_word = String::new();
+    while i < bytes.len() {
+        if bytes[i] == b'\\'
+            && i + 1 < bytes.len()
+            && matches!(bytes[i + 1], b'n' | b'r' | b't' | b'"' | b'\'')
+        {
+            out.push_str(&input[i..i + 2]);
+            prev_word.clear();
+            i += 2;
+            continue;
         }
-    }
+        let boundary = i == 0
+            || (!bytes[i - 1].is_ascii_alphanumeric()
+                && !matches!(bytes[i - 1], b'_' | b'-' | b'/' | b'.' | b'?' | b'&'));
+        if boundary && bytes[i].is_ascii_alphabetic() {
+            let start = i;
+            let mut end = i + 1;
+            while end < bytes.len()
+                && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'_' | b'-'))
+            {
+                end += 1;
+            }
+            let ident = &input[start..end];
+            let lower = ident.to_ascii_lowercase();
 
-    parts.into_iter().map(|(_, t)| t).collect()
+            // 1. `Bearer <cred>`, `Basic <cred>`, `Token <cred>`
+            if matches!(lower.as_str(), "bearer" | "basic" | "token")
+                && end < bytes.len()
+                && matches!(bytes[end], b' ' | b'\t')
+            {
+                let mut v_start = end;
+                while v_start < bytes.len() && matches!(bytes[v_start], b' ' | b'\t') {
+                    v_start += 1;
+                }
+                let mut v_end = v_start;
+                while !is_inline_val_stop(input, v_end) {
+                    let c = input[v_end..].chars().next().unwrap_or('\0');
+                    v_end += c.len_utf8();
+                }
+                let mut trimmed_end = v_end;
+                while trimmed_end > v_start
+                    && matches!(bytes[trimmed_end - 1], b'.' | b'!' | b'?')
+                {
+                    trimmed_end -= 1;
+                }
+                let cred = &input[v_start..trimmed_end];
+                if looks_like_auth_credential(&lower, cred) {
+                    out.push_str(&input[start..v_start]);
+                    out.push_str("<redacted>");
+                    prev_word.clear();
+                    i = trimmed_end;
+                    continue;
+                }
+            }
+
+            // 2. Unquoted `<sensitive_key>=<val>` or `<sensitive_key>: <val>`
+            let not_json_quoted_key = start == 0 || !matches!(bytes[start - 1], b'"' | b'\'');
+            let code_label = lower == "code"
+                && matches!(prev_word.as_str(), "pairing" | "connect" | "phone");
+            if not_json_quoted_key
+                && end < bytes.len()
+                && matches!(bytes[end], b'=' | b':')
+                && (is_sensitive_key_name(ident) || code_label)
+            {
+                let mut v_start = end + 1;
+                while v_start < bytes.len() && matches!(bytes[v_start], b' ' | b'\t') {
+                    v_start += 1;
+                }
+                if let Some((q_start, q_delim)) = consume_json_quote(bytes, v_start) {
+                    if let Some((q_end, after_q)) = scan_quoted_content(bytes, q_start, q_delim) {
+                        out.push_str(&input[start..q_start]);
+                        if q_end > q_start {
+                            out.push_str("<redacted>");
+                        }
+                        out.push_str(&input[q_end..after_q]);
+                        prev_word.clear();
+                        i = after_q;
+                        continue;
+                    }
+                }
+                let mut v_end = v_start;
+                while !is_inline_val_stop(input, v_end) {
+                    let c = input[v_end..].chars().next().unwrap_or('\0');
+                    v_end += c.len_utf8();
+                }
+                let mut trimmed_end = v_end;
+                while trimmed_end > v_start
+                    && matches!(bytes[trimmed_end - 1], b'.' | b'!' | b'?')
+                {
+                    trimmed_end -= 1;
+                }
+                if trimmed_end > v_start {
+                    out.push_str(&input[start..v_start]);
+                    out.push_str("<redacted>");
+                    prev_word.clear();
+                    i = trimmed_end;
+                    continue;
+                }
+            }
+
+            out.push_str(ident);
+            prev_word = lower;
+            i = end;
+            continue;
+        }
+        let ch = input[i..].chars().next().unwrap_or('\0');
+        if !ch.is_whitespace() {
+            prev_word.clear();
+        }
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn scrub_atomic_span(span: &str, preceded_by_lt: bool, followed_by_gt: bool) -> String {
+    if span.is_empty() || matches!(span, "<redacted>" | "redacted" | "<email>" | "email" | "<agent>" | "agent") {
+        return span.to_string();
+    }
+    let trim_end = |c: char| matches!(c, '.' | '!' | '?');
+    let end = span
+        .char_indices()
+        .rev()
+        .find(|(_, c)| !trim_end(*c))
+        .map(|(i, c)| i + c.len_utf8())
+        .unwrap_or(0);
+    if end == 0 {
+        return span.to_string();
+    }
+    let core = &span[..end];
+    let suffix = &span[end..];
+
+    if has_secret_prefix(core) || looks_like_long_secret(core) {
+        return format!("<redacted>{suffix}");
+    }
+    if looks_like_email(core) {
+        if preceded_by_lt && followed_by_gt && suffix.is_empty() {
+            return "email".to_string();
+        }
+        return format!("<email>{suffix}");
+    }
+    if let Some(eq_or_colon) = core.find(['=', ':']) {
+        let sep = core.as_bytes()[eq_or_colon] as char;
+        let lhs = &core[..eq_or_colon];
+        let rhs = &core[eq_or_colon + 1..];
+        if !rhs.is_empty() && is_sensitive_key_name(lhs) {
+            return format!("{lhs}{sep}<redacted>{suffix}");
+        }
+        let clean_lhs = scrub_atomic_span(lhs, preceded_by_lt, false);
+        let clean_rhs = scrub_atomic_span(rhs, false, followed_by_gt && suffix.is_empty());
+        return format!("{clean_lhs}{sep}{clean_rhs}{suffix}");
+    }
+    span.to_string()
+}
+
+fn is_subspan_delimiter(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '"' | '\'' | '`' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | ',' | ';'
+        )
+}
+
+/// Scrub sub-spans inside compound tokens and compact JSON while preserving exact delimiters.
+fn redact_emails_and_subtokens(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\'
+            && i + 1 < bytes.len()
+            && matches!(bytes[i + 1], b'n' | b'r' | b't' | b'"' | b'\'' | b'\\')
+        {
+            out.push_str(&input[i..i + 2]);
+            i += 2;
+            continue;
+        }
+        let ch = input[i..].chars().next().unwrap_or('\0');
+        if is_subspan_delimiter(ch) {
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() {
+            if bytes[i] == b'\\'
+                && i + 1 < bytes.len()
+                && matches!(bytes[i + 1], b'n' | b'r' | b't' | b'"' | b'\'' | b'\\')
+            {
+                break;
+            }
+            let c = input[i..].chars().next().unwrap_or('\0');
+            if is_subspan_delimiter(c) {
+                break;
+            }
+            i += c.len_utf8();
+        }
+        let span = &input[start..i];
+        let preceded_by_lt = start > 0 && bytes[start - 1] == b'<';
+        let followed_by_gt = i < bytes.len() && bytes[i] == b'>';
+        out.push_str(&scrub_atomic_span(span, preceded_by_lt, followed_by_gt));
+    }
+    out
+}
+
+/// Redact PEM blocks, home paths, quoted JSON sensitive fields, BIP-39 recovery phrases,
+/// URL credentials/query secrets, auth headers, tokens, long secrets, and emails.
+pub(crate) fn scrub_text(raw: &str) -> String {
+    let s = redact_pem_blocks(raw);
+    let s = redact_home_paths(&s);
+    let s = redact_quoted_json_pairs(&s);
+    let s = redact_bip39_phrases(&s);
+    let s = redact_urls_and_queries(&s);
+    let s = redact_auth_and_inline_kv(&s);
+    redact_emails_and_subtokens(&s)
 }
 
 fn scrub_json_value(v: &mut Value) {
@@ -1403,6 +2343,12 @@ pub async fn submit(State(rt): State<Arc<Runtime>>, headers: HeaderMap, body: Bo
     if !same_origin(&headers) {
         return origin_forbidden();
     }
+    if !has_json_content_type(&headers) {
+        return reply(
+            StatusCode::BAD_REQUEST,
+            json!({"ok": false, "error": "invalid"}),
+        );
+    }
 
     if headers
         .get(header::CONTENT_LENGTH)
@@ -1490,7 +2436,7 @@ pub async fn submit(State(rt): State<Arc<Runtime>>, headers: HeaderMap, body: Bo
     };
 
     let key = client_rate_key(&headers);
-    if too_many(&key) {
+    if too_many(key) {
         return reply(
             StatusCode::TOO_MANY_REQUESTS,
             json!({"ok": false, "error": "slow"}),
