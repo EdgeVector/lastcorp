@@ -16,9 +16,8 @@ use crate::time_util::{now_epoch_secs, parse_rfc3339_secs};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Once};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
@@ -92,7 +91,6 @@ pub struct Runtime {
     pub phones: crate::phone::Phones,
     pub router: Arc<Router>,
     socket: PathBuf,
-    socket_dir_owner: SocketDirOwner,
     tool_bin: String,
     turns: Mutex<HashMap<String, Turn>>,
     dirty: Mutex<HashSet<String>>,
@@ -144,45 +142,6 @@ pub fn env_number(name: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
-// Path identity checks avoid deleting a replacement that was already present when cleanup
-// began. They cannot make the check and unlink atomic against another same-user process.
-struct SocketDirOwner {
-    dir: PathBuf,
-    dir_id: (u64, u64),
-    socket_id: Option<(u64, u64)>,
-    cleaned: Once,
-}
-
-fn path_id(path: &Path) -> std::io::Result<(u64, u64)> {
-    let metadata = std::fs::symlink_metadata(path)?;
-    Ok((metadata.dev(), metadata.ino()))
-}
-
-impl SocketDirOwner {
-    fn cleanup(&self) {
-        self.cleaned.call_once(|| {
-            if path_id(&self.dir).ok() != Some(self.dir_id) {
-                return;
-            }
-            let socket = self.dir.join("control.sock");
-            if let Some(id) = self.socket_id {
-                if path_id(&socket).ok() == Some(id) {
-                    let _ = std::fs::remove_file(&socket);
-                }
-            }
-            if path_id(&self.dir).ok() == Some(self.dir_id) {
-                let _ = std::fs::remove_dir(&self.dir);
-            }
-        });
-    }
-}
-
-impl Drop for SocketDirOwner {
-    fn drop(&mut self) {
-        self.cleanup();
-    }
-}
-
 const fn bytes_contains(haystack: &[u8], needle: &[u8]) -> bool {
     if needle.is_empty() {
         return true;
@@ -216,33 +175,25 @@ pub(crate) fn tool_guide() -> String {
 
 impl Runtime {
     pub fn cleanup_socket_dir(&self) {
-        self.socket_dir_owner.cleanup();
+        // Leave the pathname in place: checking its identity and unlinking it cannot
+        // be atomic against replacement by another process running as this user.
     }
 
     pub async fn start(db: LastDbClient, router: Arc<Router>) -> Result<Arc<Self>, LastDbError> {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::DirBuilderExt;
         // /tmp, not TMPDIR: an app sandbox TMPDIR is too long for a socket path.
         let dir = Path::new("/tmp").join(format!(
             "lc-{}",
             &uuid::Uuid::new_v4().simple().to_string()[..12]
         ));
-        std::fs::create_dir(&dir).map_err(|e| error(500, "runtime_socket", e.to_string()))?;
-        let dir = dir.canonicalize().unwrap_or(dir);
-        let mut socket_dir_owner = SocketDirOwner {
-            dir_id: path_id(&dir).map_err(|e| error(500, "runtime_socket", e.to_string()))?,
-            dir: dir.clone(),
-            socket_id: None,
-            cleaned: Once::new(),
-        };
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
             .map_err(|e| error(500, "runtime_socket", e.to_string()))?;
+        let dir = dir.canonicalize().unwrap_or(dir);
         let socket = dir.join("control.sock");
         let listener =
             UnixListener::bind(&socket).map_err(|e| error(500, "runtime_socket", e.to_string()))?;
-        socket_dir_owner.socket_id =
-            Some(path_id(&socket).map_err(|e| error(500, "runtime_socket", e.to_string()))?);
-        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| error(500, "runtime_socket", e.to_string()))?;
         let tool_bin = match crate::provider_host::startup_executable() {
             Ok(path) => path.display().to_string(),
             Err(e) => {
@@ -257,7 +208,6 @@ impl Runtime {
             db,
             router,
             socket,
-            socket_dir_owner,
             tool_bin,
             turns: Mutex::new(HashMap::new()),
             dirty: Mutex::new(HashSet::new()),
@@ -1441,12 +1391,6 @@ Apps you can call with the `app` tool: {apps}.\n\
         drop(turns);
         let cards = crate::board::hand_over(&self.db, &stopped, by).await?;
         Ok(json!({"stopped": stopped, "cards_moved": cards}))
-    }
-}
-
-impl Drop for Runtime {
-    fn drop(&mut self) {
-        self.cleanup_socket_dir();
     }
 }
 
