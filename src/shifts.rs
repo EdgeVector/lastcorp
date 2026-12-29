@@ -189,26 +189,11 @@ fn sweep_dead_socket_dirs(root: &Path) {
                 }
                 match std::os::unix::net::UnixStream::connect(&sock) {
                     Ok(_) => {}
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
-                        ) =>
-                    {
+                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
                         let _ = std::fs::remove_file(&sock);
                         let _ = std::fs::remove_dir(&entry_path);
                     }
                     Err(_) => {}
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let stale = meta
-                    .modified()
-                    .ok()
-                    .and_then(|modified| modified.elapsed().ok())
-                    .is_some_and(|age| age > Duration::from_secs(2 * 3600));
-                if stale {
-                    let _ = std::fs::remove_dir(&entry_path);
                 }
             }
             Err(_) => {}
