@@ -133,7 +133,11 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
     if supervised() && env::args_os().nth(1).is_none_or(|cmd| cmd == "serve") {
         interactive::background_workers(&mut builder);
     }
-    builder.enable_all().build()?.block_on(run())
+    let runtime = builder.enable_all().build()?;
+    let result = runtime.block_on(run());
+    // A stuck blocking operation must not prevent the supervisor from restarting us.
+    runtime.shutdown_timeout(std::time::Duration::from_secs(5));
+    result
 }
 
 fn supervised() -> bool {
@@ -141,6 +145,22 @@ fn supervised() -> bool {
 }
 
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.first().is_none_or(|arg| arg == "serve") && requested_help(&args).is_none() {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut interrupt = signal(SignalKind::interrupt())?;
+        let mut terminate = signal(SignalKind::terminate())?;
+        tokio::select! {
+            result = run_inner() => result,
+            _ = interrupt.recv() => Ok(()),
+            _ = terminate.recv() => Ok(()),
+        }
+    } else {
+        run_inner().await
+    }
+}
+
+async fn run_inner() -> Result<(), Box<dyn std::error::Error>> {
     provider_host::initialize_process_identity().map_err(std::io::Error::other)?;
     let args: Vec<String> = env::args().skip(1).collect();
     let subcmd = args.first().map(|s| s.as_str()).unwrap_or("serve");
@@ -572,20 +592,31 @@ async fn serve(db: LastDbClient, args: &[String]) -> Result<(), Box<dyn std::err
     let router = Arc::new(router::AgentRouter::new(db.clone()));
     router.bootstrap().await?;
     let runtime = shifts::Runtime::start(db.clone(), router).await?;
+    // Background tasks hold runtime references, so clean up when serve is cancelled.
+    struct SocketCleanup(Arc<shifts::Runtime>);
+    impl Drop for SocketCleanup {
+        fn drop(&mut self) {
+            self.0.cleanup_socket_dir();
+        }
+    }
+    let _socket_cleanup = SocketCleanup(runtime.clone());
     log_prune::spawn(db.clone());
-    spawn_rollover_watchdog(db.socket_path(), pid_file);
     println!("LastCorp is live at http://127.0.0.1:{port}");
     let page = web::build_router(runtime, port);
     #[cfg(target_os = "macos")]
-    interactive::serve(listener, page).await?;
+    let server = interactive::serve(listener, page);
     #[cfg(not(target_os = "macos"))]
-    axum::serve(listener, page).await?;
+    let server = async move { axum::serve(listener, page).await };
+    tokio::select! {
+        result = server => { result?; }
+        _ = rollover_watchdog(db.socket_path()) => {}
+    }
     Ok(())
 }
 
 /// Exit when the LastDB socket goes away or (under a supervisor) a new release is installed,
 /// so the supervisor starts the right binary. Agents resume from their records.
-fn spawn_rollover_watchdog(socket_path: String, pid_file: std::path::PathBuf) {
+async fn rollover_watchdog(socket_path: String) {
     let supervised = supervised();
     let boot_source = provider_host::startup_executable()
         .ok()
@@ -594,7 +625,7 @@ fn spawn_rollover_watchdog(socket_path: String, pid_file: std::path::PathBuf) {
         .join("lastcorp")
         .join("current")
         .join("source");
-    tokio::spawn(async move {
+    {
         let mut missing = 0u8;
         let mut moved = 0u8;
         loop {
@@ -603,8 +634,7 @@ fn spawn_rollover_watchdog(socket_path: String, pid_file: std::path::PathBuf) {
                 missing += 1;
                 if missing >= 2 {
                     eprintln!("lastcorp serve: the LastDB socket {socket_path} is gone; exiting");
-                    let _ = std::fs::remove_file(&pid_file);
-                    std::process::exit(0);
+                    return;
                 }
             } else {
                 missing = 0;
@@ -618,8 +648,7 @@ fn spawn_rollover_watchdog(socket_path: String, pid_file: std::path::PathBuf) {
                                 "lastcorp serve: a new release is installed at {}; exiting",
                                 now.display()
                             );
-                            let _ = std::fs::remove_file(&pid_file);
-                            std::process::exit(0);
+                            return;
                         }
                         continue;
                     }
@@ -627,5 +656,5 @@ fn spawn_rollover_watchdog(socket_path: String, pid_file: std::path::PathBuf) {
             }
             moved = 0;
         }
-    });
+    }
 }

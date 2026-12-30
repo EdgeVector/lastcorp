@@ -91,6 +91,7 @@ pub struct Runtime {
     pub phones: crate::phone::Phones,
     pub router: Arc<Router>,
     socket: PathBuf,
+    socket_dir: std::sync::Mutex<Option<SocketDir>>,
     tool_bin: String,
     turns: Mutex<HashMap<String, Turn>>,
     dirty: Mutex<HashSet<String>>,
@@ -128,6 +129,58 @@ pub struct Runtime {
     decisions: Mutex<HashMap<String, std::collections::VecDeque<crate::secretary::Decision>>>,
 }
 
+// The private directory and its socket are removed only if they still have the
+// identities created by this process. Same-user replacement between inspection
+// and unlink is not atomic; SIGKILL and crashes can also leave these behind.
+struct SocketDir {
+    dir: PathBuf,
+    dir_id: (u64, u64),
+    socket_id: Option<(u64, u64)>,
+}
+
+fn file_id(metadata: &std::fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (metadata.dev(), metadata.ino())
+}
+
+impl Drop for SocketDir {
+    fn drop(&mut self) {
+        let Ok(dir) = std::fs::symlink_metadata(&self.dir) else {
+            return;
+        };
+        if !dir.is_dir() || file_id(&dir) != self.dir_id {
+            return;
+        }
+        let socket = self.dir.join("control.sock");
+        if let Some(id) = self.socket_id {
+            use std::os::unix::fs::FileTypeExt;
+            match std::fs::symlink_metadata(&socket) {
+                Ok(meta) if meta.file_type().is_socket() && file_id(&meta) == id => {
+                    if let Err(e) = std::fs::remove_file(&socket) {
+                        if e.kind() != std::io::ErrorKind::NotFound {
+                            eprintln!(
+                                "lastcorp serve: cannot remove socket {}: {e}",
+                                socket.display()
+                            );
+                            return;
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                _ => return,
+            }
+        }
+        if let Err(e) = std::fs::remove_dir(&self.dir) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                eprintln!(
+                    "lastcorp serve: cannot remove socket directory {}: {e}",
+                    self.dir.display()
+                );
+            }
+        }
+    }
+}
+
 /// Agents that work at the same time. `LASTCORP_MAX_ACTIVE` lowers it.
 pub const MAX_ACTIVE: usize = 12;
 
@@ -150,20 +203,39 @@ pub(crate) fn tool_guide() -> String {
 }
 
 impl Runtime {
+    pub fn cleanup_socket_dir(&self) {
+        let mut dir = self.socket_dir.lock().unwrap_or_else(|e| e.into_inner());
+        drop(dir.take());
+    }
+
     pub async fn start(db: LastDbClient, router: Arc<Router>) -> Result<Arc<Self>, LastDbError> {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
         // /tmp, not TMPDIR: an app sandbox TMPDIR is too long for a socket path.
         let dir = std::path::Path::new("/tmp").join(format!(
             "lc-{}",
             &uuid::Uuid::new_v4().simple().to_string()[..12]
         ));
-        std::fs::create_dir_all(&dir).map_err(|e| error(500, "runtime_socket", e.to_string()))?;
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
             .map_err(|e| error(500, "runtime_socket", e.to_string()))?;
         let dir = dir.canonicalize().unwrap_or(dir);
-        let socket = dir.join("control.sock");
+        let dir_id = file_id(
+            &std::fs::symlink_metadata(&dir)
+                .map_err(|e| error(500, "runtime_socket", e.to_string()))?,
+        );
+        let mut socket_dir = SocketDir {
+            dir,
+            dir_id,
+            socket_id: None,
+        };
+        let socket = socket_dir.dir.join("control.sock");
         let listener =
             UnixListener::bind(&socket).map_err(|e| error(500, "runtime_socket", e.to_string()))?;
+        socket_dir.socket_id = Some(file_id(
+            &std::fs::symlink_metadata(&socket)
+                .map_err(|e| error(500, "runtime_socket", e.to_string()))?,
+        ));
         std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))
             .map_err(|e| error(500, "runtime_socket", e.to_string()))?;
         let tool_bin = crate::provider_host::startup_executable()
@@ -178,6 +250,7 @@ impl Runtime {
             db,
             router,
             socket,
+            socket_dir: std::sync::Mutex::new(Some(socket_dir)),
             tool_bin,
             turns: Mutex::new(HashMap::new()),
             dirty: Mutex::new(HashSet::new()),
