@@ -558,6 +558,7 @@ impl ServePid {
         let lock_path = path.with_extension("pid.lock");
         let lock = std::fs::OpenOptions::new()
             .create(true)
+            .truncate(false)
             .write(true)
             .open(lock_path)?;
         // SAFETY: flock only operates on the open descriptor, retained for the guard's lifetime.
@@ -579,7 +580,7 @@ impl ServePid {
             .truncate(true)
             .open(&path)?;
         use std::io::Write;
-        write!(pid, "{}\n", std::process::id())?;
+        writeln!(pid, "{}", std::process::id())?;
         let meta = pid.metadata()?;
         Ok(Self {
             path,
