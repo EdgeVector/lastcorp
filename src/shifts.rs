@@ -91,7 +91,7 @@ pub struct Runtime {
     pub phones: crate::phone::Phones,
     pub router: Arc<Router>,
     socket: PathBuf,
-    socket_dir: std::sync::Mutex<Option<SocketDir>>,
+    _socket_dir: SocketDir,
     tool_bin: String,
     turns: Mutex<HashMap<String, Turn>>,
     dirty: Mutex<HashSet<String>>,
@@ -203,11 +203,6 @@ pub(crate) fn tool_guide() -> String {
 }
 
 impl Runtime {
-    pub fn cleanup_socket_dir(&self) {
-        let mut dir = self.socket_dir.lock().unwrap_or_else(|e| e.into_inner());
-        drop(dir.take());
-    }
-
     pub async fn start(db: LastDbClient, router: Arc<Router>) -> Result<Arc<Self>, LastDbError> {
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
         // /tmp, not TMPDIR: an app sandbox TMPDIR is too long for a socket path.
@@ -250,7 +245,7 @@ impl Runtime {
             db,
             router,
             socket,
-            socket_dir: std::sync::Mutex::new(Some(socket_dir)),
+            _socket_dir: socket_dir,
             tool_bin,
             turns: Mutex::new(HashMap::new()),
             dirty: Mutex::new(HashSet::new()),

@@ -8,19 +8,6 @@ use std::sync::Once;
 use tokio::net::TcpListener;
 use tokio::runtime::Builder;
 
-// The server future can be cancelled by a shutdown signal. Dropping a Tokio
-// runtime inside another runtime panics, so shut it down in the background on
-// both cancellation and ordinary completion.
-struct OwnerRuntime(Option<tokio::runtime::Runtime>);
-
-impl Drop for OwnerRuntime {
-    fn drop(&mut self) {
-        if let Some(runtime) = self.0.take() {
-            runtime.shutdown_background();
-        }
-    }
-}
-
 fn request_class(class: qos_class_t) {
     // SAFETY: this only affects the calling pthread. Zero is the normal offset
     // within the requested class. macOS can still apply a process-wide ceiling.
@@ -46,19 +33,17 @@ pub async fn serve(listener: TcpListener, page: axum::Router) -> io::Result<()> 
     // Re-register the bound socket on the owner's I/O driver so even accepting a
     // connection does not wait for an agent thread. Keep the same port throughout.
     let socket = listener.into_std()?;
-    let owner = OwnerRuntime(Some(
-        Builder::new_multi_thread()
-            .worker_threads(2)
-            .thread_name("lastcorp-owner")
-            .on_thread_start(|| request_class(QOS_CLASS_USER_INITIATED))
-            .enable_all()
-            .build()?,
-    ));
+    let owner = Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("lastcorp-owner")
+        .on_thread_start(|| request_class(QOS_CLASS_USER_INITIATED))
+        .enable_all()
+        .build()?;
     let result = owner
-        .0
-        .as_ref()
-        .expect("owner runtime is present")
         .spawn(async move { axum::serve(TcpListener::from_std(socket)?, page).await })
         .await;
+    // This function runs inside the company's runtime, where dropping a second
+    // runtime synchronously would block the caller.
+    owner.shutdown_background();
     result?
 }
