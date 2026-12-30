@@ -72,21 +72,23 @@ struct WelcomeView: View {
 
     var body: some View {
         InkScreen {
-            if scanning {
-                ScanView(
-                    onCode: { code in
-                        guard !report.showingReport else { return false }
-                        submit(code)
-                        return true
-                    },
-                    onPaste: { pasting = true },
-                    onClose: { scanning = false }
-                )
-            } else {
-                intro
+            Group {
+                if scanning {
+                    ScanView(
+                        onCode: { code in
+                            guard !report.showingReport else { return false }
+                            submit(code)
+                            return true
+                        },
+                        onPaste: { pasting = true },
+                        onClose: { scanning = false }
+                    )
+                } else {
+                    intro
+                }
             }
+            .reportEntry(screen: scanning ? "Scan pairing code" : "Welcome")
         }
-        .reportEntry(screen: scanning ? "Scan pairing code" : "Welcome")
         .sheet(isPresented: $pasting) {
             PasteView { code in
                 pasting = false
