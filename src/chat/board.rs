@@ -4,8 +4,8 @@
 //! `board_json` is a JSON object with the same `cards`, `awaited`, and `projects`
 //! fields as GET /api/boards/{id}; `updated_at` is an RFC 3339 UTC string.
 //! A missing record means no snapshot has been published, not an empty board.
-//! The phone should select current employees from the roster, since old snapshots
-//! can remain after an employee leaves. Only the Mac publishes these records.
+//! Departed employees are removed during reconciliation. Only the Mac publishes
+//! authoritative records; phone edits are repaired on a subsequent reconciliation.
 //!
 //! Publication is dormant until ChatBoard is declared in the app manifest and
 //! made available to the chat database and phone share. That integration is held
@@ -28,7 +28,8 @@ pub(super) struct Publisher {
     due: bool,
     started: bool,
     pending: VecDeque<String>,
-    written: HashMap<String, String>,
+    retries: HashMap<String, Instant>,
+    reconcile_at: Option<Instant>,
     retry_at: Option<Instant>,
     logged: String,
 }
@@ -42,40 +43,96 @@ impl Publisher {
         {
             return;
         }
-        self.due |= changed || !self.started;
+        self.due |=
+            changed || !self.started || self.reconcile_at.is_some_and(|at| Instant::now() >= at);
         self.started = true;
         if self.retry_at.is_some_and(|at| Instant::now() < at) {
             return;
         }
-        match self.publish_one(bridge, rt).await {
+        if self.due {
+            match self.enqueue(bridge, rt).await {
+                Ok(()) => {
+                    self.retry_at = None;
+                    self.logged.clear();
+                }
+                Err(e) => {
+                    self.retry_at = Some(Instant::now() + RETRY);
+                    self.log_error(&e);
+                    return;
+                }
+            }
+        }
+        let Some(id) = self.pending.pop_front() else {
+            return;
+        };
+        if self.retries.get(&id).is_some_and(|at| Instant::now() < *at) {
+            self.pending.push_back(id);
+            return;
+        }
+        match self.publish_one(bridge, rt, &id).await {
             Ok(()) => {
-                self.retry_at = None;
-                self.logged.clear();
+                self.retries.remove(&id);
             }
             Err(e) => {
-                self.retry_at = Some(Instant::now() + RETRY);
-                let line = format!("lastcorp: chat: board: {}: {}", e.code, e.message);
-                if self.logged != line {
-                    eprintln!("{line}");
-                    self.logged = line;
-                }
+                self.retries.insert(id.clone(), Instant::now() + RETRY);
+                self.pending.push_back(id);
+                self.log_error(&e);
             }
         }
     }
 
-    async fn publish_one(&mut self, bridge: &Bridge, rt: &Runtime) -> Result<(), LastDbError> {
-        if self.pending.is_empty() && self.due {
-            let agents = rt.roster_snapshot().await?;
-            self.pending = agents
-                .iter()
-                .filter(|a| a.state != LEFT && a.is_employee())
-                .map(|a| a.id.clone())
-                .collect();
-            self.due = false;
+    fn log_error(&mut self, e: &LastDbError) {
+        let line = format!("lastcorp: chat: board: {}: {}", e.code, e.message);
+        if self.logged != line {
+            eprintln!("{line}");
+            self.logged = line;
         }
-        let Some(id) = self.pending.front().cloned() else {
+    }
+
+    async fn enqueue(&mut self, bridge: &Bridge, rt: &Runtime) -> Result<(), LastDbError> {
+        let agents = rt.roster_snapshot().await?;
+        let mut ids: HashSet<String> = agents
+            .iter()
+            .filter(|a| a.state != LEFT && a.is_employee())
+            .map(|a| a.id.clone())
+            .collect();
+        ids.extend(
+            bridge
+                .db
+                .list_all_keys(SCHEMA_CHAT_BOARD)
+                .await?
+                .into_iter()
+                .filter(|key| key.range.as_deref() == Some(RANGE))
+                .map(|key| key.hash),
+        );
+        let queued: HashSet<String> = self.pending.iter().cloned().collect();
+        self.pending.extend(ids.difference(&queued).cloned());
+        self.due = false;
+        self.reconcile_at = Some(Instant::now() + RETRY);
+        Ok(())
+    }
+
+    async fn publish_one(
+        &mut self,
+        bridge: &Bridge,
+        rt: &Runtime,
+        id: &str,
+    ) -> Result<(), LastDbError> {
+        // Recheck eligibility at the time of processing, including queued departures.
+        let agents = rt.roster_snapshot().await?;
+        if !agents
+            .iter()
+            .any(|a| a.id == id && a.state != LEFT && a.is_employee())
+        {
+            if let Some(row) = bridge
+                .db
+                .read_one(SCHEMA_CHAT_BOARD, id, Some(RANGE))
+                .await?
+            {
+                bridge.db.delete_records(SCHEMA_CHAT_BOARD, &[row]).await?;
+            }
             return Ok(());
-        };
+        }
         let (agents, mut cards, projects) = tokio::try_join!(
             rt.roster_snapshot(),
             board::one(&rt.db, &id, board::DONE_SHOWN),
@@ -94,25 +151,22 @@ impl Publisher {
             "awaited": {"cards": wait_cards, "projects": wait_projects},
             "projects": project::views_with_progress(&projects, &done)})
         .to_string();
-        if !self.written.contains_key(&id) {
-            let row = bridge
-                .db
-                .read_one(SCHEMA_CHAT_BOARD, &id, Some(RANGE))
-                .await?;
-            if let Some(row) = row {
-                self.written
-                    .insert(id.clone(), super::records::text(&row.record, "board_json"));
-            }
-        }
-        if self.written.get(&id) != Some(&board_json) {
+        let row = bridge
+            .db
+            .read_one(SCHEMA_CHAT_BOARD, id, Some(RANGE))
+            .await?;
+        if row
+            .as_ref()
+            .map(|r| super::records::text(&r.record, "board_json"))
+            .as_ref()
+            != Some(&board_json)
+        {
             let record = json!({"board_json": board_json, "updated_at": now_rfc3339()});
             bridge
                 .db
-                .upsert_with(SCHEMA_CHAT_BOARD, &id, Some(RANGE), |_| record.clone())
+                .upsert_with(SCHEMA_CHAT_BOARD, id, Some(RANGE), |_| record.clone())
                 .await?;
-            self.written.insert(id, board_json);
         }
-        self.pending.pop_front();
         Ok(())
     }
 }
