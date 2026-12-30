@@ -91,7 +91,6 @@ pub struct Runtime {
     pub phones: crate::phone::Phones,
     pub router: Arc<Router>,
     socket: PathBuf,
-    socket_dir: std::sync::Mutex<Option<SocketDir>>,
     tool_bin: String,
     turns: Mutex<HashMap<String, Turn>>,
     dirty: Mutex<HashSet<String>>,
@@ -134,8 +133,22 @@ pub struct Runtime {
 // and unlink is not atomic; SIGKILL and crashes can also leave these behind.
 struct SocketDir {
     dir: PathBuf,
-    dir_id: (u64, u64),
+    dir_id: Option<(u64, u64)>,
+    socket_created: bool,
     socket_id: Option<(u64, u64)>,
+}
+
+// Close the listener before removing its pathname, including when its task is
+// cancelled by runtime shutdown.
+struct OwnedListener {
+    listener: Option<UnixListener>,
+    _dir: SocketDir,
+}
+
+impl Drop for OwnedListener {
+    fn drop(&mut self) {
+        drop(self.listener.take());
+    }
 }
 
 fn file_id(metadata: &std::fs::Metadata) -> (u64, u64) {
@@ -145,13 +158,39 @@ fn file_id(metadata: &std::fs::Metadata) -> (u64, u64) {
 
 impl Drop for SocketDir {
     fn drop(&mut self) {
-        let Ok(dir) = std::fs::symlink_metadata(&self.dir) else {
+        let Some(dir_id) = self.dir_id else {
+            eprintln!(
+                "lastcorp serve: cannot establish ownership of socket directory {}; leaving it in place",
+                self.dir.display()
+            );
             return;
         };
-        if !dir.is_dir() || file_id(&dir) != self.dir_id {
+        let dir = match std::fs::symlink_metadata(&self.dir) {
+            Ok(dir) => dir,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => {
+                eprintln!(
+                    "lastcorp serve: cannot inspect socket directory {}: {e}",
+                    self.dir.display()
+                );
+                return;
+            }
+        };
+        if !dir.is_dir() || file_id(&dir) != dir_id {
+            eprintln!(
+                "lastcorp serve: socket directory {} changed; leaving it in place",
+                self.dir.display()
+            );
             return;
         }
         let socket = self.dir.join("control.sock");
+        if self.socket_created && self.socket_id.is_none() {
+            eprintln!(
+                "lastcorp serve: cannot establish ownership of socket {}; leaving it in place",
+                socket.display()
+            );
+            return;
+        }
         if let Some(id) = self.socket_id {
             use std::os::unix::fs::FileTypeExt;
             match std::fs::symlink_metadata(&socket) {
@@ -167,7 +206,13 @@ impl Drop for SocketDir {
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                _ => return,
+                _ => {
+                    eprintln!(
+                        "lastcorp serve: cannot verify socket {}; leaving it in place",
+                        socket.display()
+                    );
+                    return;
+                }
             }
         }
         if let Err(e) = std::fs::remove_dir(&self.dir) {
@@ -203,13 +248,11 @@ pub(crate) fn tool_guide() -> String {
 }
 
 impl Runtime {
-    pub fn cleanup_socket_dir(&self) {
-        let mut dir = self.socket_dir.lock().unwrap_or_else(|e| e.into_inner());
-        drop(dir.take());
-    }
-
     pub async fn start(db: LastDbClient, router: Arc<Router>) -> Result<Arc<Self>, LastDbError> {
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        // Database initialization can block or complete after cancellation. Do it
+        // before creating the control socket so it cannot strand a listener.
+        company::ensure_ceo(&db).await?;
         // /tmp, not TMPDIR: an app sandbox TMPDIR is too long for a socket path.
         let dir = std::path::Path::new("/tmp").join(format!(
             "lc-{}",
@@ -219,19 +262,20 @@ impl Runtime {
             .mode(0o700)
             .create(&dir)
             .map_err(|e| error(500, "runtime_socket", e.to_string()))?;
-        let dir = dir.canonicalize().unwrap_or(dir);
-        let dir_id = file_id(
-            &std::fs::symlink_metadata(&dir)
-                .map_err(|e| error(500, "runtime_socket", e.to_string()))?,
-        );
         let mut socket_dir = SocketDir {
-            dir,
-            dir_id,
+            dir: dir.canonicalize().unwrap_or(dir),
+            dir_id: None,
+            socket_created: false,
             socket_id: None,
         };
+        socket_dir.dir_id = Some(file_id(
+            &std::fs::symlink_metadata(&socket_dir.dir)
+                .map_err(|e| error(500, "runtime_socket", e.to_string()))?,
+        ));
         let socket = socket_dir.dir.join("control.sock");
         let listener =
             UnixListener::bind(&socket).map_err(|e| error(500, "runtime_socket", e.to_string()))?;
+        socket_dir.socket_created = true;
         socket_dir.socket_id = Some(file_id(
             &std::fs::symlink_metadata(&socket)
                 .map_err(|e| error(500, "runtime_socket", e.to_string()))?,
@@ -250,7 +294,6 @@ impl Runtime {
             db,
             router,
             socket,
-            socket_dir: std::sync::Mutex::new(Some(socket_dir)),
             tool_bin,
             turns: Mutex::new(HashMap::new()),
             dirty: Mutex::new(HashSet::new()),
@@ -275,8 +318,11 @@ impl Runtime {
             failures: Default::default(),
             told_failure: Default::default(),
         });
-        company::ensure_ceo(&runtime.db).await?;
         let listen = runtime.clone();
+        let listener = OwnedListener {
+            listener: Some(listener),
+            _dir: socket_dir,
+        };
         tokio::spawn(async move { listen.listen(listener).await });
         let waker = runtime.clone();
         tokio::spawn(async move { waker.run().await });
@@ -1343,9 +1389,15 @@ Apps you can call with the `app` tool: {apps}.\n\
 
     // ------------------------------------------------------------ tool socket
 
-    async fn listen(self: Arc<Self>, listener: UnixListener) {
+    async fn listen(self: Arc<Self>, listener: OwnedListener) {
         loop {
-            let Ok((stream, _)) = listener.accept().await else {
+            let Ok((stream, _)) = listener
+                .listener
+                .as_ref()
+                .expect("listener is present")
+                .accept()
+                .await
+            else {
                 continue;
             };
             let runtime = self.clone();

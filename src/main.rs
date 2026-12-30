@@ -545,12 +545,54 @@ fn pid_file() -> std::path::PathBuf {
     }
 }
 
+// Never remove this lock file: replacing its inode would allow two owners. Keep
+// the descriptor for the whole process, including Tokio's shutdown timeout.
+static SERVE_LOCK: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
+
+fn acquire_serve_lock(pid_file: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let lock_path = pid_file.with_extension("lock");
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&lock_path)?;
+    // SAFETY: file owns a valid descriptor; flock does not retain the pointer.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let e = std::io::Error::last_os_error();
+        if e.kind() == std::io::ErrorKind::WouldBlock {
+            return Err(
+                "lastcorp serve is already running; stop the existing instance and try again"
+                    .into(),
+            );
+        }
+        return Err(e.into());
+    }
+    let held = file.metadata()?;
+    let path = std::fs::symlink_metadata(&lock_path)?;
+    if !held.is_file() || !path.is_file() || held.dev() != path.dev() || held.ino() != path.ino() {
+        return Err("lastcorp serve lock changed; cannot establish ownership".into());
+    }
+    SERVE_LOCK
+        .set(file)
+        .map_err(|_| "lastcorp serve lock already held in this process")?;
+    Ok(())
+}
+
 async fn serve(db: LastDbClient, args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let pid_file = pid_file();
+    acquire_serve_lock(&pid_file)?;
     if let Ok(raw) = std::fs::read_to_string(&pid_file) {
         if let Ok(old) = raw.trim().parse::<i32>() {
             // SAFETY: signal 0 only checks that the process exists.
-            if old as u32 != std::process::id() && unsafe { libc::kill(old, 0) } == 0 {
+            let alive = old > 0 && old as u32 != std::process::id() && {
+                let result = unsafe { libc::kill(old, 0) };
+                result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+            };
+            if alive {
                 eprintln!("error: lastcorp serve already runs as PID {old}");
                 std::process::exit(1);
             }
@@ -592,14 +634,6 @@ async fn serve(db: LastDbClient, args: &[String]) -> Result<(), Box<dyn std::err
     let router = Arc::new(router::AgentRouter::new(db.clone()));
     router.bootstrap().await?;
     let runtime = shifts::Runtime::start(db.clone(), router).await?;
-    // Background tasks hold runtime references, so clean up when serve is cancelled.
-    struct SocketCleanup(Arc<shifts::Runtime>);
-    impl Drop for SocketCleanup {
-        fn drop(&mut self) {
-            self.0.cleanup_socket_dir();
-        }
-    }
-    let _socket_cleanup = SocketCleanup(runtime.clone());
     log_prune::spawn(db.clone());
     println!("LastCorp is live at http://127.0.0.1:{port}");
     let page = web::build_router(runtime, port);
