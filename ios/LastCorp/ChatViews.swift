@@ -1,5 +1,17 @@
 import SwiftUI
 
+private enum EmployeeTab: String, CaseIterable, Identifiable {
+    case chat = "Chat"
+    case board = "Board"
+
+    var id: String { rawValue }
+}
+
+private struct ChatTarget: Hashable {
+    let agentID: String?
+    let tab: EmployeeTab
+}
+
 enum ChatFilter: String, CaseIterable, Identifiable {
     case all = "All"
     case needsYou = "Needs you"
@@ -17,6 +29,8 @@ struct ChatsView: View {
     @Environment(\.horizontalSizeClass) private var sizeClass
     @Environment(\.verticalSizeClass) private var heightClass
     @State private var selection: String?
+    @State private var employeeTab: EmployeeTab = .chat
+    @State private var rememberedTabs: [String: EmployeeTab] = [:]
     /// The conversation opened last. A narrow screen keeps it drawn while it slides away.
     @State private var lastOpen: String?
     @State private var filter = ChatFilter.all
@@ -47,7 +61,7 @@ struct ChatsView: View {
         .environment(\.colorScheme, .light)
         .sheet(isPresented: $composing) {
             AgentPicker { agentID in
-                selection = agentID
+                selectAgent(agentID)
             }
         }
         .fullScreenCover(isPresented: $showingFiles) {
@@ -58,8 +72,16 @@ struct ChatsView: View {
             if let new {
                 lastOpen = new
                 listShown = false
-                Task { await model.openConversation(new) }
             }
+        }
+        .onChange(of: employeeTab) { _, tab in
+            guard let agentID = selection else { return }
+            rememberedTabs[agentID] = tab
+            if tab == .board { model.closeConversation(agentID) }
+        }
+        .task(id: ChatTarget(agentID: selection, tab: employeeTab)) {
+            guard let agentID = selection, employeeTab == .chat else { return }
+            await model.openConversation(agentID)
         }
         .connectAgainQuestion(isPresented: $askingToConnectAgain) {
             Task { await model.connectAgain() }
@@ -72,6 +94,22 @@ struct ChatsView: View {
                 try? await Task.sleep(nanoseconds: seconds * 1_000_000_000)
                 await model.refresh()
             }
+        }
+    }
+
+    private func selectAgent(_ agentID: String) {
+        let unread = model.chat.thread(agentID).map { model.unread($0) > 0 } ?? false
+        let tab: EmployeeTab = unread ? .chat : (rememberedTabs[agentID] ?? .chat)
+        if selection == agentID {
+            employeeTab = tab
+            listShown = false
+        } else {
+            // Close the old chat before changing tabs so an unread message is never marked
+            // as shown merely because another employee was selected.
+            if let old = selection { model.closeConversation(old) }
+            selection = nil
+            employeeTab = tab
+            selection = agentID
         }
     }
 
@@ -209,7 +247,7 @@ struct ChatsView: View {
                 header
                 if let pinned, !isShort {
                     WorkingCard(thread: pinned) {
-                        selection = pinned.id
+                        selectAgent(pinned.id)
                     }
                 }
             }
@@ -226,7 +264,7 @@ struct ChatsView: View {
                     emptyText: emptyText,
                     today: todayLines
                 ) { agentID in
-                    selection = agentID
+                    selectAgent(agentID)
                 }
             }
             .background(
@@ -253,8 +291,7 @@ struct ChatsView: View {
                 emptyText: emptyText,
                 today: todayLines
             ) { agentID in
-                selection = agentID
-                listShown = false
+                selectAgent(agentID)
             }
         }
         .ignoresSafeArea(edges: clock.height > 0 ? .top : [])
@@ -325,12 +362,27 @@ struct ChatsView: View {
     private var detail: some View {
         if let agentID = selection ?? (isWide ? nil : lastOpen) {
             if let thread = model.chat.thread(agentID) {
-                ConversationView(
-                    thread: thread,
-                    draft: draft(agentID),
-                    clock: clock,
-                    onBack: showList
-                )
+                VStack(spacing: 0) {
+                    if employeeTab == .chat {
+                        ConversationView(
+                            thread: thread,
+                            draft: draft(agentID),
+                            clock: clock,
+                            onBack: showList
+                        )
+                    } else {
+                        unavailableBoard(thread: thread)
+                    }
+                    Picker("Employee view", selection: $employeeTab) {
+                        ForEach(EmployeeTab.allCases) { tab in
+                            Text(tab.rawValue).tag(tab)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 8)
+                    .background(Palette.paper)
+                }
                 .ignoresSafeArea(edges: clock.height > 0 ? .top : [])
                 .id(thread.id)
             } else {
@@ -341,6 +393,37 @@ struct ChatsView: View {
         } else {
             noConversation
         }
+    }
+
+    private func unavailableBoard(thread: AgentThread) -> some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                if let showList {
+                    Button(action: showList) {
+                        Image(systemName: "chevron.left")
+                            .frame(minWidth: 44, minHeight: 44)
+                    }
+                    .accessibilityLabel("Chats")
+                }
+                Text(verbatim: thread.agent.name)
+                    .font(.headline)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer(minLength: 0)
+            }
+            .foregroundStyle(Palette.paper)
+            .padding(.horizontal, 16)
+            .padding(.top, clock.height > 0 ? 26 : 14)
+            .padding(.trailing, clock.width)
+            .padding(.bottom, 14)
+            .background(HeaderBackground())
+            EmptyNotice(
+                systemImage: "rectangle.stack",
+                title: "Board unavailable",
+                detail: "Boards are not shared with this phone yet."
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .background(PaperBackground())
     }
 
     private var noConversation: some View {
