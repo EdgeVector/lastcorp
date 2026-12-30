@@ -106,15 +106,33 @@ jobs:
                   where = f"{repo}@{ref}" if ref else repo
                   raise RuntimeError(f"Could not read Package.swift from {where}") from exc
 
-          def parse_lastdb_requirement(pkg_text, source):
-              dep = re.search(
-                  r'\.package\(\s*url:\s*"' + LASTDB_URL + r'"\s*,(?P<req>.{0,500})',
-                  pkg_text,
-                  re.S,
-              )
+          def extract_lastdb_package_call(pkg_text):
+              dep = re.search(r'\.package\(\s*url:\s*"' + LASTDB_URL + r'"', pkg_text)
               if not dep:
+                  return None
+              start = dep.start()
+              open_paren = pkg_text.find("(", start)
+              if open_paren < 0:
+                  return None
+              depth = 0
+              for idx in range(open_paren, len(pkg_text)):
+                  char = pkg_text[idx]
+                  if char == "(":
+                      depth += 1
+                  elif char == ")":
+                      depth -= 1
+                      if depth == 0:
+                          return pkg_text[start:idx + 1]
+              return None
+
+          def parse_lastdb_requirement(pkg_text, source):
+              call = extract_lastdb_package_call(pkg_text)
+              if not call:
                   raise RuntimeError(f"Could not parse LastDB dependency in {source} Package.swift")
-              req = dep.group("req")
+              comma = call.find(",")
+              if comma < 0:
+                  raise RuntimeError(f"Could not parse LastDB compatibility range in {source} Package.swift")
+              req = call[comma + 1:]
               patterns = (
                   ("upToNextMinor", r'\.upToNextMinor\(\s*from:\s*"(' + VERSION + r')"\s*\)'),
                   ("upToNextMajor", r'\.upToNextMajor\(\s*from:\s*"(' + VERSION + r')"\s*\)'),
@@ -123,15 +141,17 @@ jobs:
                   ("exact", r'(?<![\w.])exact:\s*"(' + VERSION + r')"'),
                   ("revision", r'revision:\s*"([^"]+)"'),
               )
+              matches = []
               for kind, pattern in patterns:
                   m = re.search(pattern, req)
-                  if not m:
-                      continue
-                  value = m.group(1)
-                  if kind == "revision" and parse_version(value) is None:
-                      raise RuntimeError(f"Could not parse LastDB revision {value!r} in {source} Package.swift")
-                  return kind, value
-              raise RuntimeError(f"Could not parse LastDB compatibility range in {source} Package.swift")
+                  if m:
+                      matches.append((m.start(), kind, m.group(1)))
+              if not matches:
+                  raise RuntimeError(f"Could not parse LastDB compatibility range in {source} Package.swift")
+              _, kind, value = min(matches, key=lambda item: item[0])
+              if kind == "revision" and parse_version(value) is None:
+                  raise RuntimeError(f"Could not parse LastDB revision {value!r} in {source} Package.swift")
+              return kind, value
 
           def supports_lastdb(requirement, target_ver, target_tag):
               kind, value = requirement
