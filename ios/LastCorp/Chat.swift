@@ -125,6 +125,8 @@ struct ChatAgent: Identifiable, Hashable {
     var name: String
     /// The roster's short name for lists. Empty when the roster has none.
     var short = ""
+    /// Nil means the roster predates the employee marker.
+    var isEmployee: Bool? = nil
     /// The agent's 0-based position in the roster. An avatar takes its color and shape from it.
     var tint = 0
 
@@ -309,6 +311,7 @@ enum ChatStore {
                     id: id,
                     name: name.isEmpty ? id : name,
                     short: (entry["short"] as? String) ?? "",
+                    isEmployee: entry["is_employee"] as? Bool,
                     tint: state.threads.count
                 ))
                 for side in [ChatKeys.agentSide] + sides {
