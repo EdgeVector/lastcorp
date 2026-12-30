@@ -913,21 +913,35 @@ pub async fn close_pr(team: &[String], args: &Value) -> Result<Value, LastDbErro
     let history = gh_json(
         &token,
         &["api", "graphql", "--input", "-"],
-        Some(json!({"query": "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){userContentEdits(last:1){totalCount nodes{diff}}}}}",
+        Some(json!({"query": "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){includesCreatedEdit userContentEdits(last:1){totalCount pageInfo{hasNextPage} nodes{diff deletedAt}}}}}",
             "variables": {"owner": owner, "name": name, "number": number}})),
     )
     .await?;
-    let edits = &history["data"]["repository"]["pullRequest"]["userContentEdits"];
-    let original = match edits["totalCount"].as_u64() {
-        Some(0) => pull["body"].as_str(),
-        Some(_) => edits["nodes"].as_array().and_then(|nodes| {
-            if nodes.len() == 1 {
-                nodes[0]["diff"].as_str()
-            } else {
-                None
-            }
-        }),
-        None => None,
+    let history_pr = &history["data"]["repository"]["pullRequest"];
+    let edits = &history_pr["userContentEdits"];
+    let errors_clear = history
+        .get("errors")
+        .is_none_or(|errors| errors.as_array().is_some_and(|errors| errors.is_empty()));
+    let original = match (errors_clear, edits["totalCount"].as_u64()) {
+        (true, Some(0))
+            if edits["pageInfo"]["hasNextPage"] == false
+                && edits["nodes"].as_array().is_some_and(Vec::is_empty) =>
+        {
+            pull["body"].as_str()
+        }
+        (true, Some(_))
+            if history_pr["includesCreatedEdit"] == true
+                && edits["pageInfo"]["hasNextPage"] == false =>
+        {
+            edits["nodes"].as_array().and_then(|nodes| {
+                if nodes.len() == 1 && nodes[0].get("deletedAt").is_some_and(Value::is_null) {
+                    nodes[0]["diff"].as_str()
+                } else {
+                    None
+                }
+            })
+        }
+        _ => None,
     };
     let ours = original
         .and_then(|body| body.trim_end().lines().last())
