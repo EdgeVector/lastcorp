@@ -551,7 +551,13 @@ static SERVE_LOCK: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new
 
 fn acquire_serve_lock(pid_file: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
     use std::os::fd::AsRawFd;
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+    if let Some(parent) = pid_file.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)?;
+    }
     let lock_path = pid_file.with_extension("lock");
     let file = std::fs::OpenOptions::new()
         .read(true)
