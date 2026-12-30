@@ -83,6 +83,34 @@ struct ReportSnapshot {
     let status: String
 }
 
+/// Serialize only known context values; unknown future labels must not escape into an export.
+private enum ReportExport {
+    static let screens: Set<String> = [
+        "Opening", "Connecting", "Startup failed", "Welcome", "Scan pairing code",
+        "Paste pairing code", "Chats", "Choose an agent", "Select a conversation",
+        "Conversation", "Conversation about", "Employee board: loading",
+        "Employee board: unavailable", "Employee board: could not load", "Employee board",
+        "Files", "File viewer"
+    ]
+    static let statuses: Set<String> = [
+        "Starting", "Not connected", "Connecting", "Connection stopped", "Startup failed",
+        "Connection needs renewal", "Waiting for Mac", "No connection warning"
+    ]
+
+    static func make(kind: String, snapshot: ReportSnapshot?) -> String? {
+        guard ["Problem", "Feature idea"].contains(kind) else { return nil }
+        var fields = ["format": "lastcorp-local-context-v1", "category": kind]
+        if let snapshot {
+            guard screens.contains(snapshot.screen), statuses.contains(snapshot.status) else { return nil }
+            fields["screen"] = snapshot.screen
+            fields["status"] = snapshot.status
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: fields, options: [.prettyPrinted, .sortedKeys]),
+              data.count <= 1024, let text = String(data: data, encoding: .utf8) else { return nil }
+        return text
+    }
+}
+
 @MainActor
 final class ReportDraft: ObservableObject {
     @Published var kind = "Problem"
@@ -217,6 +245,9 @@ private struct ReportView: View {
     @State private var confirmingDiscard = false
     @State private var confirmingStartNew = false
     @State private var confirmingReplaceSnapshot = false
+    @State private var exportPreview: String?
+    @State private var showingExport = false
+    @State private var exportUnavailable = false
 
     var body: some View {
         NavigationStack {
@@ -266,13 +297,54 @@ private struct ReportView: View {
                     Section {
                         Button("Discard draft", role: .destructive) { confirmingDiscard = true }
                     }
+                    Section("Local context export") {
+                        Text("This exports the selected category and any attached app state as context. Your description is not included. Nothing has been sent.")
+                        Button("Preview export") {
+                            exportPreview = ReportExport.make(kind: report.kind, snapshot: report.snapshot)
+                            if exportPreview == nil { exportUnavailable = true }
+                            else { showingExport = true }
+                        }
+                    }
                     Section("Delivery unavailable") {
-                        Text("Sending is unavailable until a private delivery path is ready. Your draft is kept only in memory. It is lost if the app closes or the system removes it from memory, including while it is in the background.")
+                        Text("Sending is unavailable until a private delivery path is ready. Close keeps your draft while the app remains in memory. It is lost if the app closes or the system removes it from memory, including while it is in the background.")
                         Button("Send report") {}
                             .disabled(true)
                             .accessibilityHint("Sending is not available yet.")
                     }
                 }
+            }
+            .sheet(isPresented: $showingExport, onDismiss: { exportPreview = nil }) {
+                NavigationStack {
+                    Form {
+                        Section("Exact contents to copy") {
+                            if let exportPreview {
+                                Text(exportPreview)
+                                    .font(.system(.body, design: .monospaced))
+                            }
+                        }
+                        Section {
+                            Text("Nothing has been sent. Your description is not included. Clipboard contents, another app, a saved file, cloud sync or backups may retain or expose this context. You control and must delete copies at their destinations.")
+                            Button("Copy context") {
+                                if let exportPreview {
+                                    UIPasteboard.general.string = exportPreview
+                                    showingExport = false
+                                }
+                            }
+                        }
+                    }
+                    .navigationTitle("Preview export")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("Cancel") { showingExport = false }
+                        }
+                    }
+                }
+            }
+            .alert("Export unavailable", isPresented: $exportUnavailable) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text("This app state cannot be exported. Remove the app state to export the category alone.")
             }
             .confirmationDialog("Discard this draft?", isPresented: $confirmingDiscard, titleVisibility: .visible) {
                 Button("Discard draft", role: .destructive) { report.discard() }
