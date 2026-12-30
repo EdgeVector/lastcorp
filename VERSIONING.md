@@ -409,3 +409,12 @@ A pinned Codex model that OpenAI has retired no longer stops every Codex turn. W
 - A phone that connected no longer loses its access some minutes later. The first access of a code lasts 60 minutes instead of 10, and LastCorp looks for the phone's hello every 20 seconds until it ends, also after a restart. An idle LastDB looks for new writers of a database every 10 minutes, so a hello could arrive just after a first access of 10 minutes had ended, and the phone was then never kept.
 - The page still shows a code for 5 minutes. A code that no phone used gives nothing after 60 minutes, and a new code still ends the one before it.
 - No schema, key, stored data format or dependency changes.
+
+## 0.24.8
+
+- `github_merge_plan` and `github_merge` no longer name a "native integration owner" in their `code` and `reason`; the code is now `MERGED_OUTSIDE_COMPANY`. 0.24.4 changed only `next`, and agents went on waiting for that owner. Merging stays refused.
+- A pull request whose author has left belongs to the agent above it, and the plan says so. A reviewed one had waited behind its base branch because its lead would not touch another worker's branch.
+- After a merge, the plan says that a LastDB app reaches people only with a raised version. It used to say that nothing was left to do. Publishing skips a version that is already listed and still succeeds, so seven merged changes were not published until 0.24.7.
+- Those changes are in 0.24.7 and were not listed there: clone targets come from an absolute desk path, so a relative worktree root can no longer lose a clone; `send` and `chat` read their arguments correctly; pushes from shallow clones and with a lease work; the guide says how `send` and `ask_owner` differ for the owner; and the phone chat list marks employees, with the code for Board snapshots in place but not shown yet.
+- `github_clone` refuses a target that is a symbolic link or has no real `.git` directory, and a Git command that times out or is cancelled takes its ordinary helper processes with it.
+- No schema, key, stored data format, access grant or dependency changes.

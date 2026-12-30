@@ -49,10 +49,10 @@ pub const GUIDE: &str = "\
 - claim {repo, topic, paths} : tell every other agent on this machine that you, or the agents under you, are changing these files. A claim covers everyone under the agent that made it. topic is a short lowercase name for the change. It lasts two hours; repeat it to renew it or add paths. release {repo, topic} : end it when the change is merged or given up.
 - github_clone {repo} : clone owner/name into your desk (or fetch it again).
 - github_push {path, branch, force?} : push a committed branch from a clone in your desk.
-- github_open_pr {repo, branch, title, body, base?, draft?} : open a pull request (returns the open one if it exists).
+- github_open_pr {repo, branch, title, body, base?, draft?} : open a pull request (returns the open one if it exists). A change to a LastDB app reaches people only when the version in its lastdb-app.json goes up: raise it in the pull request, or in one that follows for several changes.
 - github_pr {repo, number} : state, mergeability, required checks, reviews, comments.
 - github_merge_plan {repo, number, expected_head?, acceptance_id?} : read-only pull request snapshot, with what you still have to do in `next`; it never reports merge eligibility.
-- github_merge {repo, number, expected_head?, acceptance_id?, method?} : always refuses without a GitHub mutation. The owner, or the repository's own merge automation, merges outside this company; no agent does, so do not look for one. Your part is to keep the pull request ready: github_merge_plan says what is missing.
+- github_merge {repo, number, expected_head?, acceptance_id?, method?} : always refuses without a GitHub mutation. The owner, or the repository's own merge automation, merges outside this company; no agent does, so do not look for one. Your part is to keep the pull request ready: github_merge_plan says what is missing. When an agent under you has left, its branches and pull requests are yours to finish: update, push or close them yourself.
 - github_close_pr {repo, number, reason} : close a pull request that you or an agent under you opened with github_open_pr, without a merge, for example to replace it. Yours to decide: do not ask the owner. The reason goes on the pull request as a comment; the branch stays, and it can be opened again.
 - github_comment {repo, number, body} : comment on a pull request or issue.
 - github_search {text} : find files in all of the company's repositories that mention these words, to see what is already built or documented.\n\
@@ -1009,15 +1009,15 @@ fn merge_steps(mut reply: Value) -> Value {
     let next = if pr.is_null() {
         "No agent merges. Call github_merge_plan to see what this pull request still needs from you."
     } else if pr["merged"] == true {
-        "Merged. Nothing is left to do on this pull request."
+        "Merged. If the repository is a LastDB app (it has lastdb-app.json), people get the change only with a new version: publishing skips a version that is already listed, and still reports success. Look with github_read whether the version in lastdb-app.json on the base branch was raised after the last release. If it was not, that is yours to do, with no release owner to wait for: open one small pull request that raises the version in every version file, for all the changes merged since."
     } else if pr["state"] == "CLOSED" {
         "Closed without a merge. Find out why before you open another one."
     } else if pr["draft"] == true {
         "Still a draft, which is not merged. Finish it, then have it marked ready for review."
     } else {
         match pr["merge_state"].as_str().unwrap_or("") {
-            "BEHIND" => "Behind its base branch, so it waits until you update it. If it is your team's pull request: github_clone fetches, then merge origin/<base> into the branch in your clone and github_push it without force. The checks run again on the new head.",
-            "DIRTY" => "Conflicts with its base branch. If it is your team's pull request: github_clone fetches, then merge origin/<base> into the branch in your clone, resolve the conflicts and github_push it without force.",
+            "BEHIND" => "Behind its base branch, so it waits until you update it. If you or an agent under you opened it, updating it is yours to do, also when that agent has left: github_clone fetches, then merge origin/<base> into the branch in your clone and github_push it without force. The checks run again on the new head.",
+            "DIRTY" => "Conflicts with its base branch. If you or an agent under you opened it, that is yours to do, also when that agent has left: github_clone fetches, then merge origin/<base> into the branch in your clone, resolve the conflicts and github_push it without force.",
             "CLEAN" => "Up to date, and GitHub reports nothing in the way. Once it is reviewed, the owner or the repository's merge automation merges it outside this company; no agent does. Set one alarm to look again and carry on with other work.",
             "UNKNOWN" | "" => "GitHub is still working out whether it can merge. Look again in a minute.",
             _ => "Not ready: a check or a review is pending or failing. Look in snapshot.checks and snapshot.reviews and fix what is yours.",
