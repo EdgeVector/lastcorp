@@ -66,6 +66,7 @@ private let onVisionPro: Bool = {
 /// to give it the Mac's code. On Apple Vision Pro there is one way: paste.
 struct WelcomeView: View {
     @EnvironmentObject private var model: AppModel
+    @EnvironmentObject private var report: ReportDraft
     @State private var scanning = false
     @State private var pasting = false
 
@@ -73,7 +74,11 @@ struct WelcomeView: View {
         InkScreen {
             if scanning {
                 ScanView(
-                    onCode: { code in submit(code) },
+                    onCode: { code in
+                        guard !report.showingReport else { return false }
+                        submit(code)
+                        return true
+                    },
                     onPaste: { pasting = true },
                     onClose: { scanning = false }
                 )
@@ -187,7 +192,7 @@ private struct ScanView: View {
         case missing
     }
 
-    let onCode: (String) -> Void
+    let onCode: (String) -> Bool
     let onPaste: () -> Void
     let onClose: () -> Void
     @State private var camera = Camera.asking
@@ -206,8 +211,7 @@ private struct ScanView: View {
                 ZStack {
                     ScannerView { text in
                         if ConnectCode.matches(text) {
-                            onCode(text)
-                            return true
+                            return onCode(text)
                         }
                         wrongCode = true
                         return false

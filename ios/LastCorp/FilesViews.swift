@@ -7,6 +7,7 @@ struct FilesView: View {
     /// Set to list one agent's files only.
     var agentID: String?
     @State private var search = ""
+    @State private var reportHostID = UUID()
 
     private var rows: [ChatFileEntry] {
         let term = search.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -35,14 +36,15 @@ struct FilesView: View {
                             .ignoresSafeArea(edges: .bottom)
                     )
             }
-            .reportEntry(screen: "Files", fromModal: true)
+            .reportEntry(screen: "Files", fromModal: true, hostID: reportHostID)
             .background(Palette.charcoal.ignoresSafeArea())
             .toolbar(.hidden, for: .navigationBar)
             .navigationDestination(for: ChatFileEntry.self) { entry in
                 FileViewer(entry: entry, pushed: true)
-                    .reportEntry(screen: "File viewer", fromModal: true)
+                    .reportEntry(screen: "File viewer", fromModal: true, hostID: reportHostID)
             }
         }
+        .reportHost(id: reportHostID)
         .environment(\.colorScheme, .light)
     }
 

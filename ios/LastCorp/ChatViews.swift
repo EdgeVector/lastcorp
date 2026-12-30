@@ -41,22 +41,24 @@ struct ChatsView: View {
     @State private var isTall = false
     /// The corner the clock takes, where the rest of the top is free. Zero anywhere else.
     @State private var clock = CGSize.zero
+    @State private var reportHostID = UUID()
     @State private var showingFiles = false
     @State private var askingToConnectAgain = false
 
     var body: some View {
         NavigationSplitView(columnVisibility: columns, preferredCompactColumn: narrowColumn) {
             sidebar
-                .reportEntry(screen: "Chats")
+                .reportEntry(screen: "Chats", hostID: reportHostID)
                 .toolbar(.hidden, for: .navigationBar)
                 .toolbar(removing: .sidebarToggle)
                 .navigationSplitViewColumnWidth(min: 280, ideal: 360, max: 520)
         } detail: {
             detail
-                .reportEntry(screen: reportDetailScreen)
+                .reportEntry(screen: reportDetailScreen, hostID: reportHostID)
                 .toolbar(.hidden, for: .navigationBar)
         }
         .navigationSplitViewStyle(.balanced)
+        .reportHost(id: reportHostID)
         .onGeometryChange(for: Bool.self) { $0.size.height > $0.size.width } action: { isTall = $0 }
         .onGeometryChange(for: CGSize.self) { ClockCorner.size(in: $0) } action: { clock = $0 }
         // The window prefers dark for a light status bar; the views themselves stay light.

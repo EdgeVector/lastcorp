@@ -67,13 +67,13 @@ private struct OpeningView: View {
 
 
 /// A bounded, allowlisted snapshot captured synchronously when the report opens.
-private struct ReportSnapshot {
+struct ReportSnapshot {
     let screen: String
     let status: String
 }
 
 @MainActor
-private final class ReportDraft: ObservableObject {
+final class ReportDraft: ObservableObject {
     @Published var kind = "Problem"
     @Published var message = ""
     @Published var snapshot: ReportSnapshot?
@@ -83,6 +83,7 @@ private final class ReportDraft: ObservableObject {
     @Published var pendingSnapshot: ReportSnapshot?
 
     func open(screen: String, status: String, presenterID: UUID) {
+        guard !showingReport else { return }
         let candidate = ReportSnapshot(screen: screen, status: status)
         self.presenterID = presenterID
         if hasDraft {
@@ -120,12 +121,8 @@ private struct ReportEntry: ViewModifier {
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var report: ReportDraft
     let screen: String
-    let fromModal: Bool
+    let hostID: UUID?
     @State private var entryID = UUID()
-
-    private var isPresentingReport: Bool {
-        report.showingReport && report.presenterID == entryID
-    }
 
     private var status: String {
         switch model.stage {
@@ -146,7 +143,7 @@ private struct ReportEntry: ViewModifier {
                 HStack {
                     Spacer()
                     Button {
-                        report.open(screen: screen, status: status, presenterID: entryID)
+                        report.open(screen: screen, status: status, presenterID: hostID ?? entryID)
                     } label: {
                         Label("Report or suggest", systemImage: "exclamationmark.bubble")
                             .font(.footnote.weight(.semibold))
@@ -161,28 +158,43 @@ private struct ReportEntry: ViewModifier {
                 .padding(.horizontal, 12)
                 .padding(.vertical, 4)
             }
-            .disabled(isPresentingReport)
-            .accessibilityHidden(isPresentingReport)
+            .modifier(ReportHost(id: entryID, enabled: hostID == nil))
+    }
+}
+
+private struct ReportHost: ViewModifier {
+    @EnvironmentObject private var report: ReportDraft
+    let id: UUID
+    var enabled = true
+
+    private var presenting: Bool { enabled && report.showingReport && report.presenterID == id }
+
+    func body(content: Content) -> some View {
+        content
+            .disabled(presenting)
+            .accessibilityHidden(presenting)
             .overlay {
-                if isPresentingReport {
+                if presenting {
                     ReportView()
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .background(Palette.charcoal.ignoresSafeArea())
                         .accessibilityAddTraits(.isModal)
                 }
             }
+            .interactiveDismissDisabled(presenting)
             .onDisappear {
-                // A disappearing entry cannot own a visible form. Keep its draft for reopening.
-                if isPresentingReport {
-                    report.close()
-                }
+                if presenting { report.close() }
             }
     }
 }
 
 extension View {
-    func reportEntry(screen: String, fromModal: Bool = false) -> some View {
-        modifier(ReportEntry(screen: screen, fromModal: fromModal))
+    func reportEntry(screen: String, fromModal: Bool = false, hostID: UUID? = nil) -> some View {
+        modifier(ReportEntry(screen: screen, hostID: hostID))
+    }
+
+    func reportHost(id: UUID) -> some View {
+        modifier(ReportHost(id: id))
     }
 }
 
