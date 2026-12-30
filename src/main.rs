@@ -588,7 +588,7 @@ impl ServePid {
             }
             // The owner may release the lock between these calls; callers retry that transition.
             if unsafe { libc::fcntl(lock.as_raw_fd(), libc::F_GETLK, &mut request) } != -1
-                && request.l_type != libc::F_UNLCK as _
+                && request.l_type != libc::F_UNLCK as libc::c_short
                 && request.l_pid > 0
             {
                 return Err(format!("lastcorp serve already runs as PID {}", request.l_pid).into());
@@ -599,7 +599,7 @@ impl ServePid {
             if let Ok(old) = raw.trim().parse::<i32>() {
                 if old > 0 && old as u32 != std::process::id() && unsafe { libc::kill(old, 0) } == 0
                 {
-                    return Err(format!("lastcorp serve already runs as PID {old}").into());
+                    return Err(format!("cannot verify ownership of legacy LastCorp PID {old}; stop the previous LastCorp server if it is running, then remove the stale PID file {} and retry", path.display()).into());
                 }
             }
         }
