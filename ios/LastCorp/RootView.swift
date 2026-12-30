@@ -22,12 +22,6 @@ struct RootView: View {
             }
         }
         .environmentObject(report)
-        .sheet(isPresented: Binding(
-            get: { report.showingReport && report.presenterID == nil },
-            set: { _ in }
-        )) {
-            ReportView().environmentObject(report)
-        }
         .tint(Palette.ink)
         // Every screen has charcoal under the status bar, so the window prefers dark for light
         // status bar text. The light views set their own scheme.
@@ -88,7 +82,7 @@ private final class ReportDraft: ObservableObject {
     @Published var presenterID: UUID?
     @Published var pendingSnapshot: ReportSnapshot?
 
-    func open(screen: String, status: String, presenterID: UUID?) {
+    func open(screen: String, status: String, presenterID: UUID) {
         let candidate = ReportSnapshot(screen: screen, status: status)
         self.presenterID = presenterID
         if hasDraft {
@@ -129,6 +123,10 @@ private struct ReportEntry: ViewModifier {
     let fromModal: Bool
     @State private var entryID = UUID()
 
+    private var isPresentingReport: Bool {
+        report.showingReport && report.presenterID == entryID
+    }
+
     private var status: String {
         switch model.stage {
         case .starting: return "Starting"
@@ -148,7 +146,7 @@ private struct ReportEntry: ViewModifier {
                 HStack {
                     Spacer()
                     Button {
-                        report.open(screen: screen, status: status, presenterID: fromModal ? entryID : nil)
+                        report.open(screen: screen, status: status, presenterID: entryID)
                     } label: {
                         Label("Report or suggest", systemImage: "exclamationmark.bubble")
                             .font(.footnote.weight(.semibold))
@@ -163,16 +161,20 @@ private struct ReportEntry: ViewModifier {
                 .padding(.horizontal, 12)
                 .padding(.vertical, 4)
             }
-            .sheet(isPresented: Binding(
-                get: { fromModal && report.showingReport && report.presenterID == entryID },
-                set: { _ in }
-            )) {
-                ReportView()
+            .disabled(isPresentingReport)
+            .accessibilityHidden(isPresentingReport)
+            .overlay {
+                if isPresentingReport {
+                    ReportView()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(Palette.charcoal.ignoresSafeArea())
+                        .accessibilityAddTraits(.isModal)
+                }
             }
             .onDisappear {
-                // Keep the report owned by RootView if its modal presenter goes away.
-                if fromModal && report.showingReport && report.presenterID == entryID {
-                    report.presenterID = nil
+                // A disappearing entry cannot own a visible form. Keep its draft for reopening.
+                if isPresentingReport {
+                    report.close()
                 }
             }
     }
