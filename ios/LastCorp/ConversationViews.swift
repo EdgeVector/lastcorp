@@ -17,9 +17,13 @@ private enum ConversationEntry: Identifiable {
 
 struct ConversationView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
     @EnvironmentObject private var model: AppModel
+    @EnvironmentObject private var report: ReportDraft
     let thread: AgentThread
     @Binding var draft: String
+    /// Presentations owned by the chat list can cover the detail on wider screens.
+    let parentCoversConversation: Bool
     /// The corner the clock takes, when the header sits beside it. Zero when it sits below.
     let clock: CGSize
     /// Set while the list is not in view.
@@ -50,6 +54,7 @@ struct ConversationView: View {
         var visible = CGRect.zero
         var messageIDs: [String] = []
         var loadGeneration: Int?
+        var conversationVisible = false
 
         var isEnd: Bool {
             loadGeneration != nil && content.height > 0 && visible.height > 0
@@ -110,6 +115,11 @@ struct ConversationView: View {
         !model.sending.contains(thread.id) && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
+    private var conversationVisible: Bool {
+        !parentCoversConversation && !report.showingReport && !showingAbout
+            && openedFile == nil && scenePhase == .active
+    }
+
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
@@ -151,7 +161,8 @@ struct ConversationView: View {
                         content: geometry.size,
                         visible: geometry.bounds(of: .scrollView) ?? .zero,
                         messageIDs: messages.map(\.id),
-                        loadGeneration: model.conversationLoadGenerations[thread.id]
+                        loadGeneration: model.conversationLoadGenerations[thread.id],
+                        conversationVisible: conversationVisible
                     )
                 } action: { new in
                     let old = place
@@ -160,6 +171,7 @@ struct ConversationView: View {
                         && old.visible.size == new.visible.size
                         && old.messageIDs == new.messageIDs
                         && old.loadGeneration == new.loadGeneration
+                        && old.conversationVisible == new.conversationVisible
                     if new.isEnd {
                         reachedLatestEdge(new)
                         programmaticScroll = nil
@@ -432,7 +444,8 @@ struct ConversationView: View {
     }
 
     private func reachedLatestEdge(_ place: Place) {
-        guard place.isEnd, let loadGeneration = place.loadGeneration else { return }
+        guard conversationVisible, place.conversationVisible,
+              place.isEnd, let loadGeneration = place.loadGeneration else { return }
         atEnd = true
         guard model.markConversationShown(
             thread.id,

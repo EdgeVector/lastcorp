@@ -409,6 +409,7 @@ struct ChatsView: View {
                         ConversationView(
                             thread: thread,
                             draft: draft(agentID),
+                            parentCoversConversation: showingFiles || composing,
                             clock: clock,
                             onBack: showList
                         )
