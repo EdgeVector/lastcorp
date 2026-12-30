@@ -68,7 +68,10 @@ struct ChatsView: View {
             FilesView()
         }
         .onChange(of: selection) { old, new in
-            if let old { model.closeConversation(old) }
+            if let old {
+                model.closeConversation(old)
+                model.closeBoard(old)
+            }
             if let new {
                 lastOpen = new
                 listShown = false
@@ -78,10 +81,12 @@ struct ChatsView: View {
             guard let agentID = selection else { return }
             rememberedTabs[agentID] = tab
             if tab == .board { model.closeConversation(agentID) }
+            else { model.closeBoard(agentID) }
         }
         .task(id: ChatTarget(agentID: selection, tab: employeeTab)) {
-            guard let agentID = selection, employeeTab == .chat else { return }
-            await model.openConversation(agentID)
+            guard let agentID = selection else { return }
+            if employeeTab == .chat { await model.openConversation(agentID) }
+            else { await model.openBoard(agentID) }
         }
         .connectAgainQuestion(isPresented: $askingToConnectAgain) {
             Task { await model.connectAgain() }
@@ -99,14 +104,18 @@ struct ChatsView: View {
 
     private func selectAgent(_ agentID: String) {
         let unread = model.chat.thread(agentID).map { model.unread($0) > 0 } ?? false
-        let tab: EmployeeTab = unread ? .chat : (rememberedTabs[agentID] ?? .chat)
+        let isEmployee = model.chat.thread(agentID)?.agent.isEmployee == true
+        let tab: EmployeeTab = unread || !isEmployee ? .chat : (rememberedTabs[agentID] ?? .chat)
         if selection == agentID {
             employeeTab = tab
             listShown = false
         } else {
             // Close the old chat before changing tabs so an unread message is never marked
             // as shown merely because another employee was selected.
-            if let old = selection { model.closeConversation(old) }
+            if let old = selection {
+                model.closeConversation(old)
+                model.closeBoard(old)
+            }
             selection = nil
             employeeTab = tab
             selection = agentID
@@ -371,17 +380,19 @@ struct ChatsView: View {
                             onBack: showList
                         )
                     } else {
-                        unavailableBoard(thread: thread)
+                        employeeBoard(thread: thread)
                     }
-                    Picker("Employee view", selection: $employeeTab) {
-                        ForEach(EmployeeTab.allCases) { tab in
-                            Text(tab.rawValue).tag(tab)
+                    if thread.agent.isEmployee == true {
+                        Picker("Employee view", selection: $employeeTab) {
+                            ForEach(EmployeeTab.allCases) { tab in
+                                Text(tab.rawValue).tag(tab)
+                            }
                         }
+                        .pickerStyle(.segmented)
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 8)
+                        .background(Palette.paper)
                     }
-                    .pickerStyle(.segmented)
-                    .padding(.horizontal, 20)
-                    .padding(.vertical, 8)
-                    .background(Palette.paper)
                 }
                 .ignoresSafeArea(edges: clock.height > 0 ? .top : [])
                 .id(thread.id)
@@ -395,7 +406,7 @@ struct ChatsView: View {
         }
     }
 
-    private func unavailableBoard(thread: AgentThread) -> some View {
+    private func employeeBoard(thread: AgentThread) -> some View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 if let showList {
@@ -416,14 +427,32 @@ struct ChatsView: View {
             .padding(.trailing, clock.width)
             .padding(.bottom, 14)
             .background(HeaderBackground())
-            EmptyNotice(
-                systemImage: "rectangle.stack",
-                title: "Board unavailable",
-                detail: "Boards are not shared with this phone yet."
-            )
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            boardContent
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .background(PaperBackground())
+    }
+
+    @ViewBuilder
+    private var boardContent: some View {
+        switch model.boardState {
+        case .loading:
+            ProgressView("Loading board")
+        case .unavailable:
+            EmptyNotice(systemImage: "rectangle.stack", title: "Board unavailable",
+                        detail: "This board has not been shared with the phone yet.")
+        case .error(let message):
+            VStack(spacing: 12) {
+                EmptyNotice(systemImage: "exclamationmark.triangle", title: "Could not load board",
+                            detail: message)
+                Button("Try again") {
+                    if let selection { Task { await model.openBoard(selection) } }
+                }
+                .frame(minHeight: 44)
+            }
+        case .available(let snapshot):
+            EmployeeBoardSnapshot(snapshot: snapshot)
+        }
     }
 
     private var noConversation: some View {
@@ -448,6 +477,84 @@ struct ChatsView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .background(PaperBackground())
+    }
+}
+
+/// Read-only published work, grouped by its written status rather than color.
+private struct EmployeeBoardSnapshot: View {
+    let snapshot: BoardSnapshot
+
+    private func objects(_ value: BoardJSON?) -> [[String: BoardJSON]] {
+        guard case .array(let values) = value else { return [] }
+        return values.compactMap { if case .object(let object) = $0 { return object }; return nil }
+    }
+
+    private func string(_ object: [String: BoardJSON], _ key: String) -> String {
+        guard case .string(let value) = object[key] else { return "" }
+        return value
+    }
+
+    private var cards: [[String: BoardJSON]] { objects(snapshot.board["cards"]) }
+    private var projects: [[String: BoardJSON]] { objects(snapshot.board["projects"]) }
+    private var awaited: [String: BoardJSON] {
+        guard case .object(let value) = snapshot.board["awaited"] else { return [:] }
+        return value
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 24) {
+                Text("Board")
+                    .font(.largeTitle.weight(.bold))
+                    .accessibilityAddTraits(.isHeader)
+                Text("Read only · Updated " + (ChatTime.parse(snapshot.updatedAt).map { $0.formatted(date: .abbreviated, time: .shortened) } ?? snapshot.updatedAt))
+                    .font(.footnote)
+                    .foregroundStyle(Palette.secondary)
+                if cards.isEmpty && projects.isEmpty && objects(awaited["cards"]).isEmpty && objects(awaited["projects"]).isEmpty {
+                    Text("No work on this board yet.")
+                        .font(.body)
+                } else {
+                    section("Projects", items: projects)
+                    ForEach(["doing", "waiting", "next", "done"], id: \.self) { state in
+                        section(state.capitalized, items: cards.filter { string($0, "state") == state })
+                    }
+                    section("Cards awaiting review", items: objects(awaited["cards"]))
+                    section("Projects awaiting review", items: objects(awaited["projects"]))
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(20)
+        }
+    }
+
+    @ViewBuilder
+    private func section(_ title: String, items: [[String: BoardJSON]]) -> some View {
+        if !items.isEmpty {
+            VStack(alignment: .leading, spacing: 12) {
+                Text(title).font(.title2.weight(.bold)).accessibilityAddTraits(.isHeader)
+                ForEach(Array(items.enumerated()), id: \.offset) { _, item in
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(verbatim: string(item, "title")).font(.headline)
+                        if !string(item, "state").isEmpty {
+                            Text(verbatim: string(item, "state").capitalized).font(.subheadline.weight(.semibold))
+                        }
+                        if !string(item, "waiting_on").isEmpty {
+                            Text("Waiting for: " + string(item, "waiting_on")).font(.subheadline)
+                        }
+                        if !string(item, "done_when").isEmpty {
+                            Text("Done when: " + string(item, "done_when")).font(.subheadline)
+                        }
+                        if !string(item, "result").isEmpty {
+                            Text("Result: " + string(item, "result")).font(.subheadline)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(16)
+                    .background(Palette.card, in: RoundedRectangle(cornerRadius: 14))
+                    .accessibilityElement(children: .combine)
+                }
+            }
+        }
     }
 }
 
