@@ -395,8 +395,9 @@ pub async fn clone(desk: &Path, agent: &str, args: &Value) -> Result<Value, Last
     let repo = repository(args)?;
     let token = token().await?;
     let name = repo.split('/').nth(1).unwrap_or("repo").to_string();
-    let target = desk.join(&name);
     std::fs::create_dir_all(desk).map_err(|e| error(500, "desk", e.to_string()))?;
+    let desk = desk.canonicalize().map_err(|e| error(500, "desk", e.to_string()))?;
+    let target = desk.join(&name);
     let url = format!("https://github.com/{repo}.git");
     let scratch =
         std::env::temp_dir().join(format!("lastcorp-clone-{}", uuid::Uuid::new_v4().simple()));
