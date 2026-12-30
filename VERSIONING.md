@@ -397,3 +397,9 @@ A pinned Codex model that OpenAI has retired no longer stops every Codex turn. W
 - When an agent leaves or is stopped, LastCorp ends its claims on files. Before, they kept refusing everyone, also the agent's own boss, until they expired up to two hours later. `work`, `claim` and `release` also end a claim that an agent which left still holds.
 - `release` with a topic that the agent does not hold now fails and names the claims it does hold. Before, it answered as if the claim had been released.
 - Claims of the owner's other agents and of agents that are still here are not touched. No schema, key, stored data format, access grant or dependency changes.
+
+## 0.24.6
+
+- New tool `github_close_pr`: an employee closes a pull request of its own team, with a card on its board that names the pull request. The reason goes on the pull request as a comment, and the branch stays. Before, agents had no way to close one and asked the owner.
+- `ask_owner` says that the team's own pull requests, branches, cards and helpers are not questions for the owner, and that a commitment means one to someone outside the company.
+- Merging stays refused. No schema, key, stored data format, access grant or dependency changes.

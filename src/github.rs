@@ -734,6 +734,76 @@ pub async fn merge(args: &Value) -> Result<Value, LastDbError> {
     }))
 }
 
+/// Whether `text` names the pull request as `#number`, and not as the start of a longer number.
+fn names_pull(text: &str, number: u64) -> bool {
+    let name = format!("#{number}");
+    text.match_indices(&name)
+        .any(|(at, _)| !text[at + name.len()..].starts_with(|c: char| c.is_ascii_digit()))
+}
+
+/// `github_close_pr {repo, number, card, reason}`: close a pull request that a card of the agent
+/// is about. It never merges and never deletes the branch, so it can be opened again.
+pub async fn close_pr(card: &crate::board::Card, args: &Value) -> Result<Value, LastDbError> {
+    let repo = repository(args)?;
+    let number = number(args)?;
+    let reason = text(args, "reason", 10_000)?;
+    let named = [
+        &card.title,
+        &card.detail,
+        &card.done_when,
+        &card.waiting_on,
+        &card.link,
+    ]
+    .iter()
+    .any(|part| names_pull(part, number) || part.ends_with(&format!("/{repo}/pull/{number}")));
+    if card.state == crate::board::DONE || !named {
+        return Err(error(
+            403,
+            "not_your_pull_request",
+            format!("{} is not an open card that names #{number}. Close only pull requests of your own team: use the card for that work and name the pull request in it. For anyone else's, write to them.", card.card_id),
+        ));
+    }
+    let token = token().await?;
+    let path = format!("repos/{repo}/pulls/{number}");
+    let pull = gh_json(&token, &["api", &path], None).await?;
+    let done = |state: &str| {
+        json!({"repo": repo, "number": number, "url": pull["html_url"], "state": state,
+            "branch": pull["head"]["ref"], "head": pull["head"]["sha"]})
+    };
+    if pull["merged"] == true {
+        return Ok(done("merged"));
+    }
+    if pull["state"] == "closed" {
+        return Ok(done("closed"));
+    }
+    if pull["head"]["repo"]["full_name"] != pull["base"]["repo"]["full_name"]
+        || pull["user"]["type"] == "Bot"
+    {
+        return Err(error(
+            403,
+            "not_your_pull_request",
+            "This pull request comes from outside the company",
+        ));
+    }
+    comment(&json!({"repo": repo, "number": number, "body": reason})).await?;
+    let closed = gh_json(
+        &token,
+        &["api", "-X", "PATCH", &path, "--input", "-"],
+        Some(json!({"state": "closed"})),
+    )
+    .await?;
+    if closed["state"] != "closed" {
+        return Err(error(
+            502,
+            "github_reply",
+            "GitHub did not confirm that the pull request is closed. Read it with github_pr.",
+        ));
+    }
+    let mut reply = done("closed");
+    reply["next"] = json!("The branch is kept. Put a replacement on a new branch, and say in it which pull request it replaces.");
+    Ok(reply)
+}
+
 /// `github_comment {repo, number, body}`.
 pub async fn comment(args: &Value) -> Result<Value, LastDbError> {
     let repo = repository(args)?;
