@@ -924,7 +924,8 @@ pub async fn close_pr(team: &[String], args: &Value) -> Result<Value, LastDbErro
         .is_none_or(|errors| errors.as_array().is_some_and(|errors| errors.is_empty()));
     let original = match (errors_clear, edits["totalCount"].as_u64()) {
         (true, Some(0))
-            if edits["pageInfo"]["hasNextPage"] == false
+            if history_pr["includesCreatedEdit"] == false
+                && edits["pageInfo"]["hasNextPage"] == false
                 && edits["nodes"].as_array().is_some_and(Vec::is_empty) =>
         {
             pull["body"].as_str()
