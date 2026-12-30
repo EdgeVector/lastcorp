@@ -202,14 +202,27 @@ private struct ReportView: View {
     @EnvironmentObject private var report: ReportDraft
     @State private var confirmingDiscard = false
     @State private var confirmingStartNew = false
+    @State private var confirmingReplaceSnapshot = false
 
     var body: some View {
         NavigationStack {
             Form {
-                if report.pendingSnapshot != nil {
+                if let candidate = report.pendingSnapshot {
                     Section("You have a draft") {
-                        Text("Resume your draft or discard it and start a new report with the app state captured when you tapped Report or suggest.")
-                        Button("Resume draft") { report.pendingSnapshot = nil }
+                        Text("Choose which app state to attach when you resume. Your draft text and report type will stay the same.")
+                        if let snapshot = report.snapshot {
+                            LabeledContent("Currently attached screen", value: snapshot.screen)
+                            LabeledContent("Currently attached status", value: snapshot.status)
+                        } else {
+                            Text("No app state is currently attached.")
+                        }
+                        LabeledContent("Screen captured just now", value: candidate.screen)
+                        LabeledContent("Status captured just now", value: candidate.status)
+                        Button("Resume with current attachment") { report.pendingSnapshot = nil }
+                        Button("Resume with state captured just now") {
+                            confirmingReplaceSnapshot = true
+                        }
+                        Text("Or discard the entire draft and start a new report with the state captured just now.")
                         Button("Discard draft and start new", role: .destructive) {
                             confirmingStartNew = true
                         }
@@ -222,7 +235,7 @@ private struct ReportView: View {
                         }
                         TextField("Describe the problem or idea", text: $report.message, axis: .vertical)
                             .lineLimit(4...10)
-                        Text("Do not include passwords, recovery or pairing codes, email addresses, private messages, or file contents.")
+                        Text("Do not include passwords, tokens, API keys, recovery or pairing codes, home paths, email addresses, private messages, or file contents.")
                             .font(.footnote)
                     }
                     Section("Captured app state") {
@@ -252,6 +265,17 @@ private struct ReportView: View {
                 Button("Cancel", role: .cancel) {}
             } message: {
                 Text("Your draft and its captured app state will be cleared from the app.")
+            }
+            .confirmationDialog("Replace the attached app state?", isPresented: $confirmingReplaceSnapshot, titleVisibility: .visible) {
+                Button("Replace app state and resume", role: .destructive) {
+                    if let candidate = report.pendingSnapshot {
+                        report.snapshot = candidate
+                        report.pendingSnapshot = nil
+                    }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("The previously attached app state will be replaced. Your draft text and report type will stay the same.")
             }
             .confirmationDialog("Discard this draft and start a new report?", isPresented: $confirmingStartNew, titleVisibility: .visible) {
                 Button("Discard draft and start new", role: .destructive) {
