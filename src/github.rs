@@ -87,6 +87,23 @@ pub struct Output {
     pub stderr: String,
 }
 
+// This bounds ordinary Git helpers to the command's lifetime. It is not a sandbox:
+// a same-user process can escape the group or race desk path checks.
+#[cfg(unix)]
+struct CommandGroup(Option<libc::pid_t>);
+
+#[cfg(unix)]
+impl Drop for CommandGroup {
+    fn drop(&mut self) {
+        if let Some(group) = self.0 {
+            // The child remains unreaped while this guard is armed, preventing PID reuse.
+            unsafe {
+                libc::kill(-group, libc::SIGKILL);
+            }
+        }
+    }
+}
+
 pub(crate) async fn run(
     program: &Path,
     args: &[String],
@@ -119,6 +136,11 @@ pub(crate) async fn run(
     if let Some(token) = token {
         command.env("GH_TOKEN", token);
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.as_std_mut().process_group(0);
+    }
     let mut child = command.spawn().map_err(|e| {
         error(
             503,
@@ -126,6 +148,8 @@ pub(crate) async fn run(
             format!("{} could not start: {e}", program.display()),
         )
     })?;
+    #[cfg(unix)]
+    let mut group = CommandGroup(child.id().map(|id| id as libc::pid_t));
     let mut stdin = child.stdin.take();
     let mut stdout = child.stdout.take().expect("piped stdout");
     let mut stderr = child.stderr.take().expect("piped stderr");
@@ -149,8 +173,64 @@ pub(crate) async fn run(
         buf
     };
     let all = async {
-        let (_, out, err, status) = tokio::join!(feed, read_out, read_err, child.wait());
-        (out, err, status)
+        #[cfg(unix)]
+        let observe_exit = async {
+            let pid = group.0.expect("spawned child has a process ID");
+            loop {
+                // Observe the exit without reaping: the zombie reserves the process ID
+                // until the group has been killed, including on cancellation.
+                let (rc, exited) = {
+                    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+                    let rc = unsafe {
+                        libc::waitid(
+                            libc::P_PID,
+                            pid as libc::id_t,
+                            &mut info,
+                            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                        )
+                    };
+                    (rc, rc == 0 && unsafe { info.si_pid() } != 0)
+                };
+                if rc != 0 {
+                    let e = std::io::Error::last_os_error();
+                    if e.raw_os_error() == Some(libc::EINTR) {
+                        continue;
+                    }
+                    if e.raw_os_error() == Some(libc::ECHILD) {
+                        // The PID is no longer reserved; never signal a recycled group.
+                        group.0 = None;
+                    }
+                    return Err(e);
+                }
+                if exited {
+                    // Kill surviving helpers while the leader still reserves its PID.
+                    drop(CommandGroup(group.0.take()));
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        };
+        #[cfg(unix)]
+        let (_, out, err, _) = tokio::try_join!(
+            async {
+                feed.await;
+                Ok::<_, std::io::Error>(())
+            },
+            async { Ok(read_out.await) },
+            async { Ok(read_err.await) },
+            observe_exit,
+        )
+        .map_err(|e| {
+            error(
+                503,
+                "command_wait",
+                format!("could not observe child exit: {e}"),
+            )
+        })?;
+        #[cfg(not(unix))]
+        let (_, out, err) = tokio::join!(feed, read_out, read_err);
+        let status = child.wait().await;
+        Ok::<_, LastDbError>((out, err, status))
     };
     let (out, err, status) = tokio::time::timeout(Duration::from_secs(timeout), all)
         .await
@@ -160,7 +240,7 @@ pub(crate) async fn run(
                 "command_timeout",
                 format!("{} took longer than {timeout}s", program.display()),
             )
-        })?;
+        })??;
     let ok = status.map(|s| s.success()).unwrap_or(false);
     let redact = |bytes: Vec<u8>| {
         let mut s = String::from_utf8_lossy(&bytes).to_string();
@@ -396,8 +476,38 @@ pub async fn clone(desk: &Path, agent: &str, args: &Value) -> Result<Value, Last
     let token = token().await?;
     let name = repo.split('/').nth(1).unwrap_or("repo").to_string();
     std::fs::create_dir_all(desk).map_err(|e| error(500, "desk", e.to_string()))?;
-    let desk = desk.canonicalize().map_err(|e| error(500, "desk", e.to_string()))?;
+    let desk = desk
+        .canonicalize()
+        .map_err(|e| error(500, "desk", e.to_string()))?;
     let target = desk.join(&name);
+    // Reject symlinks, including dangling ones, before any Git command can use the
+    // target. This check does not protect against concurrent same-user path swaps.
+    match std::fs::symlink_metadata(&target) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(error(
+                403,
+                "outside_desk",
+                "Clone target must not be a symlink",
+            ));
+        }
+        Ok(_) => {
+            inside(&desk, &target.to_string_lossy())?;
+            // Existing repositories are trusted: their config, hooks and nested
+            // metadata may still direct Git outside the desk. Reject the common
+            // worktree/gitdir redirection, but do not claim this is a sandbox.
+            let metadata = std::fs::symlink_metadata(target.join(".git"))
+                .map_err(|e| error(400, "clone_metadata", e.to_string()))?;
+            if !metadata.file_type().is_dir() {
+                return Err(error(
+                    403,
+                    "outside_desk",
+                    "Existing clone must have a real .git directory",
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(error(500, "desk", e.to_string())),
+    }
     let url = format!("https://github.com/{repo}.git");
     let scratch =
         std::env::temp_dir().join(format!("lastcorp-clone-{}", uuid::Uuid::new_v4().simple()));
