@@ -24,7 +24,7 @@ struct RootView: View {
         .environmentObject(report)
         .sheet(isPresented: Binding(
             get: { report.showingReport && report.presenterID == nil },
-            set: { report.showingReport = $0 }
+            set: { _ in }
         )) {
             ReportView().environmentObject(report)
         }
@@ -86,18 +86,35 @@ private final class ReportDraft: ObservableObject {
     @Published var hasDraft = false
     @Published var showingReport = false
     @Published var presenterID: UUID?
+    @Published var pendingSnapshot: ReportSnapshot?
 
-    func startNew(screen: String, status: String, presenterID: UUID?) {
-        kind = "Problem"
-        message = ""
-        snapshot = ReportSnapshot(screen: screen, status: status)
-        hasDraft = true
+    func open(screen: String, status: String, presenterID: UUID?) {
+        let candidate = ReportSnapshot(screen: screen, status: status)
         self.presenterID = presenterID
+        if hasDraft {
+            pendingSnapshot = candidate
+        } else {
+            startNew(snapshot: candidate)
+        }
         showingReport = true
     }
 
-    func discard() {
+    func startNew(snapshot: ReportSnapshot) {
+        kind = "Problem"
+        message = ""
+        self.snapshot = snapshot
+        pendingSnapshot = nil
+        hasDraft = true
+    }
+
+    func close() {
         showingReport = false
+        presenterID = nil
+        pendingSnapshot = nil
+    }
+
+    func discard() {
+        close()
         kind = "Problem"
         message = ""
         snapshot = nil
@@ -110,7 +127,6 @@ private struct ReportEntry: ViewModifier {
     @EnvironmentObject private var report: ReportDraft
     let screen: String
     let fromModal: Bool
-    @State private var choosingDraft = false
     @State private var entryID = UUID()
 
     private var status: String {
@@ -132,11 +148,7 @@ private struct ReportEntry: ViewModifier {
                 HStack {
                     Spacer()
                     Button {
-                        if report.hasDraft {
-                            choosingDraft = true
-                        } else {
-                            report.startNew(screen: screen, status: status, presenterID: fromModal ? entryID : nil)
-                        }
+                        report.open(screen: screen, status: status, presenterID: fromModal ? entryID : nil)
                     } label: {
                         Label("Report or suggest", systemImage: "exclamationmark.bubble")
                             .font(.footnote.weight(.semibold))
@@ -151,23 +163,17 @@ private struct ReportEntry: ViewModifier {
                 .padding(.horizontal, 12)
                 .padding(.vertical, 4)
             }
-            .confirmationDialog("You have a draft", isPresented: $choosingDraft, titleVisibility: .visible) {
-                Button("Resume draft") {
-                    report.presenterID = fromModal ? entryID : nil
-                    report.showingReport = true
-                }
-                Button("Discard draft and start new", role: .destructive) {
-                    report.startNew(screen: screen, status: status, presenterID: fromModal ? entryID : nil)
-                }
-                Button("Cancel", role: .cancel) {}
-            } message: {
-                Text("Resume your draft or discard it and capture the current screen for a new report.")
-            }
             .sheet(isPresented: Binding(
                 get: { fromModal && report.showingReport && report.presenterID == entryID },
-                set: { if fromModal && report.presenterID == entryID { report.showingReport = $0 } }
+                set: { _ in }
             )) {
                 ReportView()
+            }
+            .onDisappear {
+                // Keep the report owned by RootView if its modal presenter goes away.
+                if fromModal && report.showingReport && report.presenterID == entryID {
+                    report.presenterID = nil
+                }
             }
     }
 }
@@ -179,55 +185,65 @@ extension View {
 }
 
 private struct ReportView: View {
-    @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var report: ReportDraft
     @State private var confirmingDiscard = false
 
     var body: some View {
         NavigationStack {
             Form {
-                Section("Report") {
-                    Picker("Type", selection: $report.kind) {
-                        Text("Problem").tag("Problem")
-                        Text("Feature idea").tag("Feature idea")
+                if let candidate = report.pendingSnapshot {
+                    Section("You have a draft") {
+                        Text("Resume your draft or discard it and start a new report with the app state captured when you tapped Report or suggest.")
+                        Button("Resume draft") { report.pendingSnapshot = nil }
+                        Button("Discard draft and start new", role: .destructive) {
+                            report.startNew(snapshot: candidate)
+                        }
                     }
-                    TextField("Describe the problem or idea", text: $report.message, axis: .vertical)
-                        .lineLimit(4...10)
-                    Text("Do not include passwords, recovery or pairing codes, email addresses, private messages, or file contents.")
-                        .font(.footnote)
-                }
-                Section("Captured app state") {
-                    if let snapshot = report.snapshot {
-                        LabeledContent("Screen", value: snapshot.screen)
-                        LabeledContent("Status", value: snapshot.status)
-                        Button("Remove app state", role: .destructive) { report.snapshot = nil }
-                    } else {
-                        Text("App state removed")
+                } else {
+                    Section("Report") {
+                        Picker("Type", selection: $report.kind) {
+                            Text("Problem").tag("Problem")
+                            Text("Feature idea").tag("Feature idea")
+                        }
+                        TextField("Describe the problem or idea", text: $report.message, axis: .vertical)
+                            .lineLimit(4...10)
+                        Text("Do not include passwords, recovery or pairing codes, email addresses, private messages, or file contents.")
+                            .font(.footnote)
                     }
-                    Text("Captured when this draft was started. No conversation or file contents are included.")
-                        .font(.footnote)
-                }
-                Section {
-                    Button("Discard draft", role: .destructive) { confirmingDiscard = true }
-                }
-                Section("Delivery unavailable") {
-                    Text("Sending is unavailable until a private delivery path is ready. Closing keeps your draft in memory while the app is open so you can resume it. It is lost when the app closes.")
-                    Button("Send report") {}
-                        .disabled(true)
-                        .accessibilityHint("Sending is not available yet.")
+                    Section("Captured app state") {
+                        if let snapshot = report.snapshot {
+                            LabeledContent("Screen", value: snapshot.screen)
+                            LabeledContent("Status", value: snapshot.status)
+                            Button("Remove app state", role: .destructive) { report.snapshot = nil }
+                        } else {
+                            Text("App state removed")
+                        }
+                        Text("Captured when this draft was started. No conversation or file contents are included.")
+                            .font(.footnote)
+                    }
+                    Section {
+                        Button("Discard draft", role: .destructive) { confirmingDiscard = true }
+                    }
+                    Section("Delivery unavailable") {
+                        Text("Sending is unavailable until a private delivery path is ready. Closing keeps your draft in memory while the app is open so you can resume it. It is lost when the app closes.")
+                        Button("Send report") {}
+                            .disabled(true)
+                            .accessibilityHint("Sending is not available yet.")
+                    }
                 }
             }
             .confirmationDialog("Discard this draft?", isPresented: $confirmingDiscard, titleVisibility: .visible) {
                 Button("Discard draft", role: .destructive) { report.discard() }
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text("Your text and captured app state will be removed from memory.")
+                Text("Your draft and its captured app state will be cleared from the app.")
             }
+            .interactiveDismissDisabled()
             .navigationTitle("Report or suggest")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Close") { dismiss() }
+                    Button("Close") { report.close() }
                         .keyboardShortcut(.cancelAction)
                 }
             }
