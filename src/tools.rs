@@ -49,7 +49,7 @@ pub const GUIDE: &str = "\
 - claim {repo, topic, paths} : tell every other agent on this machine that you, or the agents under you, are changing these files. A claim covers everyone under the agent that made it. topic is a short lowercase name for the change. It lasts two hours; repeat it to renew it or add paths. release {repo, topic} : end it when the change is merged or given up.
 - github_clone {repo} : clone owner/name into your desk (or fetch it again).
 - github_push {path, branch, force?} : push a committed branch from a clone in your desk.
-- github_open_pr {repo, branch, title, body, base?, draft?} : open a pull request (returns the open one if it exists).
+- github_open_pr {repo, branch, title, body, base?, draft?} : open a pull request (returns the open one if it exists). A change to a LastDB app reaches people only when the version in its lastdb-app.json goes up: raise it in the pull request, or in one that follows for several changes.
 - github_pr {repo, number} : state, mergeability, required checks, reviews, comments.
 - github_merge_plan {repo, number, expected_head?, acceptance_id?} : read-only pull request snapshot, with what you still have to do in `next`; it never reports merge eligibility.
 - github_merge {repo, number, expected_head?, acceptance_id?, method?} : always refuses without a GitHub mutation. The owner, or the repository's own merge automation, merges outside this company; no agent does, so do not look for one. Your part is to keep the pull request ready: github_merge_plan says what is missing. When an agent under you has left, its branches and pull requests are yours to finish: update, push or close them yourself.
@@ -1009,7 +1009,7 @@ fn merge_steps(mut reply: Value) -> Value {
     let next = if pr.is_null() {
         "No agent merges. Call github_merge_plan to see what this pull request still needs from you."
     } else if pr["merged"] == true {
-        "Merged. Nothing is left to do on this pull request."
+        "Merged. If the repository is a LastDB app (it has lastdb-app.json), people get the change only with a new version: publishing skips a version that is already listed, and still reports success. Look with github_read whether the version in lastdb-app.json on the base branch was raised after the last release. If it was not, that is yours to do, with no release owner to wait for: open one small pull request that raises the version in every version file, for all the changes merged since."
     } else if pr["state"] == "CLOSED" {
         "Closed without a merge. Find out why before you open another one."
     } else if pr["draft"] == true {
