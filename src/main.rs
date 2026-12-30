@@ -618,7 +618,8 @@ async fn serve(db: LastDbClient, args: &[String]) -> Result<(), Box<dyn std::err
     };
     // With `--port 0` the system picks the port.
     let port = listener.local_addr()?.port();
-    let _ = std::fs::write(&pid_file, format!("{}\n", std::process::id()));
+    // Do not write the legacy PID path: its existing contents and identity are
+    // untrusted. The process-lifetime lock coordinates cooperating servers.
     if db.has_own_database() {
         if let Err(e) = db.place_schemas().await {
             // The company works on with the schemas that are there; a new one comes later.
