@@ -16,7 +16,7 @@ const QUIET_SECS: u64 = 48 * 3600;
 const DEPENDENCY_BOTS: [&str; 3] = ["dependabot", "renovate", "mend-bolt-for-github"];
 /// The most worktrees whose merged pull request `work` looks up in one call.
 const MAX_MERGED_LOOKUPS: usize = 8;
-/// The most open pull requests whose description `work` reads in one call to see whose they are.
+/// The most open pull requests whose first description `work` reads in one call to see whose they are.
 const MAX_OPENER_LOOKUPS: usize = 8;
 /// Git writes a worktree's files this close to the time it gives the commit.
 const SAME_COMMIT_SECS: f64 = 3.0;
@@ -111,12 +111,10 @@ fn above(agents: &[company::Agent], agent: &str) -> Vec<String> {
 }
 
 /// The agent that answers for an open pull request, or none when nobody here opened it or
-/// GitHub does not say. The last line of the description names the agent that opened it; when
+/// GitHub does not say. The last line of the first description names the agent that opened it; when
 /// that one has left, its pull requests belong to the nearest agent above it that is still here.
 async fn answers_for(agents: &[company::Agent], repo: &str, number: u64) -> Option<String> {
-    let args = json!({"path": format!("repos/{repo}/pulls/{number}")});
-    let pull = crate::github::read(&args).await.ok()?;
-    let mark = pull["body"].as_str()?.trim_end().lines().last()?.trim();
+    let mark = crate::github::opener_mark(repo, number).await.ok()??;
     let mut agent = agents
         .iter()
         .find(|a| crate::github::pull_mark(&a.id) == mark)?;

@@ -437,6 +437,6 @@ A pinned Codex model that OpenAI has retired no longer stops every Codex turn. W
 ## 0.24.11
 
 - `work` no longer counts a team's own pull request as someone in the way. A pull request that the agent opened, or that belongs to it because its author has left, is listed in `own_pull_requests` with `yours`; one that belongs to an agent above it has `covers_you`. The reply says to finish it instead of waiting for it. Before, the card for repairing a pull request waited for that same pull request, and other work of the same team on those files waited with it.
-- Other pull requests hold their files as before, and the ones opened in this company now name the agent they belong to. Whose it is comes from the hidden line that `github_open_pr` writes; without that line, or when GitHub does not answer, a pull request counts as someone else's.
+- Other pull requests hold their files as before, and the ones opened in this company now name the agent they belong to. Whose it is comes from the hidden line that `github_open_pr` writes, read from the first description as `github_close_pr` does, so a later edit changes nothing; without that line, or when GitHub does not answer, a pull request counts as someone else's.
 - The iOS update workflow reads versioned Swift package pins.
 - No schema, key, stored data format, access grant or dependency changes.

@@ -974,6 +974,51 @@ pub async fn merge(args: &Value) -> Result<Value, LastDbError> {
     }))
 }
 
+/// The last line of the description with which a pull request was opened. `pull_mark` of an agent
+/// equals it when that agent opened it. A later edit can remove or add a mark, so only the first
+/// description counts: GitHub's oldest content edit holds it, or the current one when there are
+/// no edits. None when GitHub cannot supply a complete record.
+pub async fn opener_mark(repo: &str, number: u64) -> Result<Option<String>, LastDbError> {
+    let token = token().await?;
+    let (owner, name) = repo.split_once('/').unwrap_or((repo, ""));
+    let history = gh_json(
+        &token,
+        &["api", "graphql", "--input", "-"],
+        Some(json!({"query": "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){body includesCreatedEdit userContentEdits(last:1){totalCount pageInfo{hasNextPage} nodes{diff deletedAt}}}}}",
+            "variables": {"owner": owner, "name": name, "number": number}})),
+    )
+    .await?;
+    let pull = &history["data"]["repository"]["pullRequest"];
+    let edits = &pull["userContentEdits"];
+    let errors_clear = history
+        .get("errors")
+        .is_none_or(|errors| errors.as_array().is_some_and(|errors| errors.is_empty()));
+    let original = match (errors_clear, edits["totalCount"].as_u64()) {
+        (true, Some(0))
+            if pull["includesCreatedEdit"] == false
+                && edits["pageInfo"]["hasNextPage"] == false
+                && edits["nodes"].as_array().is_some_and(Vec::is_empty) =>
+        {
+            pull["body"].as_str()
+        }
+        (true, Some(_))
+            if pull["includesCreatedEdit"] == true && edits["pageInfo"]["hasNextPage"] == false =>
+        {
+            edits["nodes"].as_array().and_then(|nodes| {
+                if nodes.len() == 1 && nodes[0].get("deletedAt").is_some_and(Value::is_null) {
+                    nodes[0]["diff"].as_str()
+                } else {
+                    None
+                }
+            })
+        }
+        _ => None,
+    };
+    Ok(original
+        .and_then(|body| body.trim_end().lines().last())
+        .map(|last| last.trim().to_string()))
+}
+
 /// `github_close_pr {repo, number, reason}`: close a pull request that one of the agents behind
 /// `team` opened. It never merges and never deletes the branch, so it can be opened again.
 pub async fn close_pr(team: &[String], args: &Value) -> Result<Value, LastDbError> {
@@ -993,47 +1038,9 @@ pub async fn close_pr(team: &[String], args: &Value) -> Result<Value, LastDbErro
     if pull["state"] == "closed" {
         return Ok(done("closed"));
     }
-    // A later body edit can remove the mark. GitHub's oldest content edit holds the
-    // original description; when there are no edits, the current body is the original.
-    // Fail closed if GitHub cannot supply a complete ownership record.
-    let (owner, name) = repo.split_once('/').expect("owner/name");
-    let history = gh_json(
-        &token,
-        &["api", "graphql", "--input", "-"],
-        Some(json!({"query": "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){includesCreatedEdit userContentEdits(last:1){totalCount pageInfo{hasNextPage} nodes{diff deletedAt}}}}}",
-            "variables": {"owner": owner, "name": name, "number": number}})),
-    )
-    .await?;
-    let history_pr = &history["data"]["repository"]["pullRequest"];
-    let edits = &history_pr["userContentEdits"];
-    let errors_clear = history
-        .get("errors")
-        .is_none_or(|errors| errors.as_array().is_some_and(|errors| errors.is_empty()));
-    let original = match (errors_clear, edits["totalCount"].as_u64()) {
-        (true, Some(0))
-            if history_pr["includesCreatedEdit"] == false
-                && edits["pageInfo"]["hasNextPage"] == false
-                && edits["nodes"].as_array().is_some_and(Vec::is_empty) =>
-        {
-            pull["body"].as_str()
-        }
-        (true, Some(_))
-            if history_pr["includesCreatedEdit"] == true
-                && edits["pageInfo"]["hasNextPage"] == false =>
-        {
-            edits["nodes"].as_array().and_then(|nodes| {
-                if nodes.len() == 1 && nodes[0].get("deletedAt").is_some_and(Value::is_null) {
-                    nodes[0]["diff"].as_str()
-                } else {
-                    None
-                }
-            })
-        }
-        _ => None,
-    };
-    let ours = original
-        .and_then(|body| body.trim_end().lines().last())
-        .is_some_and(|last| team.iter().any(|mark| mark == last.trim()));
+    let ours = opener_mark(&repo, number)
+        .await?
+        .is_some_and(|mark| team.contains(&mark));
     if !ours {
         return Err(error(
             403,
