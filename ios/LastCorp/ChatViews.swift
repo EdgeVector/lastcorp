@@ -44,6 +44,7 @@ struct ChatsView: View {
     @State private var reportHostID = UUID()
     @State private var showingFiles = false
     @State private var askingToConnectAgain = false
+    @State private var connectingAgain = false
 
     var body: some View {
         NavigationSplitView(columnVisibility: columns, preferredCompactColumn: narrowColumn) {
@@ -93,7 +94,11 @@ struct ChatsView: View {
             else { await model.openBoard(agentID) }
         }
         .connectAgainQuestion(isPresented: $askingToConnectAgain) {
-            Task { await model.connectAgain() }
+            connectingAgain = true
+            Task {
+                await model.connectAgain()
+                connectingAgain = false
+            }
         }
         .task {
             // Sync while the chats are on screen, more often during the first wait for the Mac.
@@ -409,7 +414,8 @@ struct ChatsView: View {
                         ConversationView(
                             thread: thread,
                             draft: draft(agentID),
-                            parentCoversConversation: showingFiles || composing,
+                            parentCoversConversation: showingFiles || composing
+                                || askingToConnectAgain || connectingAgain,
                             clock: clock,
                             onBack: showList
                         )

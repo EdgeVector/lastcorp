@@ -32,6 +32,8 @@ struct ConversationView: View {
     /// A file a message names, while it is open.
     @State private var openedFile: ChatFileEntry?
     @State private var askingToConnectAgain = false
+    @State private var connectingAgain = false
+    @State private var askedWebLink: URL?
 
     /// True while the newest message is in view. The conversation then stays there when the
     /// phone is folded or turned, the keyboard opens or a message arrives.
@@ -117,7 +119,8 @@ struct ConversationView: View {
 
     private var conversationVisible: Bool {
         !parentCoversConversation && !report.showingReport && !showingAbout
-            && openedFile == nil && scenePhase == .active
+            && openedFile == nil && !askingToConnectAgain && !connectingAgain
+            && askedWebLink == nil && scenePhase == .active
     }
 
     var body: some View {
@@ -190,7 +193,7 @@ struct ConversationView: View {
                 }
             }
             .defaultScrollAnchor(.bottom)
-            .webLinkGate()
+            .webLinkGate(askedLink: $askedWebLink)
             .overlay { placeholder }
             .simultaneousGesture(
                 DragGesture(minimumDistance: 1).onChanged { value in
@@ -242,7 +245,11 @@ struct ConversationView: View {
                 .reportEntry(screen: "File viewer", fromModal: true)
         }
         .connectAgainQuestion(isPresented: $askingToConnectAgain) {
-            Task { await model.connectAgain() }
+            connectingAgain = true
+            Task {
+                await model.connectAgain()
+                connectingAgain = false
+            }
         }
     }
 
