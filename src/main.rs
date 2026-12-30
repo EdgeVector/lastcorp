@@ -79,7 +79,7 @@ fn command_help(command: &str) -> Option<&'static str> {
         "publish-file" => "usage: lastcorp publish-file <name> < input\n\nSave a deliverable from standard input and print its link as JSON. Writes.",
         "agents" => "usage: lastcorp agents [--active] [--json]\n\nList the company as a table. Reads only.\n  --active  leave out the agents that left\n  --json    print every field as JSON",
         "inspect" => "usage: lastcorp inspect <id>\n\nOne agent with its latest notes and mail, as JSON. Reads only.",
-        "send" | "chat" => "usage: lastcorp send <id> <text> [--subject <s>]\n\nWrite to an agent. An agent that left comes back to work. Writes.",
+        "send" | "chat" => "usage: lastcorp send <id> <text> [--subject <s>]\n\nWrite to an agent. An agent that left comes back to work. Writes.\nPlace --subject before the id or after the text.\nUse --subject=<s> for subjects starting with a hyphen.\nA message of -- must be the final argument; put --subject before the id.",
         "board" => "usage: lastcorp board [<employee>] [--json]\n\nThe cards on an employee's board: Doing, Waiting, Next, and the newest finished ones. Without\nan employee, every board with cards. Reads only.\n  --json  print every field as JSON",
         "card" => "usage: lastcorp card <employee> \"<title>\"\n\nPut a card in Next on an employee's board and mail it the request. The title is one line of at\nmost 120 characters. The employee plans the work, or answers why it will not do it. Writes.",
         "projects" => "usage: lastcorp projects [<employee>] [--json]\n\nThe projects that an employee drives: in review, active, and the newest finished ones. Without\nan employee, everyone's. Reads only.\n  --json  print every field as JSON",
@@ -288,16 +288,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             print_json(json!({"agent": agent.view(), "notes": notes, "mail": mail}))
         }
         "send" | "chat" => {
-            let id = args
-                .get(1)
-                .ok_or("usage: lastcorp send <id> <text> [--subject <s>]")?;
-            let text = args
-                .get(2)
-                .ok_or("usage: lastcorp send <id> <text> [--subject <s>]")?;
-            let subject = flag(&args, "--subject").unwrap_or_default();
-            let (agent, _) = company::read_agent(&db, id).await?.ok_or("no such agent")?;
+            let (id, text, subject) = parse_send_args(&args[1..])?;
+            let (agent, _) = company::read_agent(&db, &id)
+                .await?
+                .ok_or("no such agent")?;
             if agent.state == company::LEFT {
-                company::update_agent(&db, id, |a| {
+                company::update_agent(&db, &id, |a| {
                     a.state = company::RESTING.into();
                     a.result = None;
                     Ok(())
@@ -309,7 +305,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 subject
             };
-            let m = company::send(&db, company::OWNER, id, "message", &subject, text).await?;
+            let m = company::send(&db, company::OWNER, &id, "message", &subject, &text).await?;
             print_json(json!({"sent": m, "to": id}))
         }
         "board" => {
@@ -442,6 +438,79 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
 fn flag(args: &[String], name: &str) -> Option<String> {
     args.windows(2).find(|w| w[0] == name).map(|w| w[1].clone())
+}
+
+/// Parse options before the id or after the message, preserving any message text.
+fn parse_send_args(args: &[String]) -> Result<(String, String, String), String> {
+    const USAGE: &str = "usage: lastcorp send <id> <text> [--subject <s>]";
+    let mut subject: Option<String> = None;
+    let mut positionals: Vec<String> = Vec::new();
+    let mut end_of_options = false;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if !end_of_options && positionals.len() == 1 && arg == "--" && args.get(i + 1).is_some() {
+            return Err(format!("ambiguous `--` after agent id; for a literal `--` message put --subject before the id; otherwise omit `--`\n{USAGE}"));
+        }
+        if !end_of_options && positionals.len() != 1 {
+            if arg == "--" {
+                end_of_options = true;
+                i += 1;
+                continue;
+            }
+            if arg == "--subject" {
+                if subject.is_some() {
+                    return Err(format!("--subject was passed more than once\n{USAGE}"));
+                }
+                let value = args
+                    .get(i + 1)
+                    .ok_or_else(|| format!("--subject needs a value\n{USAGE}"))?;
+                if value.starts_with('-') {
+                    return Err(format!("--subject needs a value; use --subject=<s> for values starting with `-`\n{USAGE}"));
+                }
+                subject = Some(value.clone());
+                i += 2;
+                continue;
+            }
+            if let Some(value) = arg.strip_prefix("--subject=") {
+                if subject.is_some() {
+                    return Err(format!("--subject was passed more than once\n{USAGE}"));
+                }
+                if value.is_empty() {
+                    return Err(format!("--subject needs a value\n{USAGE}"));
+                }
+                subject = Some(value.to_string());
+                i += 1;
+                continue;
+            }
+            if arg.starts_with("--") && positionals.len() != 1 {
+                return Err(format!("unknown flag `{arg}`\n{USAGE}"));
+            }
+        }
+        positionals.push(arg.clone());
+        i += 1;
+    }
+    match positionals.len() {
+        0 | 1 => return Err(USAGE.into()),
+        2 => {}
+        _ => {
+            return Err(format!(
+                "too many arguments: expected <id> and <text>\n{USAGE}"
+            ))
+        }
+    }
+    let id = positionals.remove(0);
+    let text = positionals.remove(0);
+    if id.starts_with('-') {
+        return Err(format!("agent id cannot start with `-`\n{USAGE}"));
+    }
+    if id.trim().is_empty() {
+        return Err(format!("agent id is empty\n{USAGE}"));
+    }
+    if text.trim().is_empty() {
+        return Err(format!("message text is empty\n{USAGE}"));
+    }
+    Ok((id, text, subject.unwrap_or_default()))
 }
 
 fn print_json(v: Value) -> Result<(), Box<dyn std::error::Error>> {
