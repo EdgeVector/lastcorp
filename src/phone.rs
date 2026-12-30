@@ -43,12 +43,17 @@ const SIDE_HEX: usize = 8;
 /// How long a code can be used.
 const CODE_LIFE: Duration = Duration::from_secs(300);
 /// How long the grant of a code lasts before its phone says hello. Removing a member only
-/// stops renewal, so this is what ends the access of a code that nobody used.
-const TRIAL_MINUTES: u64 = 10;
+/// stops renewal, so this is what ends the access of a code that nobody used. A phone's
+/// hello can take ten minutes to sync to this computer, which looks for new writers that
+/// seldom when it is idle, and one that comes after the trial is lost for good. So this is
+/// the longest trial that Devices gives and keeps on its list.
+const TRIAL_MINUTES: u64 = 60;
 const TRIAL_MS: u64 = TRIAL_MINUTES * 60 * 1000;
 /// A trial is not renewed in its last seconds: a renewal that is signed after the trial's
 /// end would be a new grant.
 const TRIAL_MARGIN_MS: u64 = 10 * 1000;
+/// How often a late hello is looked for, from the end of the code's life to the trial's end.
+const LATE_LOOK: Duration = Duration::from_secs(20);
 /// How long before the end of a trial the last look for a late hello is.
 const LAST_LOOK_MS: u64 = 30 * 1000;
 /// How long the grant of a phone that said hello is renewed.
@@ -247,19 +252,22 @@ impl Phones {
     /// After the life of code `id`: the page is told that the code ended. Runs whether or
     /// not a page asks for the state. The grant is not removed: it is a trial that ends by
     /// itself, and a removal would only make a hello that arrives a little late count for
-    /// nothing. A last look shortly before the trial ends renews the grant of such a phone
-    /// when no page asked meanwhile.
+    /// nothing. Until the trial ends it goes on looking, so that such a phone is kept soon
+    /// after its hello arrives, also when no page asks.
     async fn expire_later(self, id: u64, trial_ends_ms: u64) {
         tokio::time::sleep(CODE_LIFE).await;
         if !self.look(id, false).await {
             return;
         }
         let last_look = trial_ends_ms.saturating_sub(LAST_LOOK_MS);
-        tokio::time::sleep(Duration::from_millis(
-            last_look.saturating_sub(now_epoch_ms()),
-        ))
-        .await;
-        self.look(id, true).await;
+        loop {
+            let left = Duration::from_millis(last_look.saturating_sub(now_epoch_ms()));
+            tokio::time::sleep(left.min(LATE_LOOK)).await;
+            let last = now_epoch_ms() >= last_look;
+            if !self.look(id, last).await {
+                return;
+            }
+        }
     }
 
     /// Look for the hello of code `id` and settle the code: connected with a hello, else
@@ -383,18 +391,28 @@ impl Phones {
         Ok(members)
     }
 
-    /// At the start of this program: renew the grant of each phone that said hello while a
-    /// code waited that the program has forgotten.
+    /// From the start of this program: renew the grant of each phone that says hello for a
+    /// code that the program has forgotten. Such a hello can still be on its way, so this
+    /// looks until every trial from before the start has ended.
     pub async fn recover(&self) {
         if !self.0.separate {
             return;
         }
-        let flow = self.0.flow.lock().await;
-        if let Err(e) = self.members(&flow).await {
-            eprintln!(
-                "lastcorp: phone: the phones could not be read at the start ({})",
-                e.code
-            );
+        let until = now_epoch_ms() + TRIAL_MS;
+        loop {
+            {
+                let flow = self.0.flow.lock().await;
+                if let Err(e) = self.members(&flow).await {
+                    eprintln!(
+                        "lastcorp: phone: the phones could not be read after the start ({})",
+                        e.code
+                    );
+                }
+            }
+            if now_epoch_ms() >= until {
+                return;
+            }
+            tokio::time::sleep(LATE_LOOK).await;
         }
     }
 
