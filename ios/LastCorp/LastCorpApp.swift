@@ -55,6 +55,8 @@ final class AppModel: ObservableObject {
     /// True while a sync turn runs.
     @Published private(set) var busy = false
     @Published var chat = ChatState()
+    /// The selected employee’s published board, or why it cannot be shown.
+    @Published private(set) var boardState: BoardSnapshotState = .unavailable
     /// The files the agents created, as the index lists them.
     @Published private(set) var files = FileIndex()
     /// Agent id -> the messages of the conversation that is open or was open.
@@ -92,6 +94,8 @@ final class AppModel: ObservableObject {
     private var setupComplete = false
     private var helloPresent = false
     private var proofWritten = false
+    private var openBoardAgent: String?
+    private var boardGeneration = 0
     private var openAgent: String?
     private var nextConversationOpenGeneration = 0
     private var conversationOpenGenerations: [String: Int] = [:]
@@ -325,6 +329,9 @@ final class AppModel: ObservableObject {
         nodeKey = ""
         role = ""
         chat = ChatState()
+        boardGeneration += 1
+        openBoardAgent = nil
+        boardState = .unavailable
         conversations = [:]
         shown = [:]
         drafts = [:]
@@ -661,7 +668,38 @@ final class AppModel: ObservableObject {
             lastError = error.localizedDescription
             reloadOwed = true
         }
+        if let openBoardAgent { await loadBoard(openBoardAgent) }
         if let openAgent, !(await loadConversation(openAgent)) {
+            reloadOwed = true
+        }
+    }
+
+    /// Select a board and read it immediately. Sync turns refresh the selected board.
+    func openBoard(_ agentID: String) async {
+        boardGeneration += 1
+        openBoardAgent = agentID
+        boardState = .loading
+        await loadBoard(agentID)
+    }
+
+    func closeBoard(_ agentID: String) {
+        guard openBoardAgent == agentID else { return }
+        boardGeneration += 1
+        openBoardAgent = nil
+        boardState = .unavailable
+    }
+
+    private func loadBoard(_ agentID: String) async {
+        guard let database else { boardState = .unavailable; return }
+        boardGeneration += 1
+        let generation = boardGeneration
+        do {
+            let snapshot = try await BoardSnapshotStore.load(session: session, database: database, agentID: agentID)
+            guard self.database == database, openBoardAgent == agentID, boardGeneration == generation else { return }
+            boardState = snapshot.map(BoardSnapshotState.available) ?? .unavailable
+        } catch {
+            guard self.database == database, openBoardAgent == agentID, boardGeneration == generation else { return }
+            boardState = .error(error.localizedDescription)
             reloadOwed = true
         }
     }
@@ -902,6 +940,57 @@ enum Proof {
         fflush(stdout)
         if let url = documents()?.appendingPathComponent(file) {
             try? data.write(to: url, options: .atomic)
+        }
+    }
+}
+
+/// JSON values retain the publisher's board fields for the view without inventing defaults.
+indirect enum BoardJSON: Decodable, Equatable {
+    case object([String: BoardJSON]), array([BoardJSON]), string(String), number(Double), bool(Bool), null
+
+    init(from decoder: Decoder) throws {
+        let value = try decoder.singleValueContainer()
+        if value.decodeNil() { self = .null }
+        else if let v = try? value.decode(Bool.self) { self = .bool(v) }
+        else if let v = try? value.decode(Double.self) { self = .number(v) }
+        else if let v = try? value.decode(String.self) { self = .string(v) }
+        else if let v = try? value.decode([BoardJSON].self) { self = .array(v) }
+        else { self = .object(try value.decode([String: BoardJSON].self)) }
+    }
+}
+
+struct BoardSnapshot: Equatable {
+    let board: [String: BoardJSON]
+    let updatedAt: String
+}
+
+enum BoardSnapshotState: Equatable {
+    case loading, unavailable
+    case available(BoardSnapshot)
+    case error(String)
+}
+
+enum BoardSnapshotStore {
+    static func load(session: PhoneSession, database: String, agentID: String) async throws -> BoardSnapshot? {
+        try await session.run { node in
+            guard let record = try PhoneSession.fetch(
+                node, database: database, schema: "lastcorp/ChatBoard", hash: agentID, range: "board"
+            ) else { return nil }
+            let fields = Fields(json: record.json)
+            guard let json = fields.object["board_json"] as? String,
+                  let data = json.data(using: .utf8),
+                  let updatedAt = fields.object["updated_at"] as? String,
+                  ChatTime.parse(updatedAt) != nil else {
+                throw PhoneError("The board snapshot is invalid.")
+            }
+            let board = try JSONDecoder().decode([String: BoardJSON].self, from: data)
+            guard case .array = board["cards"],
+                  case .object(let awaited) = board["awaited"],
+                  case .array = awaited["cards"], case .array = awaited["projects"],
+                  case .array = board["projects"] else {
+                throw PhoneError("The board snapshot is invalid.")
+            }
+            return BoardSnapshot(board: board, updatedAt: updatedAt)
         }
     }
 }
