@@ -427,3 +427,16 @@ A pinned Codex model that OpenAI has retired no longer stops every Codex turn. W
 - An agent keeps the right to close its own pull request after somebody edits the description: the first description decides who opened it.
 - The iPhone app shows Chat and a read-only Board for each employee, and says that the Board is unavailable while the shared database has none. It uses LastDB Swift SDK 0.1.19 and shows how long the last scan took.
 - No key, stored data format or dependency changes.
+
+## 0.24.10
+
+- The owner server shuts its runtime down in the background if its serving future is cancelled, avoiding a synchronous runtime drop in an async context. This does not repair control socket cleanup.
+- Feature pushes are refused if the default branch does not exist. Publication runs warn when merged changes are missing from the next catalog version and include details in the annotation.
+- No schema, key, stored data format, access grant or dependency changes.
+
+## 0.24.11
+
+- `work` no longer counts a team's own pull request as someone in the way. A pull request that the agent opened, or that belongs to it because its author has left, is listed in `own_pull_requests` with `yours`; one that belongs to an agent above it has `covers_you`. The reply says to finish it instead of waiting for it. Before, the card for repairing a pull request waited for that same pull request, and other work of the same team on those files waited with it.
+- Other pull requests hold their files as before, and the ones opened in this company now name the agent they belong to. Whose it is comes from the hidden line that `github_open_pr` writes, read from the first description as `github_close_pr` does, so a later edit changes nothing; without that line, or when GitHub does not answer, a pull request counts as someone else's.
+- The iOS update workflow reads versioned Swift package pins.
+- No schema, key, stored data format, access grant or dependency changes.
