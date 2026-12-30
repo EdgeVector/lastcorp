@@ -655,8 +655,11 @@ final class AppModel: ObservableObject {
             if read != chat { chat = read }
             if counts != shown { shown = counts }
         } catch {
+            guard self.database == database else { return }
             lastError = error.localizedDescription
             reloadOwed = true
+            // Board snapshots can change even when the chat read fails.
+            if let openBoardAgent { await loadBoard(openBoardAgent) }
             return
         }
         reloadOwed = false
