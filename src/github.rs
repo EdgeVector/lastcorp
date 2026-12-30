@@ -434,7 +434,13 @@ pub async fn clone(desk: &Path, agent: &str, args: &Value) -> Result<Value, Last
             let origin = git(&target, &["remote".into(), "get-url".into(), "--all".into(), "origin".into()], None).await?;
             if !origin.ok { return Err(refused("git remote get-url", &origin)); }
             let urls: Vec<_> = origin.stdout.lines().collect();
-            if urls.len() != 1 || !urls[0].trim_end_matches(".git").eq_ignore_ascii_case(&format!("https://github.com/{repo}")) {
+            let matches_repo = |origin: &str| {
+                let origin = origin.strip_suffix(".git").unwrap_or(origin);
+                ["https://github.com/", "ssh://git@github.com/", "git@github.com:"]
+                    .iter()
+                    .any(|prefix| origin.eq_ignore_ascii_case(&format!("{prefix}{repo}")))
+            };
+            if urls.len() != 1 || !matches_repo(urls[0]) {
                 return Err(error(409, "origin_mismatch", "The existing origin does not match the requested GitHub repository"));
             }
             // Fetch by the remote name to retain its configured refspecs, tag and prune
