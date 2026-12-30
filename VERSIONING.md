@@ -425,5 +425,5 @@ A pinned Codex model that OpenAI has retired no longer stops every Codex turn. W
 - When someone is in the way, `work` now says that work that nobody touched for two days holds no files, and that nobody has to look for a custodian or ask for a handover. When GitHub does not answer, worktrees keep their files as before.
 - The manifest declares `ChatBoard`, one read-only Board snapshot for each employee in the database shared with the phone. It is a new schema in the same access grant; existing records are not changed.
 - An agent keeps the right to close its own pull request after somebody edits the description: the first description decides who opened it.
-- The iPhone app uses LastDB Swift SDK 0.1.19 and shows how long the last scan took.
+- The iPhone app shows Chat and a read-only Board for each employee, and says that the Board is unavailable while the shared database has none. It uses LastDB Swift SDK 0.1.19 and shows how long the last scan took.
 - No key, stored data format or dependency changes.
