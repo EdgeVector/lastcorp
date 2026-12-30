@@ -201,16 +201,17 @@ extension View {
 private struct ReportView: View {
     @EnvironmentObject private var report: ReportDraft
     @State private var confirmingDiscard = false
+    @State private var confirmingStartNew = false
 
     var body: some View {
         NavigationStack {
             Form {
-                if let candidate = report.pendingSnapshot {
+                if report.pendingSnapshot != nil {
                     Section("You have a draft") {
                         Text("Resume your draft or discard it and start a new report with the app state captured when you tapped Report or suggest.")
                         Button("Resume draft") { report.pendingSnapshot = nil }
                         Button("Discard draft and start new", role: .destructive) {
-                            report.startNew(snapshot: candidate)
+                            confirmingStartNew = true
                         }
                     }
                 } else {
@@ -232,14 +233,14 @@ private struct ReportView: View {
                         } else {
                             Text("App state removed")
                         }
-                        Text("Captured when this draft was started. No conversation or file contents are included.")
+                        Text("The captured app state contains no conversation or file contents. Anything you type in the report is separate.")
                             .font(.footnote)
                     }
                     Section {
                         Button("Discard draft", role: .destructive) { confirmingDiscard = true }
                     }
                     Section("Delivery unavailable") {
-                        Text("Sending is unavailable until a private delivery path is ready. Closing keeps your draft in memory while the app is open so you can resume it. It is lost when the app closes.")
+                        Text("Sending is unavailable until a private delivery path is ready. Your draft is kept only in memory. It is lost if the app closes or the system removes it from memory, including while it is in the background.")
                         Button("Send report") {}
                             .disabled(true)
                             .accessibilityHint("Sending is not available yet.")
@@ -251,6 +252,16 @@ private struct ReportView: View {
                 Button("Cancel", role: .cancel) {}
             } message: {
                 Text("Your draft and its captured app state will be cleared from the app.")
+            }
+            .confirmationDialog("Discard this draft and start a new report?", isPresented: $confirmingStartNew, titleVisibility: .visible) {
+                Button("Discard draft and start new", role: .destructive) {
+                    if let candidate = report.pendingSnapshot {
+                        report.startNew(snapshot: candidate)
+                    }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Your draft text and its captured app state will be cleared.")
             }
             .interactiveDismissDisabled()
             .navigationTitle("Report or suggest")
