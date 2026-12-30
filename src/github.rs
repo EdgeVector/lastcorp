@@ -816,7 +816,7 @@ pub async fn pull_files(repo: &str, number: u64) -> Result<Vec<String>, LastDbEr
 pub async fn open_pulls(repo: &str) -> Result<Vec<Value>, LastDbError> {
     let token = token().await?;
     let (owner, name) = repo.split_once('/').unwrap_or((repo, ""));
-    let query = "query($owner:String!,$name:String!){repository(owner:$owner,name:$name){pullRequests(states:OPEN,first:PULLS_PAGE,orderBy:{field:UPDATED_AT,direction:DESC}){nodes{number title isDraft headRefName updatedAt author{login} files(first:100){totalCount nodes{path}}}}}}";
+    let query = "query($owner:String!,$name:String!){repository(owner:$owner,name:$name){pullRequests(states:OPEN,first:PULLS_PAGE,orderBy:{field:UPDATED_AT,direction:DESC}){nodes{number title isDraft headRefName updatedAt author{login __typename} files(first:100){totalCount nodes{path}}}}}}";
     let reply = gh_json(
         &token,
         &[
@@ -839,6 +839,53 @@ pub async fn open_pulls(repo: &str) -> Result<Vec<Value>, LastDbError> {
         .as_array()
         .cloned()
         .ok_or_else(|| error(502, "github_reply", "GitHub sent no list of pull requests"))
+}
+
+/// The last merged pull request of each branch: its number and when it was merged. A branch
+/// of a fork can have the same name, so only branches of the repository itself count.
+pub async fn merged_from(
+    repo: &str,
+    branches: &[String],
+) -> Result<Vec<(String, u64, u64)>, LastDbError> {
+    let token = token().await?;
+    let (owner, name) = repo.split_once('/').unwrap_or((repo, ""));
+    let mut merged = Vec::new();
+    for branch in branches {
+        let query = "query($owner:String!,$name:String!,$branch:String!){repository(owner:$owner,name:$name){pullRequests(states:MERGED,headRefName:$branch,first:10,orderBy:{field:UPDATED_AT,direction:DESC}){nodes{number mergedAt isCrossRepository}}}}";
+        let reply = gh_json(
+            &token,
+            &[
+                "api",
+                "graphql",
+                "-f",
+                &format!("query={query}"),
+                "-f",
+                &format!("owner={owner}"),
+                "-f",
+                &format!("name={name}"),
+                "-f",
+                &format!("branch={branch}"),
+            ],
+            None,
+        )
+        .await?;
+        let last = reply["data"]["repository"]["pullRequests"]["nodes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|p| p["isCrossRepository"].as_bool() == Some(false))
+            .filter_map(|p| {
+                let at = p["mergedAt"]
+                    .as_str()
+                    .and_then(crate::time_util::parse_rfc3339_secs)?;
+                Some((p["number"].as_u64()?, at))
+            })
+            .max_by_key(|(_, at)| *at);
+        if let Some((number, at)) = last {
+            merged.push((branch.clone(), number, at));
+        }
+    }
+    Ok(merged)
 }
 
 /// `github_pr {repo, number}`: state, mergeability, checks, latest reviews and comments.

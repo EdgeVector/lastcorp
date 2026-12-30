@@ -11,6 +11,11 @@ use std::path::PathBuf;
 const SITUATIONS: &str = "situations";
 /// An open pull request that nobody touched for this long does not hold its files.
 const QUIET_SECS: u64 = 48 * 3600;
+/// Programs that open pull requests to update dependencies. Nobody works on such a pull
+/// request, and it renews itself after every change to the main branch.
+const DEPENDENCY_BOTS: [&str; 3] = ["dependabot", "renovate", "mend-bolt-for-github"];
+/// The most worktrees whose merged pull request `work` looks up in one call.
+const MAX_MERGED_LOOKUPS: usize = 8;
 const MAX_PATHS: usize = 40;
 const MAX_FILES: usize = 25;
 
@@ -242,6 +247,52 @@ fn unread(what: &str, e: LastDbError) -> Value {
     json!({"not_read": format!("{what}: {} ({})", e.message, e.code)})
 }
 
+fn dependency_bot(pull: &Value) -> bool {
+    let author = &pull["author"];
+    author["__typename"].as_str() == Some("Bot")
+        && author["login"]
+            .as_str()
+            .is_some_and(|login| DEPENDENCY_BOTS.contains(&login))
+}
+
+/// The worktrees, by branch, that hold wanted files but whose pull request was merged after
+/// Git last touched them: that work is on the main branch. The program that lists worktrees
+/// asks no GitHub, and after a squash merge Git itself still calls the branch unmerged.
+async fn merged_worktrees(repo: &str, machine: &Value, wanted: &[String]) -> Vec<(String, u64)> {
+    if wanted.is_empty() {
+        return Vec::new();
+    }
+    let mut trees: Vec<(String, f64)> = Vec::new();
+    for tree in machine["worktrees"].as_array().into_iter().flatten() {
+        let (Some(branch), Some(touched)) = (tree["branch"].as_str(), tree["touched"].as_f64())
+        else {
+            continue;
+        };
+        if !relevant(&strings(&tree["files"]), wanted).is_empty() {
+            trees.push((branch.to_string(), touched));
+        }
+    }
+    trees.truncate(MAX_MERGED_LOOKUPS);
+    if trees.is_empty() {
+        return Vec::new();
+    }
+    let branches: Vec<String> = trees.iter().map(|(branch, _)| branch.clone()).collect();
+    // Without an answer every worktree keeps its files, as before.
+    let merged = crate::github::merged_from(repo, &branches)
+        .await
+        .unwrap_or_default();
+    merged
+        .into_iter()
+        .filter(|(branch, _, at)| {
+            trees
+                .iter()
+                .filter(|(name, _)| name == branch)
+                .all(|(_, touched)| *touched < *at as f64)
+        })
+        .map(|(branch, number, _)| (branch, number))
+        .collect()
+}
+
 /// `work {repo, paths?}`.
 pub async fn look(db: &LastDbClient, agent: &str, args: &Value) -> Result<Value, LastDbError> {
     let repo = crate::github::repository(args)?;
@@ -290,6 +341,7 @@ pub async fn look(db: &LastDbClient, agent: &str, args: &Value) -> Result<Value,
                     "paths": files, "minutes_left": left.saturating_sub(now) / 60}),
                 );
             }
+            let merged = merged_worktrees(&repo, &reply, &wanted).await;
             let mut worktrees = Vec::new();
             for tree in reply["worktrees"].as_array().into_iter().flatten() {
                 let all = strings(&tree["files"]);
@@ -302,9 +354,10 @@ pub async fn look(db: &LastDbClient, agent: &str, args: &Value) -> Result<Value,
                     .as_str()
                     .or(tree["name"].as_str())
                     .unwrap_or("unnamed");
+                let merged_in = merged.iter().find(|(b, _)| b == name).map(|(_, n)| *n);
                 if files.is_empty() {
                     not_read.push(format!("all files of the worktree with branch {name}"));
-                } else if !wanted.is_empty() {
+                } else if !wanted.is_empty() && merged_in.is_none() {
                     in_the_way.push(format!(
                         "unfinished work on this machine, branch {name}, changes {}",
                         short(&files)
@@ -314,7 +367,7 @@ pub async fn look(db: &LastDbClient, agent: &str, args: &Value) -> Result<Value,
                 worktrees.push(
                     json!({"branch": name, "files": &files[..files.len().min(MAX_FILES)],
                     "file_count": files.len(), "hours_ago": now.saturating_sub(touched) / 3600,
-                    "list_is_cut": cut}),
+                    "list_is_cut": cut, "merged_in": merged_in}),
                 );
             }
             if reply["unreadable"]
@@ -371,14 +424,16 @@ pub async fn look(db: &LastDbClient, agent: &str, args: &Value) -> Result<Value,
                 if files.is_empty() && !cut && !wanted.is_empty() {
                     continue;
                 }
-                if !files.is_empty() && !wanted.is_empty() && quiet < QUIET_SECS {
+                let bot = dependency_bot(pull);
+                if !files.is_empty() && !wanted.is_empty() && quiet < QUIET_SECS && !bot {
                     in_the_way.push(format!("pull request #{number} changes {}", short(&files)));
                 }
                 rows.push(
                     json!({"number": number, "title": pull["title"], "branch": pull["headRefName"],
                     "author": pull["author"]["login"], "draft": pull["isDraft"],
                     "files": &files[..files.len().min(MAX_FILES)], "file_count": count,
-                    "list_is_cut": cut, "last_change_hours_ago": quiet / 3600}),
+                    "list_is_cut": cut, "last_change_hours_ago": quiet / 3600,
+                    "dependency_bot": bot}),
                 );
             }
             json!(rows)
@@ -388,11 +443,11 @@ pub async fn look(db: &LastDbClient, agent: &str, args: &Value) -> Result<Value,
     let next = if wanted.is_empty() {
         "Pick your piece, then call `work` again with the `paths` it changes."
     } else if !in_the_way.is_empty() {
-        "Someone is working on these files. Leave them alone: take another piece, or narrow yours to files that are free. Look again when they are done."
+        "Someone is working on these files. Leave them alone: take another piece, or narrow yours to files that are free. Look again when they are done, or after two days: work that nobody touched for that long holds no files. Do not look for a custodian or ask for a handover."
     } else if !not_read.is_empty() {
         "Nothing is in the way in what could be read. Try once more in a minute for the rest. If it still fails, do not wait for it: go on, with a claim if that works, and name the part you could not check in the pull request."
     } else {
-        "Nobody is working on these files. If no item in `situation` speaks against it, `claim` them and start; nobody has to confirm that. An older open pull request in the list does not hold its files: read it first, leave its branch alone, and say in yours how they relate."
+        "Nobody is working on these files. If no item in `situation` speaks against it, `claim` them and start; nobody has to confirm that. A worktree with `merged_in` is finished work, and an older open pull request or one of a `dependency_bot` does not hold its files: read it first, leave its branch alone, and say in yours how they relate."
     };
     Ok(
         json!({"repo": repo, "paths": wanted, "in_the_way": in_the_way, "not_read": not_read,
