@@ -17,7 +17,10 @@ const LOOKUP_LIFE: Duration = Duration::from_secs(2 * 60 * 60);
 const OWNER_DECIDES: [(&str, &str); 6] = [
     ("spend", "spends money"),
     ("public", "is public or reaches people outside"),
-    ("commitment", "is a contract or legal commitment"),
+    (
+        "commitment",
+        "is a contract or legal commitment to someone outside the company",
+    ),
     (
         "irreversible",
         "cannot be undone, deletes data or changes a live service",
@@ -25,6 +28,9 @@ const OWNER_DECIDES: [(&str, &str); 6] = [
     ("against_decision", "goes against a decision of the owner"),
     ("goal", "changes what the company aims at"),
 ];
+
+/// What agents asked the owner about although it is theirs, said where a question starts.
+const OWN_WORK: &str = "Your team's own pull requests, branches, cards and helpers never need the owner: update, close and replace them yourself. Closing a pull request with `github_close_pr` keeps its branch and can be undone.";
 
 struct Lookup {
     agent: String,
@@ -97,7 +103,7 @@ pub async fn ask_owner(
         return Err(error(
             400,
             "yours_to_decide",
-            format!("`needs` says why only the owner can decide this: {}. If none fits, decide it yourself, record the decision as yours and go on.", list.join(", ")),
+            format!("`needs` says why only the owner can decide this: {}. If none fits, decide it yourself, record the decision as yours and go on. {OWN_WORK}", list.join(", ")),
         ));
     };
     let mut lookups = rt.lookups.0.lock().await;
@@ -216,6 +222,7 @@ pub async fn ask_owner(
     );
     Ok(json!({
         "sent": false,
+        "yours": OWN_WORK,
         "lookup": id,
         "found": found,
         "problems": problems,
