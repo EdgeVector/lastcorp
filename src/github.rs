@@ -87,6 +87,23 @@ pub struct Output {
     pub stderr: String,
 }
 
+// This bounds ordinary Git helpers to the command's lifetime. It is not a sandbox:
+// a same-user process can escape the group or race desk path checks.
+#[cfg(unix)]
+struct CommandGroup(Option<libc::pid_t>);
+
+#[cfg(unix)]
+impl Drop for CommandGroup {
+    fn drop(&mut self) {
+        if let Some(group) = self.0 {
+            // The child remains unreaped while this guard is armed, preventing PID reuse.
+            unsafe {
+                libc::kill(-group, libc::SIGKILL);
+            }
+        }
+    }
+}
+
 pub(crate) async fn run(
     program: &Path,
     args: &[String],
@@ -119,6 +136,11 @@ pub(crate) async fn run(
     if let Some(token) = token {
         command.env("GH_TOKEN", token);
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.as_std_mut().process_group(0);
+    }
     let mut child = command.spawn().map_err(|e| {
         error(
             503,
@@ -126,6 +148,8 @@ pub(crate) async fn run(
             format!("{} could not start: {e}", program.display()),
         )
     })?;
+    #[cfg(unix)]
+    let mut group = CommandGroup(child.id().map(|id| id as libc::pid_t));
     let mut stdin = child.stdin.take();
     let mut stdout = child.stdout.take().expect("piped stdout");
     let mut stderr = child.stderr.take().expect("piped stderr");
@@ -149,7 +173,14 @@ pub(crate) async fn run(
         buf
     };
     let all = async {
-        let (_, out, err, status) = tokio::join!(feed, read_out, read_err, child.wait());
+        // Drain pipes before reaping the group leader: on timeout or cancellation the
+        // guard can still signal its group without risking a recycled process ID.
+        let (_, out, err) = tokio::join!(feed, read_out, read_err);
+        let status = child.wait().await;
+        #[cfg(unix)]
+        {
+            group.0 = None;
+        }
         (out, err, status)
     };
     let (out, err, status) = tokio::time::timeout(Duration::from_secs(timeout), all)
@@ -396,8 +427,26 @@ pub async fn clone(desk: &Path, agent: &str, args: &Value) -> Result<Value, Last
     let token = token().await?;
     let name = repo.split('/').nth(1).unwrap_or("repo").to_string();
     std::fs::create_dir_all(desk).map_err(|e| error(500, "desk", e.to_string()))?;
-    let desk = desk.canonicalize().map_err(|e| error(500, "desk", e.to_string()))?;
+    let desk = desk
+        .canonicalize()
+        .map_err(|e| error(500, "desk", e.to_string()))?;
     let target = desk.join(&name);
+    // Reject symlinks, including dangling ones, before any Git command can use the
+    // target. This check does not protect against concurrent same-user path swaps.
+    match std::fs::symlink_metadata(&target) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(error(
+                403,
+                "outside_desk",
+                "Clone target must not be a symlink",
+            ));
+        }
+        Ok(_) => {
+            inside(&desk, &target.to_string_lossy())?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(error(500, "desk", e.to_string())),
+    }
     let url = format!("https://github.com/{repo}.git");
     let scratch =
         std::env::temp_dir().join(format!("lastcorp-clone-{}", uuid::Uuid::new_v4().simple()));
