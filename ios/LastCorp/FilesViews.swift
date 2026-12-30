@@ -35,10 +35,12 @@ struct FilesView: View {
                             .ignoresSafeArea(edges: .bottom)
                     )
             }
+            .reportEntry(screen: "Files", fromModal: true)
             .background(Palette.charcoal.ignoresSafeArea())
             .toolbar(.hidden, for: .navigationBar)
             .navigationDestination(for: ChatFileEntry.self) { entry in
                 FileViewer(entry: entry, pushed: true)
+                    .reportEntry(screen: "File viewer", fromModal: true)
             }
         }
         .environment(\.colorScheme, .light)

@@ -47,11 +47,13 @@ struct ChatsView: View {
     var body: some View {
         NavigationSplitView(columnVisibility: columns, preferredCompactColumn: narrowColumn) {
             sidebar
+                .reportEntry(screen: "Chats")
                 .toolbar(.hidden, for: .navigationBar)
                 .toolbar(removing: .sidebarToggle)
                 .navigationSplitViewColumnWidth(min: 280, ideal: 360, max: 520)
         } detail: {
             detail
+                .reportEntry(screen: reportDetailScreen)
                 .toolbar(.hidden, for: .navigationBar)
         }
         .navigationSplitViewStyle(.balanced)
@@ -63,6 +65,7 @@ struct ChatsView: View {
             AgentPicker { agentID in
                 selectAgent(agentID)
             }
+            .reportEntry(screen: "Choose an agent", fromModal: true)
         }
         .fullScreenCover(isPresented: $showingFiles) {
             FilesView()
@@ -98,6 +101,18 @@ struct ChatsView: View {
                 try? await Task.sleep(nanoseconds: seconds * 1_000_000_000)
                 await model.refresh()
             }
+        }
+    }
+
+    private var reportDetailScreen: String {
+        guard let agentID = selection ?? (isWide ? nil : lastOpen),
+              model.chat.thread(agentID) != nil else { return "Select a conversation" }
+        guard employeeTab == .board else { return "Conversation" }
+        switch model.boardState {
+        case .loading: return "Employee board: loading"
+        case .unavailable: return "Employee board: unavailable"
+        case .error: return "Employee board: could not load"
+        case .available: return "Employee board"
         }
     }
 

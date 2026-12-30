@@ -223,9 +223,11 @@ struct ConversationView: View {
         }
         .sheet(isPresented: $showingAbout) {
             AboutAgentView(thread: thread)
+                .reportEntry(screen: "Conversation about", fromModal: true)
         }
         .fullScreenCover(item: $openedFile) { entry in
             FileViewer(entry: entry, pushed: false)
+                .reportEntry(screen: "File viewer", fromModal: true)
         }
         .connectAgainQuestion(isPresented: $askingToConnectAgain) {
             Task { await model.connectAgain() }

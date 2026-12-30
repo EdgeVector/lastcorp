@@ -81,11 +81,13 @@ struct WelcomeView: View {
                 intro
             }
         }
+        .reportEntry(screen: scanning ? "Scan pairing code" : "Welcome")
         .sheet(isPresented: $pasting) {
             PasteView { code in
                 pasting = false
                 submit(code)
             }
+            .reportEntry(screen: "Paste pairing code", fromModal: true)
         }
     }
 
