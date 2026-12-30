@@ -316,6 +316,7 @@ pub(crate) fn company_tool(arguments: &Value) -> String {
         "github_pr" => named("Checks pull requests in", "repo"),
         "github_push" => named("Pushes its work to", "repo"),
         "github_open_pr" => named("Opens a pull request in", "repo"),
+        "github_close_pr" => named("Closes a pull request in", "repo"),
         "github_merge" => named("Checks the disabled generic merge path in", "repo"),
         other => format!("Uses {}", other.replace('_', " ")),
     };

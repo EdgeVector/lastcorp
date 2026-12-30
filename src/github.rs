@@ -8,6 +8,7 @@
 use crate::company::error;
 use crate::lastdb::LastDbError;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -395,37 +396,46 @@ pub async fn clone(desk: &Path, agent: &str, args: &Value) -> Result<Value, Last
     let token = token().await?;
     let name = repo.split('/').nth(1).unwrap_or("repo").to_string();
     let target = desk.join(&name);
-    if target.exists() {
-        let out = git(
-            &target,
-            &["fetch".into(), "--prune".into(), "origin".into()],
-            Some(&token),
-        )
-        .await?;
-        if !out.ok {
-            return Err(refused("git fetch", &out));
-        }
-        return Ok(json!({"path": target, "repo": repo, "already_cloned": true, "fetched": true}));
-    }
     std::fs::create_dir_all(desk).map_err(|e| error(500, "desk", e.to_string()))?;
     let url = format!("https://github.com/{repo}.git");
-    let out = git(
-        desk,
-        &["clone".into(), "--quiet".into(), url, name.clone()],
-        Some(&token),
-    )
-    .await?;
-    if !out.ok {
-        return Err(refused("git clone", &out));
-    }
-    for (k, v) in [
-        ("user.name", format!("LastCorp {agent}")),
-        ("user.email", format!("{agent}@lastcorp.local")),
-    ] {
-        let _ = git(&target, &["config".into(), k.into(), v], None).await?;
-    }
-    Ok(json!({"path": target, "repo": repo, "cloned": true,
-        "next": "Before you change files here, check `work` with their paths and `claim` them. Work and commit in this directory, then call github_push with this path and a new branch."}))
+    let scratch =
+        std::env::temp_dir().join(format!("lastcorp-clone-{}", uuid::Uuid::new_v4().simple()));
+    #[cfg(unix)]
+    use std::os::unix::fs::DirBuilderExt;
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder
+        .create(&scratch)
+        .map_err(|e| error(500, "scratch", e.to_string()))?;
+    let result = async {
+        // Establish a clean repository before any authenticated Git invocation, even if
+        // the desk or a parent directory contains repository-controlled configuration.
+        let init = git(&scratch, &["init".into(), "--bare".into(), "--quiet".into(), "--template=".into(), ".".into()], None).await?;
+        if !init.ok { return Err(refused("git init", &init)); }
+        let mirror = scratch.join("mirror");
+        let out = git(&scratch, &["clone".into(), "--mirror".into(), "--quiet".into(), "--template=".into(), url.clone(), mirror.display().to_string()], Some(&token)).await?;
+        if !out.ok { return Err(refused("git clone", &out)); }
+        if target.exists() {
+            let out = git(&target, &["fetch".into(), "--prune".into(), mirror.display().to_string(), "+refs/heads/*:refs/remotes/origin/*".into()], None).await?;
+            if !out.ok { return Err(refused("git fetch", &out)); }
+            return Ok(json!({"path": target, "repo": repo, "already_cloned": true, "fetched": true}));
+        }
+        let out = git(&scratch, &["clone".into(), "--quiet".into(), "--no-hardlinks".into(), "--template=".into(), mirror.display().to_string(), target.display().to_string()], None).await?;
+        if !out.ok { return Err(refused("git clone", &out)); }
+        let out = git(&target, &["remote".into(), "set-url".into(), "origin".into(), url], None).await?;
+        if !out.ok { return Err(refused("git remote set-url", &out)); }
+        for (k, v) in [
+            ("user.name", format!("LastCorp {agent}")),
+            ("user.email", format!("{agent}@lastcorp.local")),
+        ] {
+            let _ = git(&target, &["config".into(), k.into(), v], None).await?;
+        }
+        Ok(json!({"path": target, "repo": repo, "cloned": true,
+            "next": "Before you change files here, check `work` with their paths and `claim` them. Work and commit in this directory, then call github_push with this path and a new branch."}))
+    }.await;
+    let _ = std::fs::remove_dir_all(&scratch);
+    result
 }
 
 /// `github_push {path, branch}`: push the committed branch from a clone in the desk. The push
@@ -510,12 +520,23 @@ pub async fn push(desk: &Path, args: &Value) -> Result<Value, LastDbError> {
     result
 }
 
+/// The last line of a pull request that `agent` opened: says to LastCorp whose it is, and to
+/// readers on GitHub no name of anyone in the company.
+pub fn pull_mark(agent: &str) -> String {
+    let hash = format!("{:x}", Sha256::digest(agent.as_bytes()));
+    format!("<!-- lastcorp-opened-by {} -->", &hash[..16])
+}
+
 /// `github_open_pr {repo, branch, title, body, base?, draft?}`.
-pub async fn open_pr(args: &Value) -> Result<Value, LastDbError> {
+pub async fn open_pr(me: &str, args: &Value) -> Result<Value, LastDbError> {
     let repo = repository(args)?;
     let branch = branch_name(args)?;
     let title = text(args, "title", 300)?;
-    let body = args["body"].as_str().unwrap_or("").to_string();
+    let body = format!(
+        "{}\n\n{}",
+        args["body"].as_str().unwrap_or("").trim_end(),
+        pull_mark(me)
+    );
     let token = token().await?;
     let base = match args["base"].as_str() {
         Some(b) if !b.trim().is_empty() => b.trim().to_string(),
@@ -732,6 +753,57 @@ pub async fn merge(args: &Value) -> Result<Value, LastDbError> {
         "reason": "The repository-generic merge operation is disabled because it cannot atomically enforce repository-specific authority and policy",
         "next": "Send accepted delivery to the repository's native integration owner",
     }))
+}
+
+/// `github_close_pr {repo, number, reason}`: close a pull request that one of the agents behind
+/// `team` opened. It never merges and never deletes the branch, so it can be opened again.
+pub async fn close_pr(team: &[String], args: &Value) -> Result<Value, LastDbError> {
+    let repo = repository(args)?;
+    let number = number(args)?;
+    let reason = text(args, "reason", 10_000)?;
+    let token = token().await?;
+    let path = format!("repos/{repo}/pulls/{number}");
+    let pull = gh_json(&token, &["api", &path], None).await?;
+    let done = |state: &str| {
+        json!({"repo": repo, "number": number, "url": pull["html_url"], "state": state,
+            "branch": pull["head"]["ref"], "head": pull["head"]["sha"]})
+    };
+    if pull["merged"] == true {
+        return Ok(done("merged"));
+    }
+    if pull["state"] == "closed" {
+        return Ok(done("closed"));
+    }
+    // Every pull request on this machine comes from the same GitHub account, so the account does
+    // not tell whose it is. Only the mark that `github_open_pr` leaves does.
+    let ours = pull["body"]
+        .as_str()
+        .and_then(|body| body.trim_end().lines().last())
+        .is_some_and(|last| team.iter().any(|mark| mark == last.trim()));
+    if !ours {
+        return Err(error(
+            403,
+            "not_your_pull_request",
+            "Neither you nor an agent under you opened this pull request with github_open_pr. Write to the agent or person whose work it is; if it is nobody's here, leave it open.",
+        ));
+    }
+    comment(&json!({"repo": repo, "number": number, "body": reason})).await?;
+    let closed = gh_json(
+        &token,
+        &["api", "-X", "PATCH", &path, "--input", "-"],
+        Some(json!({"state": "closed"})),
+    )
+    .await?;
+    if closed["state"] != "closed" {
+        return Err(error(
+            502,
+            "github_reply",
+            "GitHub did not confirm that the pull request is closed. Read it with github_pr.",
+        ));
+    }
+    let mut reply = done("closed");
+    reply["next"] = json!("The branch is kept. Put a replacement on a new branch, and say in it which pull request it replaces.");
+    Ok(reply)
 }
 
 /// `github_comment {repo, number, body}`.
