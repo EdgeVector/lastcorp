@@ -3,8 +3,8 @@
 //! token comes from the declared LastSecrets dependency and never reaches the agent.
 //!
 //! Merge planning is observational and non-authoritative. The generic merge operation always
-//! refuses without mutation and routes accepted delivery to the repository's native integration
-//! owner.
+//! refuses without mutation: merging happens outside the company, by the owner or the
+//! repository's own merge automation.
 use crate::company::error;
 use crate::lastdb::LastDbError;
 use serde_json::{json, Value};
@@ -866,9 +866,8 @@ pub async fn merge_plan(args: &Value) -> Result<Value, LastDbError> {
         "merged": false,
         "repo": snapshot["repo"],
         "number": snapshot["number"],
-        "code": "NATIVE_INTEGRATION_OWNER_REQUIRED",
-        "reason": "This generic read cannot establish repository-specific merge authority or a complete applicable-check inventory",
-        "next": "Send accepted delivery to the repository's native integration owner",
+        "code": "MERGED_OUTSIDE_COMPANY",
+        "reason": "A snapshot, not permission to merge: it may miss a check that has not reported yet. The owner or the repository's merge automation merges outside this company",
         "snapshot": snapshot,
     }))
 }
@@ -883,9 +882,8 @@ pub async fn merge(args: &Value) -> Result<Value, LastDbError> {
         "merged": false,
         "repo": repo,
         "number": number,
-        "code": "NATIVE_INTEGRATION_OWNER_REQUIRED",
-        "reason": "The repository-generic merge operation is disabled because it cannot atomically enforce repository-specific authority and policy",
-        "next": "Send accepted delivery to the repository's native integration owner",
+        "code": "MERGED_OUTSIDE_COMPANY",
+        "reason": "Agents do not merge. The owner or the repository's merge automation merges outside this company",
     }))
 }
 
