@@ -187,6 +187,8 @@ private struct WelcomeStep: View {
 /// The camera, the brackets and the hint. Without a camera, or without permission to use
 /// it, it explains and offers the paste path.
 private struct ScanView: View {
+    @EnvironmentObject private var report: ReportDraft
+
     enum Camera {
         case asking
         case allowed
@@ -248,13 +250,18 @@ private struct ScanView: View {
         }
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
-                Button(action: onClose) {
+                Button {
+                    guard !report.showingReport else { return }
+                    onClose()
+                } label: {
                     Image(systemName: "xmark")
                         .font(.body.weight(.semibold))
                         .foregroundStyle(Palette.paper)
                         .frame(minWidth: 44, minHeight: 44)
                 }
                 .accessibilityLabel("Close the scanner")
+                .disabled(report.showingReport)
+                .accessibilityHidden(report.showingReport)
             }
         }
         .task { await askForCamera() }
