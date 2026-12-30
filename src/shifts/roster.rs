@@ -244,6 +244,7 @@ impl Runtime {
         }
         if boards {
             self.sidebar.invalidate_boards();
+            self.chat.note_boards();
         }
         let next_cursor = Some((reply.id, reply.through));
         if reload {
