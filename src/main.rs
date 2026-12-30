@@ -137,6 +137,11 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
     let result = runtime.block_on(run());
     // A stuck blocking operation must not prevent the supervisor from restarting us.
     runtime.shutdown_timeout(std::time::Duration::from_secs(5));
+    // The lock stays in the static guard until the OS terminates the process,
+    // including blocking work that outlives the runtime shutdown timeout.
+    if let Some(pid) = SERVE_PID.get() {
+        pid.remove_pid_file();
+    }
     result
 }
 
@@ -545,6 +550,9 @@ fn pid_file() -> std::path::PathBuf {
     }
 }
 
+// Static ownership keeps the lock until process exit, even if runtime workers outlive shutdown.
+static SERVE_PID: std::sync::OnceLock<ServePid> = std::sync::OnceLock::new();
+
 // A persistent lock file serializes PID ownership even while the PID file is removed.
 struct ServePid {
     path: std::path::PathBuf,
@@ -555,6 +563,9 @@ struct ServePid {
 impl ServePid {
     fn acquire(path: std::path::PathBuf) -> Result<Self, Box<dyn std::error::Error>> {
         use std::os::fd::AsRawFd;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
         let lock_path = path.with_extension("pid.lock");
         let lock = std::fs::OpenOptions::new()
             .create(true)
@@ -563,6 +574,13 @@ impl ServePid {
             .open(lock_path)?;
         // SAFETY: flock only operates on the open descriptor, retained for the guard's lifetime.
         if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            if let Ok(raw) = std::fs::read_to_string(&path) {
+                if let Ok(pid) = raw.trim().parse::<u32>() {
+                    if pid > 0 {
+                        return Err(format!("lastcorp serve already runs as PID {pid}").into());
+                    }
+                }
+            }
             return Err("lastcorp serve is already running".into());
         }
         if let Ok(raw) = std::fs::read_to_string(&path) {
@@ -590,8 +608,8 @@ impl ServePid {
     }
 }
 
-impl Drop for ServePid {
-    fn drop(&mut self) {
+impl ServePid {
+    fn remove_pid_file(&self) {
         use std::os::unix::fs::MetadataExt;
         if let Ok(meta) = std::fs::symlink_metadata(&self.path) {
             if meta.file_type().is_file()
@@ -606,7 +624,10 @@ impl Drop for ServePid {
 }
 
 async fn serve(db: LastDbClient, args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    let _pid = ServePid::acquire(pid_file())?;
+    let pid = ServePid::acquire(pid_file())?;
+    SERVE_PID
+        .set(pid)
+        .map_err(|_| "serve PID already initialized")?;
     let port = flag(args, "--port")
         .or_else(|| env::var("LAST_CORP_PORT").ok())
         .and_then(|s| s.parse::<u16>().ok())
