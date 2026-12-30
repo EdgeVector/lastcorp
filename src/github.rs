@@ -311,8 +311,8 @@ pub(crate) async fn feedback_token() -> Option<String> {
     token().await.ok()
 }
 
-/// File an issue in `repo`, trying each label list in `label_sets` from richest to plainest so
-/// missing repository labels or restricted label permissions never drop a report.
+/// File one issue using the preferred label set. An unsuccessful or interrupted POST may
+/// already have created the issue, so do not retry it with another label set.
 pub(crate) async fn create_issue(
     token: &str,
     repo: &str,
@@ -321,49 +321,35 @@ pub(crate) async fn create_issue(
     label_sets: &[&[&str]],
 ) -> Result<Value, LastDbError> {
     let path = format!("repos/{repo}/issues");
-    let sets: &[&[&str]] = if label_sets.is_empty() {
-        &[&[]]
+    let labels = label_sets.first().copied().unwrap_or_default();
+    let payload = if labels.is_empty() {
+        json!({"title": title, "body": body})
     } else {
-        label_sets
+        json!({"title": title, "body": body, "labels": labels})
     };
-    let mut last_err = None;
-    for (idx, labels) in sets.iter().enumerate() {
-        let payload = if labels.is_empty() {
-            json!({"title": title, "body": body})
-        } else {
-            json!({"title": title, "body": body, "labels": labels})
-        };
-        let out = gh(
-            token,
-            &["api", &path, "--method", "POST", "--input", "-"],
-            Some(payload),
-        )
-        .await?;
-        if out.ok {
-            if out.stdout.trim().is_empty() {
-                return Ok(Value::Null);
-            }
-            return serde_json::from_str(&out.stdout)
-                .map_err(|_| error(502, "github_reply", "GitHub returned invalid JSON"));
+    let out = gh(
+        token,
+        &["api", &path, "--method", "POST", "--input", "-"],
+        Some(payload),
+    )
+    .await?;
+    if out.ok {
+        if out.stdout.trim().is_empty() {
+            return Ok(Value::Null);
         }
-        let combined = format!("{}\n{}", out.stderr, out.stdout).to_ascii_lowercase();
-        let fatal_non_label = combined.contains("http 401")
-            || combined.contains("bad credentials")
-            || combined.contains("http 404")
-            || combined.contains("http 500")
-            || combined.contains("http 502")
-            || combined.contains("http 503")
-            || combined.contains("http 504");
-        last_err = Some(error(
-            502,
-            "github_refused",
-            out.stderr.trim().chars().take(400).collect::<String>(),
-        ));
-        if fatal_non_label || idx + 1 == sets.len() {
-            break;
-        }
+        return serde_json::from_str(&out.stdout)
+            .map_err(|_| error(502, "github_reply", "GitHub returned invalid JSON"));
     }
-    Err(last_err.unwrap_or_else(|| error(502, "github_refused", "GitHub refused the issue")))
+    let detail = out.stderr.trim();
+    Err(error(
+        502,
+        "github_refused",
+        if detail.is_empty() {
+            "GitHub issue creation failed; its outcome may be unknown".to_string()
+        } else {
+            detail.chars().take(400).collect::<String>()
+        },
+    ))
 }
 
 async fn gh(token: &str, args: &[&str], input: Option<Value>) -> Result<Output, LastDbError> {
@@ -974,6 +960,51 @@ pub async fn merge(args: &Value) -> Result<Value, LastDbError> {
     }))
 }
 
+/// The last line of the description with which a pull request was opened. `pull_mark` of an agent
+/// equals it when that agent opened it. A later edit can remove or add a mark, so only the first
+/// description counts: GitHub's oldest content edit holds it, or the current one when there are
+/// no edits. None when GitHub cannot supply a complete record.
+pub async fn opener_mark(repo: &str, number: u64) -> Result<Option<String>, LastDbError> {
+    let token = token().await?;
+    let (owner, name) = repo.split_once('/').unwrap_or((repo, ""));
+    let history = gh_json(
+        &token,
+        &["api", "graphql", "--input", "-"],
+        Some(json!({"query": "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){body includesCreatedEdit userContentEdits(last:1){totalCount pageInfo{hasNextPage} nodes{diff deletedAt}}}}}",
+            "variables": {"owner": owner, "name": name, "number": number}})),
+    )
+    .await?;
+    let pull = &history["data"]["repository"]["pullRequest"];
+    let edits = &pull["userContentEdits"];
+    let errors_clear = history
+        .get("errors")
+        .is_none_or(|errors| errors.as_array().is_some_and(|errors| errors.is_empty()));
+    let original = match (errors_clear, edits["totalCount"].as_u64()) {
+        (true, Some(0))
+            if pull["includesCreatedEdit"] == false
+                && edits["pageInfo"]["hasNextPage"] == false
+                && edits["nodes"].as_array().is_some_and(Vec::is_empty) =>
+        {
+            pull["body"].as_str()
+        }
+        (true, Some(_))
+            if pull["includesCreatedEdit"] == true && edits["pageInfo"]["hasNextPage"] == false =>
+        {
+            edits["nodes"].as_array().and_then(|nodes| {
+                if nodes.len() == 1 && nodes[0].get("deletedAt").is_some_and(Value::is_null) {
+                    nodes[0]["diff"].as_str()
+                } else {
+                    None
+                }
+            })
+        }
+        _ => None,
+    };
+    Ok(original
+        .and_then(|body| body.trim_end().lines().last())
+        .map(|last| last.trim().to_string()))
+}
+
 /// `github_close_pr {repo, number, reason}`: close a pull request that one of the agents behind
 /// `team` opened. It never merges and never deletes the branch, so it can be opened again.
 pub async fn close_pr(team: &[String], args: &Value) -> Result<Value, LastDbError> {
@@ -993,47 +1024,9 @@ pub async fn close_pr(team: &[String], args: &Value) -> Result<Value, LastDbErro
     if pull["state"] == "closed" {
         return Ok(done("closed"));
     }
-    // A later body edit can remove the mark. GitHub's oldest content edit holds the
-    // original description; when there are no edits, the current body is the original.
-    // Fail closed if GitHub cannot supply a complete ownership record.
-    let (owner, name) = repo.split_once('/').expect("owner/name");
-    let history = gh_json(
-        &token,
-        &["api", "graphql", "--input", "-"],
-        Some(json!({"query": "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){includesCreatedEdit userContentEdits(last:1){totalCount pageInfo{hasNextPage} nodes{diff deletedAt}}}}}",
-            "variables": {"owner": owner, "name": name, "number": number}})),
-    )
-    .await?;
-    let history_pr = &history["data"]["repository"]["pullRequest"];
-    let edits = &history_pr["userContentEdits"];
-    let errors_clear = history
-        .get("errors")
-        .is_none_or(|errors| errors.as_array().is_some_and(|errors| errors.is_empty()));
-    let original = match (errors_clear, edits["totalCount"].as_u64()) {
-        (true, Some(0))
-            if history_pr["includesCreatedEdit"] == false
-                && edits["pageInfo"]["hasNextPage"] == false
-                && edits["nodes"].as_array().is_some_and(Vec::is_empty) =>
-        {
-            pull["body"].as_str()
-        }
-        (true, Some(_))
-            if history_pr["includesCreatedEdit"] == true
-                && edits["pageInfo"]["hasNextPage"] == false =>
-        {
-            edits["nodes"].as_array().and_then(|nodes| {
-                if nodes.len() == 1 && nodes[0].get("deletedAt").is_some_and(Value::is_null) {
-                    nodes[0]["diff"].as_str()
-                } else {
-                    None
-                }
-            })
-        }
-        _ => None,
-    };
-    let ours = original
-        .and_then(|body| body.trim_end().lines().last())
-        .is_some_and(|last| team.iter().any(|mark| mark == last.trim()));
+    let ours = opener_mark(&repo, number)
+        .await?
+        .is_some_and(|mark| team.contains(&mark));
     if !ours {
         return Err(error(
             403,
