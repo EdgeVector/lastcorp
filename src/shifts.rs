@@ -142,6 +142,13 @@ pub fn env_number(name: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
+pub(crate) fn tool_guide() -> String {
+    format!(
+        "{}\nFor send to the owner, include \"needs_answer\": false. Questions to the owner use ask_owner.",
+        crate::tools::GUIDE
+    )
+}
+
 impl Runtime {
     pub async fn start(db: LastDbClient, router: Arc<Router>) -> Result<Arc<Self>, LastDbError> {
         use std::os::unix::fs::PermissionsExt;
@@ -1254,7 +1261,7 @@ Apps you can call with the `app` tool: {apps}.\n\
             asking = DECIDE,
             reach = reach(),
             instructions = agent.instructions,
-            guide = crate::tools::GUIDE,
+            guide = tool_guide(),
             apps = if apps.is_empty() { "none".to_string() } else { apps.join(", ") },
             alarms = if alarms.is_empty() { "(none)\n".to_string() } else { alarms },
             notes = if note_text.is_empty() { "(none yet)\n".to_string() } else { note_text },
@@ -1450,7 +1457,7 @@ pub async fn tool_client(args: &[String]) -> Result<Value, LastDbError> {
         )
     })?;
     if operation == "help" || operation == "--help" {
-        return Ok(json!({"guide": crate::tools::GUIDE}));
+        return Ok(json!({"guide": tool_guide()}));
     }
     let mut bytes = Vec::new();
     tokio::io::stdin()
