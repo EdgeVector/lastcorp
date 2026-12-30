@@ -79,7 +79,7 @@ fn command_help(command: &str) -> Option<&'static str> {
         "publish-file" => "usage: lastcorp publish-file <name> < input\n\nSave a deliverable from standard input and print its link as JSON. Writes.",
         "agents" => "usage: lastcorp agents [--active] [--json]\n\nList the company as a table. Reads only.\n  --active  leave out the agents that left\n  --json    print every field as JSON",
         "inspect" => "usage: lastcorp inspect <id>\n\nOne agent with its latest notes and mail, as JSON. Reads only.",
-        "send" | "chat" => "usage: lastcorp send <id> <text> [--subject <s>]\n\nWrite to an agent. An agent that left comes back to work. Writes.",
+        "send" | "chat" => "usage: lastcorp send <id> <text> [--subject <s>]\n\nWrite to an agent. An agent that left comes back to work. Writes.\nUse -- before positional arguments to send text such as --subject.\nSubject values may also use --subject=<s>.",
         "board" => "usage: lastcorp board [<employee>] [--json]\n\nThe cards on an employee's board: Doing, Waiting, Next, and the newest finished ones. Without\nan employee, every board with cards. Reads only.\n  --json  print every field as JSON",
         "card" => "usage: lastcorp card <employee> \"<title>\"\n\nPut a card in Next on an employee's board and mail it the request. The title is one line of at\nmost 120 characters. The employee plans the work, or answers why it will not do it. Writes.",
         "projects" => "usage: lastcorp projects [<employee>] [--json]\n\nThe projects that an employee drives: in review, active, and the newest finished ones. Without\nan employee, everyone's. Reads only.\n  --json  print every field as JSON",
@@ -441,7 +441,7 @@ fn flag(args: &[String], name: &str) -> Option<String> {
 }
 
 /// Strict `lastcorp send|chat` parser: `--subject` anywhere before `--`, then exactly
-/// `<id>` and `<text>`. Unknown `--*` flags before `--` are errors.
+/// `<id>` and `<text>`. Unknown `--*` arguments can be message text after the id.
 fn parse_send_args(args: &[String]) -> Result<(String, String, String), String> {
     const USAGE: &str = "usage: lastcorp send <id> <text> [--subject <s>]";
     let mut subject: Option<String> = None;
@@ -463,9 +463,6 @@ fn parse_send_args(args: &[String]) -> Result<(String, String, String), String> 
                 let value = args
                     .get(i + 1)
                     .ok_or_else(|| format!("--subject needs a value\n{USAGE}"))?;
-                if value.starts_with("--") {
-                    return Err(format!("--subject value cannot start with --\n{USAGE}"));
-                }
                 subject = Some(value.clone());
                 i += 2;
                 continue;
@@ -474,14 +471,14 @@ fn parse_send_args(args: &[String]) -> Result<(String, String, String), String> 
                 if subject.is_some() {
                     return Err(format!("--subject was passed more than once\n{USAGE}"));
                 }
-                if value.is_empty() || value.starts_with("--") {
+                if value.is_empty() {
                     return Err(format!("--subject needs a value\n{USAGE}"));
                 }
                 subject = Some(value.to_string());
                 i += 1;
                 continue;
             }
-            if arg.starts_with("--") {
+            if arg.starts_with("--") && positionals.len() != 1 {
                 return Err(format!("unknown flag `{arg}`\n{USAGE}"));
             }
         }
