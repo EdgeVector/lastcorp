@@ -449,6 +449,9 @@ fn parse_send_args(args: &[String]) -> Result<(String, String, String), String> 
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
+        if !end_of_options && positionals.len() == 1 && arg == "--" && i + 1 < args.len() {
+            return Err(format!("ambiguous `--` after agent id; put options before the id or after the text\n{USAGE}"));
+        }
         if !end_of_options && positionals.len() != 1 {
             if arg == "--" {
                 end_of_options = true;
