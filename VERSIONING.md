@@ -403,3 +403,9 @@ A pinned Codex model that OpenAI has retired no longer stops every Codex turn. W
 - New tool `github_close_pr`: an agent closes a pull request that it, or an agent under it, opened with `github_open_pr`. That tool now ends the description with a hidden line that says which agent opened it, as a hash. Pull requests without that line are refused, so older ones and those of other people and tools stay as they are. The reason goes on the pull request as a comment, and the branch stays. Before, agents had no way to close one and asked the owner.
 - `ask_owner` says that the team's own pull requests, branches, cards and helpers are not questions for the owner, and that a commitment means one to someone outside the company.
 - Merging stays refused. No schema, key, stored data format, access grant or dependency changes.
+
+## 0.24.7
+
+- A phone that connected no longer loses its access some minutes later. The first access of a code lasts 60 minutes instead of 10, and LastCorp looks for the phone's hello every 20 seconds until it ends, also after a restart. An idle LastDB looks for new writers of a database every 10 minutes, so a hello could arrive just after a first access of 10 minutes had ended, and the phone was then never kept.
+- The page still shows a code for 5 minutes. A code that no phone used gives nothing after 60 minutes, and a new code still ends the one before it.
+- No schema, key, stored data format or dependency changes.
