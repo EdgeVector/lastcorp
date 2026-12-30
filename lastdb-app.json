@@ -83,7 +83,8 @@
       "lastcorp/ChatRoster",
       "lastcorp/ChatThread",
       "lastcorp/ChatMessage",
-      "lastcorp/ChatFile"
+      "lastcorp/ChatFile",
+      "lastcorp/ChatBoard"
     ],
     "write": [
       "lastcorp/AgentRegistry",
@@ -101,7 +102,8 @@
       "lastcorp/ChatRoster",
       "lastcorp/ChatThread",
       "lastcorp/ChatMessage",
-      "lastcorp/ChatFile"
+      "lastcorp/ChatFile",
+      "lastcorp/ChatBoard"
     ],
     "extensions": [
       "changes",
@@ -1190,6 +1192,29 @@
         "created_at": {
           "type": "string",
           "description": "File only: RFC 3339 UTC time the company saved the file.",
+          "version": 1
+        }
+      }
+    },
+    {
+      "name": "ChatBoard",
+      "descriptive_name": "Chat Board",
+      "purpose_statement": "One employee Board snapshot for the owner’s phone. Hash is the employee id and range is board. Published by the Mac.",
+      "record_keys": {
+        "primary": {
+          "kind": "hash_range",
+          "range_type": "string"
+        }
+      },
+      "fields": {
+        "board_json": {
+          "type": "string",
+          "description": "JSON object containing cards, awaited cards and projects, and projects.",
+          "version": 1
+        },
+        "updated_at": {
+          "type": "string",
+          "description": "RFC 3339 UTC timestamp of publication.",
           "version": 1
         }
       }
