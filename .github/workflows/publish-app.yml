@@ -171,16 +171,21 @@ jobs:
 
           safe_version = html.escape(version, quote=True)
           lines = [f'### Unpublished changes on next\n\nListed version: {safe_version}.\n']
+          warning = [f'Listed version: {version}. Unpublished merged pull requests:']
           for pr in pending:
               title = html.escape(' '.join(pr['title'].split()), quote=True)
               # HTML entities prevent Markdown syntax and workflow-command injection.
               title = ''.join(f'&#{ord(c)};' if c in r'\\`*_{}[]()#+-.!|:<>~' else c for c in title)
               lines.append(f"- [#{pr['number']}](https://github.com/EdgeVector/lastcorp/pull/{pr['number']}): {title}\n")
+              warning.append(f"#{pr['number']}: {' '.join(pr['title'].split())} (https://github.com/EdgeVector/lastcorp/pull/{pr['number']})")
           if not pending:
               lines.append('The checkout contains unpublished commits, but no merged main pull requests were identified.\n')
+              warning.append('None identified; the checkout contains unpublished commits.')
           with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as summary:
               summary.writelines(lines)
-          print('::warning title=Unpublished LastCorp changes::The next catalog does not contain all changes in this checkout; see the job summary.')
+          # Escape workflow-command data, including untrusted pull request titles.
+          message = '\n'.join(warning).replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
+          print(f'::warning title=Unpublished LastCorp changes::{message}')
           PY
       - name: Report an unknown publication state
         if: ${{ failure() }}
