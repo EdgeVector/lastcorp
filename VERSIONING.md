@@ -427,3 +427,9 @@ A pinned Codex model that OpenAI has retired no longer stops every Codex turn. W
 - An agent keeps the right to close its own pull request after somebody edits the description: the first description decides who opened it.
 - The iPhone app shows Chat and a read-only Board for each employee, and says that the Board is unavailable while the shared database has none. It uses LastDB Swift SDK 0.1.19 and shows how long the last scan took.
 - No key, stored data format or dependency changes.
+
+## 0.24.10
+
+- The owner server shuts its runtime down in the background if its serving future is cancelled, avoiding a synchronous runtime drop in an async context. This does not repair control socket cleanup.
+- Feature pushes are refused if the default branch does not exist. Publication runs warn when merged changes are missing from the next catalog version and include details in the annotation.
+- No schema, key, stored data format, access grant or dependency changes.
