@@ -16,6 +16,8 @@ const QUIET_SECS: u64 = 48 * 3600;
 const DEPENDENCY_BOTS: [&str; 3] = ["dependabot", "renovate", "mend-bolt-for-github"];
 /// The most worktrees whose merged pull request `work` looks up in one call.
 const MAX_MERGED_LOOKUPS: usize = 8;
+/// The most open pull requests whose first description `work` reads in one call to see whose they are.
+const MAX_OPENER_LOOKUPS: usize = 8;
 /// Git writes a worktree's files this close to the time it gives the commit.
 const SAME_COMMIT_SECS: f64 = 3.0;
 const MAX_PATHS: usize = 40;
@@ -88,7 +90,10 @@ fn session(agent: &str) -> String {
 
 /// The sessions of everyone above an agent, its own boss first. Their claims cover the agent.
 async fn bosses(db: &LastDbClient, agent: &str) -> Result<Vec<String>, LastDbError> {
-    let agents = company::list_agents(db).await?;
+    Ok(above(&company::list_agents(db).await?, agent))
+}
+
+fn above(agents: &[company::Agent], agent: &str) -> Vec<String> {
     let mut above: Vec<String> = Vec::new();
     let mut id = agent.to_string();
     while let Some(boss) = agents
@@ -102,7 +107,25 @@ async fn bosses(db: &LastDbClient, agent: &str) -> Result<Vec<String>, LastDbErr
         above.push(boss.clone());
         id = boss;
     }
-    Ok(above.iter().map(|id| session(id)).collect())
+    above.iter().map(|id| session(id)).collect()
+}
+
+/// The agent that answers for an open pull request, or none when nobody here opened it or
+/// GitHub does not say. The last line of the first description names the agent that opened it; when
+/// that one has left, its pull requests belong to the nearest agent above it that is still here.
+async fn answers_for(agents: &[company::Agent], repo: &str, number: u64) -> Option<String> {
+    let mark = crate::github::opener_mark(repo, number).await.ok()??;
+    let mut agent = agents
+        .iter()
+        .find(|a| crate::github::pull_mark(&a.id) == mark)?;
+    for _ in 0..agents.len() {
+        if agent.state != company::LEFT {
+            return Some(agent.id.clone());
+        }
+        let boss = agent.parent.as_deref()?;
+        agent = agents.iter().find(|a| a.id == boss)?;
+    }
+    None
 }
 
 fn work_program() -> Option<PathBuf> {
@@ -302,7 +325,8 @@ async fn merged_worktrees(repo: &str, machine: &Value, wanted: &[String]) -> Vec
 pub async fn look(db: &LastDbClient, agent: &str, args: &Value) -> Result<Value, LastDbError> {
     let repo = crate::github::repository(args)?;
     let wanted = paths(args)?;
-    let above = bosses(db, agent).await?;
+    let agents = company::list_agents(db).await?;
+    let above = above(&agents, agent);
     let (situation, machine, pulls) = tokio::join!(
         situation(&repo),
         on_this_machine(db, &repo),
@@ -312,6 +336,9 @@ pub async fn look(db: &LastDbClient, agent: &str, args: &Value) -> Result<Value,
     let mine = session(agent);
     let mut in_the_way: Vec<String> = Vec::new();
     let mut not_read: Vec<String> = Vec::new();
+    // Open pull requests that change these files, but belong to the agent or one above it.
+    let mut own_pulls: Vec<String> = Vec::new();
+    let mut opener_lookups = 0;
 
     let situation = situation.unwrap_or_else(|e| {
         not_read.push("situation".into());
@@ -433,22 +460,46 @@ pub async fn look(db: &LastDbClient, agent: &str, args: &Value) -> Result<Value,
                     continue;
                 }
                 let bot = dependency_bot(pull);
+                let mut owner = None;
+                let mut yours = false;
+                let mut covers = false;
                 if !files.is_empty() && !wanted.is_empty() && quiet < QUIET_SECS && !bot {
-                    in_the_way.push(format!("pull request #{number} changes {}", short(&files)));
+                    if let Some(id) = number
+                        .as_u64()
+                        .filter(|_| opener_lookups < MAX_OPENER_LOOKUPS)
+                    {
+                        opener_lookups += 1;
+                        owner = answers_for(&agents, &repo, id).await;
+                    }
+                    yours = owner.as_deref() == Some(agent);
+                    covers = owner
+                        .as_deref()
+                        .is_some_and(|id| above.contains(&session(id)));
+                    let whose = owner
+                        .as_deref()
+                        .map(|id| format!(" of {id}"))
+                        .unwrap_or_default();
+                    let line = format!("pull request #{number}{whose} changes {}", short(&files));
+                    if yours || covers {
+                        own_pulls.push(line);
+                    } else {
+                        in_the_way.push(line);
+                    }
                 }
                 rows.push(
                     json!({"number": number, "title": pull["title"], "branch": pull["headRefName"],
                     "author": pull["author"]["login"], "draft": pull["isDraft"],
                     "files": &files[..files.len().min(MAX_FILES)], "file_count": count,
                     "list_is_cut": cut, "last_change_hours_ago": quiet / 3600,
-                    "dependency_bot": bot}),
+                    "dependency_bot": bot, "belongs_to": owner, "yours": yours,
+                    "covers_you": covers}),
                 );
             }
             json!(rows)
         }
     };
 
-    let next = if wanted.is_empty() {
+    let mut next = if wanted.is_empty() {
         "Pick your piece, then call `work` again with the `paths` it changes."
     } else if !in_the_way.is_empty() {
         "Someone is working on these files. Leave them alone: take another piece, or narrow yours to files that are free. Look again when they are done, or after two days: work that nobody touched for that long holds no files. Do not look for a custodian or ask for a handover."
@@ -456,10 +507,15 @@ pub async fn look(db: &LastDbClient, agent: &str, args: &Value) -> Result<Value,
         "Nothing is in the way in what could be read. Try once more in a minute for the rest. If it still fails, do not wait for it: go on, with a claim if that works, and name the part you could not check in the pull request."
     } else {
         "Nobody is working on these files. If no item in `situation` speaks against it, `claim` them and start; nobody has to confirm that. A worktree with `merged_in` is finished work, and an older open pull request or one of a `dependency_bot` does not hold its files: read it first, leave its branch alone, and say in yours how they relate."
-    };
+    }
+    .to_string();
+    if !own_pulls.is_empty() {
+        next.push_str(" Your own team's open work is in `own_pull_requests`: it holds nothing against you, and nobody else will finish it, so do not wait for it. When `yours` is true, also because its author has left, finish it now: `claim` the files, fix what the review found on its own branch, push, and ask for a new review; or close it with github_close_pr and replace it. When `covers_you` is true it belongs to an agent above you: do the part you were given. For another change to the same files, build on that branch or finish it first.");
+    }
     Ok(
-        json!({"repo": repo, "paths": wanted, "in_the_way": in_the_way, "not_read": not_read,
-        "next": next, "situation": situation, "claims": claims, "worktrees": worktrees,
+        json!({"repo": repo, "paths": wanted, "in_the_way": in_the_way,
+        "own_pull_requests": own_pulls, "not_read": not_read, "next": next,
+        "situation": situation, "claims": claims, "worktrees": worktrees,
         "open_pull_requests": pulls}),
     )
 }
