@@ -43,3 +43,133 @@ jobs:
       promote-stable: ${{ github.event_name == 'workflow_dispatch' && inputs.channel == 'stable' }}
     secrets:
       publish-key: ${{ secrets.LASTDB_PUBLISH_KEY }}
+  publication-warning:
+    name: Check next publication
+    needs: publish
+    if: ${{ always() && needs.publish.result == 'success' && (github.event_name == 'workflow_run' || inputs.channel == 'next') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    continue-on-error: true
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Check out the published candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          fetch-depth: 0
+          path: source
+          persist-credentials: false
+      - name: Check out signed catalog verification
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: EdgeVector/.github
+          ref: aa452b7bc735afa4322abcad771cf28ab1289620
+          path: shared
+          persist-credentials: false
+      - name: Compare the catalog with merged changes
+        id: compare
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import html
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          import urllib.request
+
+          sys.path.insert(0, os.path.abspath('shared/app-promote-stable'))
+          from registry_verify import fetch_signed_list, load_shared_checks
+
+          os.chdir('source')
+          def git(*args):
+              return subprocess.run(['git', *args], capture_output=True, text=True, check=True).stdout.strip()
+
+          def ancestor(a, b):
+              result = subprocess.run(['git', 'merge-base', '--is-ancestor', a, b])
+              if result.returncode not in (0, 1):
+                  raise RuntimeError('Could not compare Git history')
+              return result.returncode == 0
+
+          manifest = json.load(open('lastdb-app.json', encoding='utf-8'))
+          api = manifest['app_api_version']
+          doc = fetch_signed_list('prod', load_shared_checks(), channel='next', api_version=api)
+          rows = [row for row in doc['apps'] if row['app_id'] == manifest['app_id']]
+          if len(rows) != 1 or rows[0]['status'] != 'listed':
+              raise RuntimeError('The active next catalog entry is missing or ambiguous')
+          row = rows[0]
+          version, published = row['app_version'], row['sha']
+          if not isinstance(version, str) or not re.fullmatch(r'[0-9A-Za-z.+-]+', version) or not isinstance(published, str) or not re.fullmatch(r'[0-9a-f]{40}', published):
+              raise RuntimeError('The active next catalog version or source is invalid')
+          target = os.environ['TARGET_SHA']
+          if git('rev-parse', 'HEAD') != target:
+              raise RuntimeError('The checked out revision is not the requested revision')
+          listed_contains_target = ancestor(target, published)
+          if not listed_contains_target and not ancestor(published, target):
+              raise RuntimeError('The listed source and checkout have unrelated history')
+          listed_manifest = json.loads(git('show', f'{published}:lastdb-app.json'))
+          if (listed_manifest['app_id'], listed_manifest['version'], listed_manifest['app_api_version']) != (manifest['app_id'], version, api):
+              raise RuntimeError('The listed source manifest does not match the catalog')
+          if listed_contains_target:
+              print('The next catalog contains the checked out revision.')
+              sys.exit(0)
+
+          query = '''query($cursor:String) { repository(owner:"EdgeVector",name:"lastcorp") {
+            pullRequests(first:100,after:$cursor,states:MERGED) {
+              nodes { number title mergeCommit { oid } baseRefName }
+              pageInfo { hasNextPage endCursor }
+            } } }'''
+          cursor = None
+          pending = []
+          while True:
+              request = urllib.request.Request('https://api.github.com/graphql',
+                  data=json.dumps({'query': query, 'variables': {'cursor': cursor}}).encode(),
+                  headers={'Authorization': 'Bearer ' + os.environ['GH_TOKEN'], 'Content-Type': 'application/json', 'User-Agent': 'lastcorp-publication-warning'})
+              with urllib.request.urlopen(request, timeout=30) as response:
+                  reply = json.load(response)
+              if reply.get('errors'):
+                  raise RuntimeError('GitHub could not provide a complete pull request list')
+              page = reply['data']['repository']['pullRequests']
+              for pr in page['nodes']:
+                  if pr['baseRefName'] != 'main':
+                      continue
+                  merge = pr['mergeCommit']
+                  if merge is None:
+                      raise RuntimeError('A merged pull request has no merge commit')
+                  sha = merge['oid']
+                  # A PR outside this checkout may belong to a later main run.
+                  if ancestor(sha, target) and not ancestor(sha, published):
+                      pending.append(pr)
+              info = page['pageInfo']
+              if not info['hasNextPage']:
+                  break
+              next_cursor = info['endCursor']
+              if not next_cursor or next_cursor == cursor:
+                  raise RuntimeError('GitHub pull request pagination was incomplete')
+              cursor = next_cursor
+
+          safe_version = html.escape(version, quote=True)
+          lines = [f'### Unpublished changes on next\n\nListed version: {safe_version}.\n']
+          for pr in pending:
+              title = html.escape(' '.join(pr['title'].split()), quote=True)
+              # HTML entities prevent Markdown syntax and workflow-command injection.
+              title = ''.join(f'&#{ord(c)};' if c in r'\\`*_{}[]()#+-.!|:<>~' else c for c in title)
+              lines.append(f"- [#{pr['number']}](https://github.com/EdgeVector/lastcorp/pull/{pr['number']}): {title}\n")
+          if not pending:
+              lines.append('The checkout contains unpublished commits, but no merged main pull requests were identified.\n')
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as summary:
+              summary.writelines(lines)
+          print('::warning title=Unpublished LastCorp changes::The next catalog does not contain all changes in this checkout; see the job summary.')
+          PY
+      - name: Report an unknown publication state
+        if: ${{ failure() }}
+        run: |
+          echo '::warning title=Publication state unknown::Could not determine which changes are listed on next; inspect this job.'
+          echo '### Publication state unknown' >> "$GITHUB_STEP_SUMMARY"
+          echo 'The next catalog or merged changes could not be verified. Inspect this job before assuming everything is published.' >> "$GITHUB_STEP_SUMMARY"
