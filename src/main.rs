@@ -609,14 +609,15 @@ async fn serve(db: LastDbClient, args: &[String]) -> Result<(), Box<dyn std::err
     let server = async move { axum::serve(listener, page).await };
     tokio::select! {
         result = server => { result?; }
-        _ = rollover_watchdog(db.socket_path(), pid_file) => {}
+        _ = rollover_watchdog(db.socket_path()) => {}
     }
     Ok(())
 }
 
 /// Exit when the LastDB socket goes away or (under a supervisor) a new release is installed,
 /// so the supervisor starts the right binary. Agents resume from their records.
-async fn rollover_watchdog(socket_path: String, pid_file: std::path::PathBuf) {
+/// Leave the PID file in place until the process exits and runtime tasks have wound down.
+async fn rollover_watchdog(socket_path: String) {
     let supervised = supervised();
     let boot_source = provider_host::startup_executable()
         .ok()
@@ -634,7 +635,6 @@ async fn rollover_watchdog(socket_path: String, pid_file: std::path::PathBuf) {
                 missing += 1;
                 if missing >= 2 {
                     eprintln!("lastcorp serve: the LastDB socket {socket_path} is gone; exiting");
-                    let _ = std::fs::remove_file(&pid_file);
                     return;
                 }
             } else {
@@ -649,7 +649,6 @@ async fn rollover_watchdog(socket_path: String, pid_file: std::path::PathBuf) {
                                 "lastcorp serve: a new release is installed at {}; exiting",
                                 now.display()
                             );
-                            let _ = std::fs::remove_file(&pid_file);
                             return;
                         }
                         continue;
