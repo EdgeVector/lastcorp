@@ -3,6 +3,7 @@ import SwiftUI
 struct RootView: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.scenePhase) private var scenePhase
+    @State private var timing = ConnectTiming()
 
     var body: some View {
         Group {
@@ -24,11 +25,16 @@ struct RootView: View {
         // status bar text. The light views set their own scheme.
         .preferredColorScheme(.dark)
         .task { await model.start() }
+        .onChange(of: connectMoment) { _, moment in timing.note(moment) }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
                 Task { await model.refresh() }
             }
         }
+    }
+
+    private var connectMoment: ConnectTiming.Moment {
+        ConnectTiming.Moment(stage: model.stage, step: model.connectStep, stopped: !model.connectError.isEmpty)
     }
 }
 
