@@ -79,7 +79,7 @@ fn command_help(command: &str) -> Option<&'static str> {
         "publish-file" => "usage: lastcorp publish-file <name> < input\n\nSave a deliverable from standard input and print its link as JSON. Writes.",
         "agents" => "usage: lastcorp agents [--active] [--json]\n\nList the company as a table. Reads only.\n  --active  leave out the agents that left\n  --json    print every field as JSON",
         "inspect" => "usage: lastcorp inspect <id>\n\nOne agent with its latest notes and mail, as JSON. Reads only.",
-        "send" | "chat" => "usage: lastcorp send <id> <text> [--subject <s>]\n\nWrite to an agent. An agent that left comes back to work. Writes.\nPlace --subject before the id or after the text.\nSubject values may also use --subject=<s>.\nA message of -- must be the final argument; put --subject before the id.",
+        "send" | "chat" => "usage: lastcorp send <id> <text> [--subject <s>]\n\nWrite to an agent. An agent that left comes back to work. Writes.\nPlace --subject before the id or after the text.\nUse --subject=<s> for subjects starting with a hyphen.\nA message of -- must be the final argument; put --subject before the id.",
         "board" => "usage: lastcorp board [<employee>] [--json]\n\nThe cards on an employee's board: Doing, Waiting, Next, and the newest finished ones. Without\nan employee, every board with cards. Reads only.\n  --json  print every field as JSON",
         "card" => "usage: lastcorp card <employee> \"<title>\"\n\nPut a card in Next on an employee's board and mail it the request. The title is one line of at\nmost 120 characters. The employee plans the work, or answers why it will not do it. Writes.",
         "projects" => "usage: lastcorp projects [<employee>] [--json]\n\nThe projects that an employee drives: in review, active, and the newest finished ones. Without\nan employee, everyone's. Reads only.\n  --json  print every field as JSON",
@@ -449,11 +449,7 @@ fn parse_send_args(args: &[String]) -> Result<(String, String, String), String> 
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
-        if !end_of_options
-            && positionals.len() == 1
-            && arg == "--"
-            && args.get(i + 1).is_some()
-        {
+        if !end_of_options && positionals.len() == 1 && arg == "--" && args.get(i + 1).is_some() {
             return Err(format!("ambiguous `--` after agent id; for a literal `--` message put --subject before the id; otherwise omit `--`\n{USAGE}"));
         }
         if !end_of_options && positionals.len() != 1 {
@@ -469,6 +465,9 @@ fn parse_send_args(args: &[String]) -> Result<(String, String, String), String> 
                 let value = args
                     .get(i + 1)
                     .ok_or_else(|| format!("--subject needs a value\n{USAGE}"))?;
+                if value.starts_with('-') {
+                    return Err(format!("--subject needs a value; use --subject=<s> for values starting with `-`\n{USAGE}"));
+                }
                 subject = Some(value.clone());
                 i += 2;
                 continue;
