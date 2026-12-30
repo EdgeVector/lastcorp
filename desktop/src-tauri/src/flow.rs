@@ -644,18 +644,7 @@ fn serving(pid: u32) -> Option<(u16, String)> {
 }
 
 fn start_company(app: &AppHandle, cli: &Path) -> Result<(), String> {
-    let started = Instant::now();
-    loop {
-        match start_company_once(app, cli, true) {
-            Err(error) if error == "lastcorp serve is already running" => {
-                if started.elapsed() > SERVE_WAIT {
-                    return Err("LastCorp could not connect to the running server in time.".into());
-                }
-                std::thread::sleep(Duration::from_millis(500));
-            }
-            result => return result,
-        }
-    }
+    start_company_once(app, cli, true)
 }
 
 /// `again` allows one more start when the server that refused this one stops meanwhile.
@@ -713,9 +702,6 @@ fn start_company_once(app: &AppHandle, cli: &Path, again: bool) -> Result<(), St
                 .unwrap_or_else(|e| e.into_inner())
                 .company = None;
             let Some(pid) = refusing_server(&log_path) else {
-                if log_tail(&log_path).contains("lastcorp serve is already running") {
-                    return Err("lastcorp serve is already running".into());
-                }
                 return Err(format!(
                     "LastCorp stopped while starting ({exit}).\n{}",
                     log_tail(&log_path)

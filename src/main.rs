@@ -137,11 +137,6 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
     let result = runtime.block_on(run());
     // A stuck blocking operation must not prevent the supervisor from restarting us.
     runtime.shutdown_timeout(std::time::Duration::from_secs(5));
-    // The lock stays in the static guard until the OS terminates the process,
-    // including blocking work that outlives the runtime shutdown timeout.
-    if let Some(pid) = SERVE_PID.get() {
-        pid.remove_pid_file();
-    }
     result
 }
 
@@ -550,96 +545,17 @@ fn pid_file() -> std::path::PathBuf {
     }
 }
 
-// Static ownership keeps the lock until process exit, even if runtime workers outlive shutdown.
-static SERVE_PID: std::sync::OnceLock<ServePid> = std::sync::OnceLock::new();
-
-// A persistent lock file serializes PID ownership even while the PID file is removed.
-struct ServePid {
-    path: std::path::PathBuf,
-    _lock: std::fs::File,
-    identity: (u64, u64),
-}
-
-impl ServePid {
-    fn acquire(path: std::path::PathBuf) -> Result<Self, Box<dyn std::error::Error>> {
-        use std::os::fd::AsRawFd;
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let lock_path = path.with_extension("pid.lock");
-        let lock = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(lock_path)?;
-        // POSIX record locks let the kernel identify the owner even before it writes the PID.
-        // SAFETY: zero is a valid initialization for flock; the fields below select the whole file.
-        let mut request: libc::flock = unsafe { std::mem::zeroed() };
-        request.l_type = libc::F_WRLCK as _;
-        request.l_whence = libc::SEEK_SET as _;
-        // SAFETY: request points to a valid flock and the descriptor remains open for process life.
-        if unsafe { libc::fcntl(lock.as_raw_fd(), libc::F_SETLK, &request) } == -1 {
-            let error = std::io::Error::last_os_error();
-            if !matches!(
-                error.raw_os_error(),
-                Some(libc::EACCES) | Some(libc::EAGAIN)
-            ) {
-                return Err(error.into());
-            }
-            // The owner may release the lock between these calls; callers retry that transition.
-            if unsafe { libc::fcntl(lock.as_raw_fd(), libc::F_GETLK, &mut request) } != -1
-                && request.l_type != libc::F_UNLCK as libc::c_short
-                && request.l_pid > 0
-            {
-                return Err(format!("lastcorp serve already runs as PID {}", request.l_pid).into());
-            }
-            return Err("lastcorp serve is already running".into());
-        }
-        if let Ok(raw) = std::fs::read_to_string(&path) {
-            if let Ok(old) = raw.trim().parse::<i32>() {
-                if old > 0 && old as u32 != std::process::id() && unsafe { libc::kill(old, 0) } == 0
-                {
-                    return Err(format!("cannot verify ownership of legacy LastCorp PID {old}; stop the previous LastCorp server if it is running, then remove the stale PID file {} and retry", path.display()).into());
-                }
-            }
-        }
-        use std::os::unix::fs::MetadataExt;
-        let mut pid = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&path)?;
-        use std::io::Write;
-        writeln!(pid, "{}", std::process::id())?;
-        let meta = pid.metadata()?;
-        Ok(Self {
-            path,
-            _lock: lock,
-            identity: (meta.dev(), meta.ino()),
-        })
-    }
-}
-
-impl ServePid {
-    fn remove_pid_file(&self) {
-        use std::os::unix::fs::MetadataExt;
-        if let Ok(meta) = std::fs::symlink_metadata(&self.path) {
-            if meta.file_type().is_file()
-                && (meta.dev(), meta.ino()) == self.identity
-                && std::fs::read_to_string(&self.path)
-                    .is_ok_and(|s| s.trim() == std::process::id().to_string())
-            {
-                let _ = std::fs::remove_file(&self.path);
-            }
-        }
-    }
-}
-
 async fn serve(db: LastDbClient, args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    let pid = ServePid::acquire(pid_file())?;
-    SERVE_PID
-        .set(pid)
-        .map_err(|_| "serve PID already initialized")?;
+    let pid_file = pid_file();
+    if let Ok(raw) = std::fs::read_to_string(&pid_file) {
+        if let Ok(old) = raw.trim().parse::<i32>() {
+            // SAFETY: signal 0 only checks that the process exists.
+            if old as u32 != std::process::id() && unsafe { libc::kill(old, 0) } == 0 {
+                eprintln!("error: lastcorp serve already runs as PID {old}");
+                std::process::exit(1);
+            }
+        }
+    }
     let port = flag(args, "--port")
         .or_else(|| env::var("LAST_CORP_PORT").ok())
         .and_then(|s| s.parse::<u16>().ok())
@@ -648,11 +564,13 @@ async fn serve(db: LastDbClient, args: &[String]) -> Result<(), Box<dyn std::err
     let listener = match tokio::net::TcpListener::bind(addr).await {
         Ok(l) => l,
         Err(e) => {
-            return Err(format!("cannot listen on http://{addr}: {e}").into());
+            eprintln!("error: cannot listen on http://{addr}: {e}");
+            std::process::exit(1);
         }
     };
     // With `--port 0` the system picks the port.
     let port = listener.local_addr()?.port();
+    let _ = std::fs::write(&pid_file, format!("{}\n", std::process::id()));
     if db.has_own_database() {
         if let Err(e) = db.place_schemas().await {
             // The company works on with the schemas that are there; a new one comes later.
@@ -691,14 +609,14 @@ async fn serve(db: LastDbClient, args: &[String]) -> Result<(), Box<dyn std::err
     let server = async move { axum::serve(listener, page).await };
     tokio::select! {
         result = server => { result?; }
-        _ = rollover_watchdog(db.socket_path()) => {}
+        _ = rollover_watchdog(db.socket_path(), pid_file) => {}
     }
     Ok(())
 }
 
 /// Exit when the LastDB socket goes away or (under a supervisor) a new release is installed,
 /// so the supervisor starts the right binary. Agents resume from their records.
-async fn rollover_watchdog(socket_path: String) {
+async fn rollover_watchdog(socket_path: String, pid_file: std::path::PathBuf) {
     let supervised = supervised();
     let boot_source = provider_host::startup_executable()
         .ok()
@@ -716,6 +634,7 @@ async fn rollover_watchdog(socket_path: String) {
                 missing += 1;
                 if missing >= 2 {
                     eprintln!("lastcorp serve: the LastDB socket {socket_path} is gone; exiting");
+                    let _ = std::fs::remove_file(&pid_file);
                     return;
                 }
             } else {
@@ -730,6 +649,7 @@ async fn rollover_watchdog(socket_path: String) {
                                 "lastcorp serve: a new release is installed at {}; exiting",
                                 now.display()
                             );
+                            let _ = std::fs::remove_file(&pid_file);
                             return;
                         }
                         continue;
