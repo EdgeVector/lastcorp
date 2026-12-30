@@ -395,37 +395,46 @@ pub async fn clone(desk: &Path, agent: &str, args: &Value) -> Result<Value, Last
     let token = token().await?;
     let name = repo.split('/').nth(1).unwrap_or("repo").to_string();
     let target = desk.join(&name);
-    if target.exists() {
-        let out = git(
-            &target,
-            &["fetch".into(), "--prune".into(), "origin".into()],
-            Some(&token),
-        )
-        .await?;
-        if !out.ok {
-            return Err(refused("git fetch", &out));
-        }
-        return Ok(json!({"path": target, "repo": repo, "already_cloned": true, "fetched": true}));
-    }
     std::fs::create_dir_all(desk).map_err(|e| error(500, "desk", e.to_string()))?;
     let url = format!("https://github.com/{repo}.git");
-    let out = git(
-        desk,
-        &["clone".into(), "--quiet".into(), url, name.clone()],
-        Some(&token),
-    )
-    .await?;
-    if !out.ok {
-        return Err(refused("git clone", &out));
-    }
-    for (k, v) in [
-        ("user.name", format!("LastCorp {agent}")),
-        ("user.email", format!("{agent}@lastcorp.local")),
-    ] {
-        let _ = git(&target, &["config".into(), k.into(), v], None).await?;
-    }
-    Ok(json!({"path": target, "repo": repo, "cloned": true,
-        "next": "Before you change files here, check `work` with their paths and `claim` them. Work and commit in this directory, then call github_push with this path and a new branch."}))
+    let scratch =
+        std::env::temp_dir().join(format!("lastcorp-clone-{}", uuid::Uuid::new_v4().simple()));
+    #[cfg(unix)]
+    use std::os::unix::fs::DirBuilderExt;
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder
+        .create(&scratch)
+        .map_err(|e| error(500, "scratch", e.to_string()))?;
+    let result = async {
+        // Establish a clean repository before any authenticated Git invocation, even if
+        // the desk or a parent directory contains repository-controlled configuration.
+        let init = git(&scratch, &["init".into(), "--bare".into(), "--quiet".into(), "--template=".into(), ".".into()], None).await?;
+        if !init.ok { return Err(refused("git init", &init)); }
+        let mirror = scratch.join("mirror");
+        let out = git(&scratch, &["clone".into(), "--mirror".into(), "--quiet".into(), "--template=".into(), url.clone(), mirror.display().to_string()], Some(&token)).await?;
+        if !out.ok { return Err(refused("git clone", &out)); }
+        if target.exists() {
+            let out = git(&target, &["fetch".into(), "--prune".into(), mirror.display().to_string(), "+refs/heads/*:refs/remotes/origin/*".into()], None).await?;
+            if !out.ok { return Err(refused("git fetch", &out)); }
+            return Ok(json!({"path": target, "repo": repo, "already_cloned": true, "fetched": true}));
+        }
+        let out = git(&scratch, &["clone".into(), "--quiet".into(), "--no-hardlinks".into(), "--template=".into(), mirror.display().to_string(), target.display().to_string()], None).await?;
+        if !out.ok { return Err(refused("git clone", &out)); }
+        let out = git(&target, &["remote".into(), "set-url".into(), "origin".into(), url], None).await?;
+        if !out.ok { return Err(refused("git remote set-url", &out)); }
+        for (k, v) in [
+            ("user.name", format!("LastCorp {agent}")),
+            ("user.email", format!("{agent}@lastcorp.local")),
+        ] {
+            let _ = git(&target, &["config".into(), k.into(), v], None).await?;
+        }
+        Ok(json!({"path": target, "repo": repo, "cloned": true,
+            "next": "Before you change files here, check `work` with their paths and `claim` them. Work and commit in this directory, then call github_push with this path and a new branch."}))
+    }.await;
+    let _ = std::fs::remove_dir_all(&scratch);
+    result
 }
 
 /// `github_push {path, branch}`: push the committed branch from a clone in the desk. The push
