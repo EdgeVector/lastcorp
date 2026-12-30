@@ -4,7 +4,7 @@ A chat client for the owner: read and write the owner's conversations with the c
 
 The app is built for iPhone and iPad. On Apple Vision Pro it runs as the iPad app, so it opens in a wide iPad window with the chat list beside the conversation, not in a tall iPhone window. An app on Vision Pro cannot see the room, so there the first screen has no Scan the code: it offers Paste a code, for the code that Copy code on the Mac puts in the clipboard.
 
-The phone holds its own LastDB node, embedded through the [LastDB Swift SDK](https://github.com/EdgeVector/lastdb) (`swift-v0.1.15` via Swift Package Manager). It is a separate node from the Mac, with its own node key, and it fetches one database: the chat database, which it names `lastcorp-chat`.
+The phone holds its own LastDB node, embedded through the [LastDB Swift SDK](https://github.com/EdgeVector/lastdb) (version 0.1.19 or later, via Swift Package Manager). It is a separate node from the Mac, with its own node key, and it fetches one database: the chat database, which it names `lastcorp-chat`.
 
 ## Connect
 
@@ -58,6 +58,10 @@ The phone reads the roster, then each agent's thread record for side `a` and eve
 
 To send, the phone writes the message at its side's `count + 1`, then its thread record with the new count. A message that already sits above the count was left by a write that stopped between the two; the phone adds it to the count and does not overwrite it. It does that on every read of the chats, and when the newest such message has the text being sent, the send finishes that message and writes no second one. The Mac puts the message in the agent's inbox and raises `delivered_json` for the phone's side; the app then shows "Delivered".
 
+## Connect time
+
+The About sheet of a conversation shows how long the last scan took and how long each step of it took. The phone keeps that one line locally and writes it to the system log. It is not synced.
+
 ## What it does not do
 
 - No attaching or editing of files from the phone, and messages show basic inline markdown only.
@@ -70,7 +74,7 @@ To send, the phone writes the message at its side's `count + 1`, then its thread
 
 ## Build
 
-CI resolves the LastDB Swift package and builds the app (`.github/workflows/ios.yml`), then keeps the simulator app as the artifact `lastcorp-ios-simulator`. No Rust toolchain is required locally or in CI: the SDK ships a prebuilt `LastDBFFI.xcframework`. The Xcode project pins `https://github.com/EdgeVector/lastdb` at revision `swift-v0.1.15`; bump that pin deliberately when adopting a newer Swift SDK release.
+CI resolves the LastDB Swift package and builds the app (`.github/workflows/ios.yml`), then keeps the simulator app as the artifact `lastcorp-ios-simulator`. No Rust toolchain is required locally or in CI: the SDK ships a prebuilt `LastDBFFI.xcframework`. The Xcode project asks for `https://github.com/EdgeVector/lastdb` 0.1.19 or a later 0.1 release; raise that minimum when the app needs a newer Swift SDK.
 
 ## TestFlight
 
