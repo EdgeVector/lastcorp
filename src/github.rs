@@ -637,11 +637,38 @@ pub async fn push(desk: &Path, args: &Value) -> Result<Value, LastDbError> {
         if !fetch.ok {
             return Err(refused("git fetch from the desk", &fetch));
         }
+        // An empty GitHub repository adopts its first pushed branch as the default.
+        // Require the reported default branch to exist before pushing a feature branch.
+        let base_ref = format!("refs/heads/{base}");
+        let remote_url = format!("https://github.com/{repo}.git");
+        let remote_base = git(
+            &scratch,
+            &["ls-remote".into(), "--heads".into(), remote_url.clone(), base_ref.clone()],
+            Some(&token),
+        )
+        .await?;
+        if !remote_base.ok {
+            return Err(refused("git ls-remote", &remote_base));
+        }
+        if !remote_base.stdout.lines().any(|line| {
+            line.split_once('\t')
+                .is_some_and(|(oid, name)| {
+                    matches!(oid.len(), 40 | 64)
+                        && oid.bytes().all(|byte| byte.is_ascii_hexdigit())
+                        && name == base_ref
+                })
+        }) {
+            return Err(error(
+                409,
+                "empty_repository",
+                format!("The remote default branch {base} does not exist. Initialize it before pushing a feature branch so that the feature does not become the default."),
+            ));
+        }
         let mut cmd = vec!["push".into(), "--porcelain".into()];
         if let Some(expected) = &expected {
             cmd.push(format!("--force-with-lease=refs/heads/{branch}:{expected}"));
         }
-        cmd.push(format!("https://github.com/{repo}.git"));
+        cmd.push(remote_url);
         cmd.push(format!("refs/heads/{branch}:refs/heads/{branch}"));
         let pushed = git(&scratch, &cmd, Some(&token)).await?;
         if !pushed.ok {
