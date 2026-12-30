@@ -1,5 +1,17 @@
 import SwiftUI
 
+private enum EmployeeTab: String, CaseIterable, Identifiable {
+    case chat = "Chat"
+    case board = "Board"
+
+    var id: String { rawValue }
+}
+
+private struct ChatTarget: Hashable {
+    let agentID: String?
+    let tab: EmployeeTab
+}
+
 enum ChatFilter: String, CaseIterable, Identifiable {
     case all = "All"
     case needsYou = "Needs you"
@@ -17,6 +29,8 @@ struct ChatsView: View {
     @Environment(\.horizontalSizeClass) private var sizeClass
     @Environment(\.verticalSizeClass) private var heightClass
     @State private var selection: String?
+    @State private var employeeTab: EmployeeTab = .chat
+    @AppStorage("employeeLastTab") private var rememberedTab = EmployeeTab.chat.rawValue
     /// The conversation opened last. A narrow screen keeps it drawn while it slides away.
     @State private var lastOpen: String?
     @State private var filter = ChatFilter.all
@@ -47,19 +61,31 @@ struct ChatsView: View {
         .environment(\.colorScheme, .light)
         .sheet(isPresented: $composing) {
             AgentPicker { agentID in
-                selection = agentID
+                selectAgent(agentID)
             }
         }
         .fullScreenCover(isPresented: $showingFiles) {
             FilesView()
         }
         .onChange(of: selection) { old, new in
-            if let old { model.closeConversation(old) }
+            if let old {
+                model.closeConversation(old)
+                model.closeBoard(old)
+            }
             if let new {
                 lastOpen = new
                 listShown = false
-                Task { await model.openConversation(new) }
             }
+        }
+        .onChange(of: employeeTab) { _, tab in
+            guard let agentID = selection else { return }
+            if tab == .board { model.closeConversation(agentID) }
+            else { model.closeBoard(agentID) }
+        }
+        .task(id: ChatTarget(agentID: selection, tab: employeeTab)) {
+            guard let agentID = selection else { return }
+            if employeeTab == .chat { await model.openConversation(agentID) }
+            else { await model.openBoard(agentID) }
         }
         .connectAgainQuestion(isPresented: $askingToConnectAgain) {
             Task { await model.connectAgain() }
@@ -72,6 +98,26 @@ struct ChatsView: View {
                 try? await Task.sleep(nanoseconds: seconds * 1_000_000_000)
                 await model.refresh()
             }
+        }
+    }
+
+    private func selectAgent(_ agentID: String) {
+        let unread = model.chat.thread(agentID).map { model.unread($0) > 0 } ?? false
+        let isEmployee = model.chat.thread(agentID)?.agent.isEmployee == true
+        let tab: EmployeeTab = unread || !isEmployee ? .chat : (EmployeeTab(rawValue: rememberedTab) ?? .chat)
+        if selection == agentID {
+            employeeTab = tab
+            listShown = false
+        } else {
+            // Close the old chat before changing tabs so an unread message is never marked
+            // as shown merely because another employee was selected.
+            if let old = selection {
+                model.closeConversation(old)
+                model.closeBoard(old)
+            }
+            selection = nil
+            employeeTab = tab
+            selection = agentID
         }
     }
 
@@ -209,7 +255,7 @@ struct ChatsView: View {
                 header
                 if let pinned, !isShort {
                     WorkingCard(thread: pinned) {
-                        selection = pinned.id
+                        selectAgent(pinned.id)
                     }
                 }
             }
@@ -226,7 +272,7 @@ struct ChatsView: View {
                     emptyText: emptyText,
                     today: todayLines
                 ) { agentID in
-                    selection = agentID
+                    selectAgent(agentID)
                 }
             }
             .background(
@@ -253,8 +299,7 @@ struct ChatsView: View {
                 emptyText: emptyText,
                 today: todayLines
             ) { agentID in
-                selection = agentID
-                listShown = false
+                selectAgent(agentID)
             }
         }
         .ignoresSafeArea(edges: clock.height > 0 ? .top : [])
@@ -325,13 +370,36 @@ struct ChatsView: View {
     private var detail: some View {
         if let agentID = selection ?? (isWide ? nil : lastOpen) {
             if let thread = model.chat.thread(agentID) {
-                ConversationView(
-                    thread: thread,
-                    draft: draft(agentID),
-                    clock: clock,
-                    onBack: showList
-                )
-                .ignoresSafeArea(edges: clock.height > 0 ? .top : [])
+                VStack(spacing: 0) {
+                    if thread.agent.isEmployee == true {
+                        Picker("Employee view", selection: Binding(
+                            get: { employeeTab },
+                            set: { tab in
+                                rememberedTab = tab.rawValue
+                                employeeTab = tab
+                            }
+                        )) {
+                            ForEach(EmployeeTab.allCases) { tab in
+                                Text(tab.rawValue).tag(tab)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 8)
+                        .background(Palette.paper)
+                    }
+                    if employeeTab == .chat {
+                        ConversationView(
+                            thread: thread,
+                            draft: draft(agentID),
+                            clock: clock,
+                            onBack: showList
+                        )
+                    } else {
+                        employeeBoard(thread: thread)
+                    }
+                }
+                .ignoresSafeArea(edges: clock.height > 0 && thread.agent.isEmployee != true ? .top : [])
                 .id(thread.id)
             } else {
                 // The agent left the roster: go back to the list.
@@ -340,6 +408,55 @@ struct ChatsView: View {
             }
         } else {
             noConversation
+        }
+    }
+
+    private func employeeBoard(thread: AgentThread) -> some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                if let showList {
+                    Button(action: showList) {
+                        Image(systemName: "chevron.left")
+                            .frame(minWidth: 44, minHeight: 44)
+                    }
+                    .accessibilityLabel("Chats")
+                }
+                Text(verbatim: thread.agent.name)
+                    .font(.headline)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer(minLength: 0)
+            }
+            .foregroundStyle(Palette.paper)
+            .padding(.horizontal, 16)
+            .padding(.top, clock.height > 0 ? 26 : 14)
+            .padding(.trailing, clock.width)
+            .padding(.bottom, 14)
+            .background(HeaderBackground())
+            boardContent
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .background(PaperBackground())
+    }
+
+    @ViewBuilder
+    private var boardContent: some View {
+        switch model.boardState {
+        case .loading:
+            ProgressView("Loading board")
+        case .unavailable:
+            EmptyNotice(systemImage: "rectangle.stack", title: "Board unavailable",
+                        detail: "This board has not been shared with the phone yet.")
+        case .error(let message):
+            VStack(spacing: 12) {
+                EmptyNotice(systemImage: "exclamationmark.triangle", title: "Could not load board",
+                            detail: message)
+                Button("Try again") {
+                    if let selection { Task { await model.openBoard(selection) } }
+                }
+                .frame(minHeight: 44)
+            }
+        case .available(let snapshot):
+            EmployeeBoardSnapshot(snapshot: snapshot)
         }
     }
 
@@ -365,6 +482,84 @@ struct ChatsView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .background(PaperBackground())
+    }
+}
+
+/// Read-only published work, grouped by its written status rather than color.
+private struct EmployeeBoardSnapshot: View {
+    let snapshot: BoardSnapshot
+
+    private func objects(_ value: BoardJSON?) -> [[String: BoardJSON]] {
+        guard case .array(let values) = value else { return [] }
+        return values.compactMap { if case .object(let object) = $0 { return object }; return nil }
+    }
+
+    private func string(_ object: [String: BoardJSON], _ key: String) -> String {
+        guard case .string(let value) = object[key] else { return "" }
+        return value
+    }
+
+    private var cards: [[String: BoardJSON]] { objects(snapshot.board["cards"]) }
+    private var projects: [[String: BoardJSON]] { objects(snapshot.board["projects"]) }
+    private var awaited: [String: BoardJSON] {
+        guard case .object(let value) = snapshot.board["awaited"] else { return [:] }
+        return value
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 24) {
+                Text("Board")
+                    .font(.largeTitle.weight(.bold))
+                    .accessibilityAddTraits(.isHeader)
+                Text("Read only · Updated " + (ChatTime.parse(snapshot.updatedAt).map { $0.formatted(date: .abbreviated, time: .shortened) } ?? snapshot.updatedAt))
+                    .font(.footnote)
+                    .foregroundStyle(Palette.secondary)
+                if cards.isEmpty && projects.isEmpty && objects(awaited["cards"]).isEmpty && objects(awaited["projects"]).isEmpty {
+                    Text("No work on this board yet.")
+                        .font(.body)
+                } else {
+                    section("Projects", items: projects)
+                    ForEach(["doing", "waiting", "next", "done"], id: \.self) { state in
+                        section(state.capitalized, items: cards.filter { string($0, "state") == state })
+                    }
+                    section("Card dependencies", items: objects(awaited["cards"]))
+                    section("Project dependencies", items: objects(awaited["projects"]))
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(20)
+        }
+    }
+
+    @ViewBuilder
+    private func section(_ title: String, items: [[String: BoardJSON]]) -> some View {
+        if !items.isEmpty {
+            VStack(alignment: .leading, spacing: 12) {
+                Text(title).font(.title2.weight(.bold)).accessibilityAddTraits(.isHeader)
+                ForEach(Array(items.enumerated()), id: \.offset) { _, item in
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(verbatim: string(item, "title")).font(.headline)
+                        if !string(item, "state").isEmpty {
+                            Text(verbatim: string(item, "state").capitalized).font(.subheadline.weight(.semibold))
+                        }
+                        if !string(item, "waiting_on").isEmpty {
+                            Text("Waiting for: " + string(item, "waiting_on")).font(.subheadline)
+                        }
+                        if !string(item, "done_when").isEmpty {
+                            Text("Done when: " + string(item, "done_when")).font(.subheadline)
+                        }
+                        if !string(item, "result").isEmpty {
+                            Text("Result: " + string(item, "result")).font(.subheadline)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(16)
+                    .background(Palette.card, in: RoundedRectangle(cornerRadius: 14))
+                    .accessibilityElement(children: .combine)
+                }
+            }
+        }
     }
 }
 
