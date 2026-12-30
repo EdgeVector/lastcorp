@@ -16,6 +16,7 @@
 //!
 //! The bridge runs beside the runtime. An error here is logged and the work is tried again;
 //! no agent waits for it.
+mod board;
 mod files;
 mod mirror;
 mod phone;
@@ -74,6 +75,8 @@ struct Changed {
     phones: HashSet<(String, String)>,
     /// A file may have been saved.
     files: bool,
+    /// A board, project, or agent may have changed.
+    boards: bool,
 }
 
 #[derive(Default)]
@@ -143,6 +146,12 @@ impl Bridge {
     /// An agent record may have been written.
     pub fn note_agents(&self) {
         self.changed().agents = true;
+        self.wake.notify_one();
+    }
+
+    /// A card or project changed.
+    pub fn note_boards(&self) {
+        self.changed().boards = true;
         self.wake.notify_one();
     }
 
@@ -261,10 +270,12 @@ impl Bridge {
 pub async fn run(rt: Arc<Runtime>) {
     let bridge = &rt.chat;
     let mut files = files::Publisher::default();
+    let mut boards = board::Publisher::default();
     loop {
         let mut changed = std::mem::take(&mut *bridge.changed());
         // Read before the pass, which clears `all`.
         let saved = changed.all || changed.files;
+        let board_changed = changed.all || changed.agents || changed.boards;
         let failed = match bridge.pass(&rt, &mut changed).await {
             Ok(()) => {
                 bridge
@@ -288,6 +299,7 @@ pub async fn run(rt: Arc<Runtime>) {
         };
         // The last step, with its own retry: its failure does not slow mirroring and delivery.
         files.step(bridge, &rt, saved).await;
+        boards.step(bridge, &rt, board_changed).await;
         if failed {
             tokio::time::sleep(RETRY).await;
         } else {
