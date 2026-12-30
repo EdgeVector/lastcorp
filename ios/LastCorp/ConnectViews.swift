@@ -595,12 +595,6 @@ struct ConnectingView: View {
         .connectAgainQuestion(isPresented: $askingToConnectAgain) {
             Task { await model.connectAgain() }
         }
-        // iOS suspends the app when the screen locks, and the download stops with it.
-        // A screen that says why connecting stopped may lock.
-        .onChange(of: model.connectError.isEmpty, initial: true) { _, running in
-            UIApplication.shared.isIdleTimerDisabled = running
-        }
-        .onDisappear { UIApplication.shared.isIdleTimerDisabled = false }
     }
 
     private func state(of step: AppModel.ConnectStep) -> ConnectStepRow.State {

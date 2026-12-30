@@ -30,11 +30,20 @@ struct RootView: View {
         .preferredColorScheme(.dark)
         .task { await model.start() }
         .onChange(of: connectMoment) { _, moment in timing.note(moment) }
+        // Keep downloads running only while a connection is actually in progress.
+        .onChange(of: connectionIsRunning, initial: true) { _, running in
+            UIApplication.shared.isIdleTimerDisabled = running
+        }
+        .onDisappear { UIApplication.shared.isIdleTimerDisabled = false }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
                 Task { await model.refresh() }
             }
         }
+    }
+
+    private var connectionIsRunning: Bool {
+        model.stage == .connecting && model.connectError.isEmpty
     }
 
     private var connectMoment: ConnectTiming.Moment {
