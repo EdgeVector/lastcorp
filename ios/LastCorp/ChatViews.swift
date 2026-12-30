@@ -30,7 +30,7 @@ struct ChatsView: View {
     @Environment(\.verticalSizeClass) private var heightClass
     @State private var selection: String?
     @State private var employeeTab: EmployeeTab = .chat
-    @State private var rememberedTabs: [String: EmployeeTab] = [:]
+    @AppStorage("employeeLastTab") private var rememberedTab = EmployeeTab.chat.rawValue
     /// The conversation opened last. A narrow screen keeps it drawn while it slides away.
     @State private var lastOpen: String?
     @State private var filter = ChatFilter.all
@@ -79,7 +79,6 @@ struct ChatsView: View {
         }
         .onChange(of: employeeTab) { _, tab in
             guard let agentID = selection else { return }
-            rememberedTabs[agentID] = tab
             if tab == .board { model.closeConversation(agentID) }
             else { model.closeBoard(agentID) }
         }
@@ -105,7 +104,7 @@ struct ChatsView: View {
     private func selectAgent(_ agentID: String) {
         let unread = model.chat.thread(agentID).map { model.unread($0) > 0 } ?? false
         let isEmployee = model.chat.thread(agentID)?.agent.isEmployee == true
-        let tab: EmployeeTab = unread || !isEmployee ? .chat : (rememberedTabs[agentID] ?? .chat)
+        let tab: EmployeeTab = unread || !isEmployee ? .chat : (EmployeeTab(rawValue: rememberedTab) ?? .chat)
         if selection == agentID {
             employeeTab = tab
             listShown = false
@@ -372,6 +371,23 @@ struct ChatsView: View {
         if let agentID = selection ?? (isWide ? nil : lastOpen) {
             if let thread = model.chat.thread(agentID) {
                 VStack(spacing: 0) {
+                    if thread.agent.isEmployee == true {
+                        Picker("Employee view", selection: Binding(
+                            get: { employeeTab },
+                            set: { tab in
+                                rememberedTab = tab.rawValue
+                                employeeTab = tab
+                            }
+                        )) {
+                            ForEach(EmployeeTab.allCases) { tab in
+                                Text(tab.rawValue).tag(tab)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 8)
+                        .background(Palette.paper)
+                    }
                     if employeeTab == .chat {
                         ConversationView(
                             thread: thread,
@@ -382,19 +398,8 @@ struct ChatsView: View {
                     } else {
                         employeeBoard(thread: thread)
                     }
-                    if thread.agent.isEmployee == true {
-                        Picker("Employee view", selection: $employeeTab) {
-                            ForEach(EmployeeTab.allCases) { tab in
-                                Text(tab.rawValue).tag(tab)
-                            }
-                        }
-                        .pickerStyle(.segmented)
-                        .padding(.horizontal, 20)
-                        .padding(.vertical, 8)
-                        .background(Palette.paper)
-                    }
                 }
-                .ignoresSafeArea(edges: clock.height > 0 ? .top : [])
+                .ignoresSafeArea(edges: clock.height > 0 && thread.agent.isEmployee != true ? .top : [])
                 .id(thread.id)
             } else {
                 // The agent left the roster: go back to the list.
@@ -518,8 +523,8 @@ private struct EmployeeBoardSnapshot: View {
                     ForEach(["doing", "waiting", "next", "done"], id: \.self) { state in
                         section(state.capitalized, items: cards.filter { string($0, "state") == state })
                     }
-                    section("Cards awaiting review", items: objects(awaited["cards"]))
-                    section("Projects awaiting review", items: objects(awaited["projects"]))
+                    section("Card dependencies", items: objects(awaited["cards"]))
+                    section("Project dependencies", items: objects(awaited["projects"]))
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
