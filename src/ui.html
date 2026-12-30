@@ -2554,7 +2554,7 @@ async function renderCharter(foreground = false) {
 // LastCorp can still take the phone's hello.
 const phone = { state: "idle", shown: null, side: "", until: 0, busy: false, error: "", copied: "", inClipboard: false, list: null, listError: "", removeError: "", listAt: 0 };
 // How long after the end of a code LastCorp can still connect its phone, at most.
-const PHONE_LATE_MS = 330000;
+const PHONE_LATE_MS = 3330000;
 const phoneWaits = () => ["pending", "hidden", "late"].includes(phone.state);
 function phoneBox() {
   const error = `<span class="err" role="alert">${esc(phone.error)}</span>`;
@@ -2567,7 +2567,7 @@ function phoneBox() {
   }
   if (phone.state === "connected") return `<p><b>Connected.</b> Your iPhone now has your conversations with your agents.</p>${start("Connect another phone")}`;
   if (phone.state === "hidden") return `<p>The code is not shown any more. A phone that has scanned it can still connect.</p><p class="muted" id="codeLeft"></p>${start("Show a new code")}`;
-  if (phone.state === "late") return `<p><b>The 5 minutes of this code are over.</b> If your phone scanned it just before, it can still connect: this page looks for it for a few more minutes.</p>${start("Show a new code")}`;
+  if (phone.state === "late") return `<p><b>The 5 minutes of this code are over.</b> If your phone scanned it just before, it can still connect: LastCorp looks for it for the rest of the hour.</p>${start("Show a new code")}`;
   if (phone.state === "expired") return `<p><b>This code no longer works.</b> A code can be used for 5 minutes.</p>${start("Show a new code")}`;
   return `<p>Read and write your conversations with your agents in LastCorp on your iPhone. A code on this page connects the phone.</p>${start("Show a code")}`;
 }
