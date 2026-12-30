@@ -15,7 +15,7 @@ use crate::company::LEFT;
 use crate::lastdb::LastDbError;
 use crate::schemas::{self, SCHEMA_CHAT_BOARD};
 use crate::shifts::Runtime;
-use crate::time_util::now_rfc3339;
+use crate::time_util::{format_rfc3339_secs, now_rfc3339, parse_rfc3339_secs};
 use crate::{board, project};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -155,12 +155,13 @@ impl Publisher {
             .db
             .read_one(SCHEMA_CHAT_BOARD, id, Some(RANGE))
             .await?;
-        if row
-            .as_ref()
-            .map(|r| super::records::text(&r.record, "board_json"))
-            .as_ref()
-            != Some(&board_json)
-        {
+        let current = row.as_ref().is_some_and(|r| {
+            let updated_at = r.record["updated_at"].as_str().unwrap_or("");
+            super::records::text(&r.record, "board_json") == board_json
+                && parse_rfc3339_secs(updated_at)
+                    .is_some_and(|seconds| format_rfc3339_secs(seconds) == updated_at)
+        });
+        if !current {
             let record = json!({"board_json": board_json, "updated_at": now_rfc3339()});
             bridge
                 .db
