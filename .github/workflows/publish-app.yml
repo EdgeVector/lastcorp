@@ -82,6 +82,7 @@ jobs:
           import re
           import subprocess
           import sys
+          import time
           import urllib.request
 
           sys.path.insert(0, os.path.abspath('shared/app-promote-stable'))
@@ -99,15 +100,24 @@ jobs:
 
           manifest = json.load(open('lastdb-app.json', encoding='utf-8'))
           api = manifest['app_api_version']
-          doc = fetch_signed_list('prod', load_shared_checks(), channel='next', api_version=api)
-          rows = [row for row in doc['apps'] if row['app_id'] == manifest['app_id']]
-          if len(rows) != 1 or rows[0]['status'] != 'listed':
-              raise RuntimeError('The active next catalog entry is missing or ambiguous')
-          row = rows[0]
-          version, published = row['app_version'], row['sha']
-          if not isinstance(version, str) or not re.fullmatch(r'[0-9A-Za-z.+-]+', version) or not isinstance(published, str) or not re.fullmatch(r'[0-9a-f]{40}', published):
-              raise RuntimeError('The active next catalog version or source is invalid')
+          checks = load_shared_checks()
+          def listing():
+              doc = fetch_signed_list('prod', checks, channel='next', api_version=api)
+              rows = [row for row in doc['apps'] if row['app_id'] == manifest['app_id']]
+              if len(rows) != 1 or rows[0]['status'] != 'listed':
+                  raise RuntimeError('The active next catalog entry is missing or ambiguous')
+              version, published = rows[0]['app_version'], rows[0]['sha']
+              if not isinstance(version, str) or not re.fullmatch(r'[0-9A-Za-z.+-]+', version) or not isinstance(published, str) or not re.fullmatch(r'[0-9a-f]{40}', published):
+                  raise RuntimeError('The active next catalog version or source is invalid')
+              return version, published
+
+          version, published = listing()
           target = os.environ['TARGET_SHA']
+          # The public index can lag publication by 30 seconds. Confirm an older
+          # entry after that cache window before reporting unpublished changes.
+          if published != target:
+              time.sleep(35)
+              version, published = listing()
           if git('rev-parse', 'HEAD') != target:
               raise RuntimeError('The checked out revision is not the requested revision')
           listed_contains_target = ancestor(target, published)
@@ -119,6 +129,11 @@ jobs:
           if listed_contains_target:
               print('The next catalog contains the checked out revision.')
               sys.exit(0)
+
+          # Enumerate the already-fetched target history once. GraphQL can also
+          # return later or unreachable merges whose objects are not local.
+          target_history = set(git('rev-list', target).splitlines())
+          published_history = set(git('rev-list', published).splitlines())
 
           query = '''query($cursor:String) { repository(owner:"EdgeVector",name:"lastcorp") {
             pullRequests(first:100,after:$cursor,states:MERGED) {
@@ -144,7 +159,7 @@ jobs:
                       raise RuntimeError('A merged pull request has no merge commit')
                   sha = merge['oid']
                   # A PR outside this checkout may belong to a later main run.
-                  if ancestor(sha, target) and not ancestor(sha, published):
+                  if sha in target_history and sha not in published_history:
                       pending.append(pr)
               info = page['pageInfo']
               if not info['hasNextPage']:
