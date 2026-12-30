@@ -135,8 +135,8 @@ impl Publisher {
         }
         let (agents, mut cards, projects) = tokio::try_join!(
             rt.roster_snapshot(),
-            board::one(&rt.db, &id, board::DONE_SHOWN),
-            project::one(&rt.db, &id, project::DONE_SHOWN),
+            board::one(&rt.db, id, board::DONE_SHOWN),
+            project::one(&rt.db, id, project::DONE_SHOWN),
         )?;
         let done = board::finished_of(&rt.db, &projects).await?;
         let newest: HashSet<String> = cards.iter().map(|c| c.card_id.clone()).collect();
