@@ -2,7 +2,7 @@ name: LastDB iOS cascade
 
 # Syncs ios/LastCorp.xcodeproj/project.pbxproj daily (or on manual dispatch) to the
 # latest published LastDB `swift-v*` release and any companion Swift package pin
-# declared in project.pbxproj once that package pins the same `swift-v*` tag.
+# declared in project.pbxproj once that package supports the target LastDB version.
 # Merging triggers `iOS simulator` -> `TestFlight`.
 
 on:
@@ -50,6 +50,8 @@ jobs:
           REPO = os.environ["REPO"]
           BRANCH = "cascade/lastdb-sync"
           DRY_RUN = os.environ.get("DRY_RUN", "false").lower() == "true"
+          VERSION = r"\d+\.\d+\.\d+"
+          LASTDB_URL = r"https://github\.com/EdgeVector/lastdb(?:\.git)?"
 
           def run(cmd, env=None, check=True):
               r = subprocess.run(cmd, env=env, text=True, capture_output=True, check=False)
@@ -78,56 +80,257 @@ jobs:
                   })
               return env
 
+          def parse_version(value):
+              if not value:
+                  return None
+              text = str(value).strip().strip('"')
+              if text.startswith("swift-v"):
+                  text = text[len("swift-v"):]
+              elif text.startswith("v") and re.fullmatch(r"v" + VERSION, text):
+                  text = text[1:]
+              if not re.fullmatch(VERSION, text):
+                  return None
+              return tuple(int(part) for part in text.split("."))
+
+          def version_text(ver):
+              return ".".join(str(part) for part in ver)
+
+          def fetch_package_swift(repo, ref=None):
+              endpoint = f"repos/{repo}/contents/Package.swift"
+              if ref:
+                  endpoint = f"{endpoint}?ref={ref}"
+              content = run(["gh", "api", endpoint, "--jq", ".content"])
+              try:
+                  return base64.b64decode(content).decode("utf-8")
+              except Exception as exc:
+                  where = f"{repo}@{ref}" if ref else repo
+                  raise RuntimeError(f"Could not read Package.swift from {where}") from exc
+
+          def parse_lastdb_requirement(pkg_text, source):
+              dep = re.search(
+                  r'\.package\(\s*url:\s*"' + LASTDB_URL + r'"\s*,(?P<req>.{0,500})',
+                  pkg_text,
+                  re.S,
+              )
+              if not dep:
+                  raise RuntimeError(f"Could not parse LastDB dependency in {source} Package.swift")
+              req = dep.group("req")
+              patterns = (
+                  ("upToNextMinor", r'\.upToNextMinor\(\s*from:\s*"(' + VERSION + r')"\s*\)'),
+                  ("upToNextMajor", r'\.upToNextMajor\(\s*from:\s*"(' + VERSION + r')"\s*\)'),
+                  ("upToNextMajor", r'(?<![\w.])from:\s*"(' + VERSION + r')"'),
+                  ("exact", r'\.exact\(\s*"(' + VERSION + r')"\s*\)'),
+                  ("exact", r'(?<![\w.])exact:\s*"(' + VERSION + r')"'),
+                  ("revision", r'revision:\s*"([^"]+)"'),
+              )
+              for kind, pattern in patterns:
+                  m = re.search(pattern, req)
+                  if not m:
+                      continue
+                  value = m.group(1)
+                  if kind == "revision" and parse_version(value) is None:
+                      raise RuntimeError(f"Could not parse LastDB revision {value!r} in {source} Package.swift")
+                  return kind, value
+              raise RuntimeError(f"Could not parse LastDB compatibility range in {source} Package.swift")
+
+          def supports_lastdb(requirement, target_ver, target_tag):
+              kind, value = requirement
+              if kind == "revision":
+                  parsed = parse_version(value)
+                  return parsed == target_ver or value in {target_tag, version_text(target_ver)}
+              parsed = parse_version(value)
+              if parsed is None:
+                  return False
+              if kind == "exact":
+                  return parsed == target_ver
+              if kind == "upToNextMinor":
+                  upper = (parsed[0], parsed[1] + 1, 0)
+                  return parsed <= target_ver < upper
+              if kind == "upToNextMajor":
+                  upper = (parsed[0] + 1, 0, 0)
+                  return parsed <= target_ver < upper
+              return False
+
+          def list_numeric_tags(repo):
+              out = run(["gh", "api", "--paginate", f"repos/{repo}/tags", "--jq", ".[].name"])
+              tags = []
+              seen = set()
+              for name in out.splitlines():
+                  name = name.strip()
+                  if not name or not re.fullmatch(VERSION, name) or name in seen:
+                      continue
+                  seen.add(name)
+                  tags.append(name)
+              tags.sort(key=parse_version)
+              return tags
+
+          def choose_companion_tag(repo, current_min, target_ver, target_tag):
+              current = parse_version(current_min)
+              if current is None:
+                  raise RuntimeError(f"Could not parse {repo} minimumVersion {current_min!r}")
+              tags = list_numeric_tags(repo)
+              series = []
+              newer = []
+              for tag_name in tags:
+                  ver = parse_version(tag_name)
+                  if ver < current:
+                      continue
+                  if ver[:2] == current[:2]:
+                      series.append(tag_name)
+                  elif ver > current:
+                      newer.append(tag_name)
+
+              def tag_supports(tag_name):
+                  pkg_text = fetch_package_swift(repo, tag_name)
+                  requirement = parse_lastdb_requirement(pkg_text, f"{repo}@{tag_name}")
+                  return supports_lastdb(requirement, target_ver, target_tag)
+
+              for tag_name in reversed(series):
+                  if tag_supports(tag_name):
+                      return tag_name
+              for tag_name in newer:
+                  if tag_supports(tag_name):
+                      return tag_name
+              return None
+
+          def apply_edits(text, edits):
+              updated = text
+              for start, end, replacement in sorted(edits, key=lambda item: item[0], reverse=True):
+                  updated = updated[:start] + replacement + updated[end:]
+              return updated
+
           rels = json.loads(run(["gh", "release", "list", "-R", "EdgeVector/lastdb", "--limit", "30", "--json", "tagName,isDraft"]))
           tag = next((r["tagName"] for r in rels if not r.get("isDraft") and re.fullmatch(r"swift-v\d+\.\d+\.\d+", r.get("tagName") or "")), None)
           if not tag:
               print("No published swift-v* release found; skipping.")
               raise SystemExit(0)
+          latest_ver = parse_version(tag)
+          version = version_text(latest_ver)
 
           pbx_path = Path("ios/LastCorp.xcodeproj/project.pbxproj")
           pbx = pbx_path.read_text(encoding="utf-8")
-          m_lastdb = re.search(r'(repositoryURL = "https://github\.com/EdgeVector/lastdb";\s*requirement = \{\s*kind = revision;\s*revision = ")(swift-v\d+\.\d+\.\d+)(";)', pbx)
-          if not m_lastdb:
+          lastdb_req = (
+              r'repositoryURL = "https://github\.com/EdgeVector/lastdb(?:\.git)?";\s*'
+              r'requirement = \{\s*'
+          )
+          m_lastdb_ver = re.search(
+              lastdb_req + r'kind = upToNextMinorVersion;\s*minimumVersion = ("?)(' + VERSION + r')\1;',
+              pbx,
+          )
+          m_lastdb_rev = re.search(
+              lastdb_req + r'kind = revision;\s*revision = ("?)(swift-v' + VERSION + r')\1;',
+              pbx,
+          )
+          if m_lastdb_ver:
+              lastdb_mode = "version"
+              m_lastdb = m_lastdb_ver
+              cur_tag = m_lastdb.group(2)
+              cur_ver = parse_version(cur_tag)
+          elif m_lastdb_rev:
+              lastdb_mode = "revision"
+              m_lastdb = m_lastdb_rev
+              cur_tag = m_lastdb.group(2)
+              cur_ver = parse_version(cur_tag)
+          else:
               raise RuntimeError("Expected EdgeVector/lastdb Swift package pin in project.pbxproj")
-          cur_tag = m_lastdb.group(2)
+          if cur_ver is None:
+              raise RuntimeError("Expected EdgeVector/lastdb Swift package pin in project.pbxproj")
+
+          # Never downgrade: keep the current LastDB pin when it is already newer.
+          if cur_ver > latest_ver:
+              target_ver = cur_ver
+              target_tag = f"swift-v{version_text(cur_ver)}"
+              target_version = version_text(cur_ver)
+          else:
+              target_ver = latest_ver
+              target_tag = tag
+              target_version = version
 
           # Discover companion GitHub Swift packages declared in project.pbxproj dynamically.
-          comp_re = re.compile(r'repositoryURL = "https://github\.com/([^"/]+/[^"/]+)";\s*requirement = \{\s*kind = revision;\s*revision = ([0-9a-f]{40});')
-          companions = [(m.group(1), m.group(2)) for m in comp_re.finditer(pbx) if m.group(1) != "EdgeVector/lastdb"]
-          updates = []
-          for comp_repo, cur_sha in companions:
-              pkg_text = base64.b64decode(run(["gh", "api", f"repos/{comp_repo}/contents/Package.swift", "--jq", ".content"])).decode("utf-8")
-              # A companion names LastDB by version or, before 0.1.18, by release tag.
-              version = tag.removeprefix("swift-v")
-              if f'from: "{version}"' not in pkg_text and f'revision: "{tag}"' not in pkg_text:
-                  print(f"{comp_repo} main does not pin {tag} yet; waiting to avoid SPM conflict.")
-                  raise SystemExit(0)
-              head_sha = run(["gh", "api", f"repos/{comp_repo}/commits/main", "--jq", ".sha"])
-              if head_sha != cur_sha:
-                  updates.append((comp_repo, cur_sha, head_sha))
+          companions = []
+          seen_repos = set()
+          comp_ver_re = re.compile(
+              r'repositoryURL = "https://github\.com/([^"/]+/[^"/]+?)(?:\.git)?";\s*'
+              r'requirement = \{\s*kind = upToNextMinorVersion;\s*'
+              r'minimumVersion = ("?)(' + VERSION + r')\2;'
+          )
+          comp_rev_re = re.compile(
+              r'repositoryURL = "https://github\.com/([^"/]+/[^"/]+?)(?:\.git)?";\s*'
+              r'requirement = \{\s*kind = revision;\s*'
+              r'revision = ("?)([0-9a-f]{40})\2;'
+          )
+          for m in comp_ver_re.finditer(pbx):
+              repo = m.group(1)
+              if repo == "EdgeVector/lastdb" or repo in seen_repos:
+                  continue
+              seen_repos.add(repo)
+              companions.append({
+                  "mode": "version",
+                  "repo": repo,
+                  "current": m.group(3),
+                  "start": m.start(3),
+                  "end": m.end(3),
+              })
+          for m in comp_rev_re.finditer(pbx):
+              repo = m.group(1)
+              if repo == "EdgeVector/lastdb" or repo in seen_repos:
+                  continue
+              seen_repos.add(repo)
+              companions.append({
+                  "mode": "revision",
+                  "repo": repo,
+                  "current": m.group(3),
+                  "start": m.start(3),
+                  "end": m.end(3),
+              })
 
-          if cur_tag == tag and not updates:
-              print(f"LastCorp iOS is already up to date ({tag}).")
+          updates = []
+          for companion in companions:
+              repo = companion["repo"]
+              if companion["mode"] == "version":
+                  chosen = choose_companion_tag(repo, companion["current"], target_ver, target_tag)
+                  if not chosen:
+                      print(f"{repo} has no published tag that supports {target_tag} yet; waiting to avoid SPM conflict.")
+                      raise SystemExit(0)
+                  if parse_version(chosen) != parse_version(companion["current"]):
+                      updates.append((companion, chosen))
+                  continue
+
+              pkg_text = fetch_package_swift(repo)
+              # A companion names LastDB by version or, before 0.1.18, by release tag.
+              if f'from: "{target_version}"' not in pkg_text and f'revision: "{target_tag}"' not in pkg_text:
+                  print(f"{repo} main does not pin {target_tag} yet; waiting to avoid SPM conflict.")
+                  raise SystemExit(0)
+              head_sha = run(["gh", "api", f"repos/{repo}/commits/main", "--jq", ".sha"])
+              if head_sha != companion["current"]:
+                  updates.append((companion, head_sha))
+
+          lastdb_changed = cur_ver < target_ver
+          if not lastdb_changed and not updates:
+              print(f"LastCorp iOS is already up to date ({target_tag}).")
               raise SystemExit(0)
-          print(f"LastCorp iOS bump: lastdb {cur_tag} -> {tag}, companion updates: {len(updates)}")
+          print(f"LastCorp iOS bump: lastdb {cur_tag} -> {target_tag if lastdb_mode == 'revision' else target_version}, companion updates: {len(updates)}")
           if DRY_RUN:
               print("DRY_RUN=true: skipping PR.")
               raise SystemExit(0)
 
           run(["git", "checkout", "-B", BRANCH, "origin/main"])
-          updated = pbx[:m_lastdb.start(2)] + tag + pbx[m_lastdb.end(2):]
-          for _, cur_sha, head_sha in updates:
-              updated = updated.replace(f"revision = {cur_sha};", f"revision = {head_sha};", 1)
-          pbx_path.write_text(updated, encoding="utf-8")
+          edits = []
+          if lastdb_changed:
+              replacement = target_tag if lastdb_mode == "revision" else target_version
+              edits.append((m_lastdb.start(2), m_lastdb.end(2), replacement))
+          for companion, new_value in updates:
+              edits.append((companion["start"], companion["end"], new_value))
+          pbx_path.write_text(apply_edits(pbx, edits), encoding="utf-8")
           run(["git", "config", "user.name", "EdgeVector Cascade"])
           run(["git", "config", "user.email", "187236420+edgevector-bot@users.noreply.github.com"])
           run(["git", "add", str(pbx_path)])
-          title = f"Bump LastCorp iOS to {tag}"
+          title = f"Bump LastCorp iOS to {target_tag}"
           run(["git", "commit", "-m", title])
           run(["git", "push", "--force-with-lease", "origin", f"HEAD:refs/heads/{BRANCH}"], env=push_env())
 
           existing = json.loads(pr("list", "-R", REPO, "--head", BRANCH, "--state", "open", "--json", "number,url"))
-          body = f"Automated cascade: updates `LastDB` (`{cur_tag}` -> `{tag}`) and declared companion Swift package pin(s)."
+          body = f"Automated cascade: updates `LastDB` (`{cur_tag}` -> `{target_tag if lastdb_mode == 'revision' else target_version}`) and declared companion Swift package pin(s)."
           if existing:
               url = existing[0]["url"]
               pr("edit", str(existing[0]["number"]), "-R", REPO, "--title", title, "--body", body)
