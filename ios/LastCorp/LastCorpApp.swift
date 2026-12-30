@@ -975,25 +975,30 @@ enum BoardSnapshotState: Equatable {
 
 enum BoardSnapshotStore {
     static func load(session: PhoneSession, database: String, agentID: String) async throws -> BoardSnapshot? {
-        try await session.run { node in
-            guard let record = try PhoneSession.fetch(
-                node, database: database, schema: "lastcorp/ChatBoard", hash: agentID, range: "board"
-            ) else { return nil }
-            let fields = Fields(json: record.json)
-            guard let json = fields.object["board_json"] as? String,
-                  let data = json.data(using: .utf8),
-                  let updatedAt = fields.object["updated_at"] as? String,
-                  ChatTime.parse(updatedAt) != nil else {
-                throw PhoneError("The board snapshot is invalid.")
+        do {
+            return try await session.run { node in
+                guard let record = try PhoneSession.fetch(
+                    node, database: database, schema: "lastcorp/ChatBoard", hash: agentID, range: "board"
+                ) else { return nil }
+                let fields = Fields(json: record.json)
+                guard let json = fields.object["board_json"] as? String,
+                      let data = json.data(using: .utf8),
+                      let updatedAt = fields.object["updated_at"] as? String,
+                      ChatTime.parse(updatedAt) != nil else {
+                    throw PhoneError("The board snapshot is invalid.")
+                }
+                let board = try JSONDecoder().decode([String: BoardJSON].self, from: data)
+                guard case .array = board["cards"],
+                      case .object(let awaited) = board["awaited"],
+                      case .array = awaited["cards"], case .array = awaited["projects"],
+                      case .array = board["projects"] else {
+                    throw PhoneError("The board snapshot is invalid.")
+                }
+                return BoardSnapshot(board: board, updatedAt: updatedAt)
             }
-            let board = try JSONDecoder().decode([String: BoardJSON].self, from: data)
-            guard case .array = board["cards"],
-                  case .object(let awaited) = board["awaited"],
-                  case .array = awaited["cards"], case .array = awaited["projects"],
-                  case .array = board["projects"] else {
-                throw PhoneError("The board snapshot is invalid.")
-            }
-            return BoardSnapshot(board: board, updatedAt: updatedAt)
+        } catch let error as PhoneError where error.message == "lastcorp/ChatBoard is not declared in this database" {
+            // Older phone databases have no Board schema until the share includes it.
+            return nil
         }
     }
 }
