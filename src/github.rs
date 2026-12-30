@@ -173,15 +173,54 @@ pub(crate) async fn run(
         buf
     };
     let all = async {
-        // Drain pipes before reaping the group leader: on timeout or cancellation the
-        // guard can still signal its group without risking a recycled process ID.
-        let (_, out, err) = tokio::join!(feed, read_out, read_err);
-        let status = child.wait().await;
         #[cfg(unix)]
-        {
-            group.0 = None;
-        }
-        (out, err, status)
+        let observe_exit = async {
+            let pid = group.0.expect("spawned child has a process ID");
+            loop {
+                // Observe the exit without reaping: the zombie reserves the process ID
+                // until the group has been killed, including on cancellation.
+                let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+                let rc = unsafe {
+                    libc::waitid(
+                        libc::P_PID,
+                        pid as libc::id_t,
+                        &mut info,
+                        libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                    )
+                };
+                if rc != 0 {
+                    let e = std::io::Error::last_os_error();
+                    if e.raw_os_error() == Some(libc::EINTR) {
+                        continue;
+                    }
+                    if e.raw_os_error() == Some(libc::ECHILD) {
+                        // The PID is no longer reserved; never signal a recycled group.
+                        group.0 = None;
+                    }
+                    return Err(e);
+                }
+                if unsafe { info.si_pid() } != 0 {
+                    // Kill surviving helpers while the leader still reserves its PID.
+                    drop(CommandGroup(group.0.take()));
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        };
+        #[cfg(unix)]
+        let (_, out, err, observed) = tokio::join!(feed, read_out, read_err, observe_exit);
+        #[cfg(not(unix))]
+        let (_, out, err) = tokio::join!(feed, read_out, read_err);
+        #[cfg(unix)]
+        observed.map_err(|e| {
+            error(
+                503,
+                "command_wait",
+                format!("could not observe child exit: {e}"),
+            )
+        })?;
+        let status = child.wait().await;
+        Ok::<_, LastDbError>((out, err, status))
     };
     let (out, err, status) = tokio::time::timeout(Duration::from_secs(timeout), all)
         .await
@@ -191,7 +230,7 @@ pub(crate) async fn run(
                 "command_timeout",
                 format!("{} took longer than {timeout}s", program.display()),
             )
-        })?;
+        })??;
     let ok = status.map(|s| s.success()).unwrap_or(false);
     let redact = |bytes: Vec<u8>| {
         let mut s = String::from_utf8_lossy(&bytes).to_string();
