@@ -208,17 +208,24 @@ pub(crate) async fn run(
             }
         };
         #[cfg(unix)]
-        let (_, out, err, observed) = tokio::join!(feed, read_out, read_err, observe_exit);
-        #[cfg(not(unix))]
-        let (_, out, err) = tokio::join!(feed, read_out, read_err);
-        #[cfg(unix)]
-        observed.map_err(|e| {
+        let (_, out, err, _) = tokio::try_join!(
+            async {
+                feed.await;
+                Ok::<_, std::io::Error>(())
+            },
+            async { Ok(read_out.await) },
+            async { Ok(read_err.await) },
+            observe_exit,
+        )
+        .map_err(|e| {
             error(
                 503,
                 "command_wait",
                 format!("could not observe child exit: {e}"),
             )
         })?;
+        #[cfg(not(unix))]
+        let (_, out, err) = tokio::join!(feed, read_out, read_err);
         let status = child.wait().await;
         Ok::<_, LastDbError>((out, err, status))
     };
@@ -482,6 +489,18 @@ pub async fn clone(desk: &Path, agent: &str, args: &Value) -> Result<Value, Last
         }
         Ok(_) => {
             inside(&desk, &target.to_string_lossy())?;
+            // Existing repositories are trusted: their config, hooks and nested
+            // metadata may still direct Git outside the desk. Reject the common
+            // worktree/gitdir redirection, but do not claim this is a sandbox.
+            let metadata = std::fs::symlink_metadata(target.join(".git"))
+                .map_err(|e| error(400, "clone_metadata", e.to_string()))?;
+            if !metadata.file_type().is_dir() {
+                return Err(error(
+                    403,
+                    "outside_desk",
+                    "Existing clone must have a real .git directory",
+                ));
+            }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(error(500, "desk", e.to_string())),
