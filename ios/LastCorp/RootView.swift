@@ -340,6 +340,8 @@ private struct ReportView: View {
                         }
                     }
                 }
+                .tint(Palette.ink)
+                .preferredColorScheme(.light)
             }
             .alert("Export unavailable", isPresented: $exportUnavailable) {
                 Button("OK", role: .cancel) {}
@@ -383,5 +385,8 @@ private struct ReportView: View {
                 }
             }
         }
+        // The report can overlay dark startup screens as well as light content screens.
+        .environment(\.colorScheme, .light)
+        .tint(Palette.ink)
     }
 }
