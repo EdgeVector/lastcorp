@@ -8,6 +8,7 @@
 use crate::company::error;
 use crate::lastdb::LastDbError;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -510,12 +511,23 @@ pub async fn push(desk: &Path, args: &Value) -> Result<Value, LastDbError> {
     result
 }
 
+/// The last line of a pull request that `agent` opened: says to LastCorp whose it is, and to
+/// readers on GitHub no name of anyone in the company.
+pub fn pull_mark(agent: &str) -> String {
+    let hash = format!("{:x}", Sha256::digest(agent.as_bytes()));
+    format!("<!-- lastcorp-opened-by {} -->", &hash[..16])
+}
+
 /// `github_open_pr {repo, branch, title, body, base?, draft?}`.
-pub async fn open_pr(args: &Value) -> Result<Value, LastDbError> {
+pub async fn open_pr(me: &str, args: &Value) -> Result<Value, LastDbError> {
     let repo = repository(args)?;
     let branch = branch_name(args)?;
     let title = text(args, "title", 300)?;
-    let body = args["body"].as_str().unwrap_or("").to_string();
+    let body = format!(
+        "{}\n\n{}",
+        args["body"].as_str().unwrap_or("").trim_end(),
+        pull_mark(me)
+    );
     let token = token().await?;
     let base = match args["base"].as_str() {
         Some(b) if !b.trim().is_empty() => b.trim().to_string(),
@@ -734,35 +746,12 @@ pub async fn merge(args: &Value) -> Result<Value, LastDbError> {
     }))
 }
 
-/// Whether `text` names the pull request as `#number`, and not as the start of a longer number.
-fn names_pull(text: &str, number: u64) -> bool {
-    let name = format!("#{number}");
-    text.match_indices(&name)
-        .any(|(at, _)| !text[at + name.len()..].starts_with(|c: char| c.is_ascii_digit()))
-}
-
-/// `github_close_pr {repo, number, card, reason}`: close a pull request that a card of the agent
-/// is about. It never merges and never deletes the branch, so it can be opened again.
-pub async fn close_pr(card: &crate::board::Card, args: &Value) -> Result<Value, LastDbError> {
+/// `github_close_pr {repo, number, reason}`: close a pull request that one of the agents behind
+/// `team` opened. It never merges and never deletes the branch, so it can be opened again.
+pub async fn close_pr(team: &[String], args: &Value) -> Result<Value, LastDbError> {
     let repo = repository(args)?;
     let number = number(args)?;
     let reason = text(args, "reason", 10_000)?;
-    let named = [
-        &card.title,
-        &card.detail,
-        &card.done_when,
-        &card.waiting_on,
-        &card.link,
-    ]
-    .iter()
-    .any(|part| names_pull(part, number) || part.ends_with(&format!("/{repo}/pull/{number}")));
-    if card.state == crate::board::DONE || !named {
-        return Err(error(
-            403,
-            "not_your_pull_request",
-            format!("{} is not an open card that names #{number}. Close only pull requests of your own team: use the card for that work and name the pull request in it. For anyone else's, write to them.", card.card_id),
-        ));
-    }
     let token = token().await?;
     let path = format!("repos/{repo}/pulls/{number}");
     let pull = gh_json(&token, &["api", &path], None).await?;
@@ -776,13 +765,17 @@ pub async fn close_pr(card: &crate::board::Card, args: &Value) -> Result<Value, 
     if pull["state"] == "closed" {
         return Ok(done("closed"));
     }
-    if pull["head"]["repo"]["full_name"] != pull["base"]["repo"]["full_name"]
-        || pull["user"]["type"] == "Bot"
-    {
+    // Every pull request on this machine comes from the same GitHub account, so the account does
+    // not tell whose it is. Only the mark that `github_open_pr` leaves does.
+    let ours = pull["body"]
+        .as_str()
+        .and_then(|body| body.trim_end().lines().last())
+        .is_some_and(|last| team.iter().any(|mark| mark == last.trim()));
+    if !ours {
         return Err(error(
             403,
             "not_your_pull_request",
-            "This pull request comes from outside the company",
+            "Neither you nor an agent under you opened this pull request with github_open_pr. Write to the agent or person whose work it is; if it is nobody's here, leave it open.",
         ));
     }
     comment(&json!({"repo": repo, "number": number, "body": reason})).await?;

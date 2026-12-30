@@ -53,7 +53,7 @@ pub const GUIDE: &str = "\
 - github_pr {repo, number} : state, mergeability, required checks, reviews, comments.
 - github_merge_plan {repo, number, expected_head?, acceptance_id?} : read-only pull request snapshot, with what you still have to do in `next`; it never reports merge eligibility.
 - github_merge {repo, number, expected_head?, acceptance_id?, method?} : always refuses without a GitHub mutation. The owner, or the repository's own merge automation, merges outside this company; no agent does, so do not look for one. Your part is to keep the pull request ready: github_merge_plan says what is missing.
-- github_close_pr {repo, number, card, reason} : close a pull request of your team without a merge, for example to replace it. Yours to decide: do not ask the owner. card is an open card on your board that names the pull request as #number. The reason goes on the pull request as a comment; the branch stays, and it can be opened again.
+- github_close_pr {repo, number, reason} : close a pull request that you or an agent under you opened with github_open_pr, without a merge, for example to replace it. Yours to decide: do not ask the owner. The reason goes on the pull request as a comment; the branch stays, and it can be opened again.
 - github_comment {repo, number, body} : comment on a pull request or issue.
 - github_search {text} : find files in all of the company's repositories that mention these words, to see what is already built or documented.\n\
 - github_read {path} : one GitHub API read, for example repos/owner/name/issues?state=open.
@@ -977,14 +977,18 @@ pub async fn handle(
         "release" => crate::work::release(db, me, args).await,
         "github_clone" => crate::github::clone(&desk, me, args).await,
         "github_push" => crate::github::push(&desk, args).await,
-        "github_open_pr" => crate::github::open_pr(args).await,
+        "github_open_pr" => crate::github::open_pr(me, args).await,
         "github_pr" => crate::github::pr(args).await,
         "github_merge_plan" => crate::github::merge_plan(args).await.map(merge_steps),
         "github_merge" => crate::github::merge(args).await.map(merge_steps),
         "github_close_pr" => {
-            let card = board::get(db, &text(args, "card", 64)?).await?;
-            board::check_mine(&card, me)?;
-            crate::github::close_pr(&card, args).await
+            let agents = company::list_agents(db).await?;
+            let team: Vec<String> = agents
+                .iter()
+                .filter(|a| a.id == me || is_under(&agents, &a.id, me))
+                .map(|a| crate::github::pull_mark(&a.id))
+                .collect();
+            crate::github::close_pr(&team, args).await
         }
         "github_comment" => crate::github::comment(args).await,
         "github_read" => crate::github::read(args).await,
