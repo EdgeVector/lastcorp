@@ -418,3 +418,12 @@ A pinned Codex model that OpenAI has retired no longer stops every Codex turn. W
 - Those changes are in 0.24.7 and were not listed there: clone targets come from an absolute desk path, so a relative worktree root can no longer lose a clone; `send` and `chat` read their arguments correctly; pushes from shallow clones and with a lease work; the guide says how `send` and `ask_owner` differ for the owner; and the phone chat list marks employees, with the code for Board snapshots in place but not shown yet.
 - `github_clone` refuses a target that is a symbolic link or has no real `.git` directory, and a Git command that times out or is cancelled takes its ordinary helper processes with it.
 - No schema, key, stored data format, access grant or dependency changes.
+
+## 0.24.9
+
+- `work` no longer counts finished work as someone in the way. A worktree whose last commit is in a merged pull request, with no other files changed, keeps showing, with the number in `merged_in`, but holds no files: after a squash merge Git itself still calls such a branch unmerged. A pull request of a dependency robot (`dependency_bot`) holds no files either; it renews itself after every change to the main branch, so it held the version files for good. Three merged changes had waited for hours while agents looked for the custodians of such work.
+- When someone is in the way, `work` now says that work that nobody touched for two days holds no files, and that nobody has to look for a custodian or ask for a handover. When GitHub does not answer, worktrees keep their files as before.
+- The manifest declares `ChatBoard`, one read-only Board snapshot for each employee in the database shared with the phone. It is a new schema in the same access grant; existing records are not changed.
+- An agent keeps the right to close its own pull request after somebody edits the description: the first description decides who opened it.
+- The iPhone app shows Chat and a read-only Board for each employee, and says that the Board is unavailable while the shared database has none. It uses LastDB Swift SDK 0.1.19 and shows how long the last scan took.
+- No key, stored data format or dependency changes.
