@@ -906,10 +906,45 @@ pub async fn close_pr(team: &[String], args: &Value) -> Result<Value, LastDbErro
     if pull["state"] == "closed" {
         return Ok(done("closed"));
     }
-    // Every pull request on this machine comes from the same GitHub account, so the account does
-    // not tell whose it is. Only the mark that `github_open_pr` leaves does.
-    let ours = pull["body"]
-        .as_str()
+    // A later body edit can remove the mark. GitHub's oldest content edit holds the
+    // original description; when there are no edits, the current body is the original.
+    // Fail closed if GitHub cannot supply a complete ownership record.
+    let (owner, name) = repo.split_once('/').expect("owner/name");
+    let history = gh_json(
+        &token,
+        &["api", "graphql", "--input", "-"],
+        Some(json!({"query": "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){includesCreatedEdit userContentEdits(last:1){totalCount pageInfo{hasNextPage} nodes{diff deletedAt}}}}}",
+            "variables": {"owner": owner, "name": name, "number": number}})),
+    )
+    .await?;
+    let history_pr = &history["data"]["repository"]["pullRequest"];
+    let edits = &history_pr["userContentEdits"];
+    let errors_clear = history
+        .get("errors")
+        .is_none_or(|errors| errors.as_array().is_some_and(|errors| errors.is_empty()));
+    let original = match (errors_clear, edits["totalCount"].as_u64()) {
+        (true, Some(0))
+            if history_pr["includesCreatedEdit"] == false
+                && edits["pageInfo"]["hasNextPage"] == false
+                && edits["nodes"].as_array().is_some_and(Vec::is_empty) =>
+        {
+            pull["body"].as_str()
+        }
+        (true, Some(_))
+            if history_pr["includesCreatedEdit"] == true
+                && edits["pageInfo"]["hasNextPage"] == false =>
+        {
+            edits["nodes"].as_array().and_then(|nodes| {
+                if nodes.len() == 1 && nodes[0].get("deletedAt").is_some_and(Value::is_null) {
+                    nodes[0]["diff"].as_str()
+                } else {
+                    None
+                }
+            })
+        }
+        _ => None,
+    };
+    let ours = original
         .and_then(|body| body.trim_end().lines().last())
         .is_some_and(|last| team.iter().any(|mark| mark == last.trim()));
     if !ours {
