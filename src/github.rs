@@ -311,8 +311,8 @@ pub(crate) async fn feedback_token() -> Option<String> {
     token().await.ok()
 }
 
-/// File an issue in `repo`, trying each label list in `label_sets` from richest to plainest so
-/// missing repository labels or restricted label permissions never drop a report.
+/// File one issue using the preferred label set. An unsuccessful or interrupted POST may
+/// already have created the issue, so do not retry it with another label set.
 pub(crate) async fn create_issue(
     token: &str,
     repo: &str,
@@ -321,49 +321,35 @@ pub(crate) async fn create_issue(
     label_sets: &[&[&str]],
 ) -> Result<Value, LastDbError> {
     let path = format!("repos/{repo}/issues");
-    let sets: &[&[&str]] = if label_sets.is_empty() {
-        &[&[]]
+    let labels = label_sets.first().copied().unwrap_or_default();
+    let payload = if labels.is_empty() {
+        json!({"title": title, "body": body})
     } else {
-        label_sets
+        json!({"title": title, "body": body, "labels": labels})
     };
-    let mut last_err = None;
-    for (idx, labels) in sets.iter().enumerate() {
-        let payload = if labels.is_empty() {
-            json!({"title": title, "body": body})
-        } else {
-            json!({"title": title, "body": body, "labels": labels})
-        };
-        let out = gh(
-            token,
-            &["api", &path, "--method", "POST", "--input", "-"],
-            Some(payload),
-        )
-        .await?;
-        if out.ok {
-            if out.stdout.trim().is_empty() {
-                return Ok(Value::Null);
-            }
-            return serde_json::from_str(&out.stdout)
-                .map_err(|_| error(502, "github_reply", "GitHub returned invalid JSON"));
+    let out = gh(
+        token,
+        &["api", &path, "--method", "POST", "--input", "-"],
+        Some(payload),
+    )
+    .await?;
+    if out.ok {
+        if out.stdout.trim().is_empty() {
+            return Ok(Value::Null);
         }
-        let combined = format!("{}\n{}", out.stderr, out.stdout).to_ascii_lowercase();
-        let fatal_non_label = combined.contains("http 401")
-            || combined.contains("bad credentials")
-            || combined.contains("http 404")
-            || combined.contains("http 500")
-            || combined.contains("http 502")
-            || combined.contains("http 503")
-            || combined.contains("http 504");
-        last_err = Some(error(
-            502,
-            "github_refused",
-            out.stderr.trim().chars().take(400).collect::<String>(),
-        ));
-        if fatal_non_label || idx + 1 == sets.len() {
-            break;
-        }
+        return serde_json::from_str(&out.stdout)
+            .map_err(|_| error(502, "github_reply", "GitHub returned invalid JSON"));
     }
-    Err(last_err.unwrap_or_else(|| error(502, "github_refused", "GitHub refused the issue")))
+    let detail = out.stderr.trim();
+    Err(error(
+        502,
+        "github_refused",
+        if detail.is_empty() {
+            "GitHub issue creation failed; its outcome may be unknown".to_string()
+        } else {
+            detail.chars().take(400).collect::<String>()
+        },
+    ))
 }
 
 async fn gh(token: &str, args: &[&str], input: Option<Value>) -> Result<Output, LastDbError> {
