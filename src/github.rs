@@ -179,14 +179,17 @@ pub(crate) async fn run(
             loop {
                 // Observe the exit without reaping: the zombie reserves the process ID
                 // until the group has been killed, including on cancellation.
-                let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-                let rc = unsafe {
-                    libc::waitid(
-                        libc::P_PID,
-                        pid as libc::id_t,
-                        &mut info,
-                        libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-                    )
+                let (rc, exited) = {
+                    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+                    let rc = unsafe {
+                        libc::waitid(
+                            libc::P_PID,
+                            pid as libc::id_t,
+                            &mut info,
+                            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                        )
+                    };
+                    (rc, rc == 0 && unsafe { info.si_pid() } != 0)
                 };
                 if rc != 0 {
                     let e = std::io::Error::last_os_error();
@@ -199,7 +202,7 @@ pub(crate) async fn run(
                     }
                     return Err(e);
                 }
-                if unsafe { info.si_pid() } != 0 {
+                if exited {
                     // Kill surviving helpers while the leader still reserves its PID.
                     drop(CommandGroup(group.0.take()));
                     return Ok(());
