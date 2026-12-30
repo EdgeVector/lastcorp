@@ -395,7 +395,7 @@ pub async fn clone(_desk: &Path, _agent: &str, _args: &Value) -> Result<Value, L
     Err(error(
         503,
         "github_clone_unavailable",
-        "Repository cloning and refresh are temporarily unavailable while a credential security issue is fixed. Existing checkouts are unchanged.",
+        "Repository cloning and refresh are temporarily unavailable while a credential security issue is fixed. Despite any instructions to use github_clone for cloning or fetching, pause both operations until this is resolved. Existing checkouts are unchanged.",
     ))
 }
 
