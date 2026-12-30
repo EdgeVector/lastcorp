@@ -16,6 +16,8 @@ const QUIET_SECS: u64 = 48 * 3600;
 const DEPENDENCY_BOTS: [&str; 3] = ["dependabot", "renovate", "mend-bolt-for-github"];
 /// The most worktrees whose merged pull request `work` looks up in one call.
 const MAX_MERGED_LOOKUPS: usize = 8;
+/// Git writes a worktree's files this close to the time it gives the commit.
+const SAME_COMMIT_SECS: f64 = 3.0;
 const MAX_PATHS: usize = 40;
 const MAX_FILES: usize = 25;
 
@@ -255,41 +257,44 @@ fn dependency_bot(pull: &Value) -> bool {
             .is_some_and(|login| DEPENDENCY_BOTS.contains(&login))
 }
 
-/// The worktrees, by branch, that hold wanted files but whose pull request was merged after
-/// Git last touched them: that work is on the main branch. The program that lists worktrees
-/// asks no GitHub, and after a squash merge Git itself still calls the branch unmerged.
+/// The worktrees that hold wanted files but whose work is on the main branch, by name, each
+/// with its merged pull request. After a squash merge Git still calls such a branch unmerged,
+/// and the program that lists worktrees asks no GitHub. It must be certain that nothing newer
+/// is there: the last thing Git did in the worktree was to make a commit of that pull request,
+/// and every file it still lists is in it. Otherwise the worktree keeps its files.
 async fn merged_worktrees(repo: &str, machine: &Value, wanted: &[String]) -> Vec<(String, u64)> {
-    if wanted.is_empty() {
+    let trees: Vec<&Value> = machine["worktrees"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|tree| tree["branch"].is_string() && tree["name"].is_string())
+        .filter(|tree| tree["more_files"].as_u64().unwrap_or(0) == 0)
+        .filter(|tree| !relevant(&strings(&tree["files"]), wanted).is_empty())
+        .take(MAX_MERGED_LOOKUPS)
+        .collect();
+    if wanted.is_empty() || trees.is_empty() {
         return Vec::new();
     }
-    let mut trees: Vec<(String, f64)> = Vec::new();
-    for tree in machine["worktrees"].as_array().into_iter().flatten() {
-        let (Some(branch), Some(touched)) = (tree["branch"].as_str(), tree["touched"].as_f64())
-        else {
-            continue;
-        };
-        if !relevant(&strings(&tree["files"]), wanted).is_empty() {
-            trees.push((branch.to_string(), touched));
-        }
-    }
-    trees.truncate(MAX_MERGED_LOOKUPS);
-    if trees.is_empty() {
-        return Vec::new();
-    }
-    let branches: Vec<String> = trees.iter().map(|(branch, _)| branch.clone()).collect();
-    // Without an answer every worktree keeps its files, as before.
-    let merged = crate::github::merged_from(repo, &branches)
+    let text = |value: &Value| value.as_str().unwrap_or_default().to_string();
+    let branches: Vec<String> = trees.iter().map(|tree| text(&tree["branch"])).collect();
+    let pulls = crate::github::merged_from(repo, &branches)
         .await
         .unwrap_or_default();
-    merged
+    trees
         .into_iter()
-        .filter(|(branch, _, at)| {
-            trees
-                .iter()
-                .filter(|(name, _)| name == branch)
-                .all(|(_, touched)| *touched < *at as f64)
+        .filter_map(|tree| {
+            let touched = tree["touched"].as_f64()?;
+            let files = strings(&tree["files"]);
+            let pull = pulls.iter().find(|pull| {
+                tree["branch"].as_str() == Some(pull.branch.as_str())
+                    && pull
+                        .committed
+                        .iter()
+                        .any(|at| (touched - *at as f64).abs() <= SAME_COMMIT_SECS)
+                    && files.iter().all(|file| pull.files.contains(file))
+            })?;
+            Some((text(&tree["name"]), pull.number))
         })
-        .map(|(branch, number, _)| (branch, number))
         .collect()
 }
 
@@ -354,7 +359,10 @@ pub async fn look(db: &LastDbClient, agent: &str, args: &Value) -> Result<Value,
                     .as_str()
                     .or(tree["name"].as_str())
                     .unwrap_or("unnamed");
-                let merged_in = merged.iter().find(|(b, _)| b == name).map(|(_, n)| *n);
+                let merged_in = merged
+                    .iter()
+                    .find(|(n, _)| tree["name"].as_str() == Some(n.as_str()))
+                    .map(|(_, number)| *number);
                 if files.is_empty() {
                     not_read.push(format!("all files of the worktree with branch {name}"));
                 } else if !wanted.is_empty() && merged_in.is_none() {

@@ -421,7 +421,7 @@ A pinned Codex model that OpenAI has retired no longer stops every Codex turn. W
 
 ## 0.24.9
 
-- `work` no longer counts finished work as someone in the way. A worktree whose pull request was merged after Git last touched it keeps showing, with the number in `merged_in`, but holds no files: after a squash merge Git itself still calls such a branch unmerged. A pull request of a dependency robot (`dependency_bot`) holds no files either; it renews itself after every change to the main branch, so it held the version files for good. Three merged changes had waited for hours while agents looked for the custodians of such work.
+- `work` no longer counts finished work as someone in the way. A worktree whose last commit is in a merged pull request, with no other files changed, keeps showing, with the number in `merged_in`, but holds no files: after a squash merge Git itself still calls such a branch unmerged. A pull request of a dependency robot (`dependency_bot`) holds no files either; it renews itself after every change to the main branch, so it held the version files for good. Three merged changes had waited for hours while agents looked for the custodians of such work.
 - When someone is in the way, `work` now says that work that nobody touched for two days holds no files, and that nobody has to look for a custodian or ask for a handover. When GitHub does not answer, worktrees keep their files as before.
 - The manifest declares `ChatBoard`, one read-only Board snapshot for each employee in the database shared with the phone. It is a new schema in the same access grant; existing records are not changed.
 - An agent keeps the right to close its own pull request after somebody edits the description: the first description decides who opened it.
