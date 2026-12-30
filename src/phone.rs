@@ -6,8 +6,8 @@
 //! share link of the chat database. The phone opens its node with the seed, joins the chat
 //! database and writes a hello record on its side. The hello record is how this computer
 //! knows that the phone is connected: the record of the side that the database says was
-//! created by that side's own node key. Every member with the write role can write a record
-//! at any key, so a hello with another creator, or with none, does not count.
+//! created and most recently written by that side's own node key. Every member with the
+//! write role can write a record at any key, so missing or mismatched authors do not count.
 //!
 //! What decides is in the database, not in this process. A code's grant is a trial: it ends
 //! by itself and is not renewed. A member with a trial grant and a hello of its own is a
@@ -338,8 +338,8 @@ impl Phones {
     }
 
     /// The time in the hello record of the phone with `node_key`. Only the record that the
-    /// database says this node key created counts: any member can write a record at the
-    /// key of another side, but not as that side's key.
+    /// database says this node key created and most recently wrote counts: any member can
+    /// write a record at the key of another side, but not as that side's key.
     async fn hello(&self, node_key: &str) -> Result<Option<String>, LastDbError> {
         let row = self
             .0
@@ -559,9 +559,9 @@ impl Phones {
     }
 }
 
-/// The time in a hello record, when the database says that `node_key` created the record.
+/// The time in a hello record created and most recently written by `node_key`.
 fn hello_time(row: &StoredRecord, node_key: &str) -> Option<String> {
-    (row.created_by.as_deref() == Some(node_key))
+    (row.created_by.as_deref() == Some(node_key) && row.updated_by.as_deref() == Some(node_key))
         .then(|| row.record["last_at"].as_str().unwrap_or("").to_string())
 }
 
