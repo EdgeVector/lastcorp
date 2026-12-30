@@ -389,13 +389,25 @@ async fn default_branch(token: &str, repo: &str) -> Result<String, LastDbError> 
         .to_string())
 }
 
+// Remove the private mirror even if the clone future is cancelled.
+struct CloneScratch(PathBuf);
+
+impl Drop for CloneScratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// `github_clone {repo}`: a fresh clone in the agent's desk, ready to commit.
 pub async fn clone(desk: &Path, agent: &str, args: &Value) -> Result<Value, LastDbError> {
     let repo = repository(args)?;
     let token = token().await?;
     let name = repo.split('/').nth(1).unwrap_or("repo").to_string();
-    let target = desk.join(&name);
     std::fs::create_dir_all(desk).map_err(|e| error(500, "desk", e.to_string()))?;
+    let target = desk
+        .canonicalize()
+        .map_err(|e| error(500, "desk", e.to_string()))?
+        .join(&name);
     let url = format!("https://github.com/{repo}.git");
     let scratch =
         std::env::temp_dir().join(format!("lastcorp-clone-{}", uuid::Uuid::new_v4().simple()));
@@ -407,6 +419,7 @@ pub async fn clone(desk: &Path, agent: &str, args: &Value) -> Result<Value, Last
     builder
         .create(&scratch)
         .map_err(|e| error(500, "scratch", e.to_string()))?;
+    let cleanup = CloneScratch(scratch.clone());
     let result = async {
         // Establish a clean repository before any authenticated Git invocation, even if
         // the desk or a parent directory contains repository-controlled configuration.
@@ -416,7 +429,24 @@ pub async fn clone(desk: &Path, agent: &str, args: &Value) -> Result<Value, Last
         let out = git(&scratch, &["clone".into(), "--mirror".into(), "--quiet".into(), "--template=".into(), url.clone(), mirror.display().to_string()], Some(&token)).await?;
         if !out.ok { return Err(refused("git clone", &out)); }
         if target.exists() {
-            let out = git(&target, &["fetch".into(), "--prune".into(), mirror.display().to_string(), "+refs/heads/*:refs/remotes/origin/*".into()], None).await?;
+            // Require the existing origin to identify the requested GitHub repository.
+            // Use the resolved URL so repository URL rewrites cannot silently change identity.
+            let origin = git(&target, &["remote".into(), "get-url".into(), "--all".into(), "origin".into()], None).await?;
+            if !origin.ok { return Err(refused("git remote get-url", &origin)); }
+            let urls: Vec<_> = origin.stdout.lines().collect();
+            if urls.len() != 1 || !urls[0].trim_end_matches(".git").eq_ignore_ascii_case(&format!("https://github.com/{repo}")) {
+                return Err(error(409, "origin_mismatch", "The existing origin does not match the requested GitHub repository"));
+            }
+            // Fetch by the remote name to retain its configured refspecs, tag and prune
+            // settings. Resolve the rewrite first and fail closed if local configuration
+            // would send the fetch somewhere other than the isolated mirror.
+            let rewrite = format!("url.{}.insteadOf={}", mirror.display(), urls[0]);
+            let resolved = git(&target, &["-c".into(), rewrite.clone(), "remote".into(), "get-url".into(), "origin".into()], None).await?;
+            if !resolved.ok { return Err(refused("git remote get-url", &resolved)); }
+            if Some(resolved.stdout.trim()) != mirror.to_str() {
+                return Err(error(409, "origin_rewrite", "The existing Git configuration prevents an isolated refresh"));
+            }
+            let out = git(&target, &["-c".into(), rewrite, "fetch".into(), "--prune".into(), "origin".into()], None).await?;
             if !out.ok { return Err(refused("git fetch", &out)); }
             return Ok(json!({"path": target, "repo": repo, "already_cloned": true, "fetched": true}));
         }
@@ -433,7 +463,15 @@ pub async fn clone(desk: &Path, agent: &str, args: &Value) -> Result<Value, Last
         Ok(json!({"path": target, "repo": repo, "cloned": true,
             "next": "Before you change files here, check `work` with their paths and `claim` them. Work and commit in this directory, then call github_push with this path and a new branch."}))
     }.await;
-    let _ = std::fs::remove_dir_all(&scratch);
+    let removed = std::fs::remove_dir_all(&scratch);
+    removed.map_err(|e| {
+        error(
+            500,
+            "scratch_cleanup",
+            format!("Could not remove private clone scratch: {e}"),
+        )
+    })?;
+    std::mem::forget(cleanup);
     result
 }
 
