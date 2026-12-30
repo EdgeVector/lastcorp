@@ -80,7 +80,7 @@ fn valid_id(id: &Value) -> bool {
 fn tool_catalog() -> Value {
     json!({"tools":[{
         "name":TOOL_NAME,
-        "description":"Call one LastCorp company tool as the current agent. Use the operation and JSON arguments in the company guide. Never repeat an uncertain effect without checking its outcome.",
+        "description":"Call one LastCorp company tool as the current agent. Use the operation and JSON arguments in the company guide. Mail to the owner requires \"needs_answer\": false; questions use ask_owner. Never repeat an uncertain effect without checking its outcome.",
         "inputSchema":{
             "type":"object",
             "properties":{
