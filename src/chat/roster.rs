@@ -78,7 +78,8 @@ impl Bridge {
                 let present = agents.iter().filter(|a| a.state != LEFT);
                 json!(present
                     .map(|a| {
-                        let mut entry = json!({"id": a.id, "name": a.name});
+                        let mut entry =
+                            json!({"id": a.id, "name": a.name, "is_employee": a.is_employee()});
                         if !a.short_name.is_empty() && taken.insert(a.short_name.to_lowercase()) {
                             entry["short"] = json!(a.short_name);
                         }
