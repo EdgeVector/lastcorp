@@ -629,6 +629,12 @@ struct AboutAgentView: View {
                         .background(Palette.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                     }
                     filesButton
+                    if let timing = ConnectTiming.last {
+                        Text(verbatim: "This phone connected in " + timing)
+                            .font(.footnote.monospacedDigit())
+                            .foregroundStyle(Palette.secondary)
+                            .multilineTextAlignment(.center)
+                    }
                 }
                 .padding(.horizontal, 16)
                 .padding(.bottom, 24)

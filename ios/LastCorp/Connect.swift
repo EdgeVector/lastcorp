@@ -1,6 +1,7 @@
 import Foundation
 import LastDB
 import LastDBDevices
+import OSLog
 import Security
 
 /// The code the Mac shows. It is a secret: it is never logged, and no error message here
@@ -125,5 +126,60 @@ struct PhoneSeedStore: SeedStore {
         guard status == errSecSuccess || status == errSecItemNotFound else {
             throw PhoneError("The Keychain did not remove this phone's key (status \(status)).")
         }
+    }
+}
+
+/// How long a scan took, step by step. The last one is kept on this phone and holds only
+/// seconds. A connect that stops, or that goes on after a restart, is not measured.
+struct ConnectTiming {
+    /// What the app shows while it connects.
+    struct Moment: Equatable {
+        let stage: AppModel.Stage
+        let step: AppModel.ConnectStep
+        let stopped: Bool
+    }
+
+    private static let key = "lastcorp.connect.timing"
+    private static let log = Logger(subsystem: Bundle.main.bundleIdentifier ?? "LastCorp", category: "connect")
+
+    /// The last measured connect as one line, or nil.
+    static var last: String? {
+        UserDefaults.standard.string(forKey: key)
+    }
+
+    private var starts: [(step: AppModel.ConnectStep, at: ContinuousClock.Instant)] = []
+
+    mutating func note(_ moment: Moment) {
+        let now = ContinuousClock.now
+        if moment.stage == .ready, let first = starts.first {
+            let ends = starts.dropFirst().map(\.at) + [now]
+            let steps = zip(starts, ends).map { start, end in
+                "\(Self.name(start.step)) \(Self.seconds(start.at.duration(to: end)))"
+            }
+            let line = "\(Self.seconds(first.at.duration(to: now))) (\(steps.joined(separator: ", ")))"
+            UserDefaults.standard.set(line, forKey: Self.key)
+            Self.log.notice("Connected in \(line, privacy: .public)")
+        }
+        guard moment.stage == .connecting, !moment.stopped else {
+            starts = []
+            return
+        }
+        if let current = starts.last {
+            if current.step != moment.step { starts.append((moment.step, now)) }
+        } else if moment.step == .found {
+            starts.append((moment.step, now))
+        }
+    }
+
+    private static func name(_ step: AppModel.ConnectStep) -> String {
+        switch step {
+        case .found: return "start"
+        case .download: return "download"
+        case .finish: return "finish"
+        }
+    }
+
+    private static func seconds(_ duration: Duration) -> String {
+        duration.formatted(.units(allowed: [.seconds], width: .narrow, fractionalPart: .show(length: 1)))
     }
 }
