@@ -475,6 +475,29 @@ pub async fn push(desk: &Path, args: &Value) -> Result<Value, LastDbError> {
         ));
     }
     let head = head.stdout.trim().to_string();
+    let force = args["force"].as_bool() == Some(true);
+    let expected = if force {
+        let tracking = git(
+            &path,
+            &[
+                "rev-parse".into(),
+                "--verify".into(),
+                format!("refs/remotes/origin/{branch}^{{commit}}"),
+            ],
+            None,
+        )
+        .await?;
+        if !tracking.ok {
+            return Err(error(
+                400,
+                "lease_missing",
+                format!("Fetch origin/{branch} before a force push so its expected remote revision is known"),
+            ));
+        }
+        Some(tracking.stdout.trim().to_string())
+    } else {
+        None
+    };
     let scratch =
         std::env::temp_dir().join(format!("lastcorp-push-{}", uuid::Uuid::new_v4().simple()));
     std::fs::create_dir_all(&scratch).map_err(|e| error(500, "scratch", e.to_string()))?;
@@ -494,6 +517,7 @@ pub async fn push(desk: &Path, args: &Value) -> Result<Value, LastDbError> {
                 "fetch".into(),
                 "--quiet".into(),
                 "--no-tags".into(),
+                "--update-shallow".into(),
                 path.display().to_string(),
                 format!("refs/heads/{branch}:refs/heads/{branch}"),
             ],
@@ -503,10 +527,9 @@ pub async fn push(desk: &Path, args: &Value) -> Result<Value, LastDbError> {
         if !fetch.ok {
             return Err(refused("git fetch from the desk", &fetch));
         }
-        let force = args["force"].as_bool() == Some(true);
         let mut cmd = vec!["push".into(), "--porcelain".into()];
-        if force {
-            cmd.push("--force-with-lease".into());
+        if let Some(expected) = &expected {
+            cmd.push(format!("--force-with-lease=refs/heads/{branch}:{expected}"));
         }
         cmd.push(format!("https://github.com/{repo}.git"));
         cmd.push(format!("refs/heads/{branch}:refs/heads/{branch}"));
