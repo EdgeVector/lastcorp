@@ -572,14 +572,26 @@ impl ServePid {
             .truncate(false)
             .write(true)
             .open(lock_path)?;
-        // SAFETY: flock only operates on the open descriptor, retained for the guard's lifetime.
-        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            if let Ok(raw) = std::fs::read_to_string(&path) {
-                if let Ok(pid) = raw.trim().parse::<u32>() {
-                    if pid > 0 {
-                        return Err(format!("lastcorp serve already runs as PID {pid}").into());
-                    }
-                }
+        // POSIX record locks let the kernel identify the owner even before it writes the PID.
+        // SAFETY: zero is a valid initialization for flock; the fields below select the whole file.
+        let mut request: libc::flock = unsafe { std::mem::zeroed() };
+        request.l_type = libc::F_WRLCK as _;
+        request.l_whence = libc::SEEK_SET as _;
+        // SAFETY: request points to a valid flock and the descriptor remains open for process life.
+        if unsafe { libc::fcntl(lock.as_raw_fd(), libc::F_SETLK, &request) } == -1 {
+            let error = std::io::Error::last_os_error();
+            if !matches!(
+                error.raw_os_error(),
+                Some(libc::EACCES) | Some(libc::EAGAIN)
+            ) {
+                return Err(error.into());
+            }
+            // The owner may release the lock between these calls; callers retry that transition.
+            if unsafe { libc::fcntl(lock.as_raw_fd(), libc::F_GETLK, &mut request) } != -1
+                && request.l_type != libc::F_UNLCK as _
+                && request.l_pid > 0
+            {
+                return Err(format!("lastcorp serve already runs as PID {}", request.l_pid).into());
             }
             return Err("lastcorp serve is already running".into());
         }
