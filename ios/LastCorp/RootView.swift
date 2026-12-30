@@ -8,7 +8,9 @@ struct RootView: View {
 
     var body: some View {
         Group {
-            switch model.stage {
+            // Keep the presenting screen alive until the report is closed, including any
+            // sheet that hosts it. Startup and connection can finish while someone writes.
+            switch report.showingReport ? (report.stageAtOpen ?? model.stage) : model.stage {
             case .starting:
                 OpeningView().reportEntry(screen: "Opening")
             case .welcome:
@@ -81,11 +83,13 @@ final class ReportDraft: ObservableObject {
     @Published var showingReport = false
     @Published var presenterID: UUID?
     @Published var pendingSnapshot: ReportSnapshot?
+    @Published var stageAtOpen: AppModel.Stage?
 
-    func open(screen: String, status: String, presenterID: UUID) {
+    func open(screen: String, status: String, stage: AppModel.Stage, presenterID: UUID) {
         guard !showingReport else { return }
         let candidate = ReportSnapshot(screen: screen, status: status)
         self.presenterID = presenterID
+        stageAtOpen = stage
         if hasDraft {
             pendingSnapshot = candidate
         } else {
@@ -106,6 +110,7 @@ final class ReportDraft: ObservableObject {
         showingReport = false
         presenterID = nil
         pendingSnapshot = nil
+        stageAtOpen = nil
     }
 
     func discard() {
@@ -143,7 +148,7 @@ private struct ReportEntry: ViewModifier {
                 HStack {
                     Spacer()
                     Button {
-                        report.open(screen: screen, status: status, presenterID: hostID ?? entryID)
+                        report.open(screen: screen, status: status, stage: model.stage, presenterID: hostID ?? entryID)
                     } label: {
                         Label("Report or suggest", systemImage: "exclamationmark.bubble")
                             .font(.footnote.weight(.semibold))
