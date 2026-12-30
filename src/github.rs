@@ -906,10 +906,30 @@ pub async fn close_pr(team: &[String], args: &Value) -> Result<Value, LastDbErro
     if pull["state"] == "closed" {
         return Ok(done("closed"));
     }
-    // Every pull request on this machine comes from the same GitHub account, so the account does
-    // not tell whose it is. Only the mark that `github_open_pr` leaves does.
-    let ours = pull["body"]
-        .as_str()
+    // A later body edit can remove the mark. GitHub's oldest content edit holds the
+    // original description; when there are no edits, the current body is the original.
+    // Fail closed if GitHub cannot supply a complete ownership record.
+    let (owner, name) = repo.split_once('/').expect("owner/name");
+    let history = gh_json(
+        &token,
+        &["api", "graphql", "--input", "-"],
+        Some(json!({"query": "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){userContentEdits(last:1){totalCount nodes{diff}}}}}",
+            "variables": {"owner": owner, "name": name, "number": number}})),
+    )
+    .await?;
+    let edits = &history["data"]["repository"]["pullRequest"]["userContentEdits"];
+    let original = match edits["totalCount"].as_u64() {
+        Some(0) => pull["body"].as_str(),
+        Some(_) => edits["nodes"].as_array().and_then(|nodes| {
+            if nodes.len() == 1 {
+                nodes[0]["diff"].as_str()
+            } else {
+                None
+            }
+        }),
+        None => None,
+    };
+    let ours = original
         .and_then(|body| body.trim_end().lines().last())
         .is_some_and(|last| team.iter().any(|mark| mark == last.trim()));
     if !ours {
