@@ -24,9 +24,8 @@ struct RootView: View {
             }
         }
         .environmentObject(report)
-        .tint(Palette.ink)
-        // Every screen has charcoal under the status bar, so the window prefers dark for light
-        // status bar text. The light views set their own scheme.
+        .tint(Palette.lime)
+        // Every screen uses Cool Slate dark mode.
         .preferredColorScheme(.dark)
         .task { await model.start() }
         .onChange(of: connectMoment) { _, moment in timing.note(moment) }
@@ -403,8 +402,8 @@ private struct ReportView: View {
                     }
                 }
                 .interactiveDismissDisabled(report.sendingReport || report.sendResult != nil)
-                .tint(Palette.ink)
-                .preferredColorScheme(.light)
+                .tint(Palette.lime)
+                .preferredColorScheme(.dark)
             }
             .sheet(isPresented: $showingExport, onDismiss: { exportPreview = nil }) {
                 NavigationStack {
@@ -438,8 +437,8 @@ private struct ReportView: View {
                         }
                     }
                 }
-                .tint(Palette.ink)
-                .preferredColorScheme(.light)
+                .tint(Palette.lime)
+                .preferredColorScheme(.dark)
             }
             .alert("Export unavailable", isPresented: $exportUnavailable) {
                 Button("OK", role: .cancel) {}
@@ -484,7 +483,7 @@ private struct ReportView: View {
             }
         }
         // The report can overlay dark startup screens as well as light content screens.
-        .environment(\.colorScheme, .light)
-        .tint(Palette.ink)
+        .environment(\.colorScheme, .dark)
+        .tint(Palette.lime)
     }
 }

@@ -171,15 +171,19 @@ pub(crate) struct Quota {
 }
 
 /// `agy usage` prints a line for each limit: models, limit, percent left and reset time,
-/// separated by tabs. A line without a known percentage or time says nothing about the limit.
+/// separated by tabs. When 100% remains, the reset time may be empty.
 fn parse_agy_usage(raw: &str) -> Vec<Quota> {
     raw.lines()
         .filter_map(|line| {
             let mut fields = line.split('\t').map(str::trim);
             let (group, limit) = (fields.next()?, fields.next()?);
-            let percent_left = fields.next()?.strip_suffix('%')?.trim().parse().ok()?;
-            let resets_at = fields.next()?;
-            parse_rfc3339_secs(resets_at)?;
+            let percent_left: f64 = fields.next()?.strip_suffix('%')?.trim().parse().ok()?;
+            let resets_at = fields.next().unwrap_or("");
+            if !resets_at.is_empty() {
+                parse_rfc3339_secs(resets_at)?;
+            } else if percent_left < 100.0 {
+                return None;
+            }
             Some(Quota {
                 group: group.into(),
                 limit: limit.trim_end_matches("Remaining").trim().into(),
@@ -188,6 +192,15 @@ fn parse_agy_usage(raw: &str) -> Vec<Quota> {
             })
         })
         .collect()
+}
+
+/// Last known Antigravity plan limits without starting a process.
+async fn cached_agy_quota() -> Option<Vec<Quota>> {
+    AGY_QUOTA_CACHE
+        .lock()
+        .await
+        .as_ref()
+        .and_then(|(_, quota)| quota.clone())
 }
 
 /// What is left of a signed-in program's plan. This starts no model. Only Antigravity has a
@@ -904,6 +917,7 @@ impl AgentRouter {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         let rows = self.configured_rows().await?;
+        let agy_quota = cached_agy_quota().await;
         let known_catalog = known_codex_catalog();
         let catalog = known_catalog.clone().unwrap_or_default();
         let catalog_choices: Vec<String> = catalog
@@ -1014,6 +1028,7 @@ impl AgentRouter {
                 "configurable": true,
                 "model_editable": model_editable,
                 "catalog": if seed.id == "codex" { json!(catalog_choices.clone()) } else { json!([]) },
+                "quota": if seed.id == "agy" { json!(agy_quota.clone().unwrap_or_default()) } else { json!([]) },
                 "priority_rank": record["priority_rank"],
                 "revision": row.revision.clone(),
             }));
