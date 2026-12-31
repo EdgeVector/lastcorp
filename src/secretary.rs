@@ -1,7 +1,7 @@
 //! Each agent's secretary decides what new mail does to a running turn.
 //!
-//! Fixed rules come first and need no model: mail from the owner, the agent's boss, an alarm
-//! or a watch interrupts at once, and so does mail from an agent the agent named. For other
+//! Fixed rules come first and need no model: mail from the owner, an alarm or a watch
+//! interrupts at once, and so does mail from an agent the agent named. For other
 //! mail, one call to the provider's fast model reads the agent's job, the secretary's
 //! instructions and the messages, and puts each message in a queue: `interrupt` (now), or
 //! `high`, `normal` or `low`, which wait for the turn to end and then arrive in that order.
@@ -59,8 +59,6 @@ pub fn rule(agent: &Agent, mail: &Mail) -> Option<&'static str> {
         Some("from the owner")
     } else if matches!(mail.kind.as_str(), "alarm" | "watch") {
         Some("an alarm or a watch")
-    } else if agent.parent.as_deref() == Some(mail.from.as_str()) {
-        Some("from the boss")
     } else if agent.secretary.interrupt_from.contains(&mail.from) {
         Some("a sender the agent named")
     } else {
@@ -80,10 +78,15 @@ pub fn prompt(agent: &Agent, mail: &[Mail]) -> String {
     for m in mail {
         let body: String = m.body.chars().take(1200).collect();
         items.push_str(&format!(
-            "--- id {} from `{}` ({}, sender priority {}): {}\n{}\n",
+            "--- id {} from `{}` ({}, {}, sender priority {}): {}\n{}\n",
             m.id,
             m.from,
             m.kind,
+            if agent.parent.as_deref() == Some(m.from.as_str()) {
+                "boss"
+            } else {
+                "other sender"
+            },
             if m.priority.is_empty() {
                 "normal"
             } else {
@@ -97,7 +100,7 @@ pub fn prompt(agent: &Agent, mail: &[Mail]) -> String {
         "You are the secretary of {name} (`{id}`), an agent in a company of agents. {name} is in the middle of a turn of work. \
 Decide, for each new message below, whether it must interrupt {name} now or can wait until the turn ends.\n\n\
 An interrupt stops {name}'s current work and restarts its turn with all its mail, so it costs that work. \
-Interrupt only for what changes what {name} should be doing right now: a stop or change of plan, a blocker it is waiting on, a failure it must react to, something time-critical. \
+Interrupt for a stop order or a real change to the current plan, including from the boss, and for other things that change what {name} should be doing right now: a blocker it is waiting on, a failure it must react to, something time-critical. Routine boss messages and acknowledgements can wait. \
 Everything else waits in a queue: `high` (read first when the turn ends), `normal`, or `low` (routine progress and acknowledgements). \
 The sender's priority is a hint from the sender, not an order.\n\n\
 # {name}'s job\n{job}\n\n# What {name} last said it was doing\n{now}\n\n# Instructions from {name} to you\n{instructions}\n\n# New messages\n{items}\n\
