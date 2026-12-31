@@ -513,8 +513,8 @@ final class AppModel: ObservableObject {
         for _ in 1...Self.syncTurnsPerWait {
             await register()
             do {
-                _ = try await session.syncTick()
-                lastError = registrationError
+                let trouble = try await session.syncTick().trouble
+                lastError = trouble.isEmpty ? registrationError : trouble
             } catch {
                 lastError = error.localizedDescription
             }
@@ -557,8 +557,8 @@ final class AppModel: ObservableObject {
             await reload()
             for _ in 0..<Self.downloadTurns where !chat.rosterFound {
                 do {
-                    _ = try await session.syncTick()
-                    lastError = registrationError
+                    let trouble = try await session.syncTick().trouble
+                    lastError = trouble.isEmpty ? registrationError : trouble
                 } catch {
                     lastError = error.localizedDescription
                 }
@@ -600,10 +600,9 @@ final class AppModel: ObservableObject {
         await register()
         var changed = force || !chat.rosterFound || reloadOwed
         do {
-            if try await session.syncTick() {
-                changed = true
-            }
-            lastError = registrationError
+            let turn = try await session.syncTick()
+            changed = changed || turn.changed
+            lastError = turn.trouble.isEmpty ? registrationError : turn.trouble
         } catch {
             lastError = error.localizedDescription
         }

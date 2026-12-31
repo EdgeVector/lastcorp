@@ -471,6 +471,6 @@ A pinned Codex model that OpenAI has retired no longer stops every Codex turn. W
 
 ## 0.25.2
 
-- The iPhone app uses LastDB SDK 0.2.0 and Devices 0.3.0. It says when it is offline, and reads the chats again only when a record changed.
+- The iPhone app uses LastDB SDK 0.2.0 and Devices 0.3.0. It says when it is offline or when LastDB Cloud needs a plan, still shows the chats that did arrive, and reads them again only when a record changed.
 - LastCorp accepts Devices 0.3 beside 0.2. The Devices app itself is the same in both.
 - No schema, key, stored data format or access grant changes.
