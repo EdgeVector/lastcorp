@@ -7,6 +7,7 @@ use crate::board;
 use crate::company::{self, OWNER};
 use crate::lastdb::LastDbError;
 use crate::project;
+use crate::schemas::SCHEMA_AGENT_DOC;
 use crate::shifts::Runtime;
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
@@ -16,6 +17,7 @@ use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -336,26 +338,128 @@ struct SendBody {
     #[serde(default)]
     subject: String,
     body: String,
+    #[serde(default)]
+    op_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct OwnerSendReceipt {
+    to: String,
+    digest: String,
+    msg_id: String,
+}
+
+fn normalize_send_op_id(op_id: Option<&str>) -> Result<Option<&str>, LastDbError> {
+    let Some(op_id) = op_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let valid = (1..=64).contains(&op_id.len())
+        && op_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if !valid {
+        return Err(company::error(
+            400,
+            "op_id_invalid",
+            "Operation id must be 1-64 ASCII letters, digits, hyphens or underscores",
+        ));
+    }
+    Ok(Some(op_id))
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn owner_send_digest(id: &str, subject: &str, body: &str) -> String {
+    let mut hash = Sha256::new();
+    for part in [id, subject, body] {
+        hash.update((part.len() as u64).to_le_bytes());
+        hash.update(part.as_bytes());
+    }
+    hex_lower(&hash.finalize())
+}
+
+fn verify_send_receipt(
+    row: &crate::lastdb::StoredRecord,
+    id: &str,
+    digest: &str,
+) -> Result<String, LastDbError> {
+    let raw = row.record["body_markdown"].as_str().unwrap_or("");
+    if let Ok(saved) = serde_json::from_str::<OwnerSendReceipt>(raw) {
+        if saved.to == id && saved.digest == digest && !saved.msg_id.is_empty() {
+            return Ok(saved.msg_id);
+        }
+    }
+    Err(company::error(
+        409,
+        "op_id_conflict",
+        "This send operation belongs to a different message",
+    ))
 }
 
 async fn send(State(rt): App, Path(id): Path<String>, Json(body): Json<SendBody>) -> Response {
-    let result = owner_send(&rt, &id, &body.subject, &body.body).await;
+    let result = owner_send(&rt, &id, &body.subject, &body.body, body.op_id.as_deref()).await;
     result.map(|m| ok(json!({"sent": m}))).unwrap_or_else(fail)
 }
 
 /// The owner writes to an agent. A message to an agent that left brings it back to work.
+/// When `op_id` is given, an `AgentDoc` receipt under `owner_send/<op_id>` is created in the
+/// same write batch as the `CommMessage`, so retries reconcile without duplicating mail.
 pub async fn owner_send(
     rt: &Runtime,
     id: &str,
     subject: &str,
     body: &str,
+    op_id: Option<&str>,
 ) -> Result<String, LastDbError> {
     if body.trim().is_empty() || body.len() > company::OWNER_MAIL_BYTES {
         return Err(company::error(400, "body_invalid", "Write 1-60000 bytes"));
     }
+    let op_id = normalize_send_op_id(op_id)?;
     let (agent, _) = company::read_agent(&rt.db, id)
         .await?
         .ok_or_else(|| company::error(404, "agent_not_found", format!("No agent {id}")))?;
+    let subject = if subject.trim().is_empty() {
+        body.chars().take(80).collect()
+    } else {
+        subject.to_string()
+    };
+    let Some(op_id) = op_id else {
+        if agent.state == company::LEFT {
+            company::update_agent(&rt.db, id, |a| {
+                a.state = company::RESTING.into();
+                a.result = None;
+                Ok(())
+            })
+            .await?;
+        }
+        let m = company::send(&rt.db, OWNER, id, "message", &subject, body).await?;
+        rt.nudge(Some(id));
+        // Before the answer, so that the page's next read of the conversation has the message.
+        rt.chat.mirror(rt, id).await;
+        return Ok(m);
+    };
+
+    let digest = owner_send_digest(id, &subject, body);
+    let doc_slug = format!("owner_send/{op_id}");
+    if let Some(existing) = rt
+        .db
+        .read_one(SCHEMA_AGENT_DOC, OWNER, Some(&doc_slug))
+        .await?
+    {
+        let saved_msg_id = verify_send_receipt(&existing, id, &digest)?;
+        rt.nudge(Some(id));
+        rt.chat.mirror(rt, id).await;
+        return Ok(saved_msg_id);
+    }
+
     if agent.state == company::LEFT {
         company::update_agent(&rt.db, id, |a| {
             a.state = company::RESTING.into();
@@ -364,16 +468,49 @@ pub async fn owner_send(
         })
         .await?;
     }
-    let subject = if subject.trim().is_empty() {
-        body.chars().take(80).collect()
-    } else {
-        subject.to_string()
-    };
-    let m = company::send(&rt.db, OWNER, id, "message", &subject, body).await?;
-    rt.nudge(Some(id));
-    // Before the answer, so that the page's next read of the conversation has the message.
-    rt.chat.mirror(rt, id).await;
-    Ok(m)
+    let (msg_id, mail_write) = company::mail_write(OWNER, id, "message", &subject, body, "")?;
+    let receipt_body = serde_json::to_string(&json!({
+        "to": id,
+        "digest": digest,
+        "msg_id": msg_id,
+    }))
+    .map_err(|_| company::error(500, "receipt_encode", "Cannot encode send receipt"))?;
+    let receipt_record = json!({
+        "owner_id": OWNER,
+        "doc_slug": doc_slug,
+        "title": format!("Owner send {op_id}"),
+        "doc_kind": "memory",
+        "body_markdown": receipt_body,
+        "updated_by_agent": OWNER,
+        "updated_at": crate::time_util::now_rfc3339(),
+    });
+    let receipt_write = crate::lastdb::mutation::create(
+        SCHEMA_AGENT_DOC,
+        crate::lastdb::mutation::key_range(OWNER, &doc_slug),
+        crate::lastdb::mutation::object(receipt_record)?,
+    );
+    match rt.db.write_list(vec![receipt_write, mail_write]).await {
+        Ok(_) => {
+            rt.nudge(Some(id));
+            // Before the answer, so that the page's next read of the conversation has the message.
+            rt.chat.mirror(rt, id).await;
+            Ok(msg_id)
+        }
+        Err(e) if e.is_conflict() => {
+            let Some(existing) = rt
+                .db
+                .read_one(SCHEMA_AGENT_DOC, OWNER, Some(&doc_slug))
+                .await?
+            else {
+                return Err(e);
+            };
+            let saved_msg_id = verify_send_receipt(&existing, id, &digest)?;
+            rt.nudge(Some(id));
+            rt.chat.mirror(rt, id).await;
+            Ok(saved_msg_id)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 async fn stop(State(rt): App, Path(id): Path<String>) -> Response {
