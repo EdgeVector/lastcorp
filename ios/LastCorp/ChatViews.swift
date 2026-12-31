@@ -536,7 +536,7 @@ private struct EmployeeBoardSnapshot: View {
                 Text("Board")
                     .font(.largeTitle.weight(.bold))
                     .accessibilityAddTraits(.isHeader)
-                Text("Read only · Updated " + (ChatTime.parse(snapshot.updatedAt).map { $0.formatted(date: .abbreviated, time: .shortened) } ?? snapshot.updatedAt))
+                Text("Read only")
                     .font(.footnote)
                     .foregroundStyle(Palette.secondary)
                 if cards.isEmpty && projects.isEmpty && objects(awaited["cards"]).isEmpty && objects(awaited["projects"]).isEmpty {

@@ -105,6 +105,8 @@ pub struct Runtime {
     waiting: Mutex<HashSet<String>>,
     roster: tokio::sync::OnceCell<Mutex<roster::Roster>>,
     pub sidebar: crate::web::sidebar::Badges,
+    /// The old place of the boards may hold a card or project: see `board_store::adopt`.
+    board_strays: std::sync::atomic::AtomicBool,
     watch_cursor: Mutex<Option<u64>>,
     /// The secretary's verdict on each unread message it has sorted, by message id.
     verdicts: Mutex<HashMap<String, crate::secretary::Decision>>,
@@ -173,7 +175,7 @@ impl Runtime {
         let places =
             (env_number("LASTCORP_MAX_ACTIVE", MAX_ACTIVE as u64) as usize).min(MAX_ACTIVE);
         let runtime = Arc::new(Self {
-            chat: crate::chat::Bridge::new(db.chat()),
+            chat: crate::chat::Bridge::new(db.chat(), db.chat().is_separate_from(&db)),
             phones: crate::phone::Phones::new(db.chat(), &db),
             db,
             router,
@@ -189,6 +191,7 @@ impl Runtime {
             waiting: Mutex::new(HashSet::new()),
             roster: Default::default(),
             sidebar: Default::default(),
+            board_strays: true.into(),
             watch_cursor: Mutex::new(None),
             verdicts: Mutex::new(HashMap::new()),
             lookups: Default::default(),

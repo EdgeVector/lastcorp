@@ -962,9 +962,10 @@ indirect enum BoardJSON: Decodable, Equatable {
     }
 }
 
+/// One employee's board, put together from the same `Card` and `Project` records that the Mac
+/// reads and writes. The phone keeps no copy of its own.
 struct BoardSnapshot: Equatable {
     let board: [String: BoardJSON]
-    let updatedAt: String
 }
 
 enum BoardSnapshotState: Equatable {
@@ -974,31 +975,93 @@ enum BoardSnapshotState: Equatable {
 }
 
 enum BoardSnapshotStore {
+    /// Finished cards and projects that a board shows, as on the Mac.
+    private static let doneShown = 20
+    private typealias Entry = [String: BoardJSON]
+
     static func load(session: PhoneSession, database: String, agentID: String) async throws -> BoardSnapshot? {
         do {
             return try await session.run { node in
-                guard let record = try PhoneSession.fetch(
-                    node, database: database, schema: "lastcorp/ChatBoard", hash: agentID, range: "board"
-                ) else { return nil }
-                let fields = Fields(json: record.json)
-                guard let json = fields.object["board_json"] as? String,
-                      let data = json.data(using: .utf8),
-                      let updatedAt = fields.object["updated_at"] as? String,
-                      ChatTime.parse(updatedAt) != nil else {
-                    throw PhoneError("The board snapshot is invalid.")
-                }
-                let board = try JSONDecoder().decode([String: BoardJSON].self, from: data)
-                guard case .array = board["cards"],
-                      case .object(let awaited) = board["awaited"],
-                      case .array = awaited["cards"], case .array = awaited["projects"],
-                      case .array = board["projects"] else {
-                    throw PhoneError("The board snapshot is invalid.")
-                }
-                return BoardSnapshot(board: board, updatedAt: updatedAt)
+                // The Mac writes this document after all cards and projects are here.
+                guard try PhoneSession.fetch(
+                    node, database: database, schema: "lastcorp/AgentDoc",
+                    hash: "company", range: "boards-database"
+                ) != nil else { return nil }
+                let cards = try records(node, database: database, schema: "lastcorp/Card")
+                let projects = try records(node, database: database, schema: "lastcorp/Project")
+                return board(of: agentID, cards: cards, projects: projects)
             }
-        } catch let error as PhoneError where error.message == "lastcorp/ChatBoard is not declared in this database" {
-            // Older phone databases have no Board schema until the share includes it.
+        } catch let error as PhoneError where error.message.hasSuffix(" is not declared in this database") {
+            // The Mac runs a version from before the boards were shared.
             return nil
         }
+    }
+
+    /// Every record of a schema with a hash key, by its id. The library lists the keys and
+    /// reads one record at a time; all of it is on this phone.
+    private static func records(
+        _ node: LastDB, database: String, schema: String
+    ) throws -> [String: Entry] {
+        var found: [String: Entry] = [:]
+        for key in try node.listRecords(database: database, schema: schema) {
+            guard let record = try PhoneSession.fetch(
+                node, database: database, schema: schema, hash: key.hash, range: key.range
+            ) else { continue }
+            guard let data = record.json.data(using: .utf8) else {
+                throw PhoneError("A board record is invalid.")
+            }
+            found[key.hash] = try JSONDecoder().decode(Entry.self, from: data)
+        }
+        return found
+    }
+
+    private static func text(_ entry: Entry, _ field: String) -> String {
+        guard case .string(let value) = entry[field] else { return "" }
+        return value
+    }
+
+    /// Newest move first. The times all have one fixed form, so their text sorts by time.
+    private static func newest(_ entries: [Entry]) -> [Entry] {
+        entries.sorted { text($0, "moved_at") > text($1, "moved_at") }
+    }
+
+    private static func board(
+        of agentID: String, cards: [String: Entry], projects: [String: Entry]
+    ) -> BoardSnapshot {
+        let mine = newest(cards.values.filter { text($0, "board") == agentID })
+        let open = mine.filter { text($0, "state") != "done" }
+        let driven = newest(projects.values.filter { text($0, "driver") == agentID })
+        let shownProjects = ["review", "active"].flatMap { state in
+            driven.filter { text($0, "state") == state }
+        } + ["complete", "dropped"].flatMap { state in
+            driven.filter { text($0, "state") == state }.prefix(doneShown)
+        }
+
+        // The newest finished cards, and every finished card of an open project, also one that
+        // stayed on the board of a driver who left.
+        let openProjects = Set(driven.filter { ["review", "active"].contains(text($0, "state")) }
+            .map { text($0, "project_id") })
+        let recent = Set(mine.filter { text($0, "state") == "done" }.prefix(doneShown)
+            .map { text($0, "card_id") })
+        let done = newest(cards.values.filter { card in
+            text(card, "state") == "done"
+                && (recent.contains(text(card, "card_id")) || openProjects.contains(text(card, "project")))
+        })
+
+        // The cards and projects that a waiting card names by id. They may be on another board.
+        let named = Set(open.flatMap { card in
+            text(card, "waiting_on")
+                .split { !($0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-")) }
+                .map(String.init)
+        })
+        func array(_ entries: [Entry]) -> BoardJSON { .array(entries.map { .object($0) }) }
+        return BoardSnapshot(board: [
+            "cards": array(open + done),
+            "projects": array(shownProjects),
+            "awaited": .object([
+                "cards": array(newest(named.compactMap { cards[$0] })),
+                "projects": array(newest(named.compactMap { projects[$0] })),
+            ]),
+        ])
     }
 }

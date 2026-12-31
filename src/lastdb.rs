@@ -19,6 +19,7 @@ use lastdb_app_client::{
 };
 use serde_json::Value;
 use std::fmt;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 #[derive(Clone, Debug)]
@@ -28,7 +29,12 @@ pub struct LastDbClient {
     /// The database that holds the company's records. `None`: the default database of the
     /// socket. Every read, write and changes call of this facade names it.
     database: Option<DatabaseName>,
+    /// The database of the cards and projects, once this process has read its name.
+    boards: Arc<OnceLock<DatabaseName>>,
 }
+
+/// The company document that names the database of the cards and projects.
+pub const BOARDS_DOC: &str = "boards-database";
 
 // This follows the request future across executor threads. Polls and separately
 // spawned tasks do not inherit the priority of a concurrent window action.
@@ -387,6 +393,7 @@ impl LastDbClient {
             client: Client::at(&socket, "lastcorp"),
             foreground: Client::at(&socket, "lastcorp.foreground"),
             database: company_database(),
+            boards: Arc::default(),
         }
     }
 
@@ -398,7 +405,36 @@ impl LastDbClient {
             foreground: self.foreground.clone(),
             database: named_database(CHAT_DATABASE_ENV, CHAT_DATABASE_FILE)
                 .or_else(|| self.database.clone()),
+            boards: self.boards.clone(),
         }
+    }
+
+    /// The client of the database that holds the cards and projects: the one that the company's
+    /// document `BOARDS_DOC` names, else this one. The name never changes once it is written.
+    pub async fn boards(&self) -> Result<Self, LastDbError> {
+        if self.boards.get().is_none() {
+            let row = self
+                .read_one(
+                    crate::schemas::SCHEMA_AGENT_DOC,
+                    crate::company::COMPANY,
+                    Some(BOARDS_DOC),
+                )
+                .await?;
+            let Some(row) = row else {
+                return Ok(self.clone());
+            };
+            let name = database_name(row.record["body_markdown"].as_str().unwrap_or_default())
+                .ok_or_else(|| {
+                    LastDbError::from(Error::Unexpected(format!(
+                        "{BOARDS_DOC} does not hold a database name"
+                    )))
+                })?;
+            let _ = self.boards.set(name);
+        }
+        Ok(Self {
+            database: self.boards.get().cloned(),
+            ..self.clone()
+        })
     }
 
     /// This client names a database of its own, not the one `other` uses.

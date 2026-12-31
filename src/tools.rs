@@ -308,20 +308,18 @@ pub async fn handle(
                 let mail = company::mail_write(me, &id, "hired", &subject, &instructions, "")?.1;
                 Ok(vec![company::agent_write(&child, None)?, mail])
             };
-            match card.as_deref().filter(|_| agent.is_employee()) {
-                // The worker, its first mail and the card in Doing: all of them or none.
-                Some(card) => {
-                    board::update(db, card, |c| {
-                        board::check_mine(c, me)?;
-                        c.move_to(board::DOING);
-                        start()
-                    })
-                    .await?;
-                }
-                None => {
-                    db.write_list(start()?).await?;
-                }
+            // The card first: when the worker then cannot start, the board shows that nobody is
+            // on the card, and a second try is safe.
+            if let Some(card) = card.as_deref().filter(|_| agent.is_employee()) {
+                board::update(db, card, |c| {
+                    board::check_mine(c, me)?;
+                    c.move_to(board::DOING);
+                    Ok(Vec::new())
+                })
+                .await?;
             }
+            // The worker and its first mail: both or none.
+            db.write_list(start()?).await?;
             rt.nudge(Some(&id));
             Ok(
                 json!({"id": id, "name": name, "desk": child_desk, "state": WORKING, "employee": child.employee, "card": card}),

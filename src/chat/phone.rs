@@ -5,7 +5,9 @@ use super::records::{
 use super::{Bridge, State, READ_BATCH};
 use crate::company::{self, LEFT, OWNER_MAIL_BYTES, RESTING};
 use crate::lastdb::LastDbError;
-use crate::schemas::{SCHEMA_CHAT_MESSAGE, SCHEMA_CHAT_THREAD};
+use crate::schemas::{
+    SCHEMA_CARD, SCHEMA_CHAT_MESSAGE, SCHEMA_CHAT_THREAD, SCHEMA_COMM_MESSAGE, SCHEMA_PROJECT,
+};
 use crate::shifts::Runtime;
 use crate::time_util::{format_rfc3339_millis, now_epoch_ms, parse_rfc3339_millis};
 use serde_json::{json, Value};
@@ -19,43 +21,72 @@ const OWN_TIME_MS: u64 = 120_000;
 /// message before that message is put in the inbox. It is no side, so no phone reads it.
 const PENDING: &str = "_pending";
 
+/// What changed in the chat database since the last look.
+#[derive(Default)]
+pub(super) struct Seen {
+    /// Phone threads: agent and side.
+    pub phones: HashSet<(String, String)>,
+    /// A card or project.
+    pub boards: bool,
+    /// Mail that belongs to a change of a card or project and may still have to be moved.
+    pub mail: bool,
+}
+
 impl Bridge {
-    /// The phone threads written since the last look, from the chat database's change list.
+    /// What was written since the last look, from the chat database's change list.
     /// At the first look, after a gap in the list and when `all` is set, every phone thread
     /// that exists: the thread keys are listed, so nothing depends on where the list starts.
     pub(super) async fn phone_changes(
         &self,
         st: &mut State,
         all: bool,
-    ) -> Result<HashSet<(String, String)>, LastDbError> {
-        let schemas = [SCHEMA_CHAT_THREAD, SCHEMA_CHAT_MESSAGE];
+    ) -> Result<Seen, LastDbError> {
+        let mut schemas = vec![SCHEMA_CHAT_THREAD, SCHEMA_CHAT_MESSAGE];
+        // Without a database of its own the company's change list has these.
+        if self.boards {
+            schemas.extend([SCHEMA_CARD, SCHEMA_PROJECT, SCHEMA_COMM_MESSAGE]);
+        }
         let limit = if st.cursor.is_some() { 500 } else { 1 };
         let reply = self
             .db
             .changes(st.cursor.unwrap_or(0), Some(&schemas), limit)
             .await?;
-        let mut phones = HashSet::new();
+        let mut seen = Seen::default();
         if all || st.cursor.is_none() || reply.gap {
             // The head was read before the keys, so a write between the two is seen twice
             // and never missed.
             for key in self.db.list_all_keys(SCHEMA_CHAT_THREAD).await? {
                 if let Some(side) = key.range.as_deref().and_then(phone_side) {
-                    phones.insert((key.hash, side.to_string()));
+                    seen.phones.insert((key.hash, side.to_string()));
                 }
             }
             st.cursor = Some(reply.head);
-            return Ok(phones);
+            seen.boards = self.boards;
+            seen.mail = self.boards;
+            return Ok(seen);
         }
-        for change in reply.changes.iter().filter(|change| !change.deleted) {
+        for change in &reply.changes {
+            match change.schema.as_str() {
+                SCHEMA_CARD | SCHEMA_PROJECT => {
+                    seen.boards = true;
+                    continue;
+                }
+                SCHEMA_COMM_MESSAGE => {
+                    seen.mail |= !change.deleted;
+                    continue;
+                }
+                _ if change.deleted => continue,
+                _ => {}
+            }
             if let (Some(agent), Some(side)) = (
                 &change.key.hash,
                 change.key.range.as_deref().and_then(phone_side),
             ) {
-                phones.insert((agent.clone(), side.to_string()));
+                seen.phones.insert((agent.clone(), side.to_string()));
             }
         }
         st.cursor = Some(reply.through);
-        Ok(phones)
+        Ok(seen)
     }
 
     /// Put each message of a phone's side that is above `delivered_json[side]` in the agent's

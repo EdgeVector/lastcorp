@@ -3,6 +3,7 @@ mod agent_cli;
 mod agent_role;
 mod ask;
 mod board;
+mod board_store;
 mod chat;
 mod company;
 mod config_env;
@@ -568,6 +569,13 @@ async fn serve(db: LastDbClient, args: &[String]) -> Result<(), Box<dyn std::err
                 }
             });
         }
+    }
+    // Before an agent works: afterwards the boards have one place.
+    if let Err(e) = board_store::settle(&db).await {
+        eprintln!(
+            "lastcorp: the move of the boards is not finished; the next start goes on: {}: {}",
+            e.code, e.message
+        );
     }
     let router = Arc::new(router::AgentRouter::new(db.clone()));
     router.bootstrap().await?;
