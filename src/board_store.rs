@@ -146,10 +146,7 @@ pub async fn settle(db: &LastDbClient) -> Result<(), LastDbError> {
             "The cards and projects kept changing",
         ));
     }
-    if let Err(e) = adopt(db).await {
-        // The runtime tries it again.
-        eprintln!("lastcorp: boards: {}: {}", e.code, e.message);
-    }
+    adopt(db).await?;
     // For a phone, which sees only this database: the boards here are complete.
     if chat
         .read_one(SCHEMA_AGENT_DOC, company::COMPANY, Some(BOARDS_DOC))
@@ -350,6 +347,7 @@ pub async fn adopt(db: &LastDbClient) -> Result<(), LastDbError> {
             break;
         }
     }
+    let mut conflict = None;
     for row in strays {
         let slug = row.key.range.clone().unwrap_or_default();
         let body = row.record["body_markdown"].as_str().unwrap_or_default();
@@ -371,18 +369,30 @@ pub async fn adopt(db: &LastDbClient) -> Result<(), LastDbError> {
                     .read_one(SCHEMA_AGENT_DOC, company::COMPANY, Some(&slug))
                     .await?;
                 if done.is_none() {
-                    eprintln!("lastcorp: {id} exists twice; the older one stays in {slug}");
+                    conflict.get_or_insert_with(|| {
+                        error(
+                            409,
+                            "board_adoption_conflict",
+                            format!("{id} exists twice; the old record remains in {slug}"),
+                        )
+                    });
                     continue;
                 }
             }
             Err(e) => return Err(e),
         }
-        match db.delete_records(SCHEMA_AGENT_DOC, &[row]).await {
-            Err(e) if !e.is_conflict() => return Err(e),
-            _ => {}
+        if let Err(e) = db.delete_records(SCHEMA_AGENT_DOC, &[row]).await {
+            if e.is_conflict() {
+                conflict.get_or_insert(e);
+            } else {
+                return Err(e);
+            }
         }
     }
-    Ok(())
+    match conflict {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
 }
 
 fn stray_doc(slug: &str, body: &str) -> Result<WriteItem, LastDbError> {
