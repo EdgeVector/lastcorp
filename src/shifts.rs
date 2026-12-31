@@ -250,6 +250,47 @@ pub(crate) fn tool_guide() -> String {
     )
 }
 
+/// LastDB `POST /app/v6/write` commits per request without cancellation rollback or
+/// multi-process lease fencing, so startup idempotently repairs a missing CEO desk or
+/// missing initial charter via conditional create before binding the control socket.
+async fn recover_company_startup(db: &LastDbClient) -> Result<(), LastDbError> {
+    let (ceo, _) = match company::read_agent(db, company::CEO).await? {
+        Some(found) => found,
+        None => {
+            company::ensure_ceo(db).await?;
+            company::read_agent(db, company::CEO)
+                .await?
+                .ok_or_else(|| {
+                    error(
+                        500,
+                        "ceo_missing",
+                        "CEO record is missing after startup initialization",
+                    )
+                })?
+        }
+    };
+    let desk = if ceo.desk.trim().is_empty() {
+        company::desks_root().join(company::CEO)
+    } else {
+        PathBuf::from(&ceo.desk)
+    };
+    std::fs::create_dir_all(&desk).map_err(|e| {
+        error(
+            500,
+            "desk_create",
+            format!("Cannot create the CEO's desk: {e}"),
+        )
+    })?;
+    if company::read_charter(db).await?.is_none() {
+        match company::write_charter(db, company::DEFAULT_CHARTER, None).await {
+            Ok(()) => {}
+            Err(e) if e.is_conflict() || e.status == 409 => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 impl Runtime {
     pub async fn start(
         db: LastDbClient,
@@ -260,6 +301,7 @@ impl Runtime {
         // Database initialization can block or complete after cancellation. Do it
         // before creating the control socket so it cannot strand a listener.
         company::ensure_ceo(&db).await?;
+        recover_company_startup(&db).await?;
         // /tmp, not TMPDIR: an app sandbox TMPDIR is too long for a socket path.
         let dir = std::path::Path::new("/tmp").join(format!(
             "lc-{}",
