@@ -42,7 +42,7 @@ pub const GUIDE: &str = "\
 - secretary {instructions?, interrupt_from?, max_hold?} : configure your secretary. Outside an owner-answer turn, the owner, urgent boss mail, alarms, watches and named senders interrupt at once. Depending on the installed version, other boss mail either interrupts at once or is sorted. Your secretary sorts other mail and may interrupt or queue it as high, normal or low according to your instructions (for example \"interrupt me for build failures; progress reports can wait\"). While answering the owner, only owner or boss mail can interrupt; other mail, alarms and watches wait without a hold limit. interrupt_from lists agent ids whose mail interrupts when eligible; max_hold (for example \"2m\", at most \"1h\") limits queued mail outside owner-answer turns (default 5m). No arguments: read the settings and recent decisions.
 - leave {result} : your job is done for good; your parent gets the result, which is your report: do not also send a separate message. Agents under you move to your parent. If more work may still come to you (review fixes, questions, a next round), send your result and rest instead; whoever started you can stop you when it is over.
 - stop {id} : stop an agent under you, and everyone under it. The open cards and projects of an employee go to its boss, also a project that waits for review.
-- charter {} : read the company charter.
+- charter {} : read the company charter and culture.
 - app {app, args, stdin?} : run an installed app's command line, for example {\"app\":\"brain\",\"args\":[\"ask\",\"...\"]}.
 - screen_control {kind, ...} : perform one visible, bounded macOS screen action during this authenticated turn. Fixed kinds are move_pointer, left_click, key_press and scroll. The result has a unique receipt; unknown_no_retry means the action may have happened and must not be retried.
 - work {repo, paths?} : who else is working on a repository right now: the owner's current situation notes, claims, unfinished work in worktrees on this machine, and open pull requests. With paths (files or directories you want to change) it says whether anyone is in the way.
@@ -1018,7 +1018,10 @@ pub async fn handle(
             }
             rt.stop(&id, me).await
         }
-        "charter" => Ok(json!({"charter": company::read_charter(db).await?.map(|(t, _)| t)})),
+        "charter" => Ok(
+            json!({"charter": company::read_charter(db).await?.map(|(t, _)| t),
+            "culture": crate::culture::read(db).await?.text}),
+        ),
         "app" => app(rt, args).await,
         "screen_control" => crate::provider_host::screen_control(args.clone())
             .await

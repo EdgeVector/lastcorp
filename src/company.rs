@@ -4,6 +4,7 @@
 //! - its mail: `CommMessage` hash `<id>` (or `owner`), newest first;
 //! - its notes: `AgentDoc` hash `<id>`, range `note/<newest first>`;
 //! - the owner's charter for the company: `AgentDoc` hash `company`, range `charter`.
+//! - the company's culture (`culture.rs`): the same hash, range `culture`.
 //!
 //! Every wake-up is a message in the agent's inbox: mail from the owner or another agent, a
 //! child's result, one of its own alarms, or a change in data it watches.
@@ -492,8 +493,16 @@ pub async fn ensure_ceo(db: &LastDbClient) -> Result<Option<Agent>, LastDbError>
 }
 
 pub async fn read_charter(db: &LastDbClient) -> Result<Option<(String, String)>, LastDbError> {
+    read_doc(db, CHARTER).await
+}
+
+/// One of the owner's documents for the whole company: its text and revision.
+pub(crate) async fn read_doc(
+    db: &LastDbClient,
+    slug: &str,
+) -> Result<Option<(String, String)>, LastDbError> {
     Ok(db
-        .read_one(SCHEMA_AGENT_DOC, COMPANY, Some(CHARTER))
+        .read_one(SCHEMA_AGENT_DOC, COMPANY, Some(slug))
         .await?
         .map(|row| {
             (
@@ -511,8 +520,18 @@ pub async fn write_charter(
     text: &str,
     revision: Option<&str>,
 ) -> Result<(), LastDbError> {
-    let key = mutation::key_range(COMPANY, CHARTER);
-    let record = doc_record(COMPANY, CHARTER, "charter", "Company charter", text, OWNER);
+    write_doc(db, CHARTER, "Company charter", text, revision).await
+}
+
+pub(crate) async fn write_doc(
+    db: &LastDbClient,
+    slug: &str,
+    title: &str,
+    text: &str,
+    revision: Option<&str>,
+) -> Result<(), LastDbError> {
+    let key = mutation::key_range(COMPANY, slug);
+    let record = doc_record(COMPANY, slug, slug, title, text, OWNER);
     let write = match revision {
         Some(rev) => mutation::replace(SCHEMA_AGENT_DOC, key, mutation::object(record)?, rev),
         None => mutation::create(SCHEMA_AGENT_DOC, key, mutation::object(record)?),

@@ -7,6 +7,7 @@ mod board_store;
 mod chat;
 mod company;
 mod config_env;
+mod culture;
 mod deps;
 mod feedback;
 mod files;
@@ -63,6 +64,8 @@ const HELP: &str = "lastcorp: a company of agents on LastDB.
   lastcorp mail [--limit N]          the owner's inbox
   lastcorp stop <id>                 stop an agent and everyone under it
   lastcorp charter [--set <file>]    read or replace the company charter
+  lastcorp culture [list|<name>|--set <file>]
+                                     how the company likes to work
   lastcorp access [full|desk]        what agents may reach on this computer
   lastcorp router [status|probe]     the model provider
   lastcorp tool-mcp                  scoped company tools over stdio
@@ -89,6 +92,7 @@ fn command_help(command: &str) -> Option<&'static str> {
         "mail" => "usage: lastcorp mail [--limit N]\n\nThe newest messages in the owner's inbox (20), as JSON. Reads only; marks nothing read.",
         "stop" => "usage: lastcorp stop <id>\n\nStop an agent and everyone under it. Writes.",
         "charter" => "usage: lastcorp charter [--set <file>]\n\nPrint the company charter. With --set, replace it from a file (writes).",
+        "culture" => "usage: lastcorp culture [list|<name>|--set <file>]\n\nPrint the company's culture, which every agent reads at each turn after the charter.\n  list          the ready-made cultures\n  <name>        choose one of them, for example ship (writes)\n  --set <file>  use your own words, at most 4000 bytes (writes)",
         "router" => "usage: lastcorp router [status|probe|order <program>...]\n\nstatus (the default) adds missing providers, refreshes their saved sign-in state without\ncalling a model, and prints the providers and readiness as JSON.\norder puts the named programs (codex, claude, agy, grok) first, in that order (writes).\nAn agent's turn runs on the first one that is signed in and ready.\nprobe calls every enabled provider's model, uses its quota and writes the result.",
         "tool-mcp" => "usage: lastcorp tool-mcp\n\nThe scoped company tools over stdio, for an agent's turn.",
         "provider-host" => "usage: lastcorp provider-host serve|install|status [--data-dir <app-data>]\n\nManage the native helper that runs model turns.",
@@ -221,6 +225,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             | "mail"
             | "stop"
             | "charter"
+            | "culture"
             | "router"
     ) {
         eprintln!("unknown command `{subcmd}`\n\n{HELP}");
@@ -449,6 +454,22 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .map(|(t, _)| t)
                 .unwrap_or_else(|| company::DEFAULT_CHARTER.into());
             println!("{charter}");
+            Ok(())
+        }
+        "culture" => {
+            if let Some(file) = flag(&args, "--set") {
+                culture::set_text(&db, &std::fs::read_to_string(file)?).await?;
+            } else if let Some(name) = args.get(1) {
+                if name == "list" {
+                    for p in &culture::PRESETS {
+                        println!("{:<6} {}: {}", p.id, p.name, p.tagline);
+                    }
+                    return Ok(());
+                }
+                culture::choose(&db, name).await?;
+            }
+            let culture = culture::read(&db).await?;
+            println!("{}\n\n{}", culture.name, culture.text);
             Ok(())
         }
         "router" => {
