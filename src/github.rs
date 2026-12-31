@@ -51,7 +51,7 @@ pub fn repository(args: &Value) -> Result<String, LastDbError> {
     Ok(repo)
 }
 
-fn number(args: &Value) -> Result<u64, LastDbError> {
+pub fn number(args: &Value) -> Result<u64, LastDbError> {
     args["number"].as_u64().filter(|n| *n > 0).ok_or_else(|| {
         error(
             400,
@@ -747,6 +747,87 @@ async fn pr_state(token: &str, repo: &str, number: u64) -> Result<Value, LastDbE
         ));
     }
     Ok(pr)
+}
+
+/// As much of a pull request as a wait needs.
+pub struct PullBrief {
+    /// OPEN, MERGED or CLOSED.
+    pub state: String,
+    pub head: String,
+    merge_state: String,
+    /// GitHub's verdict on all checks of the head: SUCCESS, FAILURE, ERROR, PENDING or EXPECTED;
+    /// empty as long as none has reported.
+    pub checks: String,
+    /// The names of failed checks.
+    pub failed: Vec<String>,
+}
+
+impl PullBrief {
+    pub fn behind(&self) -> bool {
+        matches!(self.merge_state.as_str(), "BEHIND" | "DIRTY")
+    }
+
+    /// Up to date for sure: GitHub says UNKNOWN while it still works that out.
+    pub fn caught_up(&self) -> bool {
+        !self.behind() && !matches!(self.merge_state.as_str(), "" | "UNKNOWN")
+    }
+}
+
+/// These pull requests of one repository, in one request.
+pub async fn pull_briefs(
+    repo: &str,
+    numbers: &[u64],
+) -> Result<std::collections::HashMap<u64, PullBrief>, LastDbError> {
+    let token = token().await?;
+    let (owner, name) = repo.split_once('/').unwrap_or((repo, ""));
+    let mut briefs = std::collections::HashMap::new();
+    for some in numbers.chunks(25) {
+        let fields: String = some
+            .iter()
+            .map(|n| format!("p{n}:pullRequest(number:{n}){{number state headRefOid mergeStateStatus commits(last:1){{nodes{{commit{{statusCheckRollup{{state contexts(first:100){{nodes{{... on CheckRun{{name conclusion}} ... on StatusContext{{context state}}}}}}}}}}}}}}}} "))
+            .collect();
+        let query = format!(
+            "query($owner:String!,$name:String!){{repository(owner:$owner,name:$name){{{fields}}}}}"
+        );
+        let reply = gh_json(
+            &token,
+            &["api", "graphql", "--input", "-"],
+            Some(json!({"query": query, "variables": {"owner": owner, "name": name}})),
+        )
+        .await?;
+        let pulls = reply["data"]["repository"].as_object();
+        for pull in pulls.into_iter().flat_map(|p| p.values()) {
+            let Some(number) = pull["number"].as_u64() else {
+                continue;
+            };
+            let word = |v: &Value| v.as_str().unwrap_or("").to_string();
+            let rollup = &pull["commits"]["nodes"][0]["commit"]["statusCheckRollup"];
+            let contexts = rollup["contexts"]["nodes"].as_array().into_iter().flatten();
+            let failed = contexts
+                .filter(|c| {
+                    let end = c["conclusion"].as_str().or(c["state"].as_str());
+                    !matches!(
+                        end,
+                        None | Some("SUCCESS" | "SKIPPED" | "NEUTRAL" | "PENDING" | "EXPECTED")
+                    )
+                })
+                .filter_map(|c| c["name"].as_str().or(c["context"].as_str()))
+                .take(10)
+                .map(str::to_string)
+                .collect();
+            briefs.insert(
+                number,
+                PullBrief {
+                    state: word(&pull["state"]),
+                    head: word(&pull["headRefOid"]),
+                    merge_state: word(&pull["mergeStateStatus"]),
+                    checks: word(&rollup["state"]),
+                    failed,
+                },
+            );
+        }
+    }
+    Ok(briefs)
 }
 
 /// Summarize the check contexts observed on the pull request.

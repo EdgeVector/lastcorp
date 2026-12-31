@@ -96,6 +96,22 @@ pub struct Watch {
     pub what: String,
 }
 
+/// An agent waits for a pull request: see `pulls`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct PullWatch {
+    pub id: String,
+    /// owner/name
+    pub repo: String,
+    pub number: u64,
+    /// `checks`: they passed or one failed. `merged`: it was merged. Closed ends both.
+    pub until: String,
+    pub what: String,
+    /// It was behind its base, or had a conflict, when the wait began.
+    #[serde(default)]
+    pub behind: bool,
+    pub since: u64,
+}
+
 /// Each agent's secretary: it decides whether new mail interrupts a running turn or waits
 /// for the turn to end. Mail from the owner, the agent's boss (its parent), alarms and
 /// watches always interrupt; so does mail from the agents listed here.
@@ -156,6 +172,8 @@ pub struct Agent {
     pub alarms: Vec<Alarm>,
     #[serde(default)]
     pub watches: Vec<Watch>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pulls: Vec<PullWatch>,
     #[serde(default)]
     pub result: Option<String>,
     #[serde(default)]
@@ -242,7 +260,7 @@ impl Agent {
             "id": self.id, "name": self.name, "short_name": self.short_name, "parent": self.parent,
             "state": self.state,
             "instructions": self.instructions, "desk": self.desk, "alarms": self.alarms,
-            "watches": self.watches, "result": self.result, "usage": self.usage,
+            "watches": self.watches, "pulls": self.pulls, "result": self.result, "usage": self.usage,
             "summary": self.summary, "headline": self.headline, "last_error": self.last_error, "secretary": self.secretary, "employee": self.is_employee(),
             "on_break": self.on_break, "card": self.card,
             "created_at": self.created_at, "updated_at": self.updated_at,
@@ -445,6 +463,7 @@ pub fn new_agent(
         state: WORKING.into(),
         alarms: Vec::new(),
         watches: Vec::new(),
+        pulls: Vec::new(),
         result: None,
         usage: Usage::default(),
         summary: String::new(),
@@ -570,6 +589,7 @@ pub async fn stop_tree(db: &LastDbClient, id: &str, by: &str) -> Result<Vec<Stri
                 a.result = Some(format!("Stopped by {by}"));
                 a.alarms.clear();
                 a.watches.clear();
+                a.pulls.clear();
             }
             Ok(())
         })

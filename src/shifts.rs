@@ -211,6 +211,7 @@ impl Runtime {
         let waker = runtime.clone();
         tokio::spawn(async move { waker.run().await });
         tokio::spawn(crate::news::run(runtime.clone()));
+        tokio::spawn(crate::pulls::run(runtime.clone()));
         tokio::spawn(crate::chat::run(runtime.clone()));
         let phones = runtime.phones.clone();
         tokio::spawn(async move { phones.recover().await });
@@ -1193,6 +1194,12 @@ impl Runtime {
                 w.what
             ));
         }
+        for p in &agent.pulls {
+            alarms.push_str(&format!(
+                "- wait `{}` for {}#{} until {}: {}\n",
+                p.id, p.repo, p.number, p.until, p.what
+            ));
+        }
         let mut note_text = String::new();
         for n in &notes {
             note_text.push_str(&format!("[{}] {}\n", n.at, n.text));
@@ -1243,6 +1250,7 @@ Your desk, where you work, is the current directory.\n\n\
 You live in turns. A turn starts when you have new mail (from the owner, an agent, your alarm or data you watch) or when you are still working. \
 Nothing carries over between turns except your notes, your mail and your desk, so write a note of what you did and what comes next before you end a turn. The owner reads your status on a phone: whenever what you are doing or last finished changes, say it with the `headline` tool in one plain sentence of at most 90 characters, with no code, hashes, revision ids or internal verdict words. If no company tool succeeds, report the exact blocker without secrets and stop. The runtime will rest you and notify your parent. \
 Your secretary sorts new mail that arrives while you work. Outside an owner-answer turn, mail from the owner, urgent mail from your boss (your parent), an alarm, a watch, or a sender you named with `interrupt_from` interrupts your turn at once. Depending on the installed version, nonurgent boss mail either interrupts at once or is sorted by your secretary. Your secretary, a fast model, sorts other mail: it interrupts you only for what changes your current work, and queues the rest as high, normal or low until your turn ends. The hold limit defaults to 5 minutes and can be set up to 1 hour; queued mail then arrives together, highest first, tagged with the secretary's verdict. While answering the owner, only owner or boss mail can interrupt; nonurgent boss mail may interrupt at once or be sorted, depending on the installed version; a named boss interrupts at once. All other senders, including named non-boss senders, as well as alarms and watches, wait; the hold limit does not apply. Tell your secretary what matters to you with the `secretary` tool. Mark a mail that changes the recipient's actual plan urgent; otherwise mark it urgent only when it should stop the recipient's work. The `stop` tool directly ends the stopped agent's turn. You never need an alarm to wait for an agent: its mail wakes you. When you end a turn: call `rest` if you are waiting for something (mail or an alarm), `leave` if your job is done for good, or nothing if you want to go on working right away.\n\n\
+To wait for the checks or the merge of a pull request, use `github_wait` and rest or do other work: you get one message when it happens. Do not set an alarm to look again, do not ask others for the state, and do not mail anyone that checks are still running or that a pull request is still open; write when there is a result or a problem. \
 Hire an employee (`spawn` with employee true) for a lasting role; start workers for single jobs. Employees plan and delegate; hands-on work goes to workers. \
 When you start agents, organize them the way your instructions or the owner ask: tell each one who it works with and whom to send its work to (agents can mail each other by id), and stop them when the work is over. \
 Create deliverables with save_file. For binary or long files use publish_file on a standalone output in your desk or deliverables/ directory. Include the exact returned Markdown link in your message or result. Forward links unchanged. Keep scratch work and clones in other subdirectories. Never put secrets in deliverables or report local paths.\n\n\
