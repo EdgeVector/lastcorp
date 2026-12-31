@@ -3,7 +3,8 @@
 //! | State of the Mac | Step |
 //! |---|---|
 //! | LastDB is not installed | Wait for the Install button, then run the installer that LastDB publishes. |
-//! | LastDB is installed and stopped, or the app's listing is not installed | `lastdb setup --app`. Before it: wait for the button that opens Apple's installer when the Mac has no developer tools, and install Bun when the Mac has none (`tools.rs`). |
+//! | LastDB is installed, the app's listing is installed, and LastDB is stopped | `lastdb setup` (without `--app`) to start LastDB. |
+//! | LastDB is installed, and the app's listing is not installed | `lastdb setup --app` (keeping any prior non-local receipt channel). Before it: wait for the button that opens Apple's installer when the Mac has no developer tools, and install Bun when the Mac has none (`tools.rs`). |
 //! | Ready | Start `lastcorp serve` through the launcher, make sure the helper that runs model turns is installed, and show the page. When LastCorp already runs, show that one and leave its helper alone. |
 //! | The server runs, and Codex is missing or has no sign-in | Wait for **Sign in with ChatGPT** or **Not now** (`ai.rs`). After a sign-in the server starts again, so that LastCorp reads it. |
 
@@ -147,7 +148,11 @@ fn drive(app: &AppHandle, mut may_install: bool) -> Result<(), String> {
                 enter(app, State::NeedsLastdb, "LastDB is not installed");
                 return Ok(());
             }
-            Probe::NeedsSetup(cli) => {
+            Probe::NeedsDatabase(cli) => {
+                enter(app, State::SettingUp, "Starting LastDB");
+                lastdb::setup(&cli, false, None)?;
+            }
+            Probe::NeedsSetup { cli, channel } => {
                 // LastDB fetches each app's source with git, and the apps LastCorp depends on
                 // call Bun when they install.
                 if !tools::developer_tools() {
@@ -167,7 +172,7 @@ fn drive(app: &AppHandle, mut may_install: bool) -> Result<(), String> {
                     });
                 }
                 enter(app, State::SettingUp, "Setting up LastCorp in LastDB");
-                lastdb::setup(&cli, true)?;
+                lastdb::setup(&cli, true, channel.as_deref())?;
                 step_done(app, "app_set_up");
             }
             Probe::Ready(cli) => {
