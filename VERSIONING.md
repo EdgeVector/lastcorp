@@ -468,3 +468,9 @@ A pinned Codex model that OpenAI has retired no longer stops every Codex turn. W
 - Every agent's turn now says how a design becomes the thing itself: use what the product already does, one page, one review, the employee decides what is open, then build the smallest useful part. The careful, independent review belongs to the exact change in its pull request and is as strict as before.
 - An employee whose newest finished cards mostly ended in saved documents within a day is told so in its turn, with the number.
 - No schema, key, stored data format, access grant or dependency changes.
+
+## 0.25.2
+
+- The iPhone app uses LastDB SDK 0.2.0 and Devices 0.3.0. It says when it is offline or when LastDB Cloud needs a plan, still shows the chats that did arrive, and reads them again only when a record changed.
+- LastCorp accepts Devices 0.3 beside 0.2. The Devices app itself is the same in both.
+- No schema, key, stored data format or access grant changes.

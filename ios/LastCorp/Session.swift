@@ -60,6 +60,10 @@ final class PhoneSession: @unchecked Sendable {
 
     private let core = CoreThread()
     private var db: LastDB?
+    /// How far this phone has read each database's change list. Used on the core thread only.
+    private var heard: [String: (list: String, through: UInt64)] = [:]
+    /// Changes read by a call that then failed. The next call reports them.
+    private var owed = false
 
     static func environment(_ name: String) -> String? {
         let value = ProcessInfo.processInfo.environment[name]?
@@ -228,12 +232,35 @@ final class PhoneSession: @unchecked Sendable {
         }
     }
 
-    /// One sync turn. Returns whether any database's turn ran, so its records may have changed.
-    func syncTick() async throws -> Bool {
+    /// Send what this phone wrote and read what others wrote. `changed` says whether any record
+    /// on this phone changed since the last call. `trouble` is what to tell the person, or empty:
+    /// some chats can arrive in a sync that could not do everything. A phone still waiting for
+    /// its grant is no trouble here: `role` tells.
+    func syncTick() async throws -> (changed: Bool, trouble: String) {
         try await core.run { [self] in
             let db = try opened()
-            let changed = try Self.redacted { try db.syncChanged() }
-            return !changed.isEmpty
+            // One turn for each database: a chat send waits behind this call.
+            let report = try Self.redacted { try db.sync(budget: .zero) }
+            for database in try Self.redacted({ try db.listDatabases() }) {
+                let news = try Self.redacted {
+                    try db.changes(database: database.id, after: heard[database.id]?.through ?? 0)
+                }
+                if heard[database.id]?.list != news.id || news.gap || !news.changes.isEmpty { owed = true }
+                heard[database.id] = (news.id, news.head)
+            }
+            defer { owed = false }
+            return (owed, report.databases.lazy.compactMap(Self.trouble).first ?? "")
+        }
+    }
+
+    /// What to tell the person about the sync of one database, or nil when there is nothing.
+    private static func trouble(_ database: DatabaseSync) -> String? {
+        switch database.outcome {
+        case .ok, .noAccess: return nil
+        case .offline: return "Offline. What you write is sent when this phone is online again."
+        case .paymentRequired: return "Chats are not syncing: LastDB Cloud needs a plan. What you write stays on this phone until then."
+        case .linkOutdated: return "The chat database moved. On your Mac, choose Connect a phone, then scan the new code."
+        case .failed: return redact(database.reason ?? "The sync failed.")
         }
     }
 

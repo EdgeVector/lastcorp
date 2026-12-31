@@ -988,7 +988,8 @@ extension AppModel {
     var requiresReconnect: Bool {
         let error = lastError.lowercased()
         guard !error.isEmpty else { return false }
-        return error.contains("missing an owner locator")
+        return error.contains("the chat database moved") // PhoneSession.trouble
+            || error.contains("missing an owner locator")
             || error.contains("direct r2 share link")
             || error.contains("direct r2 owner_locator")
             || error.contains("direct r2 owner key")
