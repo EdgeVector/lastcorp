@@ -390,17 +390,19 @@ async fn boards(State(rt): App) -> Response {
         let owner_cards = board::waiting_for(&rt.db, OWNER).await?;
         let mut for_waits = cards.clone();
         for_waits.extend(owner_cards.iter().cloned());
-        let (wait_cards, wait_projects) = board::awaited(&rt.db, &for_waits).await?;
+        let dependencies = board::awaited(&rt.db, &for_waits).await;
         let views = |cards: Vec<board::Card>| -> Vec<Value> {
-            cards.iter().map(|c| board::view_with_wait(c, &agents, &wait_cards, &wait_projects)).collect()
+            cards.iter().map(|c| board_view_with_dependencies(c, &agents, &dependencies)).collect()
         };
-        Ok::<_, LastDbError>(json!({
+        let mut reply = json!({
             "cards": views(cards),
-            "awaited": {"cards": wait_cards, "projects": wait_projects},
+            "awaited": awaited_payload(&dependencies),
             "waiting_for_owner": views(owner_cards),
             "projects": project::views_with_progress(&projects, &done),
             "owner_reviews": project::views_with_progress(&project::to_review(&rt.db, OWNER).await?, &done),
-        }))
+        });
+        add_dependency_warning(&mut reply, &dependencies);
+        Ok::<_, LastDbError>(reply)
     }
     .await;
     result.map(ok).unwrap_or_else(fail)
@@ -421,19 +423,57 @@ async fn board_view(State(rt): App, Path(id): Path<String>) -> Response {
                 .filter(|c| !newest.contains(&c.card_id))
                 .cloned(),
         );
-        let (wait_cards, wait_projects) = board::awaited(&rt.db, &cards).await?;
+        let dependencies = board::awaited(&rt.db, &cards).await;
         let cards: Vec<Value> = cards
             .iter()
-            .map(|c| board::view_with_wait(c, &agents, &wait_cards, &wait_projects))
+            .map(|c| board_view_with_dependencies(c, &agents, &dependencies))
             .collect();
-        Ok::<_, LastDbError>(json!({
+        let mut reply = json!({
             "cards": cards,
-            "awaited": {"cards": wait_cards, "projects": wait_projects},
+            "awaited": awaited_payload(&dependencies),
             "projects": project::views_with_progress(&projects, &done),
-        }))
+        });
+        add_dependency_warning(&mut reply, &dependencies);
+        Ok::<_, LastDbError>(reply)
     }
     .await;
     result.map(ok).unwrap_or_else(fail)
+}
+
+type BoardDependencies = Result<(Vec<board::Card>, Vec<project::Project>), LastDbError>;
+
+fn board_view_with_dependencies(
+    card: &board::Card,
+    agents: &[company::Agent],
+    dependencies: &BoardDependencies,
+) -> Value {
+    match dependencies {
+        Ok((cards, projects)) => board::view_with_wait(card, agents, cards, projects),
+        Err(_) => {
+            let mut value = board::view(card, agents);
+            if card.state == board::WAITING {
+                value["nobody_ends_wait"] = Value::Null;
+            }
+            value
+        }
+    }
+}
+
+fn awaited_payload(dependencies: &BoardDependencies) -> Value {
+    match dependencies {
+        Ok((cards, projects)) => json!({"cards": cards, "projects": projects}),
+        // Keep the arrays for existing clients, and mark them as unavailable rather than empty.
+        Err(_) => json!({"cards": [], "projects": [], "known": false}),
+    }
+}
+
+fn add_dependency_warning(reply: &mut Value, dependencies: &BoardDependencies) {
+    if let Err(e) = dependencies {
+        reply["waiting_dependency_warning"] = json!(format!(
+            "Waiting dependency validity is unknown: {}. Retry board or inspect the named dependencies before acting on waits.",
+            e.message
+        ));
+    }
 }
 
 #[derive(Deserialize)]
