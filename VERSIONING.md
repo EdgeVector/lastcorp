@@ -508,3 +508,8 @@ A pinned Codex model that OpenAI has retired no longer stops every Codex turn. W
 
 - Two more ready-made cultures: Amazon style, with all sixteen leadership principles, and Bridgewater style. Both are retold in LastCorp's own words.
 - An earlier version does not know them and uses Ship it instead. No schema, key, stored data format, access grant or dependency changes.
+
+## 0.26.4
+
+- `lastcorp serve` creates its control socket in an owned private `/tmp/lc-...` directory after initial database setup, stops accepting HTTP and control requests on `SIGINT`, `SIGTERM` and release or database-socket rollover, gives active requests a short drain, and removes its verified control socket and directory before exiting. The PID file stays until the process exits.
+- `SIGKILL` and crashes, unverified filesystem metadata, same-user replacement between inspection and unlink, already-dispatched blocking database writes, and mixed-version PID or HTTP responder identity are unchanged. No schema, key, stored data format, access grant or dependency changes.
