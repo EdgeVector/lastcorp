@@ -104,11 +104,6 @@
   #side :focus-visible { outline:2px solid var(--lime); outline-offset:1px; }
 
   #pane { display:flex; flex-direction:column; min-width:0; min-height:0; }
-  #messageAttemptNotice { flex:none; max-height:min(15vh, 5em); overflow:auto; overflow-wrap:anywhere; }
-  #messageAttemptNotice p { margin:4px 20px; }
-  #messageAttempts { flex:none; max-height:25vh; overflow:auto; padding:8px 20px; border-bottom:1px solid var(--ink); }
-  #messageAttempts h2, #messageAttempts p { margin:4px 0; }
-  #messageAttempts pre { max-height:10em; overflow:auto; }
   #detail { flex:1; min-height:0; padding:26px 34px; overflow:auto; }
   h2 { font-size:30px; font-weight:800; letter-spacing:-1px; line-height:1.1; margin:0 0 10px; }
   h3 { font-size:11px; font-weight:700; letter-spacing:1.4px; text-transform:uppercase; color:var(--muted); margin:28px 0 10px; }
@@ -170,8 +165,8 @@
   }
 
   /* One agent: who it is and what it does now, the conversation, and the message box. */
-  #detail:has(#chat) { padding:0; overflow:hidden; }
-  #chat { height:100%; display:flex; flex-direction:column; }
+  #detail:has(#chat) { padding:0; overflow:auto; }
+  #chat { height:100%; min-height:320px; display:flex; flex-direction:column; }
   #top { --surface:var(--paper); --size:40px; position:relative; display:flex; align-items:center; gap:14px; padding:12px 22px; border-bottom:1px solid var(--line); }
   #topName { font-weight:700; font-size:16px; letter-spacing:-.01em; }
   #topLine { font-size:12px; color:var(--muted); }
@@ -213,12 +208,16 @@
   .step code { white-space:pre-wrap; }
   #write { display:flex; flex-wrap:wrap; gap:10px; align-items:flex-end; padding:10px max(34px, calc((100% - 860px) / 2)) 18px; }
   #write textarea { flex:1; min-width:0; min-height:0; resize:none; border-radius:11px; padding:10px 16px; }
-  .sendPrivacy { color:var(--muted); font-size:12px; margin:4px 0; }
-  #write .sendPrivacy { flex-basis:100%; }
   #write .err { flex-basis:100%; }
   #write .err:empty { display:none; }
   #send { width:44px; height:44px; padding:0; border:0; border-radius:50%; background:var(--lime); color:var(--ink); display:grid; place-items:center; flex:none; }
   #send:hover { background:#c6f251; color:var(--ink); transform:translateY(-1px); }
+  button.sending::before { content:""; display:inline-block; width:12px; height:12px; margin-right:8px; border:2px solid currentColor; border-right-color:transparent; border-radius:50%; vertical-align:-2px; animation:spin .8s linear infinite; }
+  @media (prefers-reduced-motion: reduce) { button.sending::before { animation:none; } }
+  #send[disabled] svg { display:none; }
+  #send[disabled]::after { content:""; width:17px; height:17px; border:2px solid currentColor; border-right-color:transparent; border-radius:50%; animation:spin .8s linear infinite; }
+  @keyframes spin { to { transform:rotate(360deg); } }
+  @media (prefers-reduced-motion: reduce) { #send[disabled]::after { animation:none; } }
   #send svg { width:18px; height:18px; fill:none; stroke:currentColor; stroke-width:2.4; stroke-linecap:round; stroke-linejoin:round; }
   #menu { margin-left:auto; }
   #menu > summary { list-style:none; cursor:pointer; display:grid; place-items:center; width:34px; height:34px; border-radius:50%; color:var(--muted); }
@@ -375,13 +374,6 @@
     </nav>
   </div>
   <div id="pane">
-    <div role="log" aria-label="Recent send notices" aria-live="polite" aria-relevant="additions" tabindex="0" id="messageAttemptNotice"></div>
-    <section id="messageAttempts" aria-label="Message send activity" hidden>
-      <h2 id="messageAttemptHeading" tabindex="-1">Message send activity</h2>
-      <p>Send records and submitted drafts are stored as plaintext in this window’s local storage. The app may use a different local address after restart, so these records may not return. Storage can be cleared or unavailable; simultaneous windows can still send duplicates. A missing conversation entry does not prove non-delivery. Remove settled records when no longer needed; pending and unknown records must be checked first.</p>
-      <p id="messageJournalError" role="alert"></p>
-      <div id="messageAttemptList"></div>
-    </section>
     <p id="trouble" role="alert" hidden></p>
     <div id="detail"></div>
   </div>
@@ -1188,193 +1180,23 @@ async function api(path, body, method = "POST", signal, foreground = false) {
   }
   return data;
 }
-// Each attempt uses a separate storage key so windows do not overwrite the whole journal.
-// This is a warning, not a cross-window lock or server-side idempotency.
-const attemptPrefix = "lastcorp.message-attempt.v1.";
-const messageAttempts = [];
-let journalFault = "";
-const attemptLimit = 100;
-function announceAttempt(message) {
-  const line = document.createElement("p");
-  line.textContent = message;
-  const notice = document.getElementById("messageAttemptNotice");
-  notice.append(line);
-  while (notice.childElementCount > 10) notice.firstElementChild.remove();
-  notice.scrollTop = notice.scrollHeight;
-}
-function journalError(message) {
-  journalFault = message;
-  document.getElementById("messageAttempts").hidden = false;
-  document.getElementById("messageJournalError").textContent = message;
-}
-function saveMessageAttempt(a) {
-  const { element, ...record } = a;
-  try { localStorage.setItem(attemptPrefix + a.id, JSON.stringify(record)); return true; }
-  catch (_) { return false; }
-}
-function loadMessageAttempts() {
-  // Build a complete snapshot first: partial or malformed reads must never permit a send.
-  const records = [];
-  try {
-    for (let i = 0; i < localStorage.length; i++) {
-      const key = localStorage.key(i);
-      if (!key?.startsWith(attemptPrefix)) continue;
-      const record = JSON.parse(localStorage.getItem(key));
-      if (!record || typeof record !== "object" || Array.isArray(record) ||
-          typeof record.id !== "string" || !record.id || key !== attemptPrefix + record.id ||
-          typeof record.recipient !== "string" || typeof record.subject !== "string" ||
-          typeof record.body !== "string" || typeof record.draft !== "string" ||
-          !["pending", "sent", "rejected", "unknown", "reconciled"].includes(record.status) ||
-          (record.error !== undefined && typeof record.error !== "string")) throw new Error("invalid record");
-      records.push({ id: record.id, recipient: record.recipient, subject: record.subject,
-        body: record.body, draft: record.draft, status: record.status, error: record.error });
-    }
-  } catch (_) {
-    journalError("Message records are unreadable or damaged. Sending is paused because delivery may be unknown. Your draft remains in the composer.");
-    return false;
-  }
-  const ids = new Set(records.map(record => record.id));
-  for (const old of [...messageAttempts]) {
-    if (ids.has(old.id)) continue;
-    if (old.status === "pending" || old.status === "unknown") {
-      journalError("An unresolved message record was removed in another window or storage was cleared. Sending is paused; delivery may have occurred.");
-      continue;
-    }
-    removeAttemptElement(old);
-    messageAttempts.splice(messageAttempts.indexOf(old), 1);
-  }
-  for (const record of records) {
-    const existing = messageAttempts.find(a => a.id === record.id);
-    if (existing) Object.assign(existing, record);
-    else messageAttempts.push(record);
-    try { paintMessageAttempt(existing || record); }
-    catch (_) { journalError("Message records could not be displayed. Sending is paused; delivery may be unknown."); return false; }
-  }
-  return !journalFault;
-}
-window.addEventListener("storage", event => {
-  try {
-    if (event.storageArea === localStorage && (event.key === null || event.key.startsWith(attemptPrefix))) loadMessageAttempts();
-  } catch (_) { journalError("Message storage is unavailable. Sending is paused; delivery may be unknown."); }
-});
-function removeAttemptElement(attempt) {
-  const details = attempt.element?.details;
-  const restoreFocus = details?.contains(document.activeElement) && document.hasFocus();
-  details?.remove();
-  if (restoreFocus) document.getElementById("messageAttemptHeading").focus({ preventScroll: true });
-}
-function paintMessageAttempt(attempt) {
-  const section = document.getElementById("messageAttempts");
-  section.hidden = false;
-  if (!attempt.element) {
-    const details = document.createElement("details");
-    const summary = document.createElement("summary");
-    const info = document.createElement("p");
-    const text = document.createElement("pre");
-    const draft = document.createElement("textarea");
-    draft.setAttribute("aria-label", "Restored editable draft");
-    draft.hidden = true;
-    const action = document.createElement("button");
-    action.type = "button";
-    const remove = document.createElement("button");
-    remove.type = "button";
-    remove.textContent = "Remove this settled record";
-    text.style.whiteSpace = "pre-wrap";
-    text.style.overflowWrap = "anywhere";
-    details.append(summary, info, text, draft, action, remove);
-    document.getElementById("messageAttemptList").prepend(details);
-    attempt.element = { details, summary, info, text, draft, action, remove };
-    remove.onclick = () => {
-      if (!loadMessageAttempts() || !["sent", "rejected", "reconciled"].includes(attempt.status)) return;
-      try { localStorage.removeItem(attemptPrefix + attempt.id); }
-      catch (_) { journalError("Could not remove the message record. Sending is paused."); return; }
-      removeAttemptElement(attempt);
-      messageAttempts.splice(messageAttempts.indexOf(attempt), 1);
-      announceAttempt("Settled message record removed.");
-    };
-    text.textContent = attempt.body;
-    action.onclick = () => {
-      if (attempt.status === "rejected") {
-        draft.hidden = false;
-        draft.value = attempt.draft;
-        draft.focus();
-      } else if (attempt.status === "unknown" || attempt.status === "pending") {
-        attempt.status = "reconciled";
-        if (!saveMessageAttempt(attempt)) {
-          attempt.status = "unknown";
-          announceAttempt("Could not save your decision. This message may still have been delivered.");
-          return;
-        }
-        paintMessageAttempt(attempt);
-        attempt.element.summary.focus();
-      }
-    };
-  }
-  const { summary, info, action, remove, text } = attempt.element;
-  text.textContent = attempt.body;
-  remove.hidden = !["sent", "rejected", "reconciled"].includes(attempt.status);
-  const labels = { pending: "Sending", sent: "Sent", rejected: "Not sent", unknown: "Delivery unknown", reconciled: "Checked by you" };
-  summary.textContent = `${labels[attempt.status]} — ${attempt.recipient}`;
-  info.textContent = `Recipient: ${attempt.recipient}\nSubject: ${attempt.subject || "(none)"}\n` +
-    (attempt.status === "unknown" ? "This may have been delivered. Check the conversation before allowing this message to be sent again." :
-      attempt.status === "pending" ? "The request may still be in progress or delivery may be unknown. A missing conversation entry does not prove non-delivery." :
-      attempt.status === "rejected" ? `${attempt.error} Restore the original draft below, then copy it to the composer.` : attempt.status === "reconciled" ? "You marked this attempt checked. Sending it again may still duplicate it." : "Exact submitted text follows.");
-  info.style.whiteSpace = "pre-wrap";
-  action.hidden = !["unknown", "pending", "rejected"].includes(attempt.status);
-  action.textContent = attempt.status === "rejected" ? "Restore editable draft" : "I understand delivery may have occurred; allow another send";
-}
-function beginMessageAttempt(recipient, subject, body, draft) {
-  if (!loadMessageAttempts()) return null;
-  if (messageAttempts.length >= attemptLimit) {
-    announceAttempt("Message activity is full. Remove settled records before sending; unresolved records are kept.");
-    return null;
-  }
-  if (messageAttempts.some(a => a.recipient === recipient && a.subject === (subject || "") && a.body === body && (a.status === "pending" || a.status === "unknown"))) {
-    announceAttempt("This exact message is pending or its delivery is unknown. Check message send activity before sending it again.");
-    return null;
-  }
-  const attempt = { id: crypto.randomUUID(), recipient, subject: subject || "", body, draft, status: "pending" };
-  if (!saveMessageAttempt(attempt)) {
-    const section = document.getElementById("messageAttempts");
-    section.hidden = false;
-    announceAttempt("Could not save this draft on this device. Message was not sent; your draft is still in the composer.");
-    return null;
-  }
-  messageAttempts.push(attempt);
-  paintMessageAttempt(attempt);
-  announceAttempt(`Sending to ${recipient}. Open message send activity for the exact text.`);
-  return attempt;
-}
-async function sendMessageAttempt(attempt) {
+async function sendMessage(to, subject, body) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 20000);
   try {
-    const response = await fetch(`/api/agents/${encodeURIComponent(attempt.recipient)}/send`, {
+    const response = await fetch(`/api/agents/${encodeURIComponent(to)}/send`, {
       method: "POST", headers: { "content-type": "application/json" },
-      body: JSON.stringify({ subject: attempt.subject, body: attempt.body }), signal: controller.signal
+      body: JSON.stringify({ subject, body }), signal: controller.signal
     });
-    const data = await response.json();
-    if (response.ok && typeof data.sent === "string" && data.sent) attempt.status = "sent";
-    else if ((response.status === 400 && data.code === "body_invalid") || (response.status === 404 && data.code === "agent_not_found")) {
-      attempt.status = "rejected";
-      attempt.error = data.error || "Message rejected.";
-    } else attempt.status = "unknown";
-  } catch (_) { attempt.status = "unknown"; }
-  finally {
-    clearTimeout(timer);
-    let recordPresent = false;
-    try { recordPresent = localStorage.getItem(attemptPrefix + attempt.id) !== null; } catch (_) { /* handled below */ }
-    if (!recordPresent || journalFault || !saveMessageAttempt(attempt)) {
-      // Do not recreate a record another window removed or assume the outcome was retained.
-      attempt.status = "unknown";
-      journalError("A message outcome could not be saved safely. Sending is paused; delivery may have occurred.");
-    }
-    paintMessageAttempt(attempt);
-    announceAttempt(`${attempt.status === "sent" ? "Sent" : attempt.status === "rejected" ? "Not sent" : "Delivery unknown"} to ${attempt.recipient}. Open message send activity for details.`);
-  }
-  return attempt.status;
+    const data = await response.json().catch(() => ({}));
+    if (response.ok && typeof data.sent === "string" && data.sent) return "";
+    if ((response.status === 400 && data.code === "body_invalid") || (response.status === 404 && data.code === "agent_not_found"))
+      return "Not sent: " + (data.error || "The message was rejected.");
+    return "It may have been sent; look above before you send it again";
+  } catch (_) { return "It may have been sent; look above before you send it again"; }
+  finally { clearTimeout(timer); }
 }
-loadMessageAttempts();
+function restoreDraft(submitted, current) { return submitted + (current ? "\n\n" + current : ""); }
 let modelsRequest = 0;
 async function renderModels(id) {
   const request = ++modelsRequest;
@@ -1489,8 +1311,7 @@ function renderTree() {
   const node = (x, cls) => {
     return `<button type="button" class="node${cls}" data-id="${esc(x.id)}" title="${esc(x.name)}">${avatar(x)}<span class="who"><span class="first"><span class="name">${esc(face(x).label)}</span><span class="time">${esc(when(stamp(x.updated_at)))}</span></span><span class="line">${statusLine(x)}</span></span>${x.unread ? `<span class="badge" aria-label="${x.unread} unread">${x.unread}</span>` : ""}</button>`;
   };
-  const active = company.agents.filter((a) => a.state !== "left");
-  const agents = includeLeft ? company.agents.concat([...departed.values()]) : active;
+  const agents = company.agents.filter(a => a.state !== "left");
   const children = new Map(), seen = new Set(), rows = [];
   for (const a of agents) {
     if (a.employee) continue;
@@ -1510,11 +1331,8 @@ function renderTree() {
   }
   for (const a of agents) if (a.employee) append(a);
   for (const a of agents) if (!seen.has(a.id)) append(a);
-  rows.push(`<label class="row" style="margin:12px 8px"><input type="checkbox" id="showLeft" style="width:auto" ${includeLeft ? "checked" : ""}> Show departed history</label>`);
-  if (includeLeft && loadingHistory) rows.push('<div class="row" role="status">Loading history…</div>');
-  if (includeLeft && historyError) rows.push(`<div class="row" role="alert">${esc(historyError)} <button id="retryHistory">Retry</button></div>`);
   setHtml(document.getElementById("tree"), rows.join(""));
-  renderPulse(active);
+  renderPulse(agents);
   selectView();
 }
 function selectView() {
@@ -1607,42 +1425,43 @@ function fold(key, cls, summary, steps) {
 function conversation() {
   const { d, live: l } = page, a = d.agent, now = l.now;
   const turns = l.turns || [];
-  const messages = (d.talk || []).map((m, index) => {
-    const at = Date.parse(m.sent_at);
-    return { at: Number.isFinite(at) ? at : null, m, index };
-  });
-  const counts = new Map();
-  for (const event of messages) if (event.at !== null) {
-    const second = Math.floor(event.at / 1000);
-    counts.set(second, (counts.get(second) || 0) + 1);
-  }
-  // Work has no stable identity and only whole-second times. Show its steps
-  // without a fold whose open state could be assigned to another turn.
-  const events = messages.concat(turns.filter((t) => t.ended).map((t, index) => ({ at: t.ended * 1000 + 999, t, index })))
-    .sort((x, y) => {
-      if (x.at === null || y.at === null) return x.at === y.at ? x.index - y.index : x.at === null ? 1 : -1;
-      return x.at - y.at || (x.m && y.t ? -1 : x.t && y.m ? 1 : x.index - y.index);
-    });
+  const events = (d.talk || []).map((m) => ({ at: Date.parse(m.sent_at) / 1000 || 0, m }))
+    // Place completed work after messages observed before its end time.
+    .concat(turns.filter((t) => t.ended).map((t) => ({ at: t.ended + 0.999, t })))
+    .sort((x, y) => x.at - y.at);
   const items = [];
-  let shownDay = "";
+  let work = null, shownDay = "";
   const newDay = (at) => {
-    const name = at === null ? "" : dayName(at);
+    const name = at ? dayName(at) : "";
     if (!name || name === shownDay) return;
     shownDay = name;
     items.push({ key: "day-" + new Date(at * 1000).toDateString(), cls: "daySep", html: esc(name) });
   };
-  for (const { at, m, t, index } of events) {
+  const close = () => {
+    if (!work) return;
+    const last = work.turns.at(-1).ended;
+    newDay(work.turns[0].started);
+    // A snapshot has no stable turn ID. The full snapshot identifies this visible fold;
+    // a changed snapshot starts closed instead of inheriting another turn's state.
+    const identity = JSON.stringify([a.id, work.turns, items.filter(x => x.cls === "did").length]);
+    items.push(fold("work-" + identity, "did", `Worked for ${span(work.secs)}, until ${dayName(last) === shownDay ? "" : day(last)}${clock(last)}`, work.turns.flatMap((t) => t.steps)));
+    work = null;
+  };
+  for (const { at, m, t } of events) {
     if (t) {
-      newDay(t.ended);
-      items.push({ key: "work-" + index, cls: "did", html: `<div>Worked for ${span(t.ended - t.started)}, until ${clock(t.ended)} (work may overlap messages)</div>${stepList(t.steps)}` });
+      work ||= { secs: 0, turns: [] };
+      work.secs += t.ended - t.started;
+      work.turns.push(t);
       continue;
     }
+    close();
     const mine = m.from === "owner";
     // The first words are the subject when the owner writes here: do not show them twice.
     const subject = m.subject && !m.body.startsWith(m.subject) ? `<b>${esc(m.subject)}</b>` : "";
-    newDay(at === null ? null : at / 1000);
-    items.push({ key: m.id, cls: mine ? "say mine" : "say", html: `${subject}<span class="body">${prose(m.body)}</span>${at !== null ? `<span class="at">${clock(at / 1000)}${counts.get(Math.floor(at / 1000)) > 1 ? " (same second; order uncertain)" : ""}</span>` : `<span class="at">Time unknown; order uncertain</span>`}` });
+    newDay(at);
+    items.push({ key: m.id, cls: mine ? "say mine" : "say", html: `${subject}<span class="body">${prose(m.body)}</span>${at ? `<span class="at">${clock(at)}</span>` : ""}` });
   }
+  close();
   if (d.talk_error) items.push({ key: "talk-error", cls: "did err", html: `<b>The conversation cannot be read.</b> Reason: ${esc(d.talk_error)}` });
   const current = turns.at(-1);
   const waits = (d.talk || []).some((m) => m.from === "owner" && m.unread);
@@ -1650,7 +1469,7 @@ function conversation() {
     items.push({ key: "now", cls: "did err", html: `<b>${esc(a.name)} cannot work right now${waits ? ", so your message waits" : ""}.</b> It tries again ${l.failure.retry_at > now ? "in " + span(l.failure.retry_at - now) : "now"}. Reason: ${esc(l.failure.why)}` });
   } else if (l.in_turn && current && !current.ended) {
     const said = current.steps.findLast((s) => s.kind === "says") || current.steps.at(-1);
-    items.push({ key: "now", cls: "now", html: `<div><span class="dot turn pulse"></span><span>${esc(said?.text || "Starting")}</span></div>${stepList(current.steps)}` });
+    items.push(fold("now", "now", `<span class="dot turn pulse"></span><span>${esc(said?.text || "Starting")}</span>`, current.steps));
   } else if (l.in_turn || (waits && a.state !== "left")) {
     items.push({ key: "now", cls: "now", html: `<div><span class="dot"></span><span>${l.waiting ? "Waits: the other agents use all places" : "Starting"}</span></div>` });
   } else if (a.last_error) {
@@ -1688,7 +1507,10 @@ function renderTalk() {
   const known = new Map(Array.from(box.children, (el) => [el.dataset.key, el]));
   // Only what changed is replaced, so a selection or an open list stays.
   let place = box.firstChild;
-  for (const item of conversation()) {
+  const items = conversation();
+  const visibleWork = new Set(items.filter(item => item.key.startsWith("work-")).map(item => item.key));
+  for (const key of opened) if (key.startsWith("work-") && !visibleWork.has(key)) opened.delete(key);
+  for (const item of items) {
     let el = known.get(item.key);
     known.delete(item.key);
     if (!el) { el = document.createElement("div"); el.dataset.key = item.key; }
@@ -1764,7 +1586,7 @@ function buildAgent(id) {
     <div id="chatPane"><div id="chatSync" role="status" hidden></div><div id="talkWrap"><div id="talk" tabindex="0" role="log"></div>
       <button id="newest" type="button" title="Move to the end of this conversation" hidden></button></div>
     <div id="chatContext" hidden></div>
-    <form id="write"><p class="sendPrivacy" id="chatSendPrivacy">Send records and submitted drafts are stored as plaintext in this address’s local storage. They may not be available after the app restarts.</p><textarea id="msg" rows="1" aria-describedby="chatSendPrivacy"></textarea><button id="send" type="submit" aria-label="Send" title="Send"><svg viewBox="0 0 18 18" aria-hidden="true"><path d="M9 15V3.5M4 8.2l5-5 5 5"/></svg></button><span class="err" role="alert"></span></form></div>
+    <form id="write"><textarea id="msg" aria-label="Message" rows="1"></textarea><button id="send" type="submit" aria-label="Send" title="Send"><svg viewBox="0 0 18 18" aria-hidden="true"><path d="M9 15V3.5M4 8.2l5-5 5 5"/></svg></button><span class="err" role="alert"></span></form></div>
     <div id="boardPane" role="tabpanel" aria-labelledby="boardTab" tabindex="0" hidden><div class="row">Opening the board…</div></div></div>`;
   const box = document.getElementById("msg");
   const talk = document.getElementById("talk"), newest = document.getElementById("newest");
@@ -1865,20 +1687,19 @@ function connectChatComposer(id) {
       if (current && current !== form) connectChatComposer(id);
       else paint();
     };
-    const subject = submittedContext ? `Board ${submittedContext.card_id}: ${submittedContext.title}` : "";
-    const outgoing = submittedContext ? body + "\n\n" + boardContextText(submittedContext) : body;
-    const attempt = beginMessageAttempt(id, subject, outgoing, state.text);
-    if (!attempt) { releaseSubmitFocus(submittedFocus); return; }
+    const submitted = state.text;
     state.sending = true;
     state.error = "";
     state.sent = "";
     state.text = box.value = "";
     delete drafts[key];
     paint();
-    const outcome = await sendMessageAttempt(attempt);
+    const failure = await sendMessage(id, submittedContext ? `Board ${submittedContext.card_id}: ${submittedContext.title}` : undefined,
+      submittedContext ? body + "\n\n" + boardContextText(submittedContext) : body);
     state.sending = false;
-    state.error = outcome === "sent" ? "" : "See message send activity for the submitted text and outcome.";
-    state.sent = outcome === "sent" ? "Sent. You can keep talking here." : "";
+    state.error = failure;
+    state.sent = failure ? "" : (submittedContext ? "Sent. You can keep talking here." : "");
+    if (failure) { drafts[key] = state.text = restoreDraft(submitted, state.text); const current = submittedForm()?.querySelector("textarea"); if (current) current.value = state.text; }
     paintAfterSend();
     if (page.id === id) page.fresh = true;
     try { await refresh(); } catch (e) { /* the send settled; normal polling reconnects the view */ }
@@ -2053,9 +1874,8 @@ function setupReply(card, m) {
         `<option value="${esc(a.id)}">${esc(a.name)} (${esc(a.id)})</option>`).join("")}</select>`;
     box.innerHTML = `<form>
       <div class="row">Reply to ${recipient}</div>
-      <p class="sendPrivacy" id="mail-send-privacy-${esc(m.id)}">Send records and submitted drafts are stored as plaintext in this address’s local storage. They may not be available after the app restarts.</p>
-      <textarea required aria-describedby="mail-send-privacy-${esc(m.id)}" aria-label="Reply to ${esc(m.subject)}" placeholder="Write a reply…"></textarea>
-      <div class="row"><button class="primary" type="submit">Send reply</button><button type="button">Cancel</button><span class="err" role="alert"></span><span role="status">${esc(state.sent)}</span></div>
+      <textarea required aria-label="Reply to ${esc(m.subject)}" placeholder="Write a reply…"></textarea>
+      <div class="row"><button class="primary" type="submit">Send reply</button><button type="button">Cancel</button><span class="err" role="alert"></span></div>
     </form>`;
     const form = box.querySelector("form");
     const input = form.querySelector("textarea");
@@ -2077,10 +1897,11 @@ function setupReply(card, m) {
       if (select) select.disabled = !!state.sending;
       input.disabled = false; cancel.disabled = !!state.sending;
       send.disabled = state.sending || !agent || !state.text.trim();
+      send.classList.toggle("sending", !!state.sending);
       send.textContent = state.sending ? "Sending…" : "Send reply";
     }
     sync();
-    input.oninput = () => { state.text = input.value; state.sent = ""; form.querySelector('[role="status"]').textContent = ""; sync(); };
+    input.oninput = () => { state.text = input.value; sync(); };
     cancel.onclick = () => {
       replies.delete(m.id);
       renderBox();
@@ -2089,6 +1910,9 @@ function setupReply(card, m) {
     form.onsubmit = async (event) => {
       event.preventDefault();
       if (send.disabled) return;
+      const submitted = state.text;
+      state.sending = true;
+      state.error = error.textContent = "";
       const subject = /^re:/i.test(m.subject) ? m.subject : "Re: " + m.subject;
       const quote = Array.from(m.body).slice(0, 2000).join("");
       const text = state.text.trim();
@@ -2096,32 +1920,25 @@ function setupReply(card, m) {
         quote.replaceAll("\n", "\n> ") + (quote.length < m.body.length ? "…" : "");
       // Keep the full reply when the quote would push it past the owner's send limit.
       const body = new Blob([text, context]).size <= 60000 ? text + context : text;
-      const submittedFocus = captureSubmitFocus(form);
-      const attempt = beginMessageAttempt(agent.id, subject, body, state.text);
-      if (!attempt) { releaseSubmitFocus(submittedFocus); return; }
-      state.sending = true;
-      state.error = error.textContent = "";
-      state.sent = "";
       state.text = input.value = "";
       sync();
-      const outcome = await sendMessageAttempt(attempt);
+      const failure = await sendMessage(agent.id, subject, body);
       state.sending = false;
-      state.error = outcome === "sent" ? "" : "See message send activity for the submitted text and outcome.";
-      state.sent = outcome === "sent" ? `Sent to ${agent.name} (${agent.id})` : "";
+      state.error = failure;
+      if (failure) state.text = restoreDraft(submitted, state.text);
+      else if (!state.text) replies.set(m.id, { sent: `Sent to ${agent.name} (${agent.id})` });
       // Polling or a trip to another view can replace the card while sending.
       const current = Array.from(document.querySelectorAll("#detail article")).find(el => el.dataset.id === m.id);
       if (current) {
-        const focused = current.querySelector(".reply textarea");
-        const selection = document.activeElement === focused ? [focused.selectionStart, focused.selectionEnd, focused.selectionDirection] : null;
+        const oldInput = current.querySelector(".reply textarea");
+        const focused = document.activeElement === oldInput;
+        const selection = focused ? [oldInput.selectionStart, oldInput.selectionEnd, oldInput.selectionDirection] : null;
         setupReply(current, m);
-        if (selection && document.hasFocus()) {
-          const next = current.querySelector(".reply textarea");
-          if (next) { next.focus({ preventScroll: true }); next.setSelectionRange(...selection); }
-          releaseSubmitFocus(submittedFocus);
-        } else restoreSubmitFocus(submittedFocus, current.querySelector("form"));
-      } else {
-        const fallback = view.kind === "inbox" ? document.getElementById("readBtn") : null;
-        restoreSubmitFocus(submittedFocus, fallback ? { querySelector: () => fallback } : null);
+        const nextInput = current.querySelector(".reply textarea");
+        if (focused && nextInput && document.hasFocus()) {
+          nextInput.focus({ preventScroll: true });
+          if (!failure) nextInput.setSelectionRange(...selection);
+        }
       }
     };
   };
@@ -2190,7 +2007,7 @@ function restoreSubmitFocus(saved, currentForm) {
   const control = saved.control.isConnected ? saved.control : currentForm?.querySelector(saved.selector);
   if (!control || control.disabled) return;
   control.focus({ preventScroll: true });
-  // The composer may have changed while the send was in flight; do not restore an old caret.
+  // Do not replace the caret position after the draft changed while sending.
 }
 function paintBoardReplyState(context, state) {
   const form = [...document.querySelectorAll("form[data-board-reply]")]
@@ -2199,6 +2016,7 @@ function paintBoardReplyState(context, state) {
   const input = form.querySelector("textarea"), send = form.querySelector('[type="submit"]'), close = form.querySelector("[data-close-reply]");
   input.disabled = false; send.disabled = !!state.sending;
   close.disabled = !!state.sending;
+  send.classList.toggle("sending", !!state.sending);
   send.textContent = state.sending ? "Sending…" : "Send reply";
   if (input.value !== state.text) input.value = state.text;
   form.querySelector(".err").textContent = state.error || "";
@@ -2394,7 +2212,7 @@ function boardReplyCard(c) {
   // The company-wide Work page can start this flow, but the composer belongs to the agent's
   // Board, where page.d supplies that agent's real conversation.
   const open = state?.open && view.kind === "agent" && view.id === c.board && view.tab === "board";
-  const task = open ? `<div class="boardReply"><h4>Full task context</h4>${factList(boardContextFacts(c))}<h4>Full conversation</h4><div class="boardThread" role="log" aria-label="Full conversation with ${esc(nameOf(c.board))}">${boardTalk(c)}</div><form data-board-agent="${esc(c.board)}" data-board-reply="${esc(c.card_id)}"><label for="reply-${esc(c.card_id)}"><b>Your reply</b></label><p class="sendPrivacy" id="board-send-privacy-${esc(c.card_id)}">Send records and submitted drafts are stored as plaintext in this address’s local storage. They may not be available after the app restarts.</p><textarea id="reply-${esc(c.card_id)}" aria-describedby="board-send-privacy-${esc(c.card_id)}" required aria-label="Reply about ${esc(c.title)}" placeholder="Write your answer…"></textarea><div class="review"><button type="submit" class="primary">Send reply</button><button type="button" data-open-chat>Open full Chat</button><button type="button" data-close-reply>Close</button></div><span role="status">${esc(state.sent)}</span><span class="err" role="alert">${esc(state.error)}</span></form></div>` : `<div class="review"><button type="button" class="primary" data-open-reply="${esc(c.card_id)}">Reply</button></div>${foldOf("for:" + c.card_id, "about", "About this card", factList(cardFacts(c)), cardAttrs)}`;
+  const task = open ? `<div class="boardReply"><h4>Full task context</h4>${factList(boardContextFacts(c))}<h4>Full conversation</h4><div class="boardThread" role="log" aria-label="Full conversation with ${esc(nameOf(c.board))}">${boardTalk(c)}</div><form data-board-agent="${esc(c.board)}" data-board-reply="${esc(c.card_id)}"><label for="reply-${esc(c.card_id)}"><b>Your reply</b></label><textarea id="reply-${esc(c.card_id)}" required aria-label="Reply about ${esc(c.title)}" placeholder="Write your answer…"></textarea><div class="review"><button type="submit" class="primary">Send reply</button><button type="button" data-open-chat>Open full Chat</button><button type="button" data-close-reply>Close</button></div><span role="status">${esc(state.sent)}</span><span class="err" role="alert">${esc(state.error)}</span></form></div>` : `<div class="review"><button type="button" class="primary" data-open-reply="${esc(c.card_id)}">Reply</button></div>${foldOf("for:" + c.card_id, "about", "About this card", factList(cardFacts(c)), cardAttrs)}`;
   const sub = open ? `Reply open with ${nameOf(c.board)} until you close it` : `${nameOf(c.board)} waits for your answer`;
   return `<section class="card waits" data-reply-card="${esc(c.card_id)}"${cardAttrs}><b>${esc(c.title)}</b><span class="sub">${esc(sub)}</span>${task}</section>`;
 }
@@ -2478,6 +2296,7 @@ function bindWork(box) {
     if (state.sending) {
       send.disabled = true; input.disabled = false;
       close.disabled = true;
+      send.classList.add("sending");
       send.textContent = "Sending…";
     }
     if (state.focus) { state.focus = false; input.focus({ preventScroll: true }); }
@@ -2523,8 +2342,7 @@ function bindWork(box) {
         return [...document.querySelectorAll("form[data-board-reply]")]
           .find((item) => item.dataset.boardAgent === context.board && item.dataset.boardReply === id) || null;
       };
-      const attempt = beginMessageAttempt(context.board, `Board ${context.card_id}: ${context.title}`, text + "\n\n" + boardContextText(context), state.text);
-      if (!attempt) { releaseSubmitFocus(submittedFocus); return; }
+      const submitted = state.text;
       state.sending = true;
       state.error = "";
       state.sent = "";
@@ -2535,12 +2353,14 @@ function bindWork(box) {
       form.querySelector('[role="status"]').textContent = "";
       send.disabled = true; input.disabled = false;
       close.disabled = true;
+      send.classList.add("sending");
       send.textContent = "Sending…";
-      const outcome = await sendMessageAttempt(attempt);
+      const failure = await sendMessage(context.board, `Board ${context.card_id}: ${context.title}`, text + "\n\n" + boardContextText(context));
       if (boardReplies.get(id) !== state) { releaseSubmitFocus(submittedFocus); return; }
       state.sending = false;
-      state.error = outcome === "sent" ? "" : "See message send activity for the submitted text and outcome.";
-      state.sent = outcome === "sent" ? "Sent. You can keep talking here." : "";
+      state.error = failure;
+      if (failure) drafts[key] = state.text = restoreDraft(submitted, state.text);
+      state.sent = failure ? "" : "Sent. You can keep talking here.";
       paintBoardReplyState(context, state);
       connectChatComposer(context.board);
       if (page.id === context.board) page.fresh = true;
