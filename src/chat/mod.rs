@@ -14,9 +14,11 @@
 //! - the company's newest files are published for a phone, each as one record with the file
 //!   attached, with an index record that lists them.
 //!
+//! The cards and projects are in the same database: see `board_store`. The bridge only tells the
+//! page that they changed, and moves mail that a stop left beside them.
+//!
 //! The bridge runs beside the runtime. An error here is logged and the work is tried again;
 //! no agent waits for it.
-mod board;
 mod files;
 mod mirror;
 mod phone;
@@ -53,6 +55,8 @@ const REMEMBERED: usize = 50_000;
 pub struct Bridge {
     /// The chat database.
     db: LastDbClient,
+    /// It is a database of its own, which also holds the cards and projects.
+    boards: bool,
     changed: std::sync::Mutex<Changed>,
     wake: Notify,
     /// Every read-then-write of the bridge holds this, so each record keeps one writer.
@@ -75,8 +79,6 @@ struct Changed {
     phones: HashSet<(String, String)>,
     /// A file may have been saved.
     files: bool,
-    /// A board, project, or agent may have changed.
-    boards: bool,
 }
 
 #[derive(Default)]
@@ -92,6 +94,8 @@ struct State {
     status: HashMap<String, Status>,
     /// Where the next read of the chat database's change list starts.
     cursor: Option<u64>,
+    /// Mail beside the boards may still have to go to its inbox.
+    board_mail: bool,
 }
 
 #[derive(PartialEq)]
@@ -118,9 +122,10 @@ impl State {
 }
 
 impl Bridge {
-    pub fn new(db: LastDbClient) -> Self {
+    pub fn new(db: LastDbClient, boards: bool) -> Self {
         Self {
             db,
+            boards,
             changed: Default::default(),
             wake: Notify::new(),
             state: Default::default(),
@@ -146,12 +151,6 @@ impl Bridge {
     /// An agent record may have been written.
     pub fn note_agents(&self) {
         self.changed().agents = true;
-        self.wake.notify_one();
-    }
-
-    /// A card or project changed.
-    pub fn note_boards(&self) {
-        self.changed().boards = true;
         self.wake.notify_one();
     }
 
@@ -246,9 +245,21 @@ impl Bridge {
         }
         {
             let mut st = self.state.lock().await;
-            let phones = self.phone_changes(&mut st, changed.all).await?;
-            changed.phones.extend(phones);
+            let seen = self.phone_changes(&mut st, changed.all).await?;
+            changed.phones.extend(seen.phones);
             changed.all = false;
+            if seen.boards {
+                rt.sidebar.invalidate_boards();
+            }
+            st.board_mail |= seen.mail;
+            if st.board_mail {
+                match crate::board_store::sweep(&rt.db).await {
+                    Ok(()) => st.board_mail = false,
+                    Err(e) => {
+                        failed.get_or_insert(e);
+                    }
+                }
+            }
         }
         for (agent, side) in changed.phones.iter().cloned().collect::<Vec<_>>() {
             let mut st = self.state.lock().await;
@@ -270,12 +281,10 @@ impl Bridge {
 pub async fn run(rt: Arc<Runtime>) {
     let bridge = &rt.chat;
     let mut files = files::Publisher::default();
-    let mut boards = board::Publisher::default();
     loop {
         let mut changed = std::mem::take(&mut *bridge.changed());
         // Read before the pass, which clears `all`.
         let saved = changed.all || changed.files;
-        let board_changed = changed.all || changed.agents || changed.boards;
         let failed = match bridge.pass(&rt, &mut changed).await {
             Ok(()) => {
                 bridge
@@ -299,7 +308,6 @@ pub async fn run(rt: Arc<Runtime>) {
         };
         // The last step, with its own retry: its failure does not slow mirroring and delivery.
         files.step(bridge, &rt, saved).await;
-        boards.step(bridge, &rt, board_changed).await;
         if failed {
             tokio::time::sleep(RETRY).await;
         } else {

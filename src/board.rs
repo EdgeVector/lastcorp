@@ -7,6 +7,7 @@
 //! has no board. It works on one card of its employee, named by `card` in the worker's agent
 //! record; the card itself does not list its workers. What the workers do for a card is worked
 //! out from the agents whenever a board is read, and never stored.
+use crate::board_store::commit;
 use crate::company::{self, error, Agent, LEFT, OWNER, RESTING};
 use crate::lastdb::{mutation, LastDbClient, LastDbError, StoredRecord};
 use crate::project::Project;
@@ -132,6 +133,8 @@ pub fn title(raw: &str) -> Result<String, LastDbError> {
 
 async fn read(db: &LastDbClient, id: &str) -> Result<(Card, String), LastDbError> {
     let row = db
+        .boards()
+        .await?
         .read_one(SCHEMA_CARD, id, None)
         .await?
         .ok_or_else(|| error(404, "card_not_found", format!("No card {id}")))?;
@@ -165,11 +168,10 @@ pub async fn add(
 ) -> Result<(), LastDbError> {
     for _ in 0..6 {
         let mut writes = vec![card.create()?];
-        writes.extend(mail.clone());
         if !card.project.is_empty() {
             writes.push(crate::project::tie_card(db, &card.project, &card.board).await?);
         }
-        match db.write_list(writes).await {
+        match commit(db, writes, mail.iter().cloned().collect()).await {
             Ok(_) => return Ok(()),
             Err(e) if e.is_conflict() && !card.project.is_empty() => {
                 tokio::time::sleep(std::time::Duration::from_millis(30)).await;
@@ -184,8 +186,8 @@ pub async fn add(
     ))
 }
 
-/// Read, change and write one card, again when it changed meanwhile. `change` returns the other
-/// records that belong to the change: LastDB takes all of them or none.
+/// Read, change and write one card, again when it changed meanwhile. `change` returns the mail
+/// that belongs to the change: LastDB takes both or none.
 pub async fn update<F>(db: &LastDbClient, id: &str, mut change: F) -> Result<Card, LastDbError>
 where
     F: FnMut(&mut Card) -> Result<Vec<WriteItem>, LastDbError>,
@@ -194,7 +196,8 @@ where
         let (mut card, revision) = read(db, id).await?;
         let before = (card.is_open(), card.project.clone());
         let waited_for = card.waiting_on.clone();
-        let mut writes = change(&mut card)?;
+        let mail = change(&mut card)?;
+        let mut writes = Vec::new();
         if card.waiting_on != waited_for && card.waiting_on.chars().count() > WAITS_FOR {
             return Err(error(
                 400,
@@ -214,7 +217,7 @@ where
             card.record()?,
             &revision,
         ));
-        match db.write_list(writes).await {
+        match commit(db, writes, mail).await {
             Ok(_) => return Ok(card),
             Err(e) if e.is_conflict() => {
                 tokio::time::sleep(std::time::Duration::from_millis(30)).await;
@@ -243,13 +246,14 @@ pub async fn drop_card(
         if !card.is_open() {
             return Err(error(409, "card_done", "A finished card stays"));
         }
-        let mut writes = vec![mutation::delete(SCHEMA_CARD, mutation::key(id), &revision)];
+        let writes = vec![mutation::delete(SCHEMA_CARD, mutation::key(id), &revision)];
+        let mut mail = Vec::new();
         let asker = Some(card.asked_by.clone()).filter(|a| !a.is_empty());
         if let Some(asker) = &asker {
             let subject = format!("Not taken: {}", card.title);
-            writes.push(company::mail_write(me, asker, "message", &subject, why, "")?.1);
+            mail.push(company::mail_write(me, asker, "message", &subject, why, "")?.1);
         }
-        match db.write_list(writes).await {
+        match commit(db, writes, mail).await {
             Ok(_) => return Ok((card, asker)),
             Err(e) if e.is_conflict() => {
                 tokio::time::sleep(std::time::Duration::from_millis(30)).await;
@@ -319,7 +323,9 @@ async fn cards(
     via: &str,
     reads: &[(&str, Option<&str>, Option<usize>)],
 ) -> Result<Vec<Card>, LastDbError> {
-    db.read_all_via(SCHEMA_CARD, via, reads)
+    db.boards()
+        .await?
+        .read_all_via(SCHEMA_CARD, via, reads)
         .await?
         .iter()
         .map(card_from)
@@ -371,6 +377,8 @@ pub async fn finished_of(
         return Ok(Vec::new());
     };
     let rows = db
+        .boards()
+        .await?
         .read_via_while(SCHEMA_CARD, "state", DONE, |row| {
             let moved = row.record["moved_at"]
                 .as_str()
@@ -406,7 +414,7 @@ pub async fn awaited(
         })
         .collect();
     let (mut cards, mut projects) = (Vec::new(), Vec::new());
-    for (id, row) in ids.iter().zip(db.read_keys(&keys).await?) {
+    for (id, row) in ids.iter().zip(db.boards().await?.read_keys(&keys).await?) {
         match row {
             Some(row) if id.starts_with("c-") => cards.push(card_from(&row)?),
             Some(row) => projects.push(crate::project::project_from(&row)?),
@@ -545,7 +553,8 @@ async fn move_open_cards(
         let mut writes = Vec::new();
         let mut moved = Vec::new();
         let mut list = String::new();
-        for row in db.read_keys(&keys).await?.into_iter().flatten() {
+        let rows = db.boards().await?.read_keys(&keys).await?;
+        for row in rows.into_iter().flatten() {
             let mut card = card_from(&row)?;
             if card.board != from.id || !card.is_open() {
                 continue;
@@ -566,15 +575,16 @@ async fn move_open_cards(
         if writes.is_empty() {
             return Ok(moved);
         }
+        let mut mail = Vec::new();
         if tell {
             let subject = format!("The open cards of {} are now yours", from.name);
             let body = format!(
                 "{} left. These cards are on your board now:{list}",
                 from.name
             );
-            writes.push(company::mail_write(&from.id, to, "message", &subject, &body, "")?.1);
+            mail.push(company::mail_write(&from.id, to, "message", &subject, &body, "")?.1);
         }
-        match db.write_list(writes).await {
+        match commit(db, writes, mail).await {
             Ok(_) => return Ok(moved),
             Err(e) if e.is_conflict() => {
                 tokio::time::sleep(std::time::Duration::from_millis(30)).await;

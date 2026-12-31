@@ -173,7 +173,7 @@ impl Runtime {
         let places =
             (env_number("LASTCORP_MAX_ACTIVE", MAX_ACTIVE as u64) as usize).min(MAX_ACTIVE);
         let runtime = Arc::new(Self {
-            chat: crate::chat::Bridge::new(db.chat()),
+            chat: crate::chat::Bridge::new(db.chat(), db.chat().is_separate_from(&db)),
             phones: crate::phone::Phones::new(db.chat(), &db),
             db,
             router,

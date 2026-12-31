@@ -453,3 +453,12 @@ A pinned Codex model that OpenAI has retired no longer stops every Codex turn. W
 - Cards that already wait for nobody are marked on the board and in the employee's turn. Nothing rewrites them, and other fields of such a card can still be changed.
 - The iPhone app has a report form with a local preview and copy. It sends nothing.
 - No schema, key, stored data format, access grant or dependency changes.
+
+## 0.25.0
+
+- One set of cards and projects for the Mac and the phone. When the owner's chat has a database of its own, the `Card` and `Project` records now live there, and the page, the agents, the commands and the iPhone app all read them from it. The first start copies them, checks the copy and then writes the name of that database in the company document `boards-database`; before that last step nothing has changed place. Without a separate chat database everything stays where it was.
+- The phone's Board is no longer a copy. Each employee's whole board used to be one `ChatBoard` record; a board above the 64 KiB record limit never arrived. The app deletes those records and writes no new ones. The schema stays declared. An iPhone app from before this version shows the Board as unavailable until it is updated.
+- A change of a card and the mail that belongs to it are in two databases now. The mail is written beside the card in the same write and then moved to its inbox under the same key, so a stop between the two neither loses nor doubles it.
+- Starting a worker moves its card to Doing first and then writes the worker with its first mail. When the second step fails, the board shows that nobody is on the card.
+- Going back to an earlier version: it reads the old records in the company's database, which stay there as they were at the move. Changes made since then are only in the new place.
+- `schemas` are placed in the chat database at every start. No key or stored record format, access grant or dependency changes.

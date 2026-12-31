@@ -8,6 +8,7 @@
 //! what someone else gave it, only the supervisor changes or drops. Every such step is one write
 //! together with the mail that wakes the other side.
 use crate::board::{self, first_line, present_boss, DETAIL, LINE, RESULT};
+use crate::board_store::commit;
 use crate::company::{self, error, Agent, LEFT, OWNER};
 use crate::lastdb::{mutation, LastDbClient, LastDbError, StoredRecord};
 use crate::schemas::SCHEMA_PROJECT;
@@ -96,6 +97,8 @@ pub fn project_from(row: &StoredRecord) -> Result<Project, LastDbError> {
 
 async fn read(db: &LastDbClient, id: &str) -> Result<(Project, String), LastDbError> {
     let row = db
+        .boards()
+        .await?
         .read_one(SCHEMA_PROJECT, id, None)
         .await?
         .ok_or_else(|| error(404, "project_not_found", format!("No project {id}")))?;
@@ -156,14 +159,14 @@ where
 {
     for _ in 0..6 {
         let (mut project, revision) = read(db, id).await?;
-        let mut writes = change(&mut project)?;
-        writes.push(mutation::replace(
+        let mail = change(&mut project)?;
+        let write = mutation::replace(
             SCHEMA_PROJECT,
             mutation::key(id),
             project.record()?,
             &revision,
-        ));
-        match db.write_list(writes).await {
+        );
+        match commit(db, vec![write], mail).await {
             Ok(_) => return Ok(project),
             Err(e) if e.is_conflict() => {
                 tokio::time::sleep(std::time::Duration::from_millis(30)).await;
@@ -211,11 +214,12 @@ pub async fn add(db: &LastDbClient, by: &str, project: Project) -> Result<Projec
             ),
         ));
     }
-    let mut writes = vec![mutation::create(
+    let writes = vec![mutation::create(
         SCHEMA_PROJECT,
         mutation::key(&project.project_id),
         project.record()?,
     )];
+    let mut told = Vec::new();
     if by != driver.id {
         let mut body = format!(
             "{}\n\nIt is project {} on your list: you drive it. Done when: {}",
@@ -225,9 +229,9 @@ pub async fn add(db: &LastDbClient, by: &str, project: Project) -> Result<Projec
             body.push_str(&format!("\n\nDetail: {}", project.detail));
         }
         let subject = format!("New project: {}", project.title);
-        writes.push(mail(by, &driver.id, &subject, &body)?);
+        told.push(mail(by, &driver.id, &subject, &body)?);
     }
-    db.write_list(writes).await?;
+    commit(db, writes, told).await?;
     Ok(project)
 }
 
@@ -354,11 +358,9 @@ pub async fn submit(
             format!("\n\nCheck it against \"done when\" yourself, then use project_review on {id}: complete, or back with what is missing.")
         });
         let subject = format!("For your review: {}", p.title);
-        let writes = vec![
-            mail(me, reviewer, &subject, &body)?,
-            mutation::replace(SCHEMA_PROJECT, mutation::key(id), p.record()?, &revision),
-        ];
-        match db.write_list(writes).await {
+        let told = vec![mail(me, reviewer, &subject, &body)?];
+        let write = mutation::replace(SCHEMA_PROJECT, mutation::key(id), p.record()?, &revision);
+        match commit(db, vec![write], told).await {
             Ok(_) => return Ok(p),
             Err(e) if e.is_conflict() => {
                 tokio::time::sleep(std::time::Duration::from_millis(30)).await;
@@ -462,7 +464,9 @@ async fn projects(
     via: &str,
     reads: &[(&str, Option<&str>, Option<usize>)],
 ) -> Result<Vec<Project>, LastDbError> {
-    db.read_all_via(SCHEMA_PROJECT, via, reads)
+    db.boards()
+        .await?
+        .read_all_via(SCHEMA_PROJECT, via, reads)
         .await?
         .iter()
         .map(project_from)
