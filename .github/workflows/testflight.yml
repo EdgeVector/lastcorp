@@ -81,12 +81,14 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+      # Use testflight.sh's DerivedData for this run only, including unsigned archives.
       - name: Resolve the LastDB Swift package
         if: steps.key.outputs.ready == 'true'
         run: |
           set -euo pipefail
           xcodebuild -resolvePackageDependencies \
             -project ios/LastCorp.xcodeproj \
+            -derivedDataPath "$GITHUB_WORKSPACE/ios/build/DerivedData-device" \
             -scheme LastCorp
       - name: Archive, sign, and upload
         if: steps.key.outputs.ready == 'true'
