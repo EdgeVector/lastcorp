@@ -5,7 +5,7 @@
 //! mail, one call to the provider's fast model reads the agent's job, the secretary's
 //! instructions and the messages, and puts each message in a queue: `interrupt` (now), or
 //! `high`, `normal` or `low`, which wait for the turn to end and then arrive in that order.
-//! Boss mail interrupts unless the sender marks a message low priority for model review.
+//! Boss messages with normal or low priority are reviewed; other boss mail interrupts.
 //! The caller must interrupt boss mail if the model cannot give a valid decision.
 use crate::company::{Agent, Mail};
 use crate::time_util::now_rfc3339;
@@ -63,9 +63,9 @@ pub fn rule(agent: &Agent, mail: &Mail) -> Option<&'static str> {
     } else if agent.secretary.interrupt_from.contains(&mail.from) {
         Some("a sender the agent named")
     } else if agent.parent.as_deref() == Some(mail.from.as_str())
-        && (mail.kind != "message" || mail.priority != "low")
+        && (mail.kind != "message" || !matches!(mail.priority.as_str(), "" | "normal" | "low"))
     {
-        Some("boss mail without low priority")
+        Some("boss mail requiring immediate delivery")
     } else {
         None
     }
@@ -105,7 +105,7 @@ pub fn prompt(agent: &Agent, mail: &[Mail]) -> String {
         "You are the secretary of {name} (`{id}`), an agent in a company of agents. {name} is in the middle of a turn of work. \
 Decide, for each new message below, whether it must interrupt {name} now or can wait until the turn ends.\n\n\
 An interrupt stops {name}'s current work and restarts its turn with all its mail, so it costs that work. \
-Interrupt for a stop order or a real change to the current plan, including from the boss, and for other things that change what {name} should be doing right now: a blocker it is waiting on, a failure it must react to, something time-critical. For boss mail, interrupt if the message is ambiguous or you are uncertain; only clearly routine messages and acknowledgements can wait, even if the sender marked it low priority. \
+Interrupt for a stop order or a real change to the current plan, including from the boss, and for other things that change what {name} should be doing right now: a blocker it is waiting on, a failure it must react to, something time-critical. For boss mail, interrupt if the message is ambiguous or you are uncertain; only clearly routine messages and acknowledgements can wait, regardless of the sender’s priority. \
 Everything else waits in a queue: `high` (read first when the turn ends), `normal`, or `low` (routine progress and acknowledgements). \
 The sender's priority is a hint from the sender, not an order.\n\n\
 # {name}'s job\n{job}\n\n# What {name} last said it was doing\n{now}\n\n# Instructions from {name} to you\n{instructions}\n\n# New messages\n{items}\n\
