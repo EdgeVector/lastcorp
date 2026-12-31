@@ -718,11 +718,28 @@ fn by_name(who: &str) -> &str {
 
 /// A card on one line: for an agent's turn and for the terminal.
 pub fn line(card: &Card, agents: &[Agent], cards: &[Card], projects: &[Project]) -> String {
+    line_with_dependencies(card, agents, Some((cards, projects)))
+}
+
+/// Render a known card when dependency validity could not be read.
+pub fn line_unknown_wait(card: &Card, agents: &[Agent]) -> String {
+    line_with_dependencies(card, agents, None)
+}
+
+fn line_with_dependencies(
+    card: &Card,
+    agents: &[Agent],
+    dependencies: Option<(&[Card], &[Project])>,
+) -> String {
     let mut out = format!("{} [{}] {}", card.card_id, card.state, card.title);
     if card.state == WAITING {
         out.push_str(&format!("; waits for {}", by_name(&card.waiting_on)));
-        if !names_an_end(card, agents, cards, projects) {
-            out.push_str("; NO RECOGNIZED END IN THE RECORDS READ");
+        match dependencies {
+            Some((cards, projects)) if !names_an_end(card, agents, cards, projects) => {
+                out.push_str("; NO RECOGNIZED END IN THE RECORDS READ")
+            }
+            None => out.push_str("; DEPENDENCY VALIDITY UNKNOWN"),
+            _ => {}
         }
     }
     let w = work(card, agents);
@@ -826,12 +843,12 @@ pub async fn prompt(db: &LastDbClient, agent: &Agent, agents: &[Agent]) -> Strin
             )
         }
     };
-    let (awaited_cards, awaited_projects) = match awaited(db, &cards).await {
-        Ok(records) => records,
-        Err(e) => return format!("# Your board\n(waiting dependencies could not be read: {}; call `board` before acting on waits)\n\n", e.message),
-    };
+    let dependencies = awaited(db, &cards).await;
     let (open, done): (Vec<&Card>, Vec<&Card>) = cards.iter().partition(|c| c.is_open());
     let mut out = String::from("# Your board\n");
+    if let Err(e) = &dependencies {
+        out.push_str(&format!("Waiting dependency validity is unknown: {}. Call `board` to retry and check dependencies before acting on waits. The cards below were read successfully.\n", e.message));
+    }
     if open.is_empty() {
         out.push_str(
             "(no open cards; if your notes show unfinished work, put it here with `card`)\n",
@@ -845,10 +862,14 @@ pub async fn prompt(db: &LastDbClient, agent: &Agent, agents: &[Agent]) -> Strin
             count(DOING),
             count(WAITING)
         ));
-        let endless = |c: &&&Card| {
-            c.state == WAITING && !names_an_end(c, agents, &awaited_cards, &awaited_projects)
-        };
-        let endless = open.iter().filter(endless).count();
+        let endless = dependencies
+            .as_ref()
+            .map(|(cards, projects)| {
+                open.iter()
+                    .filter(|c| c.state == WAITING && !names_an_end(c, agents, cards, projects))
+                    .count()
+            })
+            .unwrap_or(0);
         if endless > 0 {
             out.push_str(&format!("{endless} of the waiting cards have no recognized end in the records read. This is a snapshot; dependencies can change. Check and settle them before you report that you are blocked or rest: when somebody or something does end it, say who or what in `waiting_on`. {SETTLE_A_WAIT}\n"));
         }
@@ -856,7 +877,10 @@ pub async fn prompt(db: &LastDbClient, agent: &Agent, agents: &[Agent]) -> Strin
     for card in open.iter().take(LINES) {
         out.push_str(&format!(
             "- {}\n",
-            line(card, agents, &awaited_cards, &awaited_projects)
+            match &dependencies {
+                Ok((cards, projects)) => line(card, agents, cards, projects),
+                Err(_) => line_unknown_wait(card, agents),
+            }
         ));
     }
     if open.len() > LINES {
@@ -870,7 +894,10 @@ pub async fn prompt(db: &LastDbClient, agent: &Agent, agents: &[Agent]) -> Strin
         for card in done {
             out.push_str(&format!(
                 "- {}\n",
-                line(card, agents, &awaited_cards, &awaited_projects)
+                match &dependencies {
+                    Ok((cards, projects)) => line(card, agents, cards, projects),
+                    Err(_) => line_unknown_wait(card, agents),
+                }
             ));
         }
     }

@@ -460,14 +460,26 @@ pub async fn handle(
             let count = |state: &str| cards.iter().filter(|c| c.state == state).count();
             let mut reply = json!({"board": id, "count": {"next": count(board::NEXT),
                 "doing": count(board::DOING), "waiting": count(board::WAITING), "done": count(board::DONE)}});
-            let (awaited_cards, awaited_projects) = board::awaited(db, &cards).await?;
+            let dependencies = board::awaited(db, &cards).await;
+            if let Err(e) = &dependencies {
+                reply["waiting_dependency_warning"] = json!(format!("Waiting dependency validity is unknown: {}. Retry board or inspect the named dependencies before acting on waits.", e.message));
+            }
             let shown = |open: bool| -> Vec<Value> {
                 cards
                     .iter()
                     .filter(|c| c.is_open() == open)
                     .filter(|c| state.as_ref().is_none_or(|s| c.state == *s))
                     .take(if open { usize::MAX } else { done })
-                    .map(|c| board::view_with_wait(c, &agents, &awaited_cards, &awaited_projects))
+                    .map(|c| match &dependencies {
+                        Ok((cards, projects)) => board::view_with_wait(c, &agents, cards, projects),
+                        Err(_) => {
+                            let mut value = board::view(c, &agents);
+                            if c.state == board::WAITING {
+                                value["nobody_ends_wait"] = Value::Null;
+                            }
+                            value
+                        }
+                    })
                     .collect()
             };
             reply["open"] = json!(shown(true));
