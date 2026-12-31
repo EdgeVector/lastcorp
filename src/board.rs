@@ -719,6 +719,41 @@ pub fn line(card: &Card, agents: &[Agent]) -> String {
     out
 }
 
+/// Tells an employee when most of its newest finished cards ended in saved documents. A document
+/// is a step on the way for most work, and from one card alone nobody sees that it became the
+/// result. Quiet when the finished cards are older than a day: a daily report is no such run.
+pub async fn papers(db: &LastDbClient, agent: &Agent) -> String {
+    const NEWEST: usize = 12;
+    const MANY: usize = 6;
+    const RECENT_MS: u64 = 24 * 60 * 60 * 1000;
+    if !agent.is_employee() {
+        return String::new();
+    }
+    // Only a hint, so a failed read says nothing. The board above reports its own.
+    let Ok(done) = cards(
+        db,
+        "board",
+        &[(agent.id.as_str(), Some(DONE), Some(NEWEST))],
+    )
+    .await
+    else {
+        return String::new();
+    };
+    let since = now_epoch_ms().saturating_sub(RECENT_MS);
+    let papers = done
+        .iter()
+        .filter(|c| parse_rfc3339_millis(&c.moved_at).unwrap_or_default() >= since)
+        .filter(|c| c.link.contains("/files/"))
+        .count();
+    if papers < MANY {
+        return String::new();
+    }
+    format!(
+        "{papers} of your {} newest finished cards ended in a saved document, all within a day. If they lead to something that gets built, stop writing and reviewing drafts now: decide what is open, choose the smallest part that works and have it built, as \"From a design to the thing itself\" below says.\n\n",
+        done.len()
+    )
+}
+
 /// The part of an agent's turn about its board, or about the card that a worker is on.
 pub async fn prompt(db: &LastDbClient, agent: &Agent, agents: &[Agent]) -> String {
     if !agent.is_employee() {
