@@ -41,20 +41,25 @@ struct ChatsView: View {
     @State private var isTall = false
     /// The corner the clock takes, where the rest of the top is free. Zero anywhere else.
     @State private var clock = CGSize.zero
+    @State private var reportHostID = UUID()
     @State private var showingFiles = false
     @State private var askingToConnectAgain = false
+    @State private var connectingAgain = false
 
     var body: some View {
         NavigationSplitView(columnVisibility: columns, preferredCompactColumn: narrowColumn) {
             sidebar
+                .reportEntry(screen: "Chats", hostID: reportHostID)
                 .toolbar(.hidden, for: .navigationBar)
                 .toolbar(removing: .sidebarToggle)
                 .navigationSplitViewColumnWidth(min: 280, ideal: 360, max: 520)
         } detail: {
             detail
+                .reportEntry(screen: reportDetailScreen, hostID: reportHostID)
                 .toolbar(.hidden, for: .navigationBar)
         }
         .navigationSplitViewStyle(.balanced)
+        .reportHost(id: reportHostID)
         .onGeometryChange(for: Bool.self) { $0.size.height > $0.size.width } action: { isTall = $0 }
         .onGeometryChange(for: CGSize.self) { ClockCorner.size(in: $0) } action: { clock = $0 }
         // The window prefers dark for a light status bar; the views themselves stay light.
@@ -63,6 +68,7 @@ struct ChatsView: View {
             AgentPicker { agentID in
                 selectAgent(agentID)
             }
+            .reportEntry(screen: "Choose an agent", fromModal: true)
         }
         .fullScreenCover(isPresented: $showingFiles) {
             FilesView()
@@ -88,7 +94,11 @@ struct ChatsView: View {
             else { await model.openBoard(agentID) }
         }
         .connectAgainQuestion(isPresented: $askingToConnectAgain) {
-            Task { await model.connectAgain() }
+            connectingAgain = true
+            Task {
+                await model.connectAgain()
+                connectingAgain = false
+            }
         }
         .task {
             // Sync while the chats are on screen, more often during the first wait for the Mac.
@@ -98,6 +108,18 @@ struct ChatsView: View {
                 try? await Task.sleep(nanoseconds: seconds * 1_000_000_000)
                 await model.refresh()
             }
+        }
+    }
+
+    private var reportDetailScreen: String {
+        guard let agentID = selection ?? (isWide ? nil : lastOpen),
+              model.chat.thread(agentID) != nil else { return "Select a conversation" }
+        guard employeeTab == .board else { return "Conversation" }
+        switch model.boardState {
+        case .loading: return "Employee board: loading"
+        case .unavailable: return "Employee board: unavailable"
+        case .error: return "Employee board: could not load"
+        case .available: return "Employee board"
         }
     }
 
@@ -392,6 +414,8 @@ struct ChatsView: View {
                         ConversationView(
                             thread: thread,
                             draft: draft(agentID),
+                            parentCoversConversation: showingFiles || composing
+                                || askingToConnectAgain || connectingAgain,
                             clock: clock,
                             onBack: showList
                         )

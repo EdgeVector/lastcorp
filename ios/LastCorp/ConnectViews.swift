@@ -66,26 +66,35 @@ private let onVisionPro: Bool = {
 /// to give it the Mac's code. On Apple Vision Pro there is one way: paste.
 struct WelcomeView: View {
     @EnvironmentObject private var model: AppModel
+    @EnvironmentObject private var report: ReportDraft
     @State private var scanning = false
     @State private var pasting = false
 
     var body: some View {
         InkScreen {
-            if scanning {
-                ScanView(
-                    onCode: { code in submit(code) },
-                    onPaste: { pasting = true },
-                    onClose: { scanning = false }
-                )
-            } else {
-                intro
+            Group {
+                if scanning {
+                    ScanView(
+                        onCode: { code in
+                            guard !report.showingReport else { return false }
+                            submit(code)
+                            return true
+                        },
+                        onPaste: { pasting = true },
+                        onClose: { scanning = false }
+                    )
+                } else {
+                    intro
+                }
             }
+            .reportEntry(screen: scanning ? "Scan pairing code" : "Welcome")
         }
         .sheet(isPresented: $pasting) {
             PasteView { code in
                 pasting = false
                 submit(code)
             }
+            .reportEntry(screen: "Paste pairing code", fromModal: true)
         }
     }
 
@@ -178,6 +187,8 @@ private struct WelcomeStep: View {
 /// The camera, the brackets and the hint. Without a camera, or without permission to use
 /// it, it explains and offers the paste path.
 private struct ScanView: View {
+    @EnvironmentObject private var report: ReportDraft
+
     enum Camera {
         case asking
         case allowed
@@ -185,7 +196,7 @@ private struct ScanView: View {
         case missing
     }
 
-    let onCode: (String) -> Void
+    let onCode: (String) -> Bool
     let onPaste: () -> Void
     let onClose: () -> Void
     @State private var camera = Camera.asking
@@ -204,8 +215,7 @@ private struct ScanView: View {
                 ZStack {
                     ScannerView { text in
                         if ConnectCode.matches(text) {
-                            onCode(text)
-                            return true
+                            return onCode(text)
                         }
                         wrongCode = true
                         return false
@@ -240,13 +250,18 @@ private struct ScanView: View {
         }
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
-                Button(action: onClose) {
+                Button {
+                    guard !report.showingReport else { return }
+                    onClose()
+                } label: {
                     Image(systemName: "xmark")
                         .font(.body.weight(.semibold))
                         .foregroundStyle(Palette.paper)
                         .frame(minWidth: 44, minHeight: 44)
                 }
                 .accessibilityLabel("Close the scanner")
+                .disabled(report.showingReport)
+                .accessibilityHidden(report.showingReport)
             }
         }
         .task { await askForCamera() }
@@ -589,12 +604,6 @@ struct ConnectingView: View {
         .connectAgainQuestion(isPresented: $askingToConnectAgain) {
             Task { await model.connectAgain() }
         }
-        // iOS suspends the app when the screen locks, and the download stops with it.
-        // A screen that says why connecting stopped may lock.
-        .onChange(of: model.connectError.isEmpty, initial: true) { _, running in
-            UIApplication.shared.isIdleTimerDisabled = running
-        }
-        .onDisappear { UIApplication.shared.isIdleTimerDisabled = false }
     }
 
     private func state(of step: AppModel.ConnectStep) -> ConnectStepRow.State {

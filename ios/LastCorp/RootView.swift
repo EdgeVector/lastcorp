@@ -4,33 +4,46 @@ struct RootView: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.scenePhase) private var scenePhase
     @State private var timing = ConnectTiming()
+    @StateObject private var report = ReportDraft()
 
     var body: some View {
         Group {
-            switch model.stage {
+            // Keep the presenting screen alive until the report is closed, including any
+            // sheet that hosts it. Startup and connection can finish while someone writes.
+            switch report.showingReport ? (report.stageAtOpen ?? model.stage) : model.stage {
             case .starting:
-                OpeningView()
+                OpeningView().reportEntry(screen: "Opening")
             case .welcome:
                 WelcomeView()
             case .connecting:
-                ConnectingView()
+                ConnectingView().reportEntry(screen: "Connecting")
             case .ready:
                 ChatsView()
             case .failed(let message):
-                FailedView(message: message)
+                FailedView(message: message).reportEntry(screen: "Startup failed")
             }
         }
+        .environmentObject(report)
         .tint(Palette.ink)
         // Every screen has charcoal under the status bar, so the window prefers dark for light
         // status bar text. The light views set their own scheme.
         .preferredColorScheme(.dark)
         .task { await model.start() }
         .onChange(of: connectMoment) { _, moment in timing.note(moment) }
+        // Keep downloads running only while a connection is actually in progress.
+        .onChange(of: connectionIsRunning, initial: true) { _, running in
+            UIApplication.shared.isIdleTimerDisabled = running
+        }
+        .onDisappear { UIApplication.shared.isIdleTimerDisabled = false }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
                 Task { await model.refresh() }
             }
         }
+    }
+
+    private var connectionIsRunning: Bool {
+        model.stage == .connecting && model.connectError.isEmpty
     }
 
     private var connectMoment: ConnectTiming.Moment {
@@ -60,5 +73,320 @@ private struct OpeningView: View {
         .ignoresSafeArea()
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Opening your company")
+    }
+}
+
+
+/// A bounded, allowlisted snapshot captured synchronously when the report opens.
+struct ReportSnapshot {
+    let screen: String
+    let status: String
+}
+
+/// Serialize only known context values; unknown future labels must not escape into an export.
+private enum ReportExport {
+    static let screens: Set<String> = [
+        "Opening", "Connecting", "Startup failed", "Welcome", "Scan pairing code",
+        "Paste pairing code", "Chats", "Choose an agent", "Select a conversation",
+        "Conversation", "Conversation about", "Employee board: loading",
+        "Employee board: unavailable", "Employee board: could not load", "Employee board",
+        "Files", "File viewer"
+    ]
+    static let statuses: Set<String> = [
+        "Starting", "Not connected", "Connecting", "Connection stopped", "Startup failed",
+        "Connection needs renewal", "Waiting for Mac", "No connection warning"
+    ]
+
+    static func make(kind: String, snapshot: ReportSnapshot?) -> String? {
+        guard ["Problem", "Feature idea"].contains(kind) else { return nil }
+        var fields = ["format": "lastcorp-local-context-v1", "category": kind]
+        if let snapshot {
+            guard screens.contains(snapshot.screen), statuses.contains(snapshot.status) else { return nil }
+            fields["screen"] = snapshot.screen
+            fields["status"] = snapshot.status
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: fields, options: [.prettyPrinted, .sortedKeys]),
+              data.count <= 1024, let text = String(data: data, encoding: .utf8) else { return nil }
+        return text
+    }
+}
+
+@MainActor
+final class ReportDraft: ObservableObject {
+    @Published var kind = "Problem"
+    @Published var message = ""
+    @Published var snapshot: ReportSnapshot?
+    @Published var hasDraft = false
+    @Published var showingReport = false
+    @Published var presenterID: UUID?
+    @Published var pendingSnapshot: ReportSnapshot?
+    @Published var stageAtOpen: AppModel.Stage?
+
+    func open(screen: String, status: String, stage: AppModel.Stage, presenterID: UUID) {
+        guard !showingReport else { return }
+        let candidate = ReportSnapshot(screen: screen, status: status)
+        self.presenterID = presenterID
+        stageAtOpen = stage
+        if hasDraft {
+            pendingSnapshot = candidate
+        } else {
+            startNew(snapshot: candidate)
+        }
+        showingReport = true
+    }
+
+    func startNew(snapshot: ReportSnapshot) {
+        kind = "Problem"
+        message = ""
+        self.snapshot = snapshot
+        pendingSnapshot = nil
+        hasDraft = true
+    }
+
+    func close() {
+        showingReport = false
+        presenterID = nil
+        pendingSnapshot = nil
+        stageAtOpen = nil
+    }
+
+    func discard() {
+        close()
+        kind = "Problem"
+        message = ""
+        snapshot = nil
+        hasDraft = false
+    }
+}
+
+private struct ReportEntry: ViewModifier {
+    @EnvironmentObject private var model: AppModel
+    @EnvironmentObject private var report: ReportDraft
+    let screen: String
+    let hostID: UUID?
+    @State private var entryID = UUID()
+
+    private var status: String {
+        switch model.stage {
+        case .starting: return "Starting"
+        case .welcome: return "Not connected"
+        case .connecting: return model.connectError.isEmpty ? "Connecting" : "Connection stopped"
+        case .failed: return "Startup failed"
+        case .ready:
+            if model.requiresReconnect { return "Connection needs renewal" }
+            if model.waitingForMac { return "Waiting for Mac" }
+            return "No connection warning"
+        }
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                HStack {
+                    Spacer()
+                    Button {
+                        report.open(screen: screen, status: status, stage: model.stage, presenterID: hostID ?? entryID)
+                    } label: {
+                        Label("Report or suggest", systemImage: "exclamationmark.bubble")
+                            .font(.footnote.weight(.semibold))
+                            .padding(.horizontal, 14)
+                            .frame(minHeight: 44)
+                            .foregroundStyle(Palette.paper)
+                            .background(Palette.charcoal2, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityHint("Start a report or resume your draft. A new report captures limited app state.")
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 4)
+            }
+            .modifier(ReportHost(id: entryID, enabled: hostID == nil))
+    }
+}
+
+private struct ReportHost: ViewModifier {
+    @EnvironmentObject private var report: ReportDraft
+    let id: UUID
+    var enabled = true
+
+    private var presenting: Bool { enabled && report.showingReport && report.presenterID == id }
+
+    func body(content: Content) -> some View {
+        content
+            .disabled(presenting)
+            .accessibilityHidden(presenting)
+            .overlay {
+                if presenting {
+                    ReportView()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(Palette.charcoal.ignoresSafeArea())
+                        .accessibilityAddTraits(.isModal)
+                }
+            }
+            .interactiveDismissDisabled(presenting)
+            .onDisappear {
+                if presenting { report.close() }
+            }
+    }
+}
+
+extension View {
+    func reportEntry(screen: String, fromModal: Bool = false, hostID: UUID? = nil) -> some View {
+        modifier(ReportEntry(screen: screen, hostID: hostID))
+    }
+
+    func reportHost(id: UUID) -> some View {
+        modifier(ReportHost(id: id))
+    }
+}
+
+private struct ReportView: View {
+    @EnvironmentObject private var report: ReportDraft
+    @State private var confirmingDiscard = false
+    @State private var confirmingStartNew = false
+    @State private var confirmingReplaceSnapshot = false
+    @State private var exportPreview: String?
+    @State private var showingExport = false
+    @State private var exportUnavailable = false
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                if let candidate = report.pendingSnapshot {
+                    Section("You have a draft") {
+                        Text("Choose which app state to attach when you resume. Your draft text and report type will stay the same.")
+                        if let snapshot = report.snapshot {
+                            LabeledContent("Currently attached screen", value: snapshot.screen)
+                            LabeledContent("Currently attached status", value: snapshot.status)
+                        } else {
+                            Text("No app state is currently attached.")
+                        }
+                        LabeledContent("Screen captured just now", value: candidate.screen)
+                        LabeledContent("Status captured just now", value: candidate.status)
+                        Button("Resume with current attachment") { report.pendingSnapshot = nil }
+                        Button("Resume with state captured just now") {
+                            confirmingReplaceSnapshot = true
+                        }
+                        Text("Or discard the entire draft and start a new report with the state captured just now.")
+                        Button("Discard draft and start new", role: .destructive) {
+                            confirmingStartNew = true
+                        }
+                    }
+                } else {
+                    Section("Report") {
+                        Picker("Type", selection: $report.kind) {
+                            Text("Problem").tag("Problem")
+                            Text("Feature idea").tag("Feature idea")
+                        }
+                        TextField("Describe the problem or idea", text: $report.message, axis: .vertical)
+                            .lineLimit(4...10)
+                        Text("Do not include passwords, tokens, API keys, recovery or pairing codes, home paths, email addresses, private messages, or file contents.")
+                            .font(.footnote)
+                    }
+                    Section("Captured app state") {
+                        if let snapshot = report.snapshot {
+                            LabeledContent("Screen", value: snapshot.screen)
+                            LabeledContent("Status", value: snapshot.status)
+                            Button("Remove app state", role: .destructive) { report.snapshot = nil }
+                        } else {
+                            Text("App state removed")
+                        }
+                        Text("The captured app state contains no conversation or file contents. Anything you type in the report is separate.")
+                            .font(.footnote)
+                    }
+                    Section {
+                        Button("Discard draft", role: .destructive) { confirmingDiscard = true }
+                    }
+                    Section("Local context export") {
+                        Text("This exports the selected category and any attached app state as context. Your description is not included. Nothing has been sent.")
+                        Button("Preview export") {
+                            exportPreview = ReportExport.make(kind: report.kind, snapshot: report.snapshot)
+                            if exportPreview == nil { exportUnavailable = true }
+                            else { showingExport = true }
+                        }
+                    }
+                    Section("Delivery unavailable") {
+                        Text("Sending is unavailable until a private delivery path is ready. Close keeps your draft while the app remains in memory. It is lost if the app closes or the system removes it from memory, including while it is in the background.")
+                        Button("Send report") {}
+                            .disabled(true)
+                            .accessibilityHint("Sending is not available yet.")
+                    }
+                }
+            }
+            .sheet(isPresented: $showingExport, onDismiss: { exportPreview = nil }) {
+                NavigationStack {
+                    Form {
+                        Section("Exact contents to copy") {
+                            if let exportPreview {
+                                Text(exportPreview)
+                                    .font(.system(.body, design: .monospaced))
+                            }
+                        }
+                        Section {
+                            Text("Nothing has been sent. Your description is not included. Clipboard contents, another app, a saved file, cloud sync or backups may retain or expose this context. You control and must delete copies at their destinations.")
+                            Button("Copy context") {
+                                if let exportPreview {
+                                    UIPasteboard.general.string = exportPreview
+                                    showingExport = false
+                                }
+                            }
+                        }
+                    }
+                    .navigationTitle("Preview export")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("Cancel") { showingExport = false }
+                        }
+                    }
+                }
+                .tint(Palette.ink)
+                .preferredColorScheme(.light)
+            }
+            .alert("Export unavailable", isPresented: $exportUnavailable) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text("This app state cannot be exported. Remove the app state to export the category alone.")
+            }
+            .confirmationDialog("Discard this draft?", isPresented: $confirmingDiscard, titleVisibility: .visible) {
+                Button("Discard draft", role: .destructive) { report.discard() }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Your draft and its captured app state will be cleared from the app.")
+            }
+            .confirmationDialog("Replace the attached app state?", isPresented: $confirmingReplaceSnapshot, titleVisibility: .visible) {
+                Button("Replace app state and resume", role: .destructive) {
+                    if let candidate = report.pendingSnapshot {
+                        report.snapshot = candidate
+                        report.pendingSnapshot = nil
+                    }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("The previously attached app state will be replaced. Your draft text and report type will stay the same.")
+            }
+            .confirmationDialog("Discard this draft and start a new report?", isPresented: $confirmingStartNew, titleVisibility: .visible) {
+                Button("Discard draft and start new", role: .destructive) {
+                    if let candidate = report.pendingSnapshot {
+                        report.startNew(snapshot: candidate)
+                    }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Your draft text and its captured app state will be cleared.")
+            }
+            .interactiveDismissDisabled()
+            .navigationTitle("Report or suggest")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Close") { report.close() }
+                        .keyboardShortcut(.cancelAction)
+                }
+            }
+        }
+        // The report can overlay dark startup screens as well as light content screens.
+        .environment(\.colorScheme, .light)
+        .tint(Palette.ink)
     }
 }
