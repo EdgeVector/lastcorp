@@ -463,7 +463,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             } else if let Some(name) = args.get(1) {
                 if name == "list" {
                     for p in &culture::PRESETS {
-                        println!("{:<6} {}: {}", p.id, p.name, p.tagline);
+                        println!("{:<12} {}: {}", p.id, p.name, p.tagline);
                     }
                     return Ok(());
                 }
