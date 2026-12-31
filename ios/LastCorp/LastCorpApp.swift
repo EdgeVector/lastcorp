@@ -111,7 +111,7 @@ final class AppModel: ObservableObject {
     private var reloadOwed = false
     private var accessMissingSince: Date?
     /// Agent id -> a message that was written while its thread record was not.
-    private var stranded: [String: (n: Int, text: String)] = [:]
+    private var stranded: [String: (n: Int, text: String, composer: Bool)] = [:]
     /// File id -> the fetch of it that is running.
     private var fileFetches: [String: Task<URL, Error>] = [:]
 
@@ -648,7 +648,7 @@ final class AppModel: ObservableObject {
             where (read.thread(agentID)?.sides[side]?.count ?? 0) >= left.n {
                 stranded[agentID] = nil
                 sendErrors[agentID] = nil
-                if drafts[agentID] == left.text {
+                if left.composer && drafts[agentID] == left.text {
                     drafts[agentID] = ""
                 }
             }
@@ -821,45 +821,60 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// Write the text in an agent's composer as one message. One send per agent runs at a
-    /// time, whichever view asked. The text leaves the composer when it was written; a
-    /// failure stays in `sendErrors` and keeps the text.
+    enum MessageSendResult {
+        case sent
+        case failed(String)
+    }
+
+    /// Send the composer through the same path used by report messages.
     func send(to agentID: String) async {
-        guard let database, !sending.contains(agentID) else { return }
         let text = drafts[agentID] ?? ""
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        _ = await sendMessage(text, to: agentID, fromComposer: true)
+    }
+
+    func sendReportMessage(_ text: String) async -> MessageSendResult {
+        await sendMessage(text, to: "lastcorp-improvement-lead-efb2d2", fromComposer: false)
+    }
+
+    private func sendMessage(_ text: String, to agentID: String, fromComposer: Bool) async -> MessageSendResult {
+        guard let database else { return .failed("Chat is unavailable. Your report is still here.") }
+        guard !sending.contains(agentID) else { return .failed("A message is already being sent to this conversation. Try again shortly.") }
         sending.insert(agentID)
         defer { sending.remove(agentID) }
         sendErrors[agentID] = nil
+        let result: MessageSendResult
         do {
             let outcome = try await ChatStore.send(
                 session: session, database: database, agentID: agentID, phoneSide: side, body: text
             )
-            guard self.database == database else { return }
+            guard self.database == database else {
+                return .failed("The connection changed while sending. Check the conversation before trying again.")
+            }
             switch outcome {
             case .sent:
-                // A message stranded earlier stays tracked until a send or a read settles it.
                 stranded[agentID] = nil
-                if drafts[agentID] == text {
+                if fromComposer && drafts[agentID] == text {
                     drafts[agentID] = ""
                 }
+                result = .sent
             case .stranded(let n, let problem):
-                // The read below adopts it when it can, and then clears the composer.
-                stranded[agentID] = (n, text)
+                stranded[agentID] = (n, text, fromComposer)
                 sendErrors[agentID] = problem
+                result = .failed("The message may have been written, but sending did not finish: \(problem). Check the conversation before trying again.")
             }
         } catch {
             if self.database == database {
                 sendErrors[agentID] = error.localizedDescription
             }
-            return
+            return .failed(error.localizedDescription)
         }
         await reload()
         if openAgent != agentID {
             await loadConversation(agentID)
         }
-        // Push the new records without holding the composer, and show what the turn brings.
         Task { await self.refresh(force: true) }
+        return result
     }
 
     /// The report of an unattended run, written once, after the first read that found a roster.

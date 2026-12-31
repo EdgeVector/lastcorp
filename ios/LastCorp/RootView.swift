@@ -245,9 +245,18 @@ private struct ReportReview: Identifiable {
     let kind: String
     let message: String
     let snapshot: ReportSnapshot?
+
+    var body: String {
+        var parts = ["Report type: \(kind)", "Description:\n\(message.trimmingCharacters(in: .whitespacesAndNewlines))"]
+        if let snapshot {
+            parts.append("App state:\nScreen: \(snapshot.screen)\nStatus: \(snapshot.status)")
+        }
+        return parts.joined(separator: "\n\n").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
 }
 
 private struct ReportView: View {
+    @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var report: ReportDraft
     @State private var confirmingDiscard = false
     @State private var confirmingStartNew = false
@@ -256,6 +265,23 @@ private struct ReportView: View {
     @State private var showingExport = false
     @State private var exportUnavailable = false
     @State private var review: ReportReview?
+    @State private var sendingReport = false
+    @State private var deliveryMessage: String?
+    @State private var reportSent = false
+
+    private func sendReport(_ captured: ReportReview) async {
+        sendingReport = true
+        defer { sendingReport = false }
+        let result = await model.sendReportMessage(captured.body)
+        switch result {
+        case .sent:
+            review = nil
+            report.discard()
+            reportSent = true
+        case .failed(let message):
+            deliveryMessage = message
+        }
+    }
 
     var body: some View {
         NavigationStack {
@@ -305,6 +331,7 @@ private struct ReportView: View {
                     Section("Review draft") {
                         Text("Review your description and attached state together. This does not send or save the report.")
                         Button("Review report") {
+                            deliveryMessage = nil
                             review = ReportReview(kind: report.kind, message: report.message, snapshot: report.snapshot)
                         }
                         Button("Discard draft", role: .destructive) { confirmingDiscard = true }
@@ -317,46 +344,42 @@ private struct ReportView: View {
                             else { showingExport = true }
                         }
                     }
-                    Section("Delivery unavailable") {
-                        Text("Sending is unavailable until a private delivery path is ready. Close keeps your draft while the app remains in memory. It is lost if the app closes or the system removes it from memory, including while it is in the background.")
-                        Button("Send report") {}
-                            .disabled(true)
-                            .accessibilityHint("Sending is not available yet.")
+                    Section("Delivery") {
+                        Text("Review the message before sending it to the Improvement Lead in ordinary chat. Close keeps your draft while the app remains in memory; it is lost if the app closes or the system removes it from memory.")
                     }
                 }
             }
             .sheet(item: $review) { captured in
                 NavigationStack {
                     Form {
-                        Section("Report type") { Text(captured.kind) }
-                        Section("Your description") {
-                            if captured.message.isEmpty {
-                                Text("No description entered.")
-                            } else {
-                                Text(captured.message).textSelection(.enabled)
-                            }
-                        }
-                        Section("Attached app state") {
-                            if let snapshot = captured.snapshot {
-                                LabeledContent("Screen", value: snapshot.screen)
-                                LabeledContent("Status", value: snapshot.status)
-                            } else {
-                                Text("No app state attached.")
-                            }
+                        Section("Message to Improvement Lead") {
+                            Text(captured.body).textSelection(.enabled)
                         }
                         Section {
-                            Text("Check your description for private information. This preview is local and does not send or save anything. Close it to make changes.")
+                            Text("This is an ordinary chat message with the same readers and delivery behavior as other phone messages. Check the message for private information before sending.")
                                 .font(.footnote)
+                            if captured.body.utf8.count > 60_000 {
+                                Text("This message exceeds the chat limit of 60,000 UTF-8 bytes. Close this preview and shorten the description.")
+                                    .foregroundStyle(.red)
+                            }
+                            Button("Send message") {
+                                Task { await sendReport(captured) }
+                            }
+                            .disabled(captured.body.utf8.count > 60_000 || sendingReport)
+                            if let deliveryMessage {
+                                Text(deliveryMessage).font(.footnote)
+                            }
                         }
                     }
                     .navigationTitle("Review report")
                     .navigationBarTitleDisplayMode(.inline)
                     .toolbar {
                         ToolbarItem(placement: .cancellationAction) {
-                            Button("Close") { review = nil }
+                            Button("Close") { review = nil }.disabled(sendingReport)
                         }
                     }
                 }
+                .interactiveDismissDisabled(sendingReport)
                 .tint(Palette.ink)
                 .preferredColorScheme(.light)
             }
@@ -394,6 +417,11 @@ private struct ReportView: View {
                 }
                 .tint(Palette.ink)
                 .preferredColorScheme(.light)
+            }
+            .alert("Sent", isPresented: $reportSent) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text("The message was written to the phone conversation. Delivery to the agent is shown in chat.")
             }
             .alert("Export unavailable", isPresented: $exportUnavailable) {
                 Button("OK", role: .cancel) {}
