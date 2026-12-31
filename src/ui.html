@@ -2110,7 +2110,7 @@ function isHeldAgent(ag, d, seen = new Set()) {
   return true;
 }
 function isHeldCard(c, d, seen = new Set()) {
-  if (!c || c.state !== "waiting" || c.waiting_on === "owner" || c.nobody_ends_wait === true) return false;
+  if (!c || c.state !== "waiting" || c.waiting_on === "owner") return false;
   const key = "c:" + c.card_id;
   if (seen.has(key)) return true;
   const next = new Set(seen);
@@ -2145,7 +2145,6 @@ function isHeldProject(p, d, seen = new Set()) {
 // What a card waits for, short: On hold when externally or transitively held, else Waiting.
 function waiting(c, d) {
   const text = String(c.waiting_on || "").trim();
-  if (c.nobody_ends_wait === true) return "No recognized end in the records read" + (text ? ": " + text : "");
   if (text === "owner") return "Waiting for you";
   const target = resolveWaitTarget(c, d);
   if (isHeldCard(c, d)) {
@@ -2192,7 +2191,7 @@ function boardReplyCard(c) {
 function workCard(c, d) {
   const subs = [], age = c.state === "done" ? when(stamp(c.moved_at)) : ageOf(c), since = age ? ", " + age : "";
   const said = c.state === "waiting" ? waiting(c, d) : "";
-  if (said) subs.push([c.waiting_on === "owner" || c.nobody_ends_wait === true ? "alert" : "", said + since]);
+  if (said) subs.push([c.waiting_on === "owner" ? "alert" : "", said + since]);
   if (c.workers.length) subs.push(["", `${c.workers.map((w) => nameOf(w.id)).join(", ")} on it${said ? "" : since}`]);
   if (c.result_in) subs.push(["", `Result in from ${nameOf(c.result_in.id)}`]);
   if (c.nobody_on_it) subs.push(["alert", "Nobody on it" + since]);
@@ -2453,7 +2452,7 @@ function nowOf(p, d) {
   if (busy) return [busy.nobody_on_it ? "alert" : "", `${busy.nobody_on_it ? "Nobody on it" : "Working on"}: ${busy.title}`];
   const waits = of("waiting").sort((x, y) => stamp(x.moved_at) - stamp(y.moved_at));
   const activeWait = waits.find((c) => c.waiting_on === "owner") || waits.find((c) => !isHeldCard(c, d));
-  if (activeWait) { const age = ageOf(activeWait); return [activeWait.waiting_on === "owner" || activeWait.nobody_ends_wait === true ? "alert" : "", waiting(activeWait, d) + (age ? ", " + age : "")]; }
+  if (activeWait) { const age = ageOf(activeWait); return [activeWait.waiting_on === "owner" ? "alert" : "", waiting(activeWait, d) + (age ? ", " + age : "")]; }
   const next = of("next")[0];
   if (next) return ["", `Next: ${next.title}`];
   if (waits.length) { const age = ageOf(waits[0]); return ["", waiting(waits[0], d) + (age ? ", " + age : "")]; }
@@ -2469,11 +2468,11 @@ async function renderBoards(foreground = false) {
   const shown = new Set(projects.map((p) => p.project_id));
   const listedProjects = new Set([...projects, ...(d.owner_reviews || [])].map((p) => p.project_id));
   // A card that waits for a project listed here only repeats that project.
-  const others = d.cards.filter((c) => c.state !== "done" && c.waiting_on !== "owner" && (c.nobody_ends_wait === true || (!shown.has(c.project) && !listedProjects.has(awaited(c, d)?.project_id))));
+  const others = d.cards.filter((c) => c.state !== "done" && !shown.has(c.project) && c.waiting_on !== "owner" && !listedProjects.has(awaited(c, d)?.project_id));
   const activeOthers = others.filter((c) => !isHeldCard(c, d)), heldOthers = others.filter((c) => isHeldCard(c, d));
   const heldCount = heldProjects.length + heldOthers.length;
   const hasActive = Boolean(d.owner_reviews.length || d.waiting_for_owner.length || activeProjects.length || activeOthers.length);
-  const about = (c) => c.state === "waiting" ? [c.nobody_ends_wait === true ? "alert" : "", waiting(c, d)] : c.nobody_on_it ? ["alert", "Nobody on it"] : ["", c.state === "doing" ? "Working on it" : "Next"];
+  const about = (c) => c.state === "waiting" ? ["", waiting(c, d)] : c.nobody_on_it ? ["alert", "Nobody on it"] : ["", c.state === "doing" ? "Working on it" : "Next"];
   const projectRow = (p) => { const g = progress(p, d); return row(p.driver, p.title, nowOf(p, d), (g.all ? `<span class="bar"><i style="width:${Math.round(100 * p.cards_done / g.all)}%"></i></span>` : "") + esc(g.text), ` data-project-id="${esc(p.project_id)}" data-project-state="${esc(p.state)}"`); };
   const cardRow = (c) => row(c.board, c.title, about(c), esc(ageOf(c)), ` data-card-id="${esc(c.card_id)}" data-card-state="${esc(c.state)}"${c.project ? ` data-project-id="${esc(c.project)}"` : ""}`);
   const none = company.agents.filter((a) => a.employee && a.state !== "left" && !d.cards.some((c) => c.board === a.id && c.state !== "done") && !d.projects.some((p) => isOpen(p) && p.driver === a.id));
