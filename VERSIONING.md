@@ -446,3 +446,10 @@ A pinned Codex model that OpenAI has retired no longer stops every Codex turn. W
 - The desktop screen-control broker bounds each request frame's header and body by one deadline (five seconds or the remaining lease, whichever is shorter), and each reply by two seconds or the remaining lease. Socket I/O checks for shutdown while waiting. Cancellation or expiry observed before dispatch prevents the request; a cancellation racing dispatch can still leave an action in progress, and a lost reply can leave its outcome uncertain. These bounds do not cover signature verification, native actions, presentation or lease cleanup.
 - GitHub issue creation makes one attempt with the preferred labels instead of retrying with fewer labels after a failed or interrupted request, which could create a duplicate. A failure can still leave the outcome unknown; a label refusal is no longer retried without those labels.
 - The screen-control wire format and signed-peer requirements are unchanged. Source compatibility does not establish signed runtime interoperability. No schema, key, stored data format, access grant, SDK or dependency changes; existing records are not migrated or rewritten.
+
+## 0.24.13
+
+- A card can no longer wait for nobody. `card_update` refuses a `waiting_on` that names neither the owner, another agent who is here, an open card or project, a pull request or issue number, nor a day that has not passed (`nobody_ends_this_wait`), and says what to do instead. Any words used to pass, and 28 waiting cards of one company named nobody at all: they waited for contracts, maintainers and authorizations that nobody was asked for.
+- Cards that already wait for nobody are marked on the board and in the employee's turn. Nothing rewrites them, and other fields of such a card can still be changed.
+- The iPhone app has a report form with a local preview and copy. It sends nothing.
+- No schema, key, stored data format, access grant or dependency changes.
