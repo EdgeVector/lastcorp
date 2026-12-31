@@ -258,7 +258,7 @@ fn first(revisions: Vec<String>) -> String {
     revisions.into_iter().next().unwrap_or_default()
 }
 
-/// Make `to` hold exactly the `source` records of `schema`, where it holds `there`, and check it.
+/// Copy records without replacing or removing anything already at the destination, and check it.
 async fn copy(
     source: &[StoredRecord],
     mut there: HashMap<String, (Value, String)>,
@@ -272,15 +272,23 @@ async fn copy(
         let fields = mutation::object(row.record.clone())?;
         match there.remove(&row.key.hash) {
             None => writes.push(mutation::create(schema, key, fields)),
-            Some((record, revision)) if record != row.record => {
-                writes.push(mutation::replace(schema, key, fields, &revision))
+            Some((record, _)) if record != row.record => {
+                return Err(error(
+                    409,
+                    "board_copy_conflict",
+                    format!("{schema} {} differs at the destination", row.key.hash),
+                ));
             }
             Some(_) => {}
         }
     }
-    // Left from an earlier try: gone from the source meanwhile.
-    for (id, (_, revision)) in &there {
-        writes.push(mutation::delete(schema, mutation::key(id), revision));
+    // A destination-only record may have been acknowledged; its origin is not known.
+    if !there.is_empty() {
+        return Err(error(
+            409,
+            "board_copy_conflict",
+            format!("{schema} has destination-only records"),
+        ));
     }
     for batch in writes.chunks(BATCH) {
         let mut all = vec![lease_write(Some(lease.as_str()))?];
@@ -347,6 +355,7 @@ pub async fn adopt(db: &LastDbClient) -> Result<(), LastDbError> {
             break;
         }
     }
+    let mut conflict = None;
     for row in strays {
         let slug = row.key.range.clone().unwrap_or_default();
         let body = row.record["body_markdown"].as_str().unwrap_or_default();
@@ -368,18 +377,30 @@ pub async fn adopt(db: &LastDbClient) -> Result<(), LastDbError> {
                     .read_one(SCHEMA_AGENT_DOC, company::COMPANY, Some(&slug))
                     .await?;
                 if done.is_none() {
-                    return Err(error(
-                        409,
-                        "board_adoption_conflict",
-                        format!("{id} exists twice; the old record remains in {slug}"),
-                    ));
+                    conflict.get_or_insert_with(|| {
+                        error(
+                            409,
+                            "board_adoption_conflict",
+                            format!("{id} exists twice; the old record remains in {slug}"),
+                        )
+                    });
+                    continue;
                 }
             }
             Err(e) => return Err(e),
         }
-        db.delete_records(SCHEMA_AGENT_DOC, &[row]).await?;
+        if let Err(e) = db.delete_records(SCHEMA_AGENT_DOC, &[row]).await {
+            if e.is_conflict() {
+                conflict.get_or_insert(e);
+            } else {
+                return Err(e);
+            }
+        }
     }
-    Ok(())
+    match conflict {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
 }
 
 fn stray_doc(slug: &str, body: &str) -> Result<WriteItem, LastDbError> {
