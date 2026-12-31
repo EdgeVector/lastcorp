@@ -1418,7 +1418,7 @@ function savePendingOwnerSends(entries) {
       return;
     } catch (_) { /* trim oldest persisted entry on quota error */ }
   }
-  try { localStorage.removeItem(PENDING_OWNER_SENDS_KEY); } catch (_) { /* ignore */ }
+  for (const [digest, item] of sorted) pendingOwnerSendsOverflow.set(digest, item);
   pendingOwnerSendsMemOnly = true;
 }
 
