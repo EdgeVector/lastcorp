@@ -41,11 +41,13 @@ jobs:
       - name: Create an isolated simulator
         id: simulator
         run: ios/scripts/boot-simulators.sh
+      # Resolve in build-app.sh's DerivedData so Xcode reuses the package checkouts.
       - name: Resolve the LastDB Swift package
         run: |
           set -euo pipefail
           xcodebuild -resolvePackageDependencies \
             -project ios/LastCorp.xcodeproj \
+            -derivedDataPath "$GITHUB_WORKSPACE/ios/build/DerivedData" \
             -scheme LastCorp
       - name: Build the app
         env:
@@ -138,11 +140,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # Match the DerivedData path in testflight.sh for this job's package checkouts.
       - name: Resolve the LastDB Swift package
         run: |
           set -euo pipefail
           xcodebuild -resolvePackageDependencies \
             -project ios/LastCorp.xcodeproj \
+            -derivedDataPath "$GITHUB_WORKSPACE/ios/build/DerivedData-device" \
             -scheme LastCorp
       - name: Archive the app for a device
         env:
