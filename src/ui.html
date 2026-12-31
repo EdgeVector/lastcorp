@@ -104,6 +104,8 @@
   #side :focus-visible { outline:2px solid var(--lime); outline-offset:1px; }
 
   #pane { display:flex; flex-direction:column; min-width:0; min-height:0; }
+  #messageAttemptNotice { flex:none; max-height:min(15vh, 5em); overflow:auto; overflow-wrap:anywhere; }
+  #messageAttemptNotice p { margin:4px 20px; }
   #messageAttempts { flex:none; max-height:25vh; overflow:auto; padding:8px 20px; border-bottom:1px solid var(--ink); }
   #messageAttempts h2, #messageAttempts p { margin:4px 0; }
   #messageAttempts pre { max-height:10em; overflow:auto; }
@@ -211,6 +213,8 @@
   .step code { white-space:pre-wrap; }
   #write { display:flex; flex-wrap:wrap; gap:10px; align-items:flex-end; padding:10px max(34px, calc((100% - 860px) / 2)) 18px; }
   #write textarea { flex:1; min-width:0; min-height:0; resize:none; border-radius:11px; padding:10px 16px; }
+  .sendPrivacy { color:var(--muted); font-size:12px; margin:4px 0; }
+  #write .sendPrivacy { flex-basis:100%; }
   #write .err { flex-basis:100%; }
   #write .err:empty { display:none; }
   #send { width:44px; height:44px; padding:0; border:0; border-radius:50%; background:var(--lime); color:var(--ink); display:grid; place-items:center; flex:none; }
@@ -371,7 +375,7 @@
     </nav>
   </div>
   <div id="pane">
-    <div role="log" aria-live="polite" aria-relevant="additions" id="messageAttemptNotice"></div>
+    <div role="log" aria-label="Recent send notices" aria-live="polite" aria-relevant="additions" tabindex="0" id="messageAttemptNotice"></div>
     <section id="messageAttempts" aria-label="Message send activity" hidden>
       <h2 id="messageAttemptHeading" tabindex="-1">Message send activity</h2>
       <p>Send records and submitted drafts are stored as plaintext in this window’s local storage. The app may use a different local address after restart, so these records may not return. Storage can be cleared or unavailable; simultaneous windows can still send duplicates. A missing conversation entry does not prove non-delivery. Remove settled records when no longer needed; pending and unknown records must be checked first.</p>
@@ -1196,6 +1200,7 @@ function announceAttempt(message) {
   const notice = document.getElementById("messageAttemptNotice");
   notice.append(line);
   while (notice.childElementCount > 10) notice.firstElementChild.remove();
+  notice.scrollTop = notice.scrollHeight;
 }
 function journalError(message) {
   journalFault = message;
@@ -1759,7 +1764,7 @@ function buildAgent(id) {
     <div id="chatPane"><div id="chatSync" role="status" hidden></div><div id="talkWrap"><div id="talk" tabindex="0" role="log"></div>
       <button id="newest" type="button" title="Move to the end of this conversation" hidden></button></div>
     <div id="chatContext" hidden></div>
-    <form id="write"><textarea id="msg" rows="1"></textarea><button id="send" type="submit" aria-label="Send" title="Send"><svg viewBox="0 0 18 18" aria-hidden="true"><path d="M9 15V3.5M4 8.2l5-5 5 5"/></svg></button><span class="err" role="alert"></span></form></div>
+    <form id="write"><p class="sendPrivacy" id="chatSendPrivacy">Send records and submitted drafts are stored as plaintext in this address’s local storage. They may not be available after the app restarts.</p><textarea id="msg" rows="1" aria-describedby="chatSendPrivacy"></textarea><button id="send" type="submit" aria-label="Send" title="Send"><svg viewBox="0 0 18 18" aria-hidden="true"><path d="M9 15V3.5M4 8.2l5-5 5 5"/></svg></button><span class="err" role="alert"></span></form></div>
     <div id="boardPane" role="tabpanel" aria-labelledby="boardTab" tabindex="0" hidden><div class="row">Opening the board…</div></div></div>`;
   const box = document.getElementById("msg");
   const talk = document.getElementById("talk"), newest = document.getElementById("newest");
@@ -2048,7 +2053,8 @@ function setupReply(card, m) {
         `<option value="${esc(a.id)}">${esc(a.name)} (${esc(a.id)})</option>`).join("")}</select>`;
     box.innerHTML = `<form>
       <div class="row">Reply to ${recipient}</div>
-      <textarea required aria-label="Reply to ${esc(m.subject)}" placeholder="Write a reply…"></textarea>
+      <p class="sendPrivacy" id="mail-send-privacy-${esc(m.id)}">Send records and submitted drafts are stored as plaintext in this address’s local storage. They may not be available after the app restarts.</p>
+      <textarea required aria-describedby="mail-send-privacy-${esc(m.id)}" aria-label="Reply to ${esc(m.subject)}" placeholder="Write a reply…"></textarea>
       <div class="row"><button class="primary" type="submit">Send reply</button><button type="button">Cancel</button><span class="err" role="alert"></span><span role="status">${esc(state.sent)}</span></div>
     </form>`;
     const form = box.querySelector("form");
@@ -2388,7 +2394,7 @@ function boardReplyCard(c) {
   // The company-wide Work page can start this flow, but the composer belongs to the agent's
   // Board, where page.d supplies that agent's real conversation.
   const open = state?.open && view.kind === "agent" && view.id === c.board && view.tab === "board";
-  const task = open ? `<div class="boardReply"><h4>Full task context</h4>${factList(boardContextFacts(c))}<h4>Full conversation</h4><div class="boardThread" role="log" aria-label="Full conversation with ${esc(nameOf(c.board))}">${boardTalk(c)}</div><form data-board-agent="${esc(c.board)}" data-board-reply="${esc(c.card_id)}"><label for="reply-${esc(c.card_id)}"><b>Your reply</b></label><textarea id="reply-${esc(c.card_id)}" required aria-label="Reply about ${esc(c.title)}" placeholder="Write your answer…"></textarea><div class="review"><button type="submit" class="primary">Send reply</button><button type="button" data-open-chat>Open full Chat</button><button type="button" data-close-reply>Close</button></div><span role="status">${esc(state.sent)}</span><span class="err" role="alert">${esc(state.error)}</span></form></div>` : `<div class="review"><button type="button" class="primary" data-open-reply="${esc(c.card_id)}">Reply</button></div>${foldOf("for:" + c.card_id, "about", "About this card", factList(cardFacts(c)), cardAttrs)}`;
+  const task = open ? `<div class="boardReply"><h4>Full task context</h4>${factList(boardContextFacts(c))}<h4>Full conversation</h4><div class="boardThread" role="log" aria-label="Full conversation with ${esc(nameOf(c.board))}">${boardTalk(c)}</div><form data-board-agent="${esc(c.board)}" data-board-reply="${esc(c.card_id)}"><label for="reply-${esc(c.card_id)}"><b>Your reply</b></label><p class="sendPrivacy" id="board-send-privacy-${esc(c.card_id)}">Send records and submitted drafts are stored as plaintext in this address’s local storage. They may not be available after the app restarts.</p><textarea id="reply-${esc(c.card_id)}" aria-describedby="board-send-privacy-${esc(c.card_id)}" required aria-label="Reply about ${esc(c.title)}" placeholder="Write your answer…"></textarea><div class="review"><button type="submit" class="primary">Send reply</button><button type="button" data-open-chat>Open full Chat</button><button type="button" data-close-reply>Close</button></div><span role="status">${esc(state.sent)}</span><span class="err" role="alert">${esc(state.error)}</span></form></div>` : `<div class="review"><button type="button" class="primary" data-open-reply="${esc(c.card_id)}">Reply</button></div>${foldOf("for:" + c.card_id, "about", "About this card", factList(cardFacts(c)), cardAttrs)}`;
   const sub = open ? `Reply open with ${nameOf(c.board)} until you close it` : `${nameOf(c.board)} waits for your answer`;
   return `<section class="card waits" data-reply-card="${esc(c.card_id)}"${cardAttrs}><b>${esc(c.title)}</b><span class="sub">${esc(sub)}</span>${task}</section>`;
 }
