@@ -13,6 +13,11 @@
 //! refused and the copy starts again. After it an older writer finds no record to change, and a
 //! card that it still adds in the old place is brought over by `adopt`.
 //!
+//! Only one process moves at a time. It holds a lease: one document in each of the two databases,
+//! under `MOVE_DOC`. The last write replaces the lease in the company's database, and every write
+//! of the copy replaces the one in the chat database, each at the revision that this process
+//! wrote. Whoever takes the lease makes those writes of the process before it fail for good.
+//!
 //! One LastDB write goes to one database, and a change of a card often belongs together with
 //! mail, which stays in the company's database. So the mail is first written beside the card,
 //! in the same write, and then moved to its inbox. The key stays the same, so a second try
@@ -23,13 +28,17 @@ use crate::schemas::{
     SCHEMA_AGENT_DOC, SCHEMA_CARD, SCHEMA_CHAT_BOARD, SCHEMA_COMM_MESSAGE, SCHEMA_PROJECT,
 };
 use lastdb_app_client::WriteItem;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::HashMap;
 
 /// Records in one write of the move.
 const BATCH: usize = 20;
 /// Runs of the move while other processes change records.
 const TRIES: usize = 5;
+/// The lease of the move, in both databases.
+const MOVE_DOC: &str = "boards-move";
+/// Records that `adopt` is bringing over.
+const STRAY_PREFIX: &str = "boards-stray-";
 
 /// Write a change of cards and projects with the mail that belongs to it: all of it or none.
 pub async fn commit(
@@ -137,7 +146,10 @@ pub async fn settle(db: &LastDbClient) -> Result<(), LastDbError> {
             "The cards and projects kept changing",
         ));
     }
-    adopt(db).await?;
+    if let Err(e) = adopt(db).await {
+        // The runtime tries it again.
+        eprintln!("lastcorp: boards: {}: {}", e.code, e.message);
+    }
     // For a phone, which sees only this database: the boards here are complete.
     if chat
         .read_one(SCHEMA_AGENT_DOC, company::COMPANY, Some(BOARDS_DOC))
@@ -177,16 +189,26 @@ fn place_doc(chat: &LastDbClient) -> Result<WriteItem, LastDbError> {
 /// Copy the boards to `chat`, check the copy, then name the new place and take the old records
 /// away in one write. A conflict means that nothing moved.
 async fn move_boards(db: &LastDbClient, chat: &LastDbClient) -> Result<(), LastDbError> {
-    let mut last = vec![place_doc(chat)?];
+    // Both leases, then proof that the first is still held and nobody finished the move. Who
+    // finishes it holds the first lease from before it took the second until its last write. So
+    // a process that was overtaken fails this proof, or a write of its copy, and never touches
+    // boards that are in use.
+    let moving = take_lease(db).await?;
+    let mut copying = take_lease(chat).await?;
+    let held = db
+        .read_one(SCHEMA_AGENT_DOC, company::COMPANY, Some(MOVE_DOC))
+        .await?;
+    if held.is_none_or(|row| row.revision != moving) {
+        return Err(overtaken());
+    }
+    if db.boards().await?.is_separate_from(db) {
+        return Ok(());
+    }
+    let mut last = vec![place_doc(chat)?, lease_write(Some(&moving))?];
     for schema in [SCHEMA_PROJECT, SCHEMA_CARD] {
-        // In this order: when another server made the move since the caller looked, the source
-        // may already be empty, and the check below sees that before anything is written.
         let there = by_id(chat.read_all_in_schema(schema).await?);
         let source = db.read_all_in_schema(schema).await?;
-        if db.boards().await?.is_separate_from(db) {
-            return Ok(());
-        }
-        copy(&source, there, chat, schema).await?;
+        copy(&source, there, chat, schema, &mut copying).await?;
         last.extend(
             source
                 .iter()
@@ -199,12 +221,53 @@ async fn move_boards(db: &LastDbClient, chat: &LastDbClient) -> Result<(), LastD
     Ok(())
 }
 
+/// A conflict, as when a write finds another revision: `settle` looks again.
+fn overtaken() -> LastDbError {
+    LastDbError {
+        reason: Some("revision".into()),
+        ..error(409, "conflict", "Another process moves the boards")
+    }
+}
+
+/// Take the lease of a move in the database of `db`. Returns the revision that holds it.
+async fn take_lease(db: &LastDbClient) -> Result<String, LastDbError> {
+    let held = db
+        .read_one(SCHEMA_AGENT_DOC, company::COMPANY, Some(MOVE_DOC))
+        .await?;
+    let write = lease_write(held.as_ref().map(|row| row.revision.as_str()))?;
+    Ok(first(db.write_list(vec![write]).await?))
+}
+
+/// The write that takes or keeps a lease, at the revision that holds it now. Each has another
+/// text, so each has another revision.
+fn lease_write(held: Option<&str>) -> Result<WriteItem, LastDbError> {
+    let doc = company::doc_record(
+        company::COMPANY,
+        MOVE_DOC,
+        "setting",
+        "The process that moves the cards and projects",
+        &uuid::Uuid::new_v4().to_string(),
+        "lastcorp",
+    );
+    let key = mutation::key_range(company::COMPANY, MOVE_DOC);
+    let fields = mutation::object(doc)?;
+    Ok(match held {
+        Some(revision) => mutation::replace(SCHEMA_AGENT_DOC, key, fields, revision),
+        None => mutation::create(SCHEMA_AGENT_DOC, key, fields),
+    })
+}
+
+fn first(revisions: Vec<String>) -> String {
+    revisions.into_iter().next().unwrap_or_default()
+}
+
 /// Make `to` hold exactly the `source` records of `schema`, where it holds `there`, and check it.
 async fn copy(
     source: &[StoredRecord],
     mut there: HashMap<String, (Value, String)>,
     to: &LastDbClient,
     schema: &str,
+    lease: &mut String,
 ) -> Result<(), LastDbError> {
     let mut writes = Vec::new();
     for row in source {
@@ -223,7 +286,9 @@ async fn copy(
         writes.push(mutation::delete(schema, mutation::key(id), revision));
     }
     for batch in writes.chunks(BATCH) {
-        to.write_list(batch.to_vec()).await?;
+        let mut all = vec![lease_write(Some(lease.as_str()))?];
+        all.extend_from_slice(batch);
+        *lease = first(to.write_list(all).await?);
     }
     let copied = by_id(to.read_all_in_schema(schema).await?);
     let same = copied.len() == source.len()
@@ -244,6 +309,11 @@ async fn copy(
 
 /// After the move, bring over what an older command or a write that was already on its way still
 /// added in the old place. Nothing else puts a card or project there.
+///
+/// First the record becomes a document of the company, in one write at the revision that was
+/// read, so nobody changes it any more. Then it is created in the new place together with a
+/// document of the same name, so a second try after a stop sees that it was brought over, also
+/// when somebody has dropped the card since.
 pub async fn adopt(db: &LastDbClient) -> Result<(), LastDbError> {
     let boards = db.boards().await?;
     if !boards.is_separate_from(db) {
@@ -252,26 +322,67 @@ pub async fn adopt(db: &LastDbClient) -> Result<(), LastDbError> {
     for schema in [SCHEMA_PROJECT, SCHEMA_CARD] {
         for row in db.read_all_in_schema(schema).await? {
             let id = &row.key.hash;
-            let fields = mutation::object(row.record.clone())?;
-            match boards
-                .write_list(vec![mutation::create(schema, mutation::key(id), fields)])
-                .await
-            {
-                Ok(_) => eprintln!("lastcorp: brought {id} over from the old place"),
-                // Brought over by an earlier try, which stopped before the line below.
-                Err(e) if e.is_conflict() => {
-                    let there = boards.read_one(schema, id, None).await?;
-                    if there.is_none_or(|there| there.record != row.record) {
-                        eprintln!("lastcorp: {id} is in the old place with other values; it stays");
-                        continue;
-                    }
+            let slug = format!("{STRAY_PREFIX}{}", uuid::Uuid::new_v4().simple());
+            let body = json!({"schema": schema, "id": id, "record": row.record}).to_string();
+            db.write_list(vec![
+                mutation::delete(schema, mutation::key(id), &row.revision),
+                stray_doc(&slug, &body)?,
+            ])
+            .await?;
+        }
+    }
+    let strays = db
+        .read_range(
+            SCHEMA_AGENT_DOC,
+            company::COMPANY,
+            Some(STRAY_PREFIX),
+            None,
+            500,
+        )
+        .await?;
+    for row in strays {
+        let slug = row.key.range.clone().unwrap_or_default();
+        let body = row.record["body_markdown"].as_str().unwrap_or_default();
+        let stray: Value = serde_json::from_str(body)
+            .map_err(|_| error(500, "board_stray", format!("{slug} is not a board record")))?;
+        let (schema, id) = (
+            stray["schema"].as_str().unwrap_or_default(),
+            stray["id"].as_str().unwrap_or_default(),
+        );
+        let fields = mutation::object(stray["record"].clone())?;
+        let writes = vec![
+            mutation::create(schema, mutation::key(id), fields),
+            stray_doc(&slug, id)?,
+        ];
+        match boards.write_list(writes).await {
+            Ok(_) => eprintln!("lastcorp: brought {id} over from the old place"),
+            Err(e) if e.is_conflict() => {
+                let done = boards
+                    .read_one(SCHEMA_AGENT_DOC, company::COMPANY, Some(&slug))
+                    .await?;
+                if done.is_none() {
+                    eprintln!("lastcorp: {id} exists twice; the older one stays in {slug}");
+                    continue;
                 }
-                Err(e) => return Err(e),
             }
-            db.delete_records(schema, &[row]).await?;
+            Err(e) => return Err(e),
+        }
+        match db.delete_records(SCHEMA_AGENT_DOC, &[row]).await {
+            Err(e) if !e.is_conflict() => return Err(e),
+            _ => {}
         }
     }
     Ok(())
+}
+
+fn stray_doc(slug: &str, body: &str) -> Result<WriteItem, LastDbError> {
+    let title = "A card or project from the old place";
+    let doc = company::doc_record(company::COMPANY, slug, "setting", title, body, "lastcorp");
+    Ok(mutation::create(
+        SCHEMA_AGENT_DOC,
+        mutation::key_range(company::COMPANY, slug),
+        mutation::object(doc)?,
+    ))
 }
 
 fn by_id(rows: Vec<StoredRecord>) -> HashMap<String, (Value, String)> {

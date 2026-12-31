@@ -141,9 +141,14 @@ impl Runtime {
     }
 
     /// A card or project that something still wrote in the company's database after the boards
-    /// moved. What fails now is tried again at the next such change and at the next start.
+    /// moved. What fails is tried again at every tick until it is done.
     async fn adopt_boards(&self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        if !self.board_strays.swap(false, SeqCst) {
+            return;
+        }
         if let Err(e) = crate::board_store::adopt(&self.db).await {
+            self.board_strays.store(true, SeqCst);
             eprintln!("lastcorp: boards: {}: {}", e.code, e.message);
         }
     }
@@ -196,12 +201,12 @@ impl Runtime {
     /// Return true when the waker must check every inbox. Advance through a
     /// page only after its agent reads succeed so the next tick can retry it.
     pub(super) async fn read_own_changes(&self) -> Result<bool, LastDbError> {
+        self.adopt_boards().await;
         let cache = self.roster().await?;
         let cursor = {
             let mut roster = cache.lock().await;
             if std::mem::take(&mut roster.first_tick) {
                 drop(roster);
-                self.adopt_boards().await;
                 self.invalidate_all();
                 return Ok(true);
             }
@@ -216,7 +221,8 @@ impl Runtime {
             other => {
                 self.router.observe_providers(None);
                 let head = other.ok().map(|r| (r.id, r.head));
-                self.adopt_boards().await;
+                self.board_strays
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
                 self.sidebar.invalidate_boards();
                 self.sidebar.invalidate_mail();
                 let next = Roster::new(company::list_agents(&self.db).await?, head);
@@ -253,7 +259,8 @@ impl Runtime {
             self.sidebar.invalidate_mail();
         }
         if boards {
-            self.adopt_boards().await;
+            self.board_strays
+                .store(true, std::sync::atomic::Ordering::SeqCst);
             self.sidebar.invalidate_boards();
         }
         let next_cursor = Some((reply.id, reply.through));
