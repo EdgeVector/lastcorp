@@ -32,7 +32,7 @@ struct FilesView: View {
                 list
                     .background(
                         UnevenRoundedRectangle(topLeadingRadius: 28, topTrailingRadius: 28, style: .continuous)
-                            .fill(Palette.paper)
+                            .fill(Palette.canvas)
                             .ignoresSafeArea(edges: .bottom)
                     )
             }
@@ -45,7 +45,7 @@ struct FilesView: View {
             }
         }
         .reportHost(id: reportHostID)
-        .environment(\.colorScheme, .light)
+        .environment(\.colorScheme, .dark)
     }
 
     private var header: some View {

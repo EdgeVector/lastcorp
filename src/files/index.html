@@ -4,46 +4,188 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Files · LastCorp</title>
 <style>
-body{background:#f1f2ef;color:#181b19;font:16px/1.5 Arial,sans-serif;margin:0 auto;padding:5vw;max-width:920px}
-header,.file{display:flex;align-items:center;gap:18px;flex-wrap:wrap}
-header{border-bottom:1px solid;padding-bottom:12px}
-strong{font-size:22px;letter-spacing:-.04em}
-h1{font-size:clamp(36px,6vw,58px);letter-spacing:-.06em;margin:24px 0 14px}
-input{margin-left:auto;border:1px solid #181b1940;background:#fff;border-radius:18px;padding:9px 15px;max-width:100%;font:inherit}
-.file{background:#f8f9f6;border:1px solid #181b1930;border-radius:12px;padding:15px 18px;margin:10px 0}
-.file div{flex:1;min-width:min(210px,100%);overflow-wrap:anywhere}
-a{color:inherit;text-underline-offset:.2em;font-weight:bold}
-.file>a{font-size:14px;font-weight:normal;border:1px solid;padding:5px 14px;border-radius:22px;text-decoration:none}
-a:hover,a:focus-visible{background:#d3ff68}
-small{display:block;color:#626960;margin-top:4px}
+:root {
+  color-scheme: dark;
+  --bg: #11141a;
+  --side: #171b23;
+  --card: #1f242f;
+  --hover: #252b38;
+  --line: #2e3545;
+  --text: #eef1f6;
+  --muted: #97a1b3;
+  --lime: #d3ff68;
+  --lime-hover: #c5f252;
+  --on-lime: #11141a;
+  --alert: #f45d75;
+}
+* { box-sizing: border-box; }
+body {
+  background: var(--bg);
+  color: var(--text);
+  font: 14px/1.5 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Helvetica Neue", sans-serif;
+  margin: 0 auto;
+  padding: clamp(20px, 4vw, 44px) 20px 60px;
+  max-width: 920px;
+  -webkit-font-smoothing: antialiased;
+}
+header {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+  padding-bottom: 18px;
+  margin-bottom: 20px;
+  border-bottom: 1px solid var(--line);
+}
+.brand {
+  display: block;
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--lime);
+  margin-bottom: 4px;
+}
+h1 {
+  font-size: 26px;
+  font-weight: 800;
+  letter-spacing: -0.03em;
+  line-height: 1.15;
+  margin: 0;
+}
+input {
+  min-width: min(280px, 100%);
+  border: 1px solid var(--line);
+  background: var(--side);
+  color: var(--text);
+  border-radius: 10px;
+  padding: 9px 14px;
+  font: inherit;
+  outline: none;
+  transition: border-color 0.15s ease;
+}
+input::placeholder { color: var(--muted); }
+input:focus { border-color: var(--lime); }
+main { display: flex; flex-direction: column; gap: 10px; }
+.file {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  background: var(--side);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 13px 16px;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+.file:hover { border-color: #3d465a; background: var(--card); }
+.badge {
+  width: 38px;
+  height: 38px;
+  border-radius: 9px;
+  background: var(--card);
+  border: 1px solid var(--line);
+  color: var(--lime);
+  font: 700 10.5px/1 "SF Mono", ui-monospace, Menlo, monospace;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  text-transform: uppercase;
+}
+.file-info { flex: 1; min-width: min(220px, 100%); overflow-wrap: anywhere; }
+.file-info a {
+  color: var(--text);
+  font-weight: 600;
+  font-size: 14px;
+  text-decoration: none;
+}
+.file-info a:hover, .file-info a:focus-visible { color: var(--lime); text-decoration: underline; text-underline-offset: 3px; }
+small { display: block; color: var(--muted); font-size: 12px; margin-top: 2px; }
+.actions { display: flex; align-items: center; gap: 8px; flex: none; }
+.btn {
+  display: inline-flex;
+  align-items: center;
+  padding: 6px 13px;
+  border-radius: 8px;
+  font-size: 12.5px;
+  font-weight: 600;
+  text-decoration: none;
+  border: 1px solid var(--line);
+  background: var(--card);
+  color: var(--text);
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+.btn:hover, .btn:focus-visible { background: var(--hover); border-color: #465066; }
+.btn.primary { background: var(--lime); border-color: var(--lime); color: var(--on-lime); font-weight: 700; }
+.btn.primary:hover, .btn.primary:focus-visible { background: var(--lime-hover); border-color: var(--lime-hover); }
+.state-card {
+  background: var(--side);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 22px 20px;
+  color: var(--muted);
+}
+.state-card.err { border-left: 4px solid var(--alert); color: var(--text); }
 </style>
-<header><strong>LastCorp</strong><input type="search" aria-label="Filter files" placeholder="Filter by name or agent"></header>
-<h1>Files</h1>
-<main aria-live="polite">Loading files…</main>
+<header>
+  <div>
+    <span class="brand">LastCorp · Files</span>
+    <h1>Saved Files</h1>
+  </div>
+  <input type="search" aria-label="Filter files" placeholder="Filter by name or agent…">
+</header>
+<main aria-live="polite"><div class="state-card">Loading files…</div></main>
 <script>
 const main = document.querySelector("main"), filter = document.querySelector("input");
+function extLabel(name) {
+  const m = String(name || "").match(/\.([a-z0-9]{1,4})$/i);
+  return m ? m[1].toUpperCase() : "FILE";
+}
 function show(files) {
   main.replaceChildren();
-  for(const f of files) {
-    if(!/^[a-f0-9]{64}$/.test(f.id) || !(f.name+" "+f.agent).toLowerCase().includes(filter.value.toLowerCase())) continue;
-    const row = document.createElement("div"), info = document.createElement("div");
-    const view = document.createElement("a"), save = document.createElement("a"), meta = document.createElement("small");
+  for (const f of files) {
+    if (!/^[a-f0-9]{64}$/.test(f.id) || !(f.name + " " + f.agent).toLowerCase().includes(filter.value.toLowerCase())) continue;
+    const row = document.createElement("div"), badge = document.createElement("span"), info = document.createElement("div");
+    const view = document.createElement("a"), openBtn = document.createElement("a"), save = document.createElement("a"), actions = document.createElement("div"), meta = document.createElement("small");
     row.className = "file";
-    view.href = "/files/"+f.id;
+    badge.className = "badge";
+    badge.textContent = extLabel(f.name);
+    info.className = "file-info";
+    view.href = "/files/" + f.id;
     view.target = "_blank"; view.rel = "noopener";
     view.textContent = f.name;
-    save.href = view.href+"/download"; save.textContent = "Download";
-    meta.textContent = f.agent+" · "+new Date(f.created).toLocaleString()+" · "+f.size.toLocaleString()+" bytes";
-    info.append(view,meta); row.append(info,save); main.append(row);
+    meta.textContent = f.agent + " · " + new Date(f.created).toLocaleString() + " · " + f.size.toLocaleString() + " bytes";
+    info.append(view, meta);
+    actions.className = "actions";
+    openBtn.className = "btn";
+    openBtn.href = view.href; openBtn.target = "_blank"; openBtn.rel = "noopener"; openBtn.textContent = "Preview";
+    save.className = "btn primary";
+    save.href = view.href + "/download"; save.textContent = "Download";
+    actions.append(openBtn, save);
+    row.append(badge, info, actions);
+    main.append(row);
   }
-  if(!main.children.length) main.textContent = files.length ? "No matching files." : "No files yet.";
+  if (!main.children.length) {
+    const empty = document.createElement("div");
+    empty.className = "state-card";
+    empty.textContent = files.length ? "No matching files." : "No files yet.";
+    main.append(empty);
+  }
 }
 fetch("/api/files").then(async r => {
   const data = await r.json();
-  if(!r.ok) throw Error(data.error);
-  const files = data.files.sort((a,b)=>b.created.localeCompare(a.created));
+  if (!r.ok) throw Error(data.error);
+  const files = data.files.sort((a, b) => b.created.localeCompare(a.created));
   filter.oninput = () => show(files);
   show(files);
-}).catch(e=>{main.textContent = "Unable to load files. "+e.message;});
+}).catch(e => {
+  main.replaceChildren();
+  const err = document.createElement("div");
+  err.className = "state-card err";
+  err.textContent = "Unable to load files. " + e.message;
+  main.append(err);
+});
 </script>
 </html>

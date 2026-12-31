@@ -34,7 +34,7 @@ struct FileViewer: View {
                 .webLinkGate()
         }
         .background(PaperBackground())
-        .environment(\.colorScheme, .light)
+        .environment(\.colorScheme, .dark)
         .toolbar(.hidden, for: .navigationBar)
         .task(id: attempt) { await load() }
     }
@@ -107,7 +107,7 @@ struct FileViewer: View {
                 } label: {
                     Text("Try again")
                         .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(Palette.ink)
+                        .foregroundStyle(Palette.onLime)
                         .padding(.horizontal, 22)
                         .frame(minHeight: 44)
                         .background(Palette.lime, in: Capsule())

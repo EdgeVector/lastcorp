@@ -41,6 +41,7 @@ use serde_json::{json, Value};
 use std::env;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 const HELP: &str = "lastcorp: a company of agents on LastDB.
 
@@ -139,7 +140,10 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
     if supervised() && env::args_os().nth(1).is_none_or(|cmd| cmd == "serve") {
         interactive::background_workers(&mut builder);
     }
-    builder.enable_all().build()?.block_on(run())
+    let runtime = builder.enable_all().build()?;
+    let result = runtime.block_on(run());
+    runtime.shutdown_timeout(Duration::from_millis(500));
+    result
 }
 
 fn supervised() -> bool {
@@ -633,21 +637,95 @@ async fn serve(db: LastDbClient, args: &[String]) -> Result<(), Box<dyn std::err
     }
     let router = Arc::new(router::AgentRouter::new(db.clone()));
     router.bootstrap().await?;
-    let runtime = shifts::Runtime::start(db.clone(), router).await?;
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    install_shutdown_signals(&shutdown_tx)?;
+    let runtime = shifts::Runtime::start(db.clone(), router, shutdown_rx.clone()).await?;
     log_prune::spawn(db.clone());
-    spawn_rollover_watchdog(db.socket_path(), pid_file);
+    spawn_rollover_watchdog(db.socket_path(), shutdown_tx.clone());
     println!("LastCorp is live at http://127.0.0.1:{port}");
-    let page = web::build_router(runtime, port);
-    #[cfg(target_os = "macos")]
-    interactive::serve(listener, page).await?;
-    #[cfg(not(target_os = "macos"))]
-    axum::serve(listener, page).await?;
+    let page = web::build_router(runtime.clone(), port);
+    let serve_result = serve_http(listener, page, shutdown_rx.clone()).await;
+    let _ = shutdown_tx.send(true);
+    runtime.shutdown().await;
+    serve_result?;
     Ok(())
+}
+
+pub(crate) async fn wait_for_shutdown(mut shutdown: tokio::sync::watch::Receiver<bool>) {
+    loop {
+        if *shutdown.borrow() {
+            return;
+        }
+        if shutdown.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+#[cfg(unix)]
+fn install_shutdown_signals(shutdown: &tokio::sync::watch::Sender<bool>) -> std::io::Result<()> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut sigint = signal(SignalKind::interrupt())?;
+    let mut sigterm = signal(SignalKind::terminate())?;
+    let shutdown = shutdown.clone();
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = sigint.recv() => {}
+            _ = sigterm.recv() => {}
+        }
+        let _ = shutdown.send(true);
+    });
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn install_shutdown_signals(shutdown: &tokio::sync::watch::Sender<bool>) -> std::io::Result<()> {
+    let shutdown = shutdown.clone();
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            let _ = shutdown.send(true);
+        }
+    });
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+async fn serve_http(
+    listener: tokio::net::TcpListener,
+    page: axum::Router,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) -> std::io::Result<()> {
+    interactive::serve(listener, page, shutdown).await
+}
+
+#[cfg(not(target_os = "macos"))]
+async fn serve_http(
+    listener: tokio::net::TcpListener,
+    page: axum::Router,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) -> std::io::Result<()> {
+    let graceful = shutdown.clone();
+    let mut server = tokio::spawn(async move {
+        axum::serve(listener, page)
+            .with_graceful_shutdown(wait_for_shutdown(graceful))
+            .await
+    });
+    tokio::select! {
+        result = &mut server => return result?,
+        _ = wait_for_shutdown(shutdown) => {}
+    }
+    match tokio::time::timeout(Duration::from_millis(750), &mut server).await {
+        Ok(result) => result?,
+        Err(_) => {
+            server.abort();
+            Ok(())
+        }
+    }
 }
 
 /// Exit when the LastDB socket goes away or (under a supervisor) a new release is installed,
 /// so the supervisor starts the right binary. Agents resume from their records.
-fn spawn_rollover_watchdog(socket_path: String, pid_file: std::path::PathBuf) {
+fn spawn_rollover_watchdog(socket_path: String, shutdown: tokio::sync::watch::Sender<bool>) {
     let supervised = supervised();
     let boot_source = provider_host::startup_executable()
         .ok()
@@ -665,8 +743,8 @@ fn spawn_rollover_watchdog(socket_path: String, pid_file: std::path::PathBuf) {
                 missing += 1;
                 if missing >= 2 {
                     eprintln!("lastcorp serve: the LastDB socket {socket_path} is gone; exiting");
-                    let _ = std::fs::remove_file(&pid_file);
-                    std::process::exit(0);
+                    let _ = shutdown.send(true);
+                    break;
                 }
             } else {
                 missing = 0;
@@ -680,8 +758,8 @@ fn spawn_rollover_watchdog(socket_path: String, pid_file: std::path::PathBuf) {
                                 "lastcorp serve: a new release is installed at {}; exiting",
                                 now.display()
                             );
-                            let _ = std::fs::remove_file(&pid_file);
-                            std::process::exit(0);
+                            let _ = shutdown.send(true);
+                            break;
                         }
                         continue;
                     }
