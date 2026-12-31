@@ -1192,8 +1192,8 @@ async function sendMessage(to, subject, body) {
     if (response.ok && typeof data.sent === "string" && data.sent) return "";
     if ((response.status === 400 && data.code === "body_invalid") || (response.status === 404 && data.code === "agent_not_found"))
       return "Not sent: " + (data.error || "The message was rejected.");
-    return "It may have been sent; look above before you send it again";
-  } catch (_) { return "It may have been sent; look above before you send it again"; }
+    return "It may have been sent. Check with the recipient before sending it again.";
+  } catch (_) { return "It may have been sent. Check with the recipient before sending it again."; }
   finally { clearTimeout(timer); }
 }
 function restoreDraft(submitted, current) { return submitted + (current ? "\n\n" + current : ""); }
