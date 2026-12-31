@@ -148,6 +148,12 @@
   textarea, input { width:100%; font:inherit; padding:10px 12px; border:1px solid var(--line); border-radius:6px; background:var(--card); color:var(--ink); }
   textarea:focus, input:focus { outline:2px solid var(--teal); outline-offset:1px; }
   textarea { min-height:96px; }
+  .cultures { display:grid; grid-template-columns:repeat(auto-fit, minmax(190px, 1fr)); gap:10px; max-width:860px; }
+  .culture { min-height:44px; padding:14px 16px; text-align:left; background:var(--card); color:var(--ink); border:1px solid var(--line); border-radius:7px; }
+  .culture b, .culture span { display:block; }
+  .culture span { margin-top:3px; color:var(--muted); font-weight:400; }
+  .culture[aria-pressed=true] { border-color:var(--ink); box-shadow:inset 0 5px 0 var(--lime); }
+  .cultureText { max-width:860px; white-space:pre-wrap; margin:12px 0 0; }
   .err { color:#b0168f; }
   .muted { color:var(--muted); }
   .infoState { max-width:620px; background:var(--card); border:1px solid var(--line); border-radius:7px; padding:16px 18px; }
@@ -366,7 +372,7 @@
       <button id="inboxBtn" type="button" title="Inbox"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="3" width="13" height="10" rx="2"/><path d="m2 4.5 6 4.5 6-4.5"/></svg><span class="label">Inbox</span><span class="badge" id="inboxCount" hidden></span></button>
       <button id="boardsBtn" type="button" title="Work"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="2.5" width="3.6" height="11" rx="1"/><rect x="6.2" y="2.5" width="3.6" height="7" rx="1"/><rect x="10.9" y="2.5" width="3.6" height="9" rx="1"/></svg><span class="label">Work</span></button>
       <a href="/files" title="Files" target="_blank" rel="noopener"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 4.5a1 1 0 0 1 1-1h3l1.5 1.7h6.5a1 1 0 0 1 1 1v6.3a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1z"/></svg><span class="label">Files</span></a>
-      <button id="charterBtn" type="button" title="Charter"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 1.5h5.5L12.5 4.5v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-11a1 1 0 0 1 1-1z"/><path d="M5.5 7.5h5M5.5 10.5h5"/></svg><span class="label">Charter</span></button>
+      <button id="charterBtn" type="button" title="Culture and charter"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 1.5h5.5L12.5 4.5v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-11a1 1 0 0 1 1-1z"/><path d="M5.5 7.5h5M5.5 10.5h5"/></svg><span class="label">Culture</span></button>
       <button id="phoneBtn" type="button" title="Phone"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="4" y="1.5" width="8" height="13" rx="2"/><path d="M7.2 12.2h1.6"/></svg><span class="label">Phone</span></button>
       <button id="settingsBtn" type="button" title="AI Settings"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 4.5h6M11.5 4.5h3M1.5 11.5h3M8.5 11.5h6"/><circle cx="9.5" cy="4.5" r="2"/><circle cx="6.5" cy="11.5" r="2"/></svg><span class="label">AI Settings</span></button>
       <button id="bugBtn" type="button" aria-label="Report a bug" aria-expanded="false" aria-controls="feedback" title="Report a bug, with a snapshot of LastCorp's state"><svg viewBox="0 0 18 18" aria-hidden="true"><path d="M6.6 5.2a2.4 2.4 0 0 1 4.8 0"/><rect x="5.4" y="5.2" width="7.2" height="9.3" rx="3.6"/><path d="M9 8v6.5M5.4 8.4 2.8 7M5.4 10.6H2.4M5.6 12.8 3 14.4M12.6 8.4 15.2 7M12.6 10.6h3M12.4 12.8 15 14.4M6.8 3.4 5.8 2.2M11.2 3.4l1-1.2"/></svg><span class="label">Bug Report</span></button>
@@ -485,7 +491,7 @@ const viewKey = (target = view) => target.kind === "agent" ? `${target.kind}:${t
 function viewTitle(target = view) {
   if (target.kind === "inbox") return "Your inbox";
   if (target.kind === "boards") return "Work";
-  if (target.kind === "charter") return "Company charter";
+  if (target.kind === "charter") return "Culture and charter";
   if (target.kind === "phone") return "Connect a phone";
   if (target.kind === "settings") return "AI Settings";
   return agentById(target.id)?.name || "Conversation";
@@ -1510,6 +1516,10 @@ function renderTalk() {
   // Only what changed is replaced, so a selection or an open list stays.
   let place = box.firstChild;
   const items = conversation();
+  if (page.id === "ceo" && page.verified && !items.length && !(page.d.talk || []).length) {
+    const html = cultureStart();
+    if (html) items.push({ key: "culture", cls: "cultureStart", html });
+  }
   const visibleWork = new Set(items.filter(item => item.key.startsWith("work-")).map(item => item.key));
   for (const key of opened) if (key.startsWith("work-") && !visibleWork.has(key)) opened.delete(key);
   for (const item of items) {
@@ -2566,10 +2576,59 @@ async function renderInbox(foreground = false) {
     };
   }
 }
+// The company's culture: one of the ready-made ones, or the owner's own words. A new company
+// also chooses it in its first, empty conversation with the CEO.
+const culture = { d: null, loading: false, saving: false, error: "" };
+const cultureCards = () => `<div class="cultures" role="group" aria-label="Company culture">${culture.d.presets.map((p) =>
+  `<button type="button" class="culture" data-culture="${esc(p.id)}" aria-pressed="${culture.d.chosen && culture.d.preset === p.id}"${culture.saving ? " disabled" : ""}><b>${esc(p.name)}</b><span>${esc(p.tagline)}</span></button>`).join("")}</div>`;
+function cultureStart() {
+  if (!culture.d) {
+    if (!culture.loading && !culture.error) {
+      culture.loading = true;
+      readView("/api/culture").then((d) => { culture.d = d; }, (e) => { culture.error = e.message; })
+        .finally(() => { culture.loading = false; if (page.id === "ceo") renderTalk(); });
+    }
+    return "";
+  }
+  return `<div class="infoState" style="max-width:none"><b>What kind of company is this?</b><span>Pick a culture. Every agent reads it at the start of its work, and you can change it at any time under Culture.</span></div><div style="margin-top:10px">${cultureCards()}</div><p class="muted" role="status">${culture.error ? esc(culture.error) : culture.d.chosen ? `${esc(culture.d.name)} it is. Now tell the CEO what you want to build.` : "Without a choice it is Ship it. Then tell the CEO what you want to build."}</p>`;
+}
+async function saveCulture(body) {
+  if (culture.saving) return false;
+  culture.saving = true; culture.error = "";
+  paintCulture();
+  try { culture.d = await api("/api/culture", body); return true; }
+  catch (e) { culture.error = e.message; return false; }
+  finally { culture.saving = false; paintCulture(); }
+}
+function paintCulture() {
+  if (view.kind === "agent") { if (page.id === "ceo") renderTalk(); return; }
+  const box = document.getElementById("cultureBox");
+  if (!box || !culture.d) return;
+  const focused = document.activeElement?.dataset?.culture;
+  setHtml(box, `${cultureCards()}<p class="cultureText"><b>${esc(culture.d.name)}</b>\n${esc(culture.d.text)}</p><p role="status">${esc(culture.error || (culture.saving ? "Saving…" : ""))}</p>`);
+  if (focused) box.querySelector(`[data-culture="${CSS.escape(focused)}"]`)?.focus({ preventScroll: true });
+}
+document.addEventListener("click", (e) => {
+  const pick = e.target.closest?.("[data-culture]");
+  if (pick) saveCulture({ preset: pick.dataset.culture });
+});
 async function renderCharter(foreground = false) {
-  const d = await readView("/api/charter", foreground);
+  const [d, c] = await Promise.all([readView("/api/charter", foreground), readView("/api/culture", foreground)]);
   if (view.kind !== "charter") return;
-  document.getElementById("detail").innerHTML = `<h2>Company charter</h2><div class="row">Agents read this whenever they start work.</div><h3>Charter</h3><textarea id="charter" style="min-height:320px">${esc(d.charter)}</textarea><div class="row" style="margin-top:6px"><button class="primary" id="saveBtn">Save</button><span id="status"></span></div>`;
+  culture.d = c; culture.error = "";
+  document.getElementById("detail").innerHTML = `<h2>Culture and charter</h2><div class="row">Every agent reads both whenever it starts work. No agent may add processes of its own: that is always in there.</div>
+    <h3>Company culture</h3><div id="cultureBox"></div>
+    <h3>Or in your own words</h3><textarea id="cultureOwn" aria-label="Your own culture" placeholder="How do you want your company to work?">${esc(c.preset ? "" : c.text)}</textarea><div class="row" style="margin-top:6px"><button id="cultureSave">Use my words</button><span id="cultureStatus" role="status"></span></div>
+    <h3>Charter</h3><textarea id="charter" aria-label="Company charter" style="min-height:320px">${esc(d.charter)}</textarea><div class="row" style="margin-top:6px"><button class="primary" id="saveBtn">Save charter</button><span id="status" role="status"></span></div>`;
+  paintCulture();
+  const own = document.getElementById("cultureOwn");
+  keepDraft(own, "culture");
+  document.getElementById("cultureSave").onclick = async () => {
+    const said = document.getElementById("cultureStatus"), text = own.value;
+    if (!text.trim()) { said.textContent = "Write something first."; return; }
+    if (await saveCulture({ text })) { delete drafts.culture; own.defaultValue = own.value; said.textContent = "Saved."; }
+    else said.textContent = "Not saved.";
+  };
   keepDraft(document.getElementById("charter"), "charter");
   document.getElementById("saveBtn").onclick = async () => {
     try { await api("/api/charter", { text: document.getElementById("charter").value }); delete drafts.charter; document.getElementById("status").textContent = "Saved."; }
