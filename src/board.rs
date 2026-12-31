@@ -160,6 +160,23 @@ pub fn check_mine(card: &Card, me: &str) -> Result<(), LastDbError> {
     ))
 }
 
+/// Whether a card on another board stands still until `agent` does something: `waiting_on`
+/// names it, by id or by its full name, with or without other words.
+fn waits_for(card: &Card, agent: &Agent) -> bool {
+    card.state == WAITING
+        && card.board != agent.id
+        && card.waiting_on.trim() != OWNER
+        && names_agent(&card.waiting_on, agent)
+}
+
+/// Whoever has the card, or whom it waits for, asks the owner the question that it waits on.
+pub fn check_may_ask(card: &Card, agent: &Agent) -> Result<(), LastDbError> {
+    if waits_for(card, agent) {
+        return Ok(());
+    }
+    check_mine(card, &agent.id)
+}
+
 /// Put a new card on its board, with the mail that belongs to it.
 pub async fn add(
     db: &LastDbClient,
@@ -467,6 +484,12 @@ fn names_an_end(card: &Card, agents: &[Agent], cards: &[Card], projects: &[Proje
         })
 }
 
+fn names_agent(text: &str, agent: &Agent) -> bool {
+    // A short name, such as "CEO", can be part of other words; its id is a word of its own.
+    tokens(text).any(|w| w == agent.id)
+        || (agent.name.chars().count() > 8 && text.contains(&agent.name))
+}
+
 /// The part of `names_an_end` that needs no read. Date-only waits use the current UTC day.
 fn names_present(text: &str, board: &str, agents: &[Agent]) -> bool {
     let today = format_rfc3339_millis(now_epoch_ms());
@@ -484,13 +507,9 @@ fn names_present(text: &str, board: &str, agents: &[Agent]) -> bool {
             .any(|(at, _)| text[at + mark.len()..].starts_with(|x: char| x.is_ascii_digit()))
     };
     text.trim() == OWNER
-        || agents.iter().any(|a| {
-            // A short name, such as "CEO", can be part of other words; its id is a word of its own.
-            a.state != LEFT
-                && a.id != board
-                && (tokens(text).any(|w| w == a.id)
-                    || (a.name.chars().count() > 8 && text.contains(&a.name)))
-        })
+        || agents
+            .iter()
+            .any(|a| a.state != LEFT && a.id != board && names_agent(text, a))
         || ["#", "/pull/", "/issues/"].into_iter().any(numbered)
         || tokens(text).any(is_day_to_come)
 }
@@ -900,6 +919,46 @@ pub async fn prompt(db: &LastDbClient, agent: &Agent, agents: &[Agent]) -> Strin
                 }
             ));
         }
+    }
+    out.push('\n');
+    out.push_str(&awaiting_me(db, agent, agents).await);
+    out
+}
+
+/// The cards on other boards that wait for this employee. Their own employees cannot end these
+/// waits, so without this list a wait that names somebody can last for ever.
+async fn awaiting_me(db: &LastDbClient, agent: &Agent, agents: &[Agent]) -> String {
+    const LINES: usize = 10;
+    let waiting = match cards(db, "state", &[(WAITING, None, None)]).await {
+        Ok(cards) => cards,
+        Err(e) => {
+            return format!(
+                "# Cards of others that wait for you\n(they could not be read: {})\n\n",
+                e.message
+            )
+        }
+    };
+    let mine: Vec<&Card> = waiting.iter().filter(|c| waits_for(c, agent)).collect();
+    if mine.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from(
+        "# Cards of others that wait for you\n\
+These stand still until you act. Settle each one now: do or decide what it needs, then tell its employee with `send`, who moves the card. When only the owner may decide it, no question about it is open, also when you asked or explained it before: a card whose question is with the owner waits for `owner` and is not in this list. Then use `ask_owner` with its id as `card`. When the owner already said no or not now, or the wait has no purpose any more, tell its employee to change or drop the card.\n",
+    );
+    for card in mine.iter().take(LINES) {
+        // The wait names this employee, so it has an end and needs no other record.
+        out.push_str(&format!(
+            "- {} (on the board of {})\n",
+            line(card, agents, &[], &[]),
+            card.board
+        ));
+    }
+    if mine.len() > LINES {
+        out.push_str(&format!(
+            "- and {} more: call `board` with `all`\n",
+            mine.len() - LINES
+        ));
     }
     out.push('\n');
     out
