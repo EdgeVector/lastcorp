@@ -4,7 +4,7 @@ A chat client for the owner: read and write the owner's conversations with the c
 
 The app is built for iPhone and iPad. On Apple Vision Pro it runs as the iPad app, so it opens in a wide iPad window with the chat list beside the conversation, not in a tall iPhone window. An app on Vision Pro cannot see the room, so there the first screen has no Scan the code: it offers Paste a code, for the code that Copy code on the Mac puts in the clipboard.
 
-The phone holds its own LastDB node, embedded through the [LastDB Swift SDK](https://github.com/EdgeVector/lastdb) (version 0.1.19 or later, via Swift Package Manager). It is a separate node from the Mac, with its own node key, and it fetches one database: the chat database, which it names `lastcorp-chat`.
+The phone holds its own LastDB node, embedded through the [LastDB Swift SDK](https://github.com/EdgeVector/lastdb) (version 0.2.0 or later, via Swift Package Manager). It is a separate node from the Mac, with its own node key, and it fetches one database: the chat database, which it names `lastcorp-chat`.
 
 ## Connect
 
@@ -74,7 +74,7 @@ The About sheet of a conversation shows how long the last scan took and how long
 
 ## Build
 
-CI resolves the LastDB Swift package and builds the app (`.github/workflows/ios.yml`), then keeps the simulator app as the artifact `lastcorp-ios-simulator`. No Rust toolchain is required locally or in CI: the SDK ships a prebuilt `LastDBFFI.xcframework`. The Xcode project asks for `https://github.com/EdgeVector/lastdb` 0.1.19 or a later 0.1 release; raise that minimum when the app needs a newer Swift SDK.
+CI resolves the LastDB Swift package and builds the app (`.github/workflows/ios.yml`), then keeps the simulator app as the artifact `lastcorp-ios-simulator`. No Rust toolchain is required locally or in CI: the SDK ships a prebuilt `LastDBFFI.xcframework`. The Xcode project asks for `https://github.com/EdgeVector/lastdb` 0.2.0 or a later 0.2 release; raise that minimum when the app needs a newer Swift SDK.
 
 ## TestFlight
 
