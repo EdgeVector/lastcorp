@@ -61,6 +61,7 @@ pub fn build_router(rt: Arc<Runtime>, port: u16) -> Router {
         .route("/api/owner/mail/read", post(owner_read))
         .route("/api/owner/mail/{id}/read", post(owner_read_one))
         .route("/api/charter", get(charter).post(set_charter))
+        .route("/api/culture", get(culture).post(set_culture))
         .route("/api/phone/connect", get(phone_status).post(phone_connect))
         .route("/api/phones", get(phones))
         .route("/api/phones/{side}/remove", post(phone_remove))
@@ -570,6 +571,36 @@ async fn set_charter(State(rt): App, Json(body): Json<CharterBody>) -> Response 
         .await
         .map(|_| ok(json!({"saved": true})))
         .unwrap_or_else(fail)
+}
+
+async fn culture(State(rt): App) -> Response {
+    crate::culture::read(&rt.db)
+        .await
+        .map(|c| ok(crate::culture::view(&c)))
+        .unwrap_or_else(fail)
+}
+
+/// A ready-made culture by its id, or the owner's own words.
+#[derive(Deserialize)]
+struct CultureBody {
+    preset: Option<String>,
+    text: Option<String>,
+}
+
+async fn set_culture(State(rt): App, Json(body): Json<CultureBody>) -> Response {
+    let saved = match (body.preset, body.text) {
+        (Some(id), None) => crate::culture::choose(&rt.db, &id).await,
+        (None, Some(text)) => crate::culture::set_text(&rt.db, &text).await,
+        _ => Err(company::error(
+            400,
+            "culture_invalid",
+            "Choose a culture or write your own",
+        )),
+    };
+    match saved {
+        Ok(()) => culture(State(rt)).await,
+        Err(e) => fail(e),
+    }
 }
 
 /// A new code that connects a phone. The answer holds the code, which is a secret: it goes

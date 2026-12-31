@@ -1234,6 +1234,7 @@ impl Runtime {
             "You are {name} (agent id `{id}`), an agent in a company that runs on LastDB. Your parent is {parent}. \
 Your desk, where you work, is the current directory.\n\n\
 # Company charter (from the owner)\n{charter}\n\n\
+{culture}\
 # {heading}\n{instructions}\n\n\
 {role}\
 {projects}\
@@ -1258,6 +1259,7 @@ Apps you can call with the `app` tool: {apps}.\n\
             name = agent.name,
             id = agent.id,
             heading = if agent.is_employee() { "Your responsibilities" } else { "Your job" },
+            culture = crate::culture::prompt(&self.db).await,
             role = role_guide(agent),
             projects = crate::project::prompt(&self.db, agent).await,
             board = crate::board::prompt(&self.db, agent, &agents).await,
