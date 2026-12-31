@@ -186,7 +186,31 @@ pub async fn add(
 
 /// Read, change and write one card, again when it changed meanwhile. `change` returns the other
 /// records that belong to the change: LastDB takes all of them or none.
-pub async fn update<F>(db: &LastDbClient, id: &str, mut change: F) -> Result<Card, LastDbError>
+pub async fn update<F>(db: &LastDbClient, id: &str, change: F) -> Result<Card, LastDbError>
+where
+    F: FnMut(&mut Card) -> Result<Vec<WriteItem>, LastDbError>,
+{
+    update_inner(db, id, change, false).await
+}
+
+/// Revalidate a resulting wait on every attempt, including updates to legacy waiting cards.
+pub async fn update_check_wait<F>(
+    db: &LastDbClient,
+    id: &str,
+    change: F,
+) -> Result<Card, LastDbError>
+where
+    F: FnMut(&mut Card) -> Result<Vec<WriteItem>, LastDbError>,
+{
+    update_inner(db, id, change, true).await
+}
+
+async fn update_inner<F>(
+    db: &LastDbClient,
+    id: &str,
+    mut change: F,
+    check_waiting: bool,
+) -> Result<Card, LastDbError>
 where
     F: FnMut(&mut Card) -> Result<Vec<WriteItem>, LastDbError>,
 {
@@ -201,6 +225,9 @@ where
                 "invalid_arguments",
                 format!("`waiting_on` has at most {WAITS_FOR} characters: an agent id, or who or what it waits for in plain words. Put the rest in `detail`"),
             ));
+        }
+        if check_waiting && card.state == WAITING {
+            check_wait(db, &card, &crate::company::list_agents(db).await?).await?;
         }
         if card.is_open() && !card.project.is_empty() && before != (true, card.project.clone()) {
             writes.push(crate::project::tie_card(db, &card.project, &card.board).await?);
@@ -421,31 +448,28 @@ fn tokens(text: &str) -> impl Iterator<Item = &str> {
     text.split(|x: char| !x.is_ascii_alphanumeric() && x != '-')
 }
 
-/// True when `text` names somebody or something that can end the wait of a card on `board`: the
-/// owner, another agent who is here, a card or project, a pull request or issue, or a day that
-/// has not passed. Other words may stand beside it. Whether a card or project is still open
-/// takes a read: `check_wait` does that when the wait is written.
-fn names_an_end(text: &str, board: &str, card_id: &str, agents: &[Agent]) -> bool {
-    let is_record = |w: &str| {
-        w.len() == 10
-            && (w.starts_with("c-") || w.starts_with("p-"))
-            && w[2..].bytes().all(|b| b.is_ascii_hexdigit())
-            && w != card_id
-    };
-    names_present(text, board, agents) || tokens(text).any(is_record)
+/// Whether the named end is present, including currently open card and project records.
+fn names_an_end(card: &Card, agents: &[Agent], cards: &[Card], projects: &[Project]) -> bool {
+    names_present(&card.waiting_on, &card.board, agents)
+        || tokens(&card.waiting_on).any(|id| {
+            cards
+                .iter()
+                .any(|c| c.card_id == id && c.card_id != card.card_id && c.is_open())
+                || projects.iter().any(|p| p.project_id == id && p.is_open())
+        })
 }
 
-/// The part of `names_an_end` that needs no read.
+/// The part of `names_an_end` that needs no read. Date-only waits use the current UTC day.
 fn names_present(text: &str, board: &str, agents: &[Agent]) -> bool {
     let today = format_rfc3339_millis(now_epoch_ms());
     let is_day_to_come = |w: &str| {
-        w.get(..10).is_some_and(|day| {
-            let shape = |(i, b): (usize, u8)| match i {
+        w.len() == 10
+            && w.bytes().enumerate().all(|(i, b)| match i {
                 4 | 7 => b == b'-',
                 _ => b.is_ascii_digit(),
-            };
-            day.bytes().enumerate().all(shape) && day >= &today[..10]
-        })
+            })
+            && w >= &today[..10]
+            && parse_rfc3339_millis(&format!("{w}T00:00:00.000Z")).is_some()
     };
     let numbered = |mark: &str| {
         text.match_indices(mark)
@@ -463,7 +487,7 @@ fn names_present(text: &str, board: &str, agents: &[Agent]) -> bool {
         || tokens(text).any(is_day_to_come)
 }
 
-/// Refuse a wait that nobody will end. `card` already has the new `waiting_on`.
+/// Check a wait against the records read now. Dependencies may change before the card write.
 pub async fn check_wait(
     db: &LastDbClient,
     card: &Card,
@@ -473,17 +497,13 @@ pub async fn check_wait(
         return Ok(());
     }
     let (cards, projects) = awaited(db, std::slice::from_ref(card)).await?;
-    if cards
-        .iter()
-        .any(|c| c.is_open() && c.card_id != card.card_id)
-        || projects.iter().any(Project::is_open)
-    {
+    if names_an_end(card, agents, &cards, &projects) {
         return Ok(());
     }
     Err(error(
         400,
         "nobody_ends_this_wait",
-        format!("`waiting_on` names nobody who will end this wait, so nobody will. Name one, with a few plain words beside it if they help: another agent's id, the id of an open card or project, a pull request (#123), or a day such as 2026-12-31 on which you look again. {SETTLE_A_WAIT}"),
+        format!("`waiting_on` does not name a recognized end in the records just read. This check is a snapshot; dependencies can change. Name another agent's id, the id of an open card or project, a pull request (#123), or a UTC day such as 2026-12-31 on which you look again (today or later in UTC); a few plain words may accompany these. For an owner decision, use `owner` alone and put the explanation in `detail`. {SETTLE_A_WAIT}"),
     ))
 }
 
@@ -650,6 +670,20 @@ pub fn view(card: &Card, agents: &[Agent]) -> Value {
     v
 }
 
+/// Include dependency validity when the awaited records have been read.
+pub fn view_with_wait(
+    card: &Card,
+    agents: &[Agent],
+    cards: &[Card],
+    projects: &[Project],
+) -> Value {
+    let mut v = view(card, agents);
+    if card.state == WAITING {
+        v["nobody_ends_wait"] = json!(!names_an_end(card, agents, cards, projects));
+    }
+    v
+}
+
 pub fn first_line(text: &str, max: usize) -> String {
     let line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
     line.trim().chars().take(max).collect()
@@ -673,12 +707,12 @@ fn by_name(who: &str) -> &str {
 }
 
 /// A card on one line: for an agent's turn and for the terminal.
-pub fn line(card: &Card, agents: &[Agent]) -> String {
+pub fn line(card: &Card, agents: &[Agent], cards: &[Card], projects: &[Project]) -> String {
     let mut out = format!("{} [{}] {}", card.card_id, card.state, card.title);
     if card.state == WAITING {
         out.push_str(&format!("; waits for {}", by_name(&card.waiting_on)));
-        if !names_an_end(&card.waiting_on, &card.board, &card.card_id, agents) {
-            out.push_str("; NOBODY NAMED ENDS THIS WAIT");
+        if !names_an_end(card, agents, cards, projects) {
+            out.push_str("; NO RECOGNIZED END IN THE RECORDS READ");
         }
     }
     let w = work(card, agents);
@@ -747,6 +781,10 @@ pub async fn prompt(db: &LastDbClient, agent: &Agent, agents: &[Agent]) -> Strin
             )
         }
     };
+    let (awaited_cards, awaited_projects) = match awaited(db, &cards).await {
+        Ok(records) => records,
+        Err(e) => return format!("# Your board\n(waiting dependencies could not be read: {}; call `board` before acting on waits)\n\n", e.message),
+    };
     let (open, done): (Vec<&Card>, Vec<&Card>) = cards.iter().partition(|c| c.is_open());
     let mut out = String::from("# Your board\n");
     if open.is_empty() {
@@ -763,15 +801,18 @@ pub async fn prompt(db: &LastDbClient, agent: &Agent, agents: &[Agent]) -> Strin
             count(WAITING)
         ));
         let endless = |c: &&&Card| {
-            c.state == WAITING && !names_an_end(&c.waiting_on, &c.board, &c.card_id, agents)
+            c.state == WAITING && !names_an_end(c, agents, &awaited_cards, &awaited_projects)
         };
         let endless = open.iter().filter(endless).count();
         if endless > 0 {
-            out.push_str(&format!("{endless} of the waiting cards name nobody who will end the wait. Settle them before you report that you are blocked or rest: when somebody or something does end it, say who or what in `waiting_on`. {SETTLE_A_WAIT}\n"));
+            out.push_str(&format!("{endless} of the waiting cards have no recognized end in the records read. This is a snapshot; dependencies can change. Check and settle them before you report that you are blocked or rest: when somebody or something does end it, say who or what in `waiting_on`. {SETTLE_A_WAIT}\n"));
         }
     }
     for card in open.iter().take(LINES) {
-        out.push_str(&format!("- {}\n", line(card, agents)));
+        out.push_str(&format!(
+            "- {}\n",
+            line(card, agents, &awaited_cards, &awaited_projects)
+        ));
     }
     if open.len() > LINES {
         out.push_str(&format!(
@@ -782,7 +823,10 @@ pub async fn prompt(db: &LastDbClient, agent: &Agent, agents: &[Agent]) -> Strin
     if !done.is_empty() {
         out.push_str("Last finished:\n");
         for card in done {
-            out.push_str(&format!("- {}\n", line(card, agents)));
+            out.push_str(&format!(
+                "- {}\n",
+                line(card, agents, &awaited_cards, &awaited_projects)
+            ));
         }
     }
     out.push('\n');

@@ -320,8 +320,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 None => board::all(&db, board::DONE_ALL).await?,
             };
+            let (awaited_cards, awaited_projects) = board::awaited(&db, &cards).await?;
             if args.iter().any(|a| a == "--json") {
-                let views: Vec<Value> = cards.iter().map(|c| board::view(c, &agents)).collect();
+                let views: Vec<Value> = cards
+                    .iter()
+                    .map(|c| board::view_with_wait(c, &agents, &awaited_cards, &awaited_projects))
+                    .collect();
                 return print_json(json!({"cards": views}));
             }
             if cards.is_empty() {
@@ -334,7 +338,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 println!("{} ({})", a.name, a.id);
                 for card in mine {
-                    println!("  {}", board::line(card, &agents));
+                    println!(
+                        "  {}",
+                        board::line(card, &agents, &awaited_cards, &awaited_projects)
+                    );
                 }
             }
             Ok(())

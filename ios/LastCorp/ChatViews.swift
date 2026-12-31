@@ -570,6 +570,9 @@ private struct EmployeeBoardSnapshot: View {
                         if !string(item, "waiting_on").isEmpty {
                             Text("Waiting for: " + string(item, "waiting_on")).font(.subheadline)
                         }
+                        if case .bool(true) = item["nobody_ends_wait"] {
+                            Text("No recognized end in the records read").font(.subheadline.weight(.semibold))
+                        }
                         if !string(item, "done_when").isEmpty {
                             Text("Done when: " + string(item, "done_when")).font(.subheadline)
                         }

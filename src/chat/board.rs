@@ -146,7 +146,10 @@ impl Publisher {
                 .cloned(),
         );
         let (wait_cards, wait_projects) = board::awaited(&rt.db, &cards).await?;
-        let views: Vec<Value> = cards.iter().map(|c| board::view(c, &agents)).collect();
+        let views: Vec<Value> = cards
+            .iter()
+            .map(|c| board::view_with_wait(c, &agents, &wait_cards, &wait_projects))
+            .collect();
         let board_json = json!({"cards": views,
             "awaited": {"cards": wait_cards, "projects": wait_projects},
             "projects": project::views_with_progress(&projects, &done)})
