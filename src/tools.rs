@@ -39,7 +39,7 @@ pub const GUIDE: &str = "\
 - unwatch {id} : stop one watch.
 - headline {text} : your status line on the owner's phone: one plain sentence for the owner about what you are doing or last finished, at most 90 characters, with no code, hashes, revision ids or internal verdict words. Set it before you end a turn whenever that changed.\n\
 - rest {until?} : end your shift until mail arrives (or until the time, written like an alarm).
-- secretary {instructions?, interrupt_from?, max_hold?} : configure your secretary. Mail from the owner, your boss, alarms and watches always interrupts. Other mail is read by your secretary, a fast model, which interrupts you or queues the mail as high, normal or low by your instructions (plain words, for example \"interrupt me for build failures; progress reports can wait\"). interrupt_from lists agent ids whose mail always interrupts; max_hold (for example \"2m\", at most \"1h\") is how long queued mail may wait while you work (default 5m). No arguments: read the settings and recent decisions.
+- secretary {instructions?, interrupt_from?, max_hold?} : configure your secretary. Outside an owner-answer turn, the owner, urgent boss mail, alarms, watches and named senders interrupt at once. Depending on the installed version, other boss mail either interrupts at once or is sorted. Your secretary sorts other mail and may interrupt or queue it as high, normal or low according to your instructions (for example \"interrupt me for build failures; progress reports can wait\"). While answering the owner, only owner or boss mail can interrupt; other mail, alarms and watches wait without a hold limit. interrupt_from lists agent ids whose mail interrupts when eligible; max_hold (for example \"2m\", at most \"1h\") limits queued mail outside owner-answer turns (default 5m). No arguments: read the settings and recent decisions.
 - leave {result} : your job is done for good; your parent gets the result, which is your report: do not also send a separate message. Agents under you move to your parent. If more work may still come to you (review fixes, questions, a next round), send your result and rest instead; whoever started you can stop you when it is over.
 - stop {id} : stop an agent under you, and everyone under it. The open cards and projects of an employee go to its boss, also a project that waits for review.
 - charter {} : read the company charter.
@@ -910,7 +910,7 @@ pub async fn handle(
                 agent
             };
             Ok(json!({
-                "always_interrupt": "the owner, your boss, alarms and watches",
+                "always_interrupt": "Outside owner-answer turns: the owner, urgent boss mail, alarms, watches and named senders. Nonurgent boss mail may interrupt immediately or be sorted, depending on the installed version. While answering the owner, only owner or boss mail can interrupt; other mail, alarms and watches wait without a hold limit.",
                 "interrupt_from": agent.secretary.interrupt_from,
                 "max_hold_secs": agent.secretary.max_hold(),
                 "instructions": agent.secretary.instructions,
