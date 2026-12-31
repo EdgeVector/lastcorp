@@ -410,9 +410,23 @@ pub async fn handle(
                 "on_break": changed.on_break, "wake": changed.wake()});
             // What a break would leave lying.
             if changed.on_break {
-                reply["open_cards"] = json!(card_lines(db, &id).await?);
-                let open = project::one(db, &id, 0).await?;
-                reply["open_projects"] = json!(open.iter().map(project::line).collect::<Vec<_>>());
+                match card_lines(db, &id).await {
+                    Ok(cards) => reply["open_cards"] = json!(cards),
+                    Err(_) => {
+                        reply["open_cards_warning"] =
+                            json!("Board unavailable; open cards could not be listed.")
+                    }
+                }
+                match project::one(db, &id, 0).await {
+                    Ok(open) => {
+                        reply["open_projects"] =
+                            json!(open.iter().map(project::line).collect::<Vec<_>>());
+                    }
+                    Err(_) => {
+                        reply["open_projects_warning"] =
+                            json!("Projects unavailable; open projects could not be listed.")
+                    }
+                }
             }
             Ok(reply)
         }
