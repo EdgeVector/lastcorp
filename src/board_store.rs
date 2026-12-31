@@ -331,15 +331,25 @@ pub async fn adopt(db: &LastDbClient) -> Result<(), LastDbError> {
             .await?;
         }
     }
-    let strays = db
-        .read_range(
-            SCHEMA_AGENT_DOC,
-            company::COMPANY,
-            Some(STRAY_PREFIX),
-            None,
-            500,
-        )
-        .await?;
+    let mut strays = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let page = db
+            .read_range_page(
+                SCHEMA_AGENT_DOC,
+                company::COMPANY,
+                Some(STRAY_PREFIX),
+                None,
+                cursor.as_deref(),
+                100,
+            )
+            .await?;
+        strays.extend(page.records);
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            break;
+        }
+    }
     for row in strays {
         let slug = row.key.range.clone().unwrap_or_default();
         let body = row.record["body_markdown"].as_str().unwrap_or_default();
