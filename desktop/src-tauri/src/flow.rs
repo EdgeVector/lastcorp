@@ -9,6 +9,7 @@
 //! | The server runs, and Codex is missing or has no sign-in | Wait for **Sign in with ChatGPT** or **Not now** (`ai.rs`). After a sign-in the server starts again, so that LastCorp reads it. |
 
 use std::fs::{self, File};
+use std::io::Read;
 use std::net::TcpListener;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -563,13 +564,310 @@ fn free_port() -> Result<u16, String> {
         .map_err(|e| e.to_string())
 }
 
-fn answers(url: &str) -> bool {
-    ureq::AgentBuilder::new()
+fn lastcorp_answers(port: u16, url: &str) -> bool {
+    let agent = ureq::AgentBuilder::new()
         .timeout(ANSWER_WAIT)
-        .build()
+        .redirects(0)
+        .build();
+
+    let Ok(response) = agent.get(url).call() else {
+        return false;
+    };
+    if response.status() != 200 {
+        return false;
+    }
+    if !response
+        .header("x-frame-options")
+        .is_some_and(|v| v.eq_ignore_ascii_case("DENY"))
+    {
+        return false;
+    }
+    if !response
+        .header("content-type")
+        .is_some_and(|v| v.to_ascii_lowercase().starts_with("text/html"))
+    {
+        return false;
+    }
+    let mut bytes = Vec::with_capacity(8192);
+    if response
+        .into_reader()
+        .take(8192)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return false;
+    }
+    if !String::from_utf8_lossy(&bytes).contains("<title>LastCorp</title>") {
+        return false;
+    }
+
+    let Err(ureq::Error::Status(403, response)) = agent
         .get(url)
+        .set("Origin", "http://foreign.invalid")
         .call()
-        .is_ok()
+    else {
+        return false;
+    };
+    if !response
+        .header("x-frame-options")
+        .is_some_and(|v| v.eq_ignore_ascii_case("DENY"))
+    {
+        return false;
+    }
+    let Ok(val) =
+        serde_json::from_reader::<_, serde_json::Value>(response.into_reader().take(4096))
+    else {
+        return false;
+    };
+    let expected_url = format!("http://127.0.0.1:{port}/");
+    val["code"] == "foreign_request"
+        && val["error"]
+            .as_str()
+            .is_some_and(|e| e.contains(&expected_url))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ProcessBirth {
+    pid: u32,
+    start_tvsec: u64,
+    start_tvusec: u64,
+    pgid: u32,
+}
+
+enum ProcessProbe {
+    Gone,
+    Unverified,
+    Active(ProcessBirth, PathBuf),
+}
+
+#[cfg(target_os = "macos")]
+fn read_bsdinfo(raw_pid: libc::c_int, pid: u32) -> Result<libc::proc_bsdinfo, ProcessProbe> {
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    let returned = unsafe {
+        libc::proc_pidinfo(
+            raw_pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    if returned <= 0 {
+        if std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+            return Err(ProcessProbe::Gone);
+        }
+        return Err(ProcessProbe::Unverified);
+    }
+    if returned != size {
+        return Err(ProcessProbe::Unverified);
+    }
+    let info = unsafe { info.assume_init() };
+    let euid = unsafe { libc::geteuid() };
+    if info.pbi_pid != pid
+        || info.pbi_start_tvsec == 0
+        || info.pbi_start_tvusec >= 1_000_000
+        || info.pbi_uid != euid
+        || info.pbi_ruid != euid
+    {
+        return Err(ProcessProbe::Unverified);
+    }
+    Ok(info)
+}
+
+#[cfg(target_os = "macos")]
+fn process_birth_and_path(pid: u32) -> ProcessProbe {
+    use std::os::unix::ffi::OsStrExt;
+
+    let Ok(raw_pid) = libc::c_int::try_from(pid) else {
+        return ProcessProbe::Unverified;
+    };
+    if raw_pid <= 0 {
+        return ProcessProbe::Unverified;
+    }
+    let info = match read_bsdinfo(raw_pid, pid) {
+        Ok(info) => info,
+        Err(probe) => return probe,
+    };
+    let birth = ProcessBirth {
+        pid,
+        start_tvsec: info.pbi_start_tvsec,
+        start_tvusec: info.pbi_start_tvusec,
+        pgid: info.pbi_pgid,
+    };
+    let mut buf = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    let returned =
+        unsafe { libc::proc_pidpath(raw_pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+    if returned <= 0 {
+        if std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+            return ProcessProbe::Gone;
+        }
+        return ProcessProbe::Unverified;
+    }
+    let len = returned as usize;
+    if len > buf.len() {
+        return ProcessProbe::Unverified;
+    }
+    let Ok(canonical_exe) = Path::new(std::ffi::OsStr::from_bytes(&buf[..len])).canonicalize()
+    else {
+        return ProcessProbe::Unverified;
+    };
+    let after = match read_bsdinfo(raw_pid, pid) {
+        Ok(info) => info,
+        Err(probe) => return probe,
+    };
+    let after_birth = ProcessBirth {
+        pid,
+        start_tvsec: after.pbi_start_tvsec,
+        start_tvusec: after.pbi_start_tvusec,
+        pgid: after.pbi_pgid,
+    };
+    if after_birth != birth {
+        return ProcessProbe::Unverified;
+    }
+    ProcessProbe::Active(birth, canonical_exe)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn process_birth_and_path(_pid: u32) -> ProcessProbe {
+    ProcessProbe::Unverified
+}
+
+fn is_installed_lastcorp_binary(exe: &Path) -> bool {
+    if exe.file_name() != Some(std::ffi::OsStr::new(APP_COMMAND)) {
+        return false;
+    }
+    let Ok(app_dir) = tools::apps_root().map(|r| r.join(APP_ID)) else {
+        return false;
+    };
+    if app_dir
+        .join("current/source/dist")
+        .join(APP_COMMAND)
+        .canonicalize()
+        .ok()
+        .as_deref()
+        == Some(exe)
+    {
+        return true;
+    }
+    app_dir.canonicalize().ok().is_some_and(|canon_app| {
+        let data_dir = canon_app.join("data");
+        exe.starts_with(&canon_app)
+            && !exe.starts_with(&data_dir)
+            && data_dir
+                .canonicalize()
+                .ok()
+                .is_none_or(|canon_data| !exe.starts_with(canon_data))
+            && exe.ends_with(Path::new("source/dist").join(APP_COMMAND))
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ListenerState {
+    Waiting,
+    Owned(ProcessBirth),
+    Foreign,
+}
+
+fn inspect_port_listener(
+    port: u16,
+    mut accept_pid: impl FnMut(u32) -> Option<ProcessBirth>,
+) -> ListenerState {
+    let Ok(out) = Command::new("/usr/sbin/lsof")
+        .args(["-nP", &format!("-iTCP:{port}"), "-sTCP:LISTEN", "-Fpn"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return ListenerState::Foreign;
+    };
+    if out.stdout.is_empty() {
+        return if out.status.success() {
+            ListenerState::Foreign
+        } else {
+            ListenerState::Waiting
+        };
+    }
+    let ipv6_loopback = format!("[::1]:{port}");
+    let ipv4_loopback = format!("127.0.0.1:{port}");
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut current_pid: Option<u32> = None;
+    let mut current_birth: Option<Option<ProcessBirth>> = None;
+    let mut matched_birth: Option<ProcessBirth> = None;
+    let mut has_ipv4_loopback = false;
+    let mut saw_field = false;
+
+    for line in text.lines() {
+        if let Some(raw_pid) = line.strip_prefix('p') {
+            saw_field = true;
+            let Ok(pid) = raw_pid.parse::<u32>() else {
+                return ListenerState::Foreign;
+            };
+            current_pid = Some(pid);
+            current_birth = None;
+        } else if let Some(addr) = line.strip_prefix('n') {
+            saw_field = true;
+            if addr == ipv6_loopback {
+                continue;
+            }
+            let Some(pid) = current_pid else {
+                return ListenerState::Foreign;
+            };
+            let birth = match current_birth {
+                Some(cached) => cached,
+                None => {
+                    let evaluated = accept_pid(pid);
+                    current_birth = Some(evaluated);
+                    evaluated
+                }
+            };
+            let Some(birth) = birth else {
+                return ListenerState::Foreign;
+            };
+            if let Some(existing) = matched_birth {
+                if existing != birth {
+                    return ListenerState::Foreign;
+                }
+            } else {
+                matched_birth = Some(birth);
+            }
+            if addr == ipv4_loopback {
+                has_ipv4_loopback = true;
+            }
+        }
+    }
+
+    if !saw_field {
+        return ListenerState::Foreign;
+    }
+    match (has_ipv4_loopback, matched_birth) {
+        (true, Some(birth)) => ListenerState::Owned(birth),
+        (false, None) => ListenerState::Waiting,
+        _ => ListenerState::Foreign,
+    }
+}
+
+fn port_listener_for_group(port: u16, group: u32) -> ListenerState {
+    inspect_port_listener(port, |pid| match process_birth_and_path(pid) {
+        ProcessProbe::Active(birth, exe)
+            if birth.pgid == group && is_installed_lastcorp_binary(&exe) =>
+        {
+            Some(birth)
+        }
+        _ => None,
+    })
+}
+
+fn port_listener_matches_birth(port: u16, expected: ProcessBirth) -> bool {
+    inspect_port_listener(port, |pid| {
+        if pid != expected.pid {
+            return None;
+        }
+        match process_birth_and_path(pid) {
+            ProcessProbe::Active(birth, _) if birth == expected => Some(birth),
+            _ => None,
+        }
+    }) == ListenerState::Owned(expected)
 }
 
 fn log_tail(path: &Path) -> String {
@@ -591,15 +889,46 @@ fn refusing_server(log: &Path) -> Option<u32> {
         .ok()
 }
 
-fn alive(pid: u32) -> bool {
-    Command::new("/bin/kill")
-        .args(["-0", &pid.to_string()])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false)
+enum AttachedProbe {
+    Gone,
+    Unverified,
+    Verified(ProcessBirth),
+}
+
+fn verify_attached_lastcorp(pid: u32) -> AttachedProbe {
+    let (birth, exe) = match process_birth_and_path(pid) {
+        ProcessProbe::Gone => return AttachedProbe::Gone,
+        ProcessProbe::Unverified => return AttachedProbe::Unverified,
+        ProcessProbe::Active(birth, exe) => (birth, exe),
+    };
+    if is_installed_lastcorp_binary(&exe) {
+        return AttachedProbe::Verified(birth);
+    }
+    if exe.file_name() == Some(std::ffi::OsStr::new(APP_COMMAND))
+        && crate::screen_control::signed_lastcorp_process(pid)
+    {
+        return match process_birth_and_path(pid) {
+            ProcessProbe::Active(after, _) if after == birth => AttachedProbe::Verified(birth),
+            ProcessProbe::Gone => AttachedProbe::Gone,
+            _ => AttachedProbe::Unverified,
+        };
+    }
+    AttachedProbe::Unverified
+}
+
+enum BirthState {
+    Same,
+    Gone,
+    Unverified,
+}
+
+fn process_still_matches(expected: ProcessBirth) -> BirthState {
+    match process_birth_and_path(expected.pid) {
+        ProcessProbe::Gone => BirthState::Gone,
+        ProcessProbe::Active(birth, _) if birth == expected => BirthState::Same,
+        ProcessProbe::Active(_, _) => BirthState::Gone,
+        ProcessProbe::Unverified => BirthState::Unverified,
+    }
 }
 
 /// What became of the LastCorp server that refused ours.
@@ -610,19 +939,33 @@ enum Other {
     Gone,
     /// It runs and did not answer in time.
     Silent,
+    /// The PID in `lastcorp-serve.pid` is not a verified LastCorp server.
+    Unverified,
 }
 
 /// Waits for the server `pid` to answer, for as long as a server of our own gets to start.
 ///
 /// The other server may be starting, or the Mac may be busy, so one look is not enough.
 fn other_server(pid: u32) -> Other {
+    let birth = match verify_attached_lastcorp(pid) {
+        AttachedProbe::Gone => return Other::Gone,
+        AttachedProbe::Unverified => return Other::Unverified,
+        AttachedProbe::Verified(birth) => birth,
+    };
     let started = Instant::now();
     loop {
-        if let Some((port, url)) = serving(pid) {
+        match process_still_matches(birth) {
+            BirthState::Same => {}
+            BirthState::Gone => return Other::Gone,
+            BirthState::Unverified => return Other::Unverified,
+        }
+        if let Some((port, url)) = serving(birth) {
             return Other::Serving(port, url);
         }
-        if !alive(pid) {
-            return Other::Gone;
+        match process_still_matches(birth) {
+            BirthState::Same => {}
+            BirthState::Gone => return Other::Gone,
+            BirthState::Unverified => return Other::Unverified,
         }
         if started.elapsed() > SERVE_WAIT {
             return Other::Silent;
@@ -631,10 +974,10 @@ fn other_server(pid: u32) -> Other {
     }
 }
 
-/// The local port that the process listens on, and that answers.
-fn serving(pid: u32) -> Option<(u16, String)> {
+/// The local port that the verified process exclusively listens on, and that answers as LastCorp.
+fn serving(birth: ProcessBirth) -> Option<(u16, String)> {
     let out = Command::new("/usr/sbin/lsof")
-        .args(["-nP", "-a", "-p", &pid.to_string()])
+        .args(["-nP", "-a", "-p", &birth.pid.to_string()])
         .args(["-iTCP", "-sTCP:LISTEN", "-Fn"])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -645,7 +988,11 @@ fn serving(pid: u32) -> Option<(u16, String)> {
         .filter_map(|line| line.strip_prefix("n127.0.0.1:"))
         .filter_map(|port| port.parse::<u16>().ok())
         .map(|port| (port, format!("http://127.0.0.1:{port}/")))
-        .find(|(_, url)| answers(url))
+        .find(|(port, url)| {
+            port_listener_matches_birth(*port, birth)
+                && lastcorp_answers(*port, url)
+                && port_listener_matches_birth(*port, birth)
+        })
 }
 
 fn start_company(app: &AppHandle, cli: &Path) -> Result<(), String> {
@@ -683,6 +1030,7 @@ fn start_company_once(app: &AppHandle, cli: &Path, again: bool) -> Result<(), St
         .process_group(0)
         .spawn()
         .map_err(|e| format!("could not start LastCorp: {e}"))?;
+    let group = child.id();
     // Hand the child over before waiting for it, so that quitting during the wait stops it.
     let shared = app.state::<Shared>();
     shared
@@ -736,10 +1084,30 @@ fn start_company_once(app: &AppHandle, cli: &Path, again: bool) -> Result<(), St
                     "LastCorp already runs as process {pid}, and it did not answer in {} seconds.",
                     SERVE_WAIT.as_secs()
                 )),
+                Other::Unverified => Err(format!(
+                    "LastCorp could not start because process {pid} in lastcorp-serve.pid is not a verified LastCorp server."
+                )),
             };
         }
-        if answers(&url) {
-            break;
+        match port_listener_for_group(port, group) {
+            ListenerState::Waiting => {}
+            ListenerState::Foreign => {
+                stop_company(app);
+                if again {
+                    return start_company_once(app, cli, false);
+                }
+                return Err(format!(
+                    "Another local program took port {port} while LastCorp was starting. Try again."
+                ));
+            }
+            ListenerState::Owned(birth) => {
+                if lastcorp_answers(port, &url) && port_listener_matches_birth(port, birth) && {
+                    let mut inner = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    matches!(inner.company.as_mut().map(|c| c.try_wait()), Some(Ok(None)))
+                } {
+                    break;
+                }
+            }
         }
         if started.elapsed() > SERVE_WAIT {
             stop_company(app);

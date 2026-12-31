@@ -167,7 +167,7 @@ fn fetch_bun(scratch: &Path, target: &Path) -> Result<(), String> {
 
 /// Where LastDB keeps installed apps. LastCorp reads the same two variables
 /// (`lastdb_apps_root` in `src/config_env.rs` of this repository).
-fn apps_root() -> Result<PathBuf, String> {
+pub(crate) fn apps_root() -> Result<PathBuf, String> {
     let set = |name: &str| {
         std::env::var(name)
             .ok()
