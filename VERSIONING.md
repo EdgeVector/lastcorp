@@ -440,3 +440,9 @@ A pinned Codex model that OpenAI has retired no longer stops every Codex turn. W
 - Other pull requests hold their files as before, and the ones opened in this company now name the agent they belong to. Whose it is comes from the hidden line that `github_open_pr` writes, read from the first description as `github_close_pr` does, so a later edit changes nothing; without that line, or when GitHub does not answer, a pull request counts as someone else's.
 - The iOS update workflow reads versioned Swift package pins.
 - No schema, key, stored data format, access grant or dependency changes.
+
+## 0.24.12
+
+- The desktop screen-control broker bounds each request frame's header and body by one deadline (five seconds or the remaining lease, whichever is shorter), and each reply by two seconds or the remaining lease. Socket I/O checks for shutdown while waiting. Cancellation or expiry observed before dispatch prevents the request; a cancellation racing dispatch can still leave an action in progress, and a lost reply can leave its outcome uncertain. These bounds do not cover signature verification, native actions, presentation or lease cleanup.
+- GitHub issue creation makes one attempt with the preferred labels instead of retrying with fewer labels after a failed or interrupted request, which could create a duplicate. A failure can still leave the outcome unknown; a label refusal is no longer retried without those labels.
+- The screen-control wire format and signed-peer requirements are unchanged. Source compatibility does not establish signed runtime interoperability. No schema, key, stored data format, access grant, SDK or dependency changes; existing records are not migrated or rewritten.

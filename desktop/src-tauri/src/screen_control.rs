@@ -242,6 +242,8 @@ mod platform {
     const MAX_LEASE: Duration = Duration::from_secs(10);
     const MAX_COMPLETED_RECEIPTS: usize = 64;
     const IDLE_READ: Duration = Duration::from_secs(5);
+    const REPLY_WRITE: Duration = Duration::from_secs(2);
+    const IO_POLL: Duration = Duration::from_millis(100);
     const PROVIDER_REQUIREMENT: &str = "identifier \"com.edgevector.lastcorp\" and anchor apple generic and certificate leaf[subject.OU] = \"AMF33YZX7Z\"";
     const DESKTOP_REQUIREMENT: &str = "identifier \"com.edgevector.lastcorp.desktop\" and anchor apple generic and certificate leaf[subject.OU] = \"AMF33YZX7Z\"";
 
@@ -814,8 +816,8 @@ mod platform {
         }
 
         fn shutdown(&mut self) {
-            self.shared.stop();
             self.shutdown.store(true, Ordering::SeqCst);
+            self.shared.stop();
             let _ = UnixStream::connect(&self.socket);
             if let Some(thread) = self.thread.take() {
                 let _ = thread.join();
@@ -907,7 +909,7 @@ mod platform {
                     if run_shutdown.load(Ordering::SeqCst) {
                         break;
                     }
-                    let _ = connection(stream, &run_auth, run_shared.clone());
+                    let _ = connection(stream, &run_auth, run_shared.clone(), &run_shutdown);
                 }
                 run_shared.stop();
             })
@@ -936,26 +938,33 @@ mod platform {
         }
     }
 
-    fn connection(mut stream: UnixStream, auth: &str, shared: Arc<Shared>) -> Result<(), String> {
+    fn connection(
+        mut stream: UnixStream,
+        auth: &str,
+        shared: Arc<Shared>,
+        shutdown: &AtomicBool,
+    ) -> Result<(), String> {
         owner_peer(&stream)?;
         let pid = peer_pid(&stream)?;
         signed_process(pid, PROVIDER_REQUIREMENT)?;
         let mut lease = ConnectionLease { shared, key: None };
         loop {
-            let timeout = match lease.key.as_ref() {
-                Some((id, generation)) => lease
-                    .shared
-                    .deadline(id, *generation)
-                    .ok_or("Screen-control lease is no longer admitted")?
-                    .checked_duration_since(Instant::now())
-                    .ok_or("Screen-control lease expired")?
-                    .min(IDLE_READ),
-                None => IDLE_READ,
+            let lease_deadline = match lease.key.as_ref() {
+                Some((id, generation)) => Some(
+                    lease
+                        .shared
+                        .deadline(id, *generation)
+                        .ok_or("Screen-control lease is no longer admitted")?,
+                ),
+                None => None,
             };
-            stream
-                .set_read_timeout(Some(timeout.max(Duration::from_millis(1))))
-                .map_err(|_| "Cannot bound screen-control read")?;
-            let request = read_frame::<Request>(&mut stream)?;
+            let frame_deadline = lease_deadline
+                .map(|deadline| deadline.min(Instant::now() + IDLE_READ))
+                .unwrap_or_else(|| Instant::now() + IDLE_READ);
+            let request = read_frame::<Request>(&mut stream, frame_deadline, shutdown)?;
+            // Cancellation or expiry observed here prevents dispatch.
+            // Once dispatched, a lost reply leaves its outcome uncertain.
+            io_timeout(frame_deadline, shutdown)?;
             if let Some((id, generation)) = lease.key.as_ref() {
                 let deadline = lease
                     .shared
@@ -971,6 +980,7 @@ mod platform {
             }
             let mut reply_receipt = String::new();
             let mut reply_status = String::new();
+            let mut reply_lease_deadline = lease_deadline;
             let result = match request {
                 Request::Acquire {
                     lease_id,
@@ -982,7 +992,8 @@ mod platform {
                         expires_at_unix_ms,
                         generation: 0,
                     };
-                    lease.shared.acquire(&notice).map(|(_, generation)| {
+                    lease.shared.acquire(&notice).map(|(deadline, generation)| {
+                        reply_lease_deadline = Some(deadline);
                         lease.key = Some((lease_id, generation));
                     })
                 }
@@ -1015,6 +1026,9 @@ mod platform {
                 }
                 _ => Err("Screen-control request does not match its connection lease".into()),
             };
+            let reply_deadline = reply_lease_deadline
+                .map(|deadline| deadline.min(Instant::now() + REPLY_WRITE))
+                .unwrap_or_else(|| Instant::now() + REPLY_WRITE);
             match result {
                 Ok(()) => write_frame(
                     &mut stream,
@@ -1024,6 +1038,8 @@ mod platform {
                         receipt: reply_receipt,
                         status: reply_status,
                     },
+                    reply_deadline,
+                    shutdown,
                 )?,
                 Err(error) => {
                     let _ = write_frame(
@@ -1034,6 +1050,8 @@ mod platform {
                             receipt: reply_receipt,
                             status: reply_status,
                         },
+                        reply_deadline,
+                        shutdown,
                     );
                     return Err(error);
                 }
@@ -1125,35 +1143,106 @@ mod platform {
         serde_json::from_reader(file).map_err(|_| "Screen-control state is invalid".into())
     }
 
-    fn read_frame<T: for<'de> Deserialize<'de>>(stream: &mut UnixStream) -> Result<T, String> {
-        let mut length = [0u8; 4];
-        stream.read_exact(&mut length).map_err(|error| {
-            if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) {
-                "Screen-control lease expired or became idle".to_string()
-            } else {
-                "Screen-control connection ended".to_string()
+    // Polling lets shutdown interrupt stalled socket I/O. This does not bound
+    // signature verification, native actions, presentation, or lease cleanup.
+    fn io_timeout(deadline: Instant, shutdown: &AtomicBool) -> Result<Duration, String> {
+        if shutdown.load(Ordering::SeqCst) {
+            return Err("Screen-control broker is stopping".into());
+        }
+        deadline
+            .checked_duration_since(Instant::now())
+            .filter(|remaining| !remaining.is_zero())
+            .map(|remaining| remaining.min(IO_POLL))
+            .ok_or_else(|| "Screen-control I/O deadline expired".into())
+    }
+
+    fn read_bytes(
+        stream: &mut UnixStream,
+        mut bytes: &mut [u8],
+        deadline: Instant,
+        shutdown: &AtomicBool,
+    ) -> Result<(), String> {
+        while !bytes.is_empty() {
+            stream
+                .set_read_timeout(Some(io_timeout(deadline, shutdown)?))
+                .map_err(|_| "Cannot bound screen-control read")?;
+            match stream.read(bytes) {
+                Ok(0) => return Err("Screen-control connection ended".into()),
+                Ok(count) => bytes = &mut bytes[count..],
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        ErrorKind::Interrupted | ErrorKind::WouldBlock | ErrorKind::TimedOut
+                    ) =>
+                {
+                    continue
+                }
+                Err(_) => return Err("Screen-control connection ended".into()),
             }
-        })?;
+        }
+        Ok(())
+    }
+
+    fn read_frame<T: for<'de> Deserialize<'de>>(
+        stream: &mut UnixStream,
+        deadline: Instant,
+        shutdown: &AtomicBool,
+    ) -> Result<T, String> {
+        let mut length = [0u8; 4];
+        read_bytes(stream, &mut length, deadline, shutdown)?;
         let length = u32::from_be_bytes(length) as usize;
         if length == 0 || length > WIRE_LIMIT {
             return Err("Screen-control request exceeds its bound".into());
         }
         let mut bytes = vec![0; length];
-        stream
-            .read_exact(&mut bytes)
-            .map_err(|_| "Screen-control connection ended")?;
+        read_bytes(stream, &mut bytes, deadline, shutdown)?;
         serde_json::from_slice(&bytes).map_err(|_| "Screen-control request is invalid".into())
     }
 
-    fn write_frame<T: Serialize>(stream: &mut UnixStream, value: &T) -> Result<(), String> {
+    fn write_bytes(
+        stream: &mut UnixStream,
+        mut bytes: &[u8],
+        deadline: Instant,
+        shutdown: &AtomicBool,
+    ) -> Result<(), String> {
+        while !bytes.is_empty() {
+            stream
+                .set_write_timeout(Some(io_timeout(deadline, shutdown)?))
+                .map_err(|_| "Cannot bound screen-control write")?;
+            match stream.write(bytes) {
+                Ok(0) => return Err("Screen-control connection ended".into()),
+                Ok(count) => bytes = &bytes[count..],
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        ErrorKind::Interrupted | ErrorKind::WouldBlock | ErrorKind::TimedOut
+                    ) =>
+                {
+                    continue
+                }
+                Err(_) => return Err("Screen-control connection ended".into()),
+            }
+        }
+        Ok(())
+    }
+
+    fn write_frame<T: Serialize>(
+        stream: &mut UnixStream,
+        value: &T,
+        deadline: Instant,
+        shutdown: &AtomicBool,
+    ) -> Result<(), String> {
         let bytes = serde_json::to_vec(value).map_err(|_| "Cannot encode screen-control reply")?;
         if bytes.is_empty() || bytes.len() > WIRE_LIMIT {
             return Err("Screen-control reply exceeds its bound".into());
         }
-        stream
-            .write_all(&(bytes.len() as u32).to_be_bytes())
-            .and_then(|_| stream.write_all(&bytes))
-            .map_err(|_| "Screen-control connection ended".into())
+        write_bytes(
+            stream,
+            &(bytes.len() as u32).to_be_bytes(),
+            deadline,
+            shutdown,
+        )?;
+        write_bytes(stream, &bytes, deadline, shutdown)
     }
 
     fn constant_time_equal(left: &[u8], right: &[u8]) -> bool {
