@@ -2361,7 +2361,11 @@ function bindWork(box) {
       if (boardReplies.get(id) !== state) { releaseSubmitFocus(submittedFocus); return; }
       state.sending = false;
       state.error = failure;
-      if (failure) drafts[key] = state.text = restoreDraft(submitted, state.text);
+      if (failure) {
+        drafts[key] = state.text = restoreDraft(submitted, state.text);
+        const chat = document.getElementById("write");
+        if (chat?.dataset.draftKey === key) chat.querySelector("textarea").value = state.text;
+      }
       state.sent = failure ? "" : "Sent. You can keep talking here.";
       paintBoardReplyState(context, state);
       connectChatComposer(context.board);
