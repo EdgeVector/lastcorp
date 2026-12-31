@@ -60,6 +60,10 @@ final class PhoneSession: @unchecked Sendable {
 
     private let core = CoreThread()
     private var db: LastDB?
+    /// How far this phone has read each database's change list. Used on the core thread only.
+    private var heard: [String: (list: String, through: UInt64)] = [:]
+    /// Changes read by a sync that then failed. The next call reports them.
+    private var owed = false
 
     static func environment(_ name: String) -> String? {
         let value = ProcessInfo.processInfo.environment[name]?
@@ -228,12 +232,31 @@ final class PhoneSession: @unchecked Sendable {
         }
     }
 
-    /// One sync turn. Returns whether any database's turn ran, so its records may have changed.
+    /// Send what this phone wrote and read what others wrote. Returns whether any record on
+    /// this phone changed since the last call. A phone still waiting for its grant is not an
+    /// error here: `role` tells.
     func syncTick() async throws -> Bool {
         try await core.run { [self] in
             let db = try opened()
-            let changed = try Self.redacted { try db.syncChanged() }
-            return !changed.isEmpty
+            // One turn for each database: a chat send waits behind this call.
+            let report = try Self.redacted { try db.sync(budget: .zero) }
+            for database in try Self.redacted({ try db.listDatabases() }) {
+                let news = try Self.redacted {
+                    try db.changes(database: database.id, after: heard[database.id]?.through ?? 0)
+                }
+                if heard[database.id]?.list != news.id || news.gap || !news.changes.isEmpty { owed = true }
+                heard[database.id] = (news.id, news.head)
+            }
+            for database in report.databases {
+                switch database.outcome {
+                case .ok, .noAccess, .paymentRequired: continue
+                case .offline: throw PhoneError("Offline. What you write is sent when this phone is online again.")
+                case .linkOutdated: throw PhoneError("The chat database moved. On your Mac, choose Connect a phone, then scan the new code.")
+                case .failed: throw PhoneError(PhoneSession.redact(database.reason ?? "The sync failed."))
+                }
+            }
+            defer { owed = false }
+            return owed
         }
     }
 
