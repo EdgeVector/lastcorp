@@ -121,8 +121,13 @@ pub async fn ask_owner(
         }
         let checked = text(args, "checked", 3000)?;
         let card = args["card"].as_str().map(str::trim).unwrap_or("");
+        let agents = rt.roster_snapshot().await?;
+        let asker = agents
+            .iter()
+            .find(|a| a.id == me)
+            .ok_or_else(|| error(404, "agent_not_found", "The asking agent is not here"))?;
         if !card.is_empty() {
-            board::check_mine(&board::get(&rt.db, card).await?, me)?;
+            board::check_may_ask(&board::get(&rt.db, card).await?, asker)?;
         }
         let lookup = lookups.remove(id).expect("checked above");
         drop(lookups);
@@ -153,7 +158,7 @@ pub async fn ask_owner(
         } else {
             // The question and the card that waits for its answer: both or neither.
             board::update(&rt.db, card, |c| {
-                board::check_mine(c, me)?;
+                board::check_may_ask(c, asker)?;
                 c.move_to(board::WAITING);
                 c.waiting_on = company::OWNER.into();
                 question()
@@ -163,7 +168,7 @@ pub async fn ask_owner(
         rt.wrote_owner(me).await;
         rt.nudge(Some(company::OWNER));
         return Ok(
-            json!({"sent": sent, "to": company::OWNER, "next": "Go on with everything that does not need this answer. Nobody goes on a break because of it."}),
+            json!({"sent": sent, "to": company::OWNER, "next": "Go on with everything that does not need this answer. Nobody goes on a break because of it. If the owner answers with a question, explain it and leave the card waiting for `owner`: only a decision ends the wait. Pass the decision on to the employee who has the card."}),
         );
     }
     drop(lookups);
@@ -226,6 +231,6 @@ pub async fn ask_owner(
         "lookup": id,
         "found": found,
         "problems": problems,
-        "next": "Nothing was sent. If `problems` names something that passes, look again in a minute. Read what fits: Brain records with `app` brain [\"get\", \"<slug>\"], files with `github_read` repos/<repo>/contents/<path>. What is built or documented there is decided: if it answers the question, act on it, save it in Brain if it is missing there, and do not ask. If a part is still open, call ask_owner again with only that part: a changed question needs a new look-up. To send this question as it is, repeat the call with `lookup` and `checked`: what you read and why it does not settle this.",
+        "next": "Nothing was sent. If `problems` names something that passes, look again in a minute. Read what fits: Brain records with `app` brain [\"get\", \"<slug>\"], files with `github_read` repos/<repo>/contents/<path>. What is built or documented there is decided: if it answers the question, act on it, save it in Brain if it is missing there, and do not ask. If a part is still open, call ask_owner again with only that part: a changed question needs a new look-up. To send this question as it is, repeat the call with `lookup` and `checked`: what you read and why it does not settle this. Add `card` when work waits for the answer: a question without a card is on no board, and is easily lost once the owner has read it.",
     }))
 }

@@ -523,3 +523,8 @@ A pinned Codex model that OpenAI has retired no longer stops every Codex turn. W
 
 - Makes company startup initialization in `shifts.rs` idempotent across interrupted first-boot runs before binding the control socket by verifying `company`/`agent/ceo` exists (retrying creation once and failing closed if still absent), ensuring the CEO desk directory exists on disk without overwriting an existing CEO record, and conditionally creating `company`/`charter` when absent while ignoring `409` conflicts.
 - Adds optional `op_id` idempotency to `POST /api/agents/:id/send` backed by an atomic conditional write batch pairing `CommMessage` creation with an `AgentDoc` (`hash = "owner"`, `range = "owner_send/<op_id>"`) receipt, and snapshots pending owner message sends in Mac and web composers so retries after transient disconnects, card updates or reloads do not duplicate or alter delivered messages. Earlier versions ignore `owner`/`owner_send/<op_id>` records. No schema, key layout, access grant or dependency changes.
+
+## 0.26.7
+
+- An employee's turn lists the cards on other boards that wait for it. `ask_owner` accepts such a card, so the question to the owner and the work that waits for it stay together. An explanation that the owner asked for no longer ends an open question.
+- No schema, key, stored data format, access grant or dependency changes.
