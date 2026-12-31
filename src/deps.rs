@@ -139,7 +139,15 @@ pub fn installed_from(repo: &str) -> Option<InstalledRelease> {
     let mut ids = vec![crate::registry_catalog::self_app_id().to_string()];
     ids.extend(crate::registry_catalog::self_declared_dependencies());
     ids.into_iter().find_map(|id| {
-        let bytes = std::fs::read(root.join(&id).join("current/lastdb-app-install.json")).ok()?;
+        // For this app the release is the one this process was started from. `current` can
+        // already name a newer one that has not taken over.
+        let home = if id == crate::registry_catalog::self_app_id() {
+            let program = crate::provider_host::startup_executable().ok()?;
+            program.ancestors().nth(3)?.to_path_buf()
+        } else {
+            root.join(&id).join("current")
+        };
+        let bytes = std::fs::read(home.join("lastdb-app-install.json")).ok()?;
         let receipt: Value = serde_json::from_slice(&bytes).ok()?;
         let source = receipt.pointer("/listing/source").and_then(Value::as_str)?;
         let sha = receipt["sha"].as_str()?;
