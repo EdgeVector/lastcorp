@@ -982,10 +982,13 @@ enum BoardSnapshotStore {
     static func load(session: PhoneSession, database: String, agentID: String) async throws -> BoardSnapshot? {
         do {
             return try await session.run { node in
+                // The Mac writes this document after all cards and projects are here.
+                guard try PhoneSession.fetch(
+                    node, database: database, schema: "lastcorp/AgentDoc",
+                    hash: "company", range: "boards-database"
+                ) != nil else { return nil }
                 let cards = try records(node, database: database, schema: "lastcorp/Card")
                 let projects = try records(node, database: database, schema: "lastcorp/Project")
-                // Nothing at all: the Mac has not put the boards in this database yet.
-                guard !cards.isEmpty || !projects.isEmpty else { return nil }
                 return board(of: agentID, cards: cards, projects: projects)
             }
         } catch let error as PhoneError where error.message.hasSuffix(" is not declared in this database") {
@@ -1027,14 +1030,23 @@ enum BoardSnapshotStore {
     ) -> BoardSnapshot {
         let mine = newest(cards.values.filter { text($0, "board") == agentID })
         let open = mine.filter { text($0, "state") != "done" }
-        let done = mine.filter { text($0, "state") == "done" }.prefix(doneShown)
-
         let driven = newest(projects.values.filter { text($0, "driver") == agentID })
         let shownProjects = ["review", "active"].flatMap { state in
             driven.filter { text($0, "state") == state }
         } + ["complete", "dropped"].flatMap { state in
             driven.filter { text($0, "state") == state }.prefix(doneShown)
         }
+
+        // The newest finished cards, and every finished card of an open project, also one that
+        // stayed on the board of a driver who left.
+        let openProjects = Set(driven.filter { ["review", "active"].contains(text($0, "state")) }
+            .map { text($0, "project_id") })
+        let recent = Set(mine.filter { text($0, "state") == "done" }.prefix(doneShown)
+            .map { text($0, "card_id") })
+        let done = newest(cards.values.filter { card in
+            text(card, "state") == "done"
+                && (recent.contains(text(card, "card_id")) || openProjects.contains(text(card, "project")))
+        })
 
         // The cards and projects that a waiting card names by id. They may be on another board.
         let named = Set(open.flatMap { card in

@@ -7,6 +7,12 @@
 //! that does not know the chat database. Without that document they are with the company's
 //! other records.
 //!
+//! The move to the chat database loses no change of any other process, of this version or an
+//! earlier one. Its last step is one write that names the new place and takes away every old
+//! record at the revision that was copied. When a record changed meanwhile, the whole write is
+//! refused and the copy starts again. After it an older writer finds no record to change, and a
+//! card that it still adds in the old place is brought over by `adopt`.
+//!
 //! One LastDB write goes to one database, and a change of a card often belongs together with
 //! mail, which stays in the company's database. So the mail is first written beside the card,
 //! in the same write, and then moved to its inbox. The key stays the same, so a second try
@@ -22,6 +28,8 @@ use std::collections::HashMap;
 
 /// Records in one write of the move.
 const BATCH: usize = 20;
+/// Runs of the move while other processes change records.
+const TRIES: usize = 5;
 
 /// Write a change of cards and projects with the mail that belongs to it: all of it or none.
 pub async fn commit(
@@ -64,10 +72,18 @@ async fn move_mail(
         ));
     };
     let key = message.key.clone();
+    let id = message.record.0.get("msg_id").cloned();
     match db.write_list(vec![item]).await {
         Ok(_) => {}
-        // It is there: another process moved it.
-        Err(e) if e.is_conflict() => {}
+        // Another process moved it, or an earlier try did and its answer was lost.
+        Err(e) if e.is_conflict() => {
+            let there = db
+                .read_one(SCHEMA_COMM_MESSAGE, &key.hash, key.range.as_deref())
+                .await?;
+            if there.is_none_or(|row| Some(&row.record["msg_id"]) != id.as_ref()) {
+                return Err(e);
+            }
+        }
         Err(e) => return Err(e),
     }
     let taken = mutation::delete(SCHEMA_COMM_MESSAGE, key, revision);
@@ -96,31 +112,42 @@ pub async fn sweep(db: &LastDbClient) -> Result<(), LastDbError> {
 }
 
 /// Bring the boards into the chat database, once, when that is a database of its own. The
-/// server calls this before any agent works. Until the last step every process reads and
-/// writes the old place, so a failure leaves the company as it was and the next start tries
-/// again. The old records stay where they are and nothing reads them any more.
+/// server calls this before any agent works. A failure before the last write of `move_boards`
+/// leaves the company as it was, and the next start tries again.
 pub async fn settle(db: &LastDbClient) -> Result<(), LastDbError> {
     let chat = db.chat();
     if !chat.is_separate_from(db) {
         return Ok(());
     }
     chat.place_schemas().await?;
-    if !db.boards().await?.is_separate_from(db) {
-        for schema in [SCHEMA_PROJECT, SCHEMA_CARD] {
-            copy(db, &chat, schema).await?;
+    for _ in 0..TRIES {
+        if db.boards().await?.is_separate_from(db) {
+            break;
         }
-        let place = chat.database_selector().unwrap_or_default();
-        let doc = company::doc_record(
-            company::COMPANY,
-            BOARDS_DOC,
-            "setting",
-            "The database of the cards and projects",
-            &place,
-            "lastcorp",
-        );
-        db.create_record(SCHEMA_AGENT_DOC, company::COMPANY, Some(BOARDS_DOC), doc)
-            .await?;
-        eprintln!("lastcorp: the boards are in {place} now");
+        match move_boards(db, &chat).await {
+            // Somebody changed a record, or another server made the move: look again.
+            Err(e) if e.is_conflict() => {}
+            done => done?,
+        }
+    }
+    if !db.boards().await?.is_separate_from(db) {
+        return Err(error(
+            409,
+            "boards_busy",
+            "The cards and projects kept changing",
+        ));
+    }
+    adopt(db).await?;
+    // For a phone, which sees only this database: the boards here are complete.
+    if chat
+        .read_one(SCHEMA_AGENT_DOC, company::COMPANY, Some(BOARDS_DOC))
+        .await?
+        .is_none()
+    {
+        match chat.write_list(vec![place_doc(&chat)?]).await {
+            Err(e) if !e.is_conflict() => return Err(e),
+            _ => {}
+        }
     }
     // Copies of whole boards that an earlier version made for the phone.
     let old = chat.read_all_in_schema(SCHEMA_CHAT_BOARD).await?;
@@ -130,12 +157,57 @@ pub async fn settle(db: &LastDbClient) -> Result<(), LastDbError> {
     sweep(db).await
 }
 
-/// Make `to` hold exactly the records of `schema` that `from` holds, and check it.
-async fn copy(from: &LastDbClient, to: &LastDbClient, schema: &str) -> Result<(), LastDbError> {
-    let source = from.read_all_in_schema(schema).await?;
-    let mut there = by_id(to.read_all_in_schema(schema).await?);
+/// The document that says where the cards and projects are.
+fn place_doc(chat: &LastDbClient) -> Result<WriteItem, LastDbError> {
+    let doc = company::doc_record(
+        company::COMPANY,
+        BOARDS_DOC,
+        "setting",
+        "The database of the cards and projects",
+        &chat.database_selector().unwrap_or_default(),
+        "lastcorp",
+    );
+    Ok(mutation::create(
+        SCHEMA_AGENT_DOC,
+        mutation::key_range(company::COMPANY, BOARDS_DOC),
+        mutation::object(doc)?,
+    ))
+}
+
+/// Copy the boards to `chat`, check the copy, then name the new place and take the old records
+/// away in one write. A conflict means that nothing moved.
+async fn move_boards(db: &LastDbClient, chat: &LastDbClient) -> Result<(), LastDbError> {
+    let mut last = vec![place_doc(chat)?];
+    for schema in [SCHEMA_PROJECT, SCHEMA_CARD] {
+        // In this order: when another server made the move since the caller looked, the source
+        // may already be empty, and the check below sees that before anything is written.
+        let there = by_id(chat.read_all_in_schema(schema).await?);
+        let source = db.read_all_in_schema(schema).await?;
+        if db.boards().await?.is_separate_from(db) {
+            return Ok(());
+        }
+        copy(&source, there, chat, schema).await?;
+        last.extend(
+            source
+                .iter()
+                .map(|row| mutation::delete(schema, mutation::key(&row.key.hash), &row.revision)),
+        );
+    }
+    // More records than one write takes: it is refused, and the boards stay in the old place.
+    db.write_list(last).await?;
+    eprintln!("lastcorp: the cards and projects are in the chat database now");
+    Ok(())
+}
+
+/// Make `to` hold exactly the `source` records of `schema`, where it holds `there`, and check it.
+async fn copy(
+    source: &[StoredRecord],
+    mut there: HashMap<String, (Value, String)>,
+    to: &LastDbClient,
+    schema: &str,
+) -> Result<(), LastDbError> {
     let mut writes = Vec::new();
-    for row in &source {
+    for row in source {
         let key = mutation::key(&row.key.hash);
         let fields = mutation::object(row.record.clone())?;
         match there.remove(&row.key.hash) {
@@ -168,6 +240,38 @@ async fn copy(from: &LastDbClient, to: &LastDbClient, schema: &str) -> Result<()
         "board_copy",
         format!("The copy of {schema} differs from its source"),
     ))
+}
+
+/// After the move, bring over what an older command or a write that was already on its way still
+/// added in the old place. Nothing else puts a card or project there.
+pub async fn adopt(db: &LastDbClient) -> Result<(), LastDbError> {
+    let boards = db.boards().await?;
+    if !boards.is_separate_from(db) {
+        return Ok(());
+    }
+    for schema in [SCHEMA_PROJECT, SCHEMA_CARD] {
+        for row in db.read_all_in_schema(schema).await? {
+            let id = &row.key.hash;
+            let fields = mutation::object(row.record.clone())?;
+            match boards
+                .write_list(vec![mutation::create(schema, mutation::key(id), fields)])
+                .await
+            {
+                Ok(_) => eprintln!("lastcorp: brought {id} over from the old place"),
+                // Brought over by an earlier try, which stopped before the line below.
+                Err(e) if e.is_conflict() => {
+                    let there = boards.read_one(schema, id, None).await?;
+                    if there.is_none_or(|there| there.record != row.record) {
+                        eprintln!("lastcorp: {id} is in the old place with other values; it stays");
+                        continue;
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+            db.delete_records(schema, &[row]).await?;
+        }
+    }
+    Ok(())
 }
 
 fn by_id(rows: Vec<StoredRecord>) -> HashMap<String, (Value, String)> {

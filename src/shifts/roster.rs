@@ -140,6 +140,14 @@ impl Runtime {
         Ok(())
     }
 
+    /// A card or project that something still wrote in the company's database after the boards
+    /// moved. What fails now is tried again at the next such change and at the next start.
+    async fn adopt_boards(&self) {
+        if let Err(e) = crate::board_store::adopt(&self.db).await {
+            eprintln!("lastcorp: boards: {}: {}", e.code, e.message);
+        }
+    }
+
     fn invalidate_all(&self) {
         self.sidebar.invalidate_boards();
         self.sidebar.invalidate_mail();
@@ -193,6 +201,7 @@ impl Runtime {
             let mut roster = cache.lock().await;
             if std::mem::take(&mut roster.first_tick) {
                 drop(roster);
+                self.adopt_boards().await;
                 self.invalidate_all();
                 return Ok(true);
             }
@@ -207,6 +216,7 @@ impl Runtime {
             other => {
                 self.router.observe_providers(None);
                 let head = other.ok().map(|r| (r.id, r.head));
+                self.adopt_boards().await;
                 self.sidebar.invalidate_boards();
                 self.sidebar.invalidate_mail();
                 let next = Roster::new(company::list_agents(&self.db).await?, head);
@@ -243,6 +253,7 @@ impl Runtime {
             self.sidebar.invalidate_mail();
         }
         if boards {
+            self.adopt_boards().await;
             self.sidebar.invalidate_boards();
         }
         let next_cursor = Some((reply.id, reply.through));
