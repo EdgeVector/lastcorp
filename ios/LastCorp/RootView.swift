@@ -324,9 +324,14 @@ private struct ReportView: View {
                         }
                         Section {
                             Text("Nothing has been sent. Your description is not included. Clipboard contents, another app, a saved file, cloud sync or backups may retain or expose this context. You control and must delete copies at their destinations.")
+                            Text("The clipboard item is not shared to other devices through Handoff. The system is asked to remove it after 5 minutes. Other apps or copies you make may retain it.")
+                                .font(.footnote)
                             Button("Copy context") {
                                 if let exportPreview {
-                                    UIPasteboard.general.string = exportPreview
+                                    UIPasteboard.general.setItems(
+                                        [["public.utf8-plain-text": exportPreview]],
+                                        options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(5 * 60)]
+                                    )
                                     showingExport = false
                                 }
                             }
