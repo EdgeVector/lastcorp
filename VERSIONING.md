@@ -462,3 +462,9 @@ A pinned Codex model that OpenAI has retired no longer stops every Codex turn. W
 - Starting a worker moves its card to Doing first and then writes the worker with its first mail. When the second step fails, the board shows that nobody is on the card.
 - Going back to an earlier version: it finds no cards and projects, because it looks in the company's database. They are safe in the chat database, and this version shows them again.
 - `schemas` are placed in the chat database at every start. No key or stored record format, access grant or dependency changes.
+
+## 0.25.1
+
+- Every agent's turn now says how a design becomes the thing itself: use what the product already does, one page, one review, the employee decides what is open, then build the smallest useful part. The careful, independent review belongs to the exact change in its pull request and is as strict as before.
+- An employee whose newest finished cards mostly ended in saved documents within a day is told so in its turn, with the number.
+- No schema, key, stored data format, access grant or dependency changes.
