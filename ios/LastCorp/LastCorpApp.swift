@@ -824,6 +824,7 @@ final class AppModel: ObservableObject {
     enum MessageSendResult {
         case sent
         case failed(String)
+        case uncertain(String)
     }
 
     /// Send the composer through the same path used by report messages.
@@ -834,7 +835,11 @@ final class AppModel: ObservableObject {
     }
 
     func sendReportMessage(_ text: String) async -> MessageSendResult {
-        await sendMessage(text, to: "lastcorp-improvement-lead-efb2d2", fromComposer: false)
+        let recipient = "lastcorp-improvement-lead-efb2d2"
+        guard chat.rosterFound, chat.thread(recipient) != nil else {
+            return .failed("The Improvement Lead is not available in this company’s chat. Your report is still here.")
+        }
+        return await sendMessage(text, to: recipient, fromComposer: false)
     }
 
     private func sendMessage(_ text: String, to agentID: String, fromComposer: Bool) async -> MessageSendResult {
@@ -849,7 +854,7 @@ final class AppModel: ObservableObject {
                 session: session, database: database, agentID: agentID, phoneSide: side, body: text
             )
             guard self.database == database else {
-                return .failed("The connection changed while sending. Check the conversation before trying again.")
+                return .uncertain("The connection changed while sending. The message may still be delivered later, even if you discard the draft. Check chat before sending again.")
             }
             switch outcome {
             case .sent:
@@ -861,19 +866,20 @@ final class AppModel: ObservableObject {
             case .stranded(let n, let problem):
                 stranded[agentID] = (n, text, fromComposer)
                 sendErrors[agentID] = problem
-                result = .failed("The message may have been written, but sending did not finish: \(problem). Check the conversation before trying again.")
+                result = .uncertain("The message may have been written, but sending did not finish: \(problem). It may still be delivered later, even if you discard the draft. Check chat before sending again.")
             }
         } catch {
             if self.database == database {
                 sendErrors[agentID] = error.localizedDescription
             }
-            return .failed(error.localizedDescription)
+            return .uncertain("Sending could not be confirmed: \(error.localizedDescription). The message may still be delivered later, even if you discard the draft. Check chat before sending again.")
         }
         await reload()
         if openAgent != agentID {
             await loadConversation(agentID)
         }
         Task { await self.refresh(force: true) }
+        if case .uncertain = result, self.database == database, stranded[agentID] == nil { return .sent }
         return result
     }
 

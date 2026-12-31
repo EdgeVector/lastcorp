@@ -267,7 +267,8 @@ private struct ReportView: View {
     @State private var review: ReportReview?
     @State private var sendingReport = false
     @State private var deliveryMessage: String?
-    @State private var reportSent = false
+    @State private var reportResult: String?
+    @State private var reportWasSent = false
 
     private func sendReport(_ captured: ReportReview) async {
         sendingReport = true
@@ -275,11 +276,12 @@ private struct ReportView: View {
         let result = await model.sendReportMessage(captured.body)
         switch result {
         case .sent:
-            review = nil
-            report.discard()
-            reportSent = true
+            reportWasSent = true
+            reportResult = "The message was written to the phone conversation. Delivery to the agent is shown in chat."
         case .failed(let message):
             deliveryMessage = message
+        case .uncertain(let message):
+            reportResult = message
         }
     }
 
@@ -356,16 +358,25 @@ private struct ReportView: View {
                             Text(captured.body).textSelection(.enabled)
                         }
                         Section {
-                            Text("This is an ordinary chat message with the same readers and delivery behavior as other phone messages. Check the message for private information before sending.")
+                            Text("This is an ordinary chat message with the same readers and delivery behavior as other phone messages. Check the message for private information before sending. If sending is interrupted, the message may be delivered later even if you discard the draft.")
                                 .font(.footnote)
                             if captured.body.utf8.count > 60_000 {
                                 Text("This message exceeds the chat limit of 60,000 UTF-8 bytes. Close this preview and shorten the description.")
                                     .foregroundStyle(.red)
                             }
-                            Button("Send message") {
-                                Task { await sendReport(captured) }
+                            if let reportResult {
+                                Text(reportResult)
+                                Button("OK") {
+                                    self.reportResult = nil
+                                    review = nil
+                                    if reportWasSent { report.discard() }
+                                }
+                            } else {
+                                Button("Send message") {
+                                    Task { await sendReport(captured) }
+                                }
+                                .disabled(captured.body.utf8.count > 60_000 || sendingReport)
                             }
-                            .disabled(captured.body.utf8.count > 60_000 || sendingReport)
                             if let deliveryMessage {
                                 Text(deliveryMessage).font(.footnote)
                             }
@@ -375,11 +386,11 @@ private struct ReportView: View {
                     .navigationBarTitleDisplayMode(.inline)
                     .toolbar {
                         ToolbarItem(placement: .cancellationAction) {
-                            Button("Close") { review = nil }.disabled(sendingReport)
+                            Button("Close") { review = nil }.disabled(sendingReport || reportResult != nil)
                         }
                     }
                 }
-                .interactiveDismissDisabled(sendingReport)
+                .interactiveDismissDisabled(sendingReport || reportResult != nil)
                 .tint(Palette.ink)
                 .preferredColorScheme(.light)
             }
@@ -417,11 +428,6 @@ private struct ReportView: View {
                 }
                 .tint(Palette.ink)
                 .preferredColorScheme(.light)
-            }
-            .alert("Sent", isPresented: $reportSent) {
-                Button("OK", role: .cancel) {}
-            } message: {
-                Text("The message was written to the phone conversation. Delivery to the agent is shown in chat.")
             }
             .alert("Export unavailable", isPresented: $exportUnavailable) {
                 Button("OK", role: .cancel) {}
