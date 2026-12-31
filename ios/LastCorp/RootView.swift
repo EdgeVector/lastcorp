@@ -240,6 +240,13 @@ extension View {
     }
 }
 
+private struct ReportReview: Identifiable {
+    let id = UUID()
+    let kind: String
+    let message: String
+    let snapshot: ReportSnapshot?
+}
+
 private struct ReportView: View {
     @EnvironmentObject private var report: ReportDraft
     @State private var confirmingDiscard = false
@@ -248,6 +255,7 @@ private struct ReportView: View {
     @State private var exportPreview: String?
     @State private var showingExport = false
     @State private var exportUnavailable = false
+    @State private var review: ReportReview?
 
     var body: some View {
         NavigationStack {
@@ -291,10 +299,14 @@ private struct ReportView: View {
                         } else {
                             Text("App state removed")
                         }
-                        Text("The captured app state contains no conversation or file contents. Anything you type in the report is separate.")
+                        Text("Only the screen and connection status shown above are captured. No screenshot, conversation, or file contents are captured. Your description is separate and is not automatically sanitized.")
                             .font(.footnote)
                     }
-                    Section {
+                    Section("Review draft") {
+                        Text("Review your description and attached state together. This does not send or save the report.")
+                        Button("Review report") {
+                            review = ReportReview(kind: report.kind, message: report.message, snapshot: report.snapshot)
+                        }
                         Button("Discard draft", role: .destructive) { confirmingDiscard = true }
                     }
                     Section("Local context export") {
@@ -312,6 +324,41 @@ private struct ReportView: View {
                             .accessibilityHint("Sending is not available yet.")
                     }
                 }
+            }
+            .sheet(item: $review) { captured in
+                NavigationStack {
+                    Form {
+                        Section("Report type") { Text(captured.kind) }
+                        Section("Your description") {
+                            if captured.message.isEmpty {
+                                Text("No description entered.")
+                            } else {
+                                Text(captured.message).textSelection(.enabled)
+                            }
+                        }
+                        Section("Attached app state") {
+                            if let snapshot = captured.snapshot {
+                                LabeledContent("Screen", value: snapshot.screen)
+                                LabeledContent("Status", value: snapshot.status)
+                            } else {
+                                Text("No app state attached.")
+                            }
+                        }
+                        Section {
+                            Text("Check your description for private information. This preview is local and does not send or save anything. Close it to make changes.")
+                                .font(.footnote)
+                        }
+                    }
+                    .navigationTitle("Review report")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("Close") { review = nil }
+                        }
+                    }
+                }
+                .tint(Palette.ink)
+                .preferredColorScheme(.light)
             }
             .sheet(isPresented: $showingExport, onDismiss: { exportPreview = nil }) {
                 NavigationStack {
