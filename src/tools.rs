@@ -127,14 +127,26 @@ fn own_board(agent: &company::Agent) -> Result<(), LastDbError> {
 }
 
 /// The open cards of an employee, one line each.
-async fn card_lines(db: &LastDbClient, id: &str) -> Result<Vec<String>, LastDbError> {
+async fn card_lines(
+    db: &LastDbClient,
+    id: &str,
+) -> Result<(Vec<String>, Option<String>), LastDbError> {
     let cards = board::open_cards(db, id).await?;
     let agents = company::list_agents(db).await?;
-    let (awaited_cards, awaited_projects) = board::awaited(db, &cards).await?;
-    Ok(cards
+    let dependencies = board::awaited(db, &cards).await;
+    let warning = dependencies.as_ref().err().map(|e| {
+        format!("Waiting dependency validity is unknown: {}. Retry board and check dependencies before acting on waits.", e.message)
+    });
+    let lines = cards
         .iter()
-        .map(|c| board::line(c, &agents, &awaited_cards, &awaited_projects))
-        .collect())
+        .map(|c| match &dependencies {
+            Ok((awaited_cards, awaited_projects)) => {
+                board::line(c, &agents, awaited_cards, awaited_projects)
+            }
+            Err(_) => board::line_unknown_wait(c, &agents),
+        })
+        .collect();
+    Ok((lines, warning))
 }
 
 /// True when `boss` is above `id`, at any depth.
@@ -263,17 +275,22 @@ pub async fn handle(
                     Some(id)
                 }
                 None => {
+                    let (cards, warning) = card_lines(db, me).await?;
+                    let message = match cards.as_slice() {
+                        [] => "Name the `card` that this worker is for. Your board has no open card: add one with `card` first".to_string(),
+                        open => format!(
+                            "Name the `card` on your board that this worker is for. Your open cards:\n{}",
+                            open.join("\n")
+                        ),
+                    };
                     return Err(error(
                         400,
                         "card_needed",
-                        match card_lines(db, me).await?.as_slice() {
-                            [] => "Name the `card` that this worker is for. Your board has no open card: add one with `card` first".to_string(),
-                            open => format!(
-                                "Name the `card` on your board that this worker is for. Your open cards:\n{}",
-                                open.join("\n")
-                            ),
+                        match warning {
+                            Some(warning) => format!("{message}\n{warning}"),
+                            None => message,
                         },
-                    ))
+                    ));
                 }
             };
             let id = company::new_agent_id(&name);
@@ -411,7 +428,12 @@ pub async fn handle(
             // What a break would leave lying.
             if changed.on_break {
                 match card_lines(db, &id).await {
-                    Ok(cards) => reply["open_cards"] = json!(cards),
+                    Ok((cards, warning)) => {
+                        reply["open_cards"] = json!(cards);
+                        if let Some(warning) = warning {
+                            reply["open_cards_warning"] = json!(warning);
+                        }
+                    }
                     Err(_) => {
                         reply["open_cards_warning"] =
                             json!("Board unavailable; open cards could not be listed.")
