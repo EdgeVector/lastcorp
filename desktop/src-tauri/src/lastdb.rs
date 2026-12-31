@@ -15,8 +15,13 @@ pub const APP_COMMAND: &str = "lastcorp";
 
 pub enum Probe {
     NotInstalled,
-    /// LastDB is installed. The database is stopped or the app's listing is not installed.
-    NeedsSetup(PathBuf),
+    /// LastDB is installed and the app's listing is active, while the database is stopped.
+    NeedsDatabase(PathBuf),
+    /// LastDB is installed, and the app's listing needs to be installed or reactivated.
+    NeedsSetup {
+        cli: PathBuf,
+        channel: Option<String>,
+    },
     Ready(PathBuf),
 }
 
@@ -98,38 +103,99 @@ fn database_running(cli: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn app_installed(cli: &Path) -> bool {
+fn registry_channel(raw: &str) -> Option<&str> {
+    let ch = raw.trim();
+    if ch.is_empty()
+        || matches!(ch, "local" | "unknown")
+        || ch.starts_with('-')
+        || ch.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        None
+    } else {
+        Some(ch)
+    }
+}
+
+fn receipt_channel(item: &Value) -> Option<String> {
+    if matches!(
+        item.pointer("/receipt/trust")
+            .and_then(Value::as_str)
+            .map(str::trim),
+        Some("local_checkout" | "local-checkout" | "unknown")
+    ) {
+        return None;
+    }
+    if item
+        .pointer("/receipt/index")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|index| index.starts_with("file://"))
+    {
+        return None;
+    }
+    let candidate = item
+        .pointer("/receipt/channel")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|ch| !ch.is_empty() && *ch != "unknown")
+        .or_else(|| {
+            item.pointer("/receipt/listing/channel")
+                .and_then(Value::as_str)
+                .map(str::trim)
+        })?;
+    registry_channel(candidate).map(str::to_owned)
+}
+
+fn app_status(cli: &Path) -> (bool, Option<String>) {
     let Some(reply) = json_of(cli, &["app", "status", APP_ID, "--json"]) else {
-        return false;
+        return (false, None);
     };
     let Some(items) = reply.get("items").and_then(Value::as_array) else {
-        return false;
+        return (false, None);
     };
-    items.iter().any(|item| {
+    let installed_active = items.iter().any(|item| {
         item.get("app").and_then(Value::as_str) == Some(APP_ID)
             && item
                 .get("installed_release")
                 .and_then(Value::as_str)
                 .is_some()
             && item.pointer("/receipt/inactive").and_then(Value::as_bool) != Some(true)
-    })
+    });
+    let prior_channel = items
+        .iter()
+        .filter(|item| item.get("app").and_then(Value::as_str) == Some(APP_ID))
+        .find_map(receipt_channel);
+    (installed_active, prior_channel)
 }
 
 pub fn probe() -> Probe {
-    match find_cli() {
-        None => Probe::NotInstalled,
-        Some(cli) if database_running(&cli) && app_installed(&cli) => Probe::Ready(cli),
-        Some(cli) => Probe::NeedsSetup(cli),
+    let Some(cli) = find_cli() else {
+        return Probe::NotInstalled;
+    };
+    let (installed_active, prior_channel) = app_status(&cli);
+    if installed_active && database_running(&cli) {
+        Probe::Ready(cli)
+    } else if installed_active {
+        Probe::NeedsDatabase(cli)
+    } else {
+        Probe::NeedsSetup {
+            cli,
+            channel: prior_channel,
+        }
     }
 }
 
-/// Run `lastdb setup`, with the app when `with_app`. It starts or reuses the database and,
-/// with the app, installs the app's listing and what the listing depends on.
-pub fn setup(cli: &Path, with_app: bool) -> Result<(), String> {
+/// Run `lastdb setup`, with the app when `with_app` (and `--channel` when `channel` is
+/// given). It starts or reuses the database and, with the app, installs the app's listing
+/// and what the listing depends on.
+pub fn setup(cli: &Path, with_app: bool, channel: Option<&str>) -> Result<(), String> {
     let mut cmd = command(cli);
     cmd.arg("setup");
     if with_app {
         cmd.args(["--app", APP_ID]);
+        if let Some(ch) = channel.and_then(registry_channel) {
+            cmd.args(["--channel", ch]);
+        }
     }
     let out = cmd
         .args(["--non-interactive", "--json"])
