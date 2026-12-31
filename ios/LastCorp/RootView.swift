@@ -271,6 +271,7 @@ private struct ReportView: View {
     @State private var reportWasSent = false
 
     private func sendReport(_ captured: ReportReview) async {
+        reportWasSent = false
         sendingReport = true
         defer { sendingReport = false }
         let result = await model.sendReportMessage(captured.body)
