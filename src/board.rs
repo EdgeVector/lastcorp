@@ -41,7 +41,7 @@ pub struct Card {
     pub card_id: String,
     pub board: String,
     pub state: String,
-    /// What a waiting card waits for: `owner`, an agent id, or plain words with a date.
+    /// What a waiting card waits for. It names who or what ends the wait: see `names_an_end`.
     pub waiting_on: String,
     pub title: String,
     /// The responsibility it serves.
@@ -390,10 +390,7 @@ pub async fn awaited(
 ) -> Result<(Vec<Card>, Vec<Project>), LastDbError> {
     let mut ids: Vec<&str> = cards
         .iter()
-        .flat_map(|c| {
-            c.waiting_on
-                .split(|x: char| !x.is_ascii_alphanumeric() && x != '-')
-        })
+        .flat_map(|c| tokens(&c.waiting_on))
         .filter(|w| w.len() == 10 && (w.starts_with("c-") || w.starts_with("p-")))
         .collect();
     ids.sort_unstable();
@@ -418,6 +415,80 @@ pub async fn awaited(
     }
     Ok((cards, projects))
 }
+
+/// The words and ids of a text: `c-1a2b3c4d`, `ceo` and `2026-12-31` are one each.
+fn tokens(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|x: char| !x.is_ascii_alphanumeric() && x != '-')
+}
+
+/// True when `text` names somebody or something that can end the wait of a card on `board`: the
+/// owner, another agent who is here, a card or project, a pull request or issue, or a day that
+/// has not passed. Other words may stand beside it. Whether a card or project is still open
+/// takes a read: `check_wait` does that when the wait is written.
+fn names_an_end(text: &str, board: &str, card_id: &str, agents: &[Agent]) -> bool {
+    let is_record = |w: &str| {
+        w.len() == 10
+            && (w.starts_with("c-") || w.starts_with("p-"))
+            && w[2..].bytes().all(|b| b.is_ascii_hexdigit())
+            && w != card_id
+    };
+    names_present(text, board, agents) || tokens(text).any(is_record)
+}
+
+/// The part of `names_an_end` that needs no read.
+fn names_present(text: &str, board: &str, agents: &[Agent]) -> bool {
+    let today = format_rfc3339_millis(now_epoch_ms());
+    let is_day_to_come = |w: &str| {
+        w.get(..10).is_some_and(|day| {
+            let shape = |(i, b): (usize, u8)| match i {
+                4 | 7 => b == b'-',
+                _ => b.is_ascii_digit(),
+            };
+            day.bytes().enumerate().all(shape) && day >= &today[..10]
+        })
+    };
+    let numbered = |mark: &str| {
+        text.match_indices(mark)
+            .any(|(at, _)| text[at + mark.len()..].starts_with(|x: char| x.is_ascii_digit()))
+    };
+    text.trim() == OWNER
+        || agents.iter().any(|a| {
+            // A short name, such as "CEO", can be part of other words; its id is a word of its own.
+            a.state != LEFT
+                && a.id != board
+                && (tokens(text).any(|w| w == a.id)
+                    || (a.name.chars().count() > 8 && text.contains(&a.name)))
+        })
+        || ["#", "/pull/", "/issues/"].into_iter().any(numbered)
+        || tokens(text).any(is_day_to_come)
+}
+
+/// Refuse a wait that nobody will end. `card` already has the new `waiting_on`.
+pub async fn check_wait(
+    db: &LastDbClient,
+    card: &Card,
+    agents: &[Agent],
+) -> Result<(), LastDbError> {
+    if names_present(&card.waiting_on, &card.board, agents) {
+        return Ok(());
+    }
+    let (cards, projects) = awaited(db, std::slice::from_ref(card)).await?;
+    if cards
+        .iter()
+        .any(|c| c.is_open() && c.card_id != card.card_id)
+        || projects.iter().any(Project::is_open)
+    {
+        return Ok(());
+    }
+    Err(error(
+        400,
+        "nobody_ends_this_wait",
+        format!("`waiting_on` names nobody who will end this wait, so nobody will. Name one, with a few plain words beside it if they help: another agent's id, the id of an open card or project, a pull request (#123), or a day such as 2026-12-31 on which you look again. {SETTLE_A_WAIT}"),
+    ))
+}
+
+/// What to do with a card that waits for nobody.
+const SETTLE_A_WAIT: &str = "If none fits, the missing piece is work: put the card in Next and start a worker on that piece, give it with `card` and `to` to the employee it belongs to and wait for that card, use `ask_owner` with this card when only the owner may decide it, or `card_drop` the card when it is not worth doing. A contract, a maintainer or an authorization that nobody was asked for does not arrive by itself.";
 
 /// The cards that wait for `whom`. A card has a value here only while it is in Waiting.
 pub async fn waiting_for(db: &LastDbClient, whom: &str) -> Result<Vec<Card>, LastDbError> {
@@ -606,6 +677,9 @@ pub fn line(card: &Card, agents: &[Agent]) -> String {
     let mut out = format!("{} [{}] {}", card.card_id, card.state, card.title);
     if card.state == WAITING {
         out.push_str(&format!("; waits for {}", by_name(&card.waiting_on)));
+        if !names_an_end(&card.waiting_on, &card.board, &card.card_id, agents) {
+            out.push_str("; NOBODY NAMED ENDS THIS WAIT");
+        }
     }
     let w = work(card, agents);
     if !w.here.is_empty() {
@@ -688,6 +762,13 @@ pub async fn prompt(db: &LastDbClient, agent: &Agent, agents: &[Agent]) -> Strin
             count(DOING),
             count(WAITING)
         ));
+        let endless = |c: &&&Card| {
+            c.state == WAITING && !names_an_end(&c.waiting_on, &c.board, &c.card_id, agents)
+        };
+        let endless = open.iter().filter(endless).count();
+        if endless > 0 {
+            out.push_str(&format!("{endless} of the waiting cards name nobody who will end the wait. Settle them before you report that you are blocked or rest: when somebody or something does end it, say who or what in `waiting_on`. {SETTLE_A_WAIT}\n"));
+        }
     }
     for card in open.iter().take(LINES) {
         out.push_str(&format!("- {}\n", line(card, agents)));
