@@ -323,23 +323,18 @@ private struct ReportView: View {
                         Text("Do not include passwords, tokens, API keys, recovery or pairing codes, home paths, email addresses, private messages, or file contents.")
                             .font(.footnote)
                     }
-                    Section("Captured app state") {
+                    Section("Optional app state") {
                         if let snapshot = report.snapshot {
+                            Label("Attached", systemImage: "checkmark.circle.fill")
+                                .foregroundStyle(.green)
                             LabeledContent("Screen", value: snapshot.screen)
                             LabeledContent("Status", value: snapshot.status)
                             Button("Remove app state", role: .destructive) { report.snapshot = nil }
                         } else {
-                            Text("App state removed")
+                            Label("Not attached", systemImage: "circle")
                         }
-                        Text("Only the screen and connection status shown above are captured. No screenshot, conversation, or file contents are captured. Your description is separate and is not automatically sanitized.")
+                        Text("This optional context contains only the screen and connection status shown above. No screenshot, conversation, or file contents are captured. Your description is separate and is not automatically sanitized.")
                             .font(.footnote)
-                    }
-                    Section("Review draft") {
-                        Text("Review your description and attached state together. This does not send or save the report.")
-                        Button("Review report") {
-                            review = ReportReview(kind: report.kind, message: report.message, snapshot: report.snapshot)
-                        }
-                        Button("Discard draft", role: .destructive) { confirmingDiscard = true }
                     }
                     Section("Local context export") {
                         Text("This exports the selected category and any attached app state as context. Your description is not included. Nothing has been sent.")
@@ -351,6 +346,15 @@ private struct ReportView: View {
                     }
                     Section("Delivery") {
                         Text("Review the message before sending it to the CEO in ordinary chat. Close keeps your draft while the app remains in memory; it is lost if the app closes or the system removes it from memory.")
+                        Button("Discard draft", role: .destructive) { confirmingDiscard = true }
+                        Button {
+                            review = ReportReview(kind: report.kind, message: report.message, snapshot: report.snapshot)
+                        } label: {
+                            Label("Review report", systemImage: "doc.text.magnifyingglass")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .accessibilityHint("Review the message before sending. This does not send it.")
                     }
                 }
             }
@@ -379,9 +383,13 @@ private struct ReportView: View {
                                     Button("OK") { report.sendResult = nil; review = nil }
                                 }
                             } else {
-                                Button("Send message") {
+                                Button {
                                     Task { await report.send(captured.body, using: model) }
+                                } label: {
+                                    Label("Send report to CEO", systemImage: "paperplane.fill")
+                                        .frame(maxWidth: .infinity)
                                 }
+                                .buttonStyle(.borderedProminent)
                                 .disabled(captured.body.utf8.count > 60_000)
                             }
                         }
