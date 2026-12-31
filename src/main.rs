@@ -24,6 +24,7 @@ mod process_identity;
 mod project;
 mod provider_host;
 mod provider_outcome;
+mod pulls;
 mod registry_catalog;
 mod router;
 mod schemas;

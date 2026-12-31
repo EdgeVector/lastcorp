@@ -36,7 +36,7 @@ pub const GUIDE: &str = "\
 - alarm {when, what} : wake yourself later. when: \"in 10m\", \"every 1h\", \"9am\", \"every day 9am\" or an RFC 3339 time.
 - alarm_cancel {id} : cancel one alarm.
 - watch {schema, hash?, what} : wake when records of a LastDB schema that LastCorp may read change (its own schemas, for example CommMessage).
-- unwatch {id} : stop one watch.
+- unwatch {id} : stop one watch, or one wait for a pull request.
 - headline {text} : your status line on the owner's phone: one plain sentence for the owner about what you are doing or last finished, at most 90 characters, with no code, hashes, revision ids or internal verdict words. Set it before you end a turn whenever that changed.\n\
 - rest {until?} : end your shift until mail arrives (or until the time, written like an alarm).
 - secretary {instructions?, interrupt_from?, max_hold?} : configure your secretary. Outside an owner-answer turn, the owner, urgent boss mail, alarms, watches and named senders interrupt at once. Depending on the installed version, other boss mail either interrupts at once or is sorted. Your secretary sorts other mail and may interrupt or queue it as high, normal or low according to your instructions (for example \"interrupt me for build failures; progress reports can wait\"). While answering the owner, only owner or boss mail can interrupt; other mail, alarms and watches wait without a hold limit. interrupt_from lists agent ids whose mail interrupts when eligible; max_hold (for example \"2m\", at most \"1h\") limits queued mail outside owner-answer turns (default 5m). No arguments: read the settings and recent decisions.
@@ -51,6 +51,7 @@ pub const GUIDE: &str = "\
 - github_push {path, branch, force?} : push a committed branch from a clone in your desk.
 - github_open_pr {repo, branch, title, body, base?, draft?} : open a pull request (returns the open one if it exists). A change to a LastDB app reaches people only when the version in its lastdb-app.json goes up: raise it in the pull request, or in one that follows for several changes.
 - github_pr {repo, number} : state, mergeability, required checks, reviews, comments. For a merged one, installed_here says which signed release this computer runs and whether that release includes it.
+- github_wait {repo, number, until?, what} : rest or do other work until a pull request needs you. until is checks (default: all checks passed, or one failed) or merged; it also ends when the pull request is closed. LastCorp looks once a minute and sends you one message. github_open_pr sets the wait for the checks by itself; after a later github_push set it again.
 - github_merge_plan {repo, number, expected_head?, acceptance_id?} : read-only pull request snapshot, with what you still have to do in `next`; it never reports merge eligibility.
 - github_merge {repo, number, expected_head?, acceptance_id?, method?} : always refuses without a GitHub mutation. The owner, or the repository's own merge automation, merges outside this company; no agent does, so do not look for one. Your part is to keep the pull request ready: github_merge_plan says what is missing. When an agent under you has left, its branches and pull requests are yours to finish: update, push or close them yourself.
 - github_close_pr {repo, number, reason} : close a pull request that you or an agent under you opened with github_open_pr, without a merge, for example to replace it. Yours to decide: do not ask the owner. The reason goes on the pull request as a comment; the branch stays, and it can be opened again.
@@ -858,6 +859,7 @@ pub async fn handle(
             let id = text(args, "id", 64)?;
             company::update_agent(db, me, |a| {
                 a.watches.retain(|w| w.id != id);
+                a.pulls.retain(|p| p.id != id);
                 Ok(())
             })
             .await?;
@@ -977,6 +979,7 @@ pub async fn handle(
                 a.result = Some(kept.clone());
                 a.alarms.clear();
                 a.watches.clear();
+                a.pulls.clear();
                 Ok(())
             })
             .await?;
@@ -1031,7 +1034,27 @@ pub async fn handle(
         "release" => crate::work::release(db, me, args).await,
         "github_clone" => crate::github::clone(&desk, me, args).await,
         "github_push" => crate::github::push(&desk, args).await,
-        "github_open_pr" => crate::github::open_pr(me, args).await,
+        "github_open_pr" => {
+            let mut opened = crate::github::open_pr(me, args).await?;
+            let repo = opened["repo"].as_str().unwrap_or("").to_string();
+            let number = opened["number"].as_u64().unwrap_or(0);
+            let what = "the checks of the pull request that you opened";
+            // The pull request is open in any case; a wait that failed is only said.
+            opened["wait"] =
+                match crate::pulls::wait(db, me, &repo, number, crate::pulls::CHECKS, what).await {
+                    Ok(wait) => wait,
+                    Err(e) => json!({"error": e.message, "next": "Set it with github_wait."}),
+                };
+            Ok(opened)
+        }
+        "github_wait" => {
+            let repo = crate::github::repository(args)?;
+            let number = crate::github::number(args)?;
+            let until =
+                optional(args, "until", 20)?.unwrap_or_else(|| crate::pulls::CHECKS.to_string());
+            let what = text(args, "what", 500)?;
+            crate::pulls::wait(db, me, &repo, number, &until, &what).await
+        }
         "github_pr" => crate::github::pr(args).await,
         "github_merge_plan" => crate::github::merge_plan(args).await.map(merge_steps),
         "github_merge" => crate::github::merge(args).await.map(merge_steps),
