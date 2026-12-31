@@ -165,8 +165,8 @@
   }
 
   /* One agent: who it is and what it does now, the conversation, and the message box. */
-  #detail:has(#chat) { padding:0; overflow:hidden; }
-  #chat { height:100%; display:flex; flex-direction:column; }
+  #detail:has(#chat) { padding:0; overflow:auto; }
+  #chat { height:100%; min-height:320px; display:flex; flex-direction:column; }
   #top { --surface:var(--paper); --size:40px; position:relative; display:flex; align-items:center; gap:14px; padding:12px 22px; border-bottom:1px solid var(--line); }
   #topName { font-weight:700; font-size:16px; letter-spacing:-.01em; }
   #topLine { font-size:12px; color:var(--muted); }
@@ -212,6 +212,12 @@
   #write .err:empty { display:none; }
   #send { width:44px; height:44px; padding:0; border:0; border-radius:50%; background:var(--lime); color:var(--ink); display:grid; place-items:center; flex:none; }
   #send:hover { background:#c6f251; color:var(--ink); transform:translateY(-1px); }
+  button.sending::before { content:""; display:inline-block; width:12px; height:12px; margin-right:8px; border:2px solid currentColor; border-right-color:transparent; border-radius:50%; vertical-align:-2px; animation:spin .8s linear infinite; }
+  @media (prefers-reduced-motion: reduce) { button.sending::before { animation:none; } }
+  #send[disabled] svg { display:none; }
+  #send[disabled]::after { content:""; width:17px; height:17px; border:2px solid currentColor; border-right-color:transparent; border-radius:50%; animation:spin .8s linear infinite; }
+  @keyframes spin { to { transform:rotate(360deg); } }
+  @media (prefers-reduced-motion: reduce) { #send[disabled]::after { animation:none; } }
   #send svg { width:18px; height:18px; fill:none; stroke:currentColor; stroke-width:2.4; stroke-linecap:round; stroke-linejoin:round; }
   #menu { margin-left:auto; }
   #menu > summary { list-style:none; cursor:pointer; display:grid; place-items:center; width:34px; height:34px; border-radius:50%; color:var(--muted); }
@@ -1174,6 +1180,23 @@ async function api(path, body, method = "POST", signal, foreground = false) {
   }
   return data;
 }
+async function sendMessage(to, subject, body) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 20000);
+  try {
+    const response = await fetch(`/api/agents/${encodeURIComponent(to)}/send`, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ subject, body }), signal: controller.signal
+    });
+    const data = await response.json().catch(() => ({}));
+    if (response.ok && typeof data.sent === "string" && data.sent) return "";
+    if ((response.status === 400 && data.code === "body_invalid") || (response.status === 404 && data.code === "agent_not_found"))
+      return "Not sent: " + (data.error || "The message was rejected.");
+    return "It may have been sent. Check with the recipient before sending it again.";
+  } catch (_) { return "It may have been sent. Check with the recipient before sending it again."; }
+  finally { clearTimeout(timer); }
+}
+function restoreDraft(submitted, current) { return submitted + (current ? "\n\n" + current : ""); }
 let modelsRequest = 0;
 async function renderModels(id) {
   const request = ++modelsRequest;
@@ -1288,7 +1311,7 @@ function renderTree() {
   const node = (x, cls) => {
     return `<button type="button" class="node${cls}" data-id="${esc(x.id)}" title="${esc(x.name)}">${avatar(x)}<span class="who"><span class="first"><span class="name">${esc(face(x).label)}</span><span class="time">${esc(when(stamp(x.updated_at)))}</span></span><span class="line">${statusLine(x)}</span></span>${x.unread ? `<span class="badge" aria-label="${x.unread} unread">${x.unread}</span>` : ""}</button>`;
   };
-  const agents = includeLeft ? company.agents.concat([...departed.values()]) : company.agents;
+  const agents = company.agents.filter(a => a.state !== "left");
   const children = new Map(), seen = new Set(), rows = [];
   for (const a of agents) {
     if (a.employee) continue;
@@ -1308,13 +1331,8 @@ function renderTree() {
   }
   for (const a of agents) if (a.employee) append(a);
   for (const a of agents) if (!seen.has(a.id)) append(a);
-  if (company.left || includeLeft) {
-    rows.push(`<label class="row" style="margin:12px 8px"><input type="checkbox" id="showLeft" style="width:auto" ${includeLeft ? "checked" : ""}> Show ${company.left || 0} who left</label>`);
-    if (includeLeft && loadingHistory) rows.push('<div class="row" role="status">Loading history…</div>');
-    if (includeLeft && historyError) rows.push(`<div class="row" role="alert">${esc(historyError)} <button id="retryHistory">Retry</button></div>`);
-  }
   setHtml(document.getElementById("tree"), rows.join(""));
-  renderPulse(company.agents);
+  renderPulse(agents);
   selectView();
 }
 function selectView() {
@@ -1408,26 +1426,31 @@ function conversation() {
   const { d, live: l } = page, a = d.agent, now = l.now;
   const turns = l.turns || [];
   const events = (d.talk || []).map((m) => ({ at: Date.parse(m.sent_at) / 1000 || 0, m }))
-    // A turn starts within the second in which it reads the message.
-    .concat(turns.filter((t) => t.ended).map((t) => ({ at: t.started + 0.999, t })))
-    .sort((x, y) => x.at - y.at);
+    // Place completed work after messages observed before its end time.
+    .concat(turns.filter((t) => t.ended).map((t) => ({ at: t.ended, t })))
+    .sort((x, y) => x.at - y.at || Number(!!x.t) - Number(!!y.t));
   const items = [];
   let work = null, shownDay = "";
-  const newDay = (at) => {
-    const name = at ? dayName(at) : "";
-    if (!name || name === shownDay) return;
-    shownDay = name;
-    items.push({ key: "day-" + new Date(at * 1000).toDateString(), cls: "daySep", html: esc(name) });
+  const dayKey = (at) => at ? new Date(at * 1000).toDateString() : "";
+  const newDay = (at, anchor) => {
+    const date = dayKey(at);
+    if (!date || date === shownDay) return;
+    shownDay = date;
+    items.push({ key: "day-" + date + "-" + anchor, cls: "daySep", html: esc(dayName(at)) });
   };
   const close = () => {
     if (!work) return;
     const last = work.turns.at(-1).ended;
-    newDay(work.turns[0].started);
-    items.push(fold("work-" + work.turns[0].started, "did", `Worked for ${span(work.secs)}, until ${dayName(last) === shownDay ? "" : day(last)}${clock(last)}`, work.turns.flatMap((t) => t.steps)));
+    // A snapshot has no stable turn ID. The full snapshot identifies this visible fold;
+    // a changed snapshot starts closed instead of inheriting another turn's state.
+    const identity = JSON.stringify([a.id, work.turns, items.filter(x => x.cls === "did").length]);
+    newDay(last, "work-" + identity);
+    items.push(fold("work-" + identity, "did", `Worked for ${span(work.secs)}, until ${clock(last)}`, work.turns.flatMap((t) => t.steps)));
     work = null;
   };
   for (const { at, m, t } of events) {
     if (t) {
+      if (work && dayKey(work.turns.at(-1).ended) !== dayKey(t.ended)) close();
       work ||= { secs: 0, turns: [] };
       work.secs += t.ended - t.started;
       work.turns.push(t);
@@ -1437,7 +1460,7 @@ function conversation() {
     const mine = m.from === "owner";
     // The first words are the subject when the owner writes here: do not show them twice.
     const subject = m.subject && !m.body.startsWith(m.subject) ? `<b>${esc(m.subject)}</b>` : "";
-    newDay(at);
+    newDay(at, "message-" + m.id);
     items.push({ key: m.id, cls: mine ? "say mine" : "say", html: `${subject}<span class="body">${prose(m.body)}</span>${at ? `<span class="at">${clock(at)}</span>` : ""}` });
   }
   close();
@@ -1486,7 +1509,10 @@ function renderTalk() {
   const known = new Map(Array.from(box.children, (el) => [el.dataset.key, el]));
   // Only what changed is replaced, so a selection or an open list stays.
   let place = box.firstChild;
-  for (const item of conversation()) {
+  const items = conversation();
+  const visibleWork = new Set(items.filter(item => item.key.startsWith("work-")).map(item => item.key));
+  for (const key of opened) if (key.startsWith("work-") && !visibleWork.has(key)) opened.delete(key);
+  for (const item of items) {
     let el = known.get(item.key);
     known.delete(item.key);
     if (!el) { el = document.createElement("div"); el.dataset.key = item.key; }
@@ -1562,7 +1588,7 @@ function buildAgent(id) {
     <div id="chatPane"><div id="chatSync" role="status" hidden></div><div id="talkWrap"><div id="talk" tabindex="0" role="log"></div>
       <button id="newest" type="button" title="Move to the end of this conversation" hidden></button></div>
     <div id="chatContext" hidden></div>
-    <form id="write"><textarea id="msg" rows="1"></textarea><button id="send" type="submit" aria-label="Send" title="Send"><svg viewBox="0 0 18 18" aria-hidden="true"><path d="M9 15V3.5M4 8.2l5-5 5 5"/></svg></button><span class="err" role="alert"></span></form></div>
+    <form id="write"><textarea id="msg" aria-label="Message" rows="1"></textarea><button id="send" type="submit" aria-label="Send" title="Send"><svg viewBox="0 0 18 18" aria-hidden="true"><path d="M9 15V3.5M4 8.2l5-5 5 5"/></svg></button><span class="err" role="alert"></span></form></div>
     <div id="boardPane" role="tabpanel" aria-labelledby="boardTab" tabindex="0" hidden><div class="row">Opening the board…</div></div></div>`;
   const box = document.getElementById("msg");
   const talk = document.getElementById("talk"), newest = document.getElementById("newest");
@@ -1621,7 +1647,7 @@ function connectChatComposer(id) {
   const paint = () => {
     if (context) paintBoardReplyState(context, state);
     if (!form.isConnected || form.dataset.draftKey !== key) return;
-    box.disabled = send.disabled = !!state.sending;
+    box.disabled = false; send.disabled = !!state.sending;
     const close = context && document.querySelector("#chatContext button");
     if (close) close.disabled = !!state.sending;
     send.setAttribute("aria-label", state.sending ? "Sending…" : "Send");
@@ -1663,27 +1689,19 @@ function connectChatComposer(id) {
       if (current && current !== form) connectChatComposer(id);
       else paint();
     };
+    const submitted = state.text;
     state.sending = true;
     state.error = "";
     state.sent = "";
-    paint();
-    try {
-      await api(`/api/agents/${encodeURIComponent(id)}/send`, {
-        subject: submittedContext ? `Board ${submittedContext.card_id}: ${submittedContext.title}` : undefined,
-        body: submittedContext ? body + "\n\n" + boardContextText(submittedContext) : body
-      });
-    } catch (err) {
-      state.sending = false;
-      state.error = "Not sent: " + err.message;
-      paintAfterSend();
-      restoreSubmitFocus(submittedFocus, submittedForm());
-      return;
-    }
-    state.sending = false;
-    state.error = "";
-    state.sent = submittedContext ? "Sent. You can keep talking here." : "";
-    state.text = "";
+    state.text = box.value = "";
     delete drafts[key];
+    paint();
+    const failure = await sendMessage(id, submittedContext ? `Board ${submittedContext.card_id}: ${submittedContext.title}` : undefined,
+      submittedContext ? body + "\n\n" + boardContextText(submittedContext) : body);
+    state.sending = false;
+    state.error = failure;
+    state.sent = failure ? "" : (submittedContext ? "Sent. You can keep talking here." : "");
+    if (failure) { drafts[key] = state.text = restoreDraft(submitted, state.text); const current = submittedForm()?.querySelector("textarea"); if (current) current.value = state.text; }
     paintAfterSend();
     if (page.id === id) page.fresh = true;
     try { await refresh(); } catch (e) { /* the send settled; normal polling reconnects the view */ }
@@ -1879,8 +1897,9 @@ function setupReply(card, m) {
     error.textContent = state.error || "";
     function sync() {
       if (select) select.disabled = !!state.sending;
-      input.disabled = cancel.disabled = !!state.sending;
+      input.disabled = false; cancel.disabled = !!state.sending;
       send.disabled = state.sending || !agent || !state.text.trim();
+      send.classList.toggle("sending", !!state.sending);
       send.textContent = state.sending ? "Sending…" : "Send reply";
     }
     sync();
@@ -1893,9 +1912,9 @@ function setupReply(card, m) {
     form.onsubmit = async (event) => {
       event.preventDefault();
       if (send.disabled) return;
+      const submitted = state.text;
       state.sending = true;
       state.error = error.textContent = "";
-      sync();
       const subject = /^re:/i.test(m.subject) ? m.subject : "Re: " + m.subject;
       const quote = Array.from(m.body).slice(0, 2000).join("");
       const text = state.text.trim();
@@ -1903,16 +1922,26 @@ function setupReply(card, m) {
         quote.replaceAll("\n", "\n> ") + (quote.length < m.body.length ? "…" : "");
       // Keep the full reply when the quote would push it past the owner's send limit.
       const body = new Blob([text, context]).size <= 60000 ? text + context : text;
-      try {
-        await api(`/api/agents/${encodeURIComponent(agent.id)}/send`, { subject, body });
-        replies.set(m.id, { sent: `Sent to ${agent.name} (${agent.id})` });
-      } catch (e) {
-        state.sending = false;
-        state.error = e.message;
-      }
+      state.text = input.value = "";
+      sync();
+      const failure = await sendMessage(agent.id, subject, body);
+      state.sending = false;
+      state.error = failure;
+      if (failure) state.text = restoreDraft(submitted, state.text);
+      else if (!state.text) replies.set(m.id, { sent: `Sent to ${agent.name} (${agent.id})` });
       // Polling or a trip to another view can replace the card while sending.
       const current = Array.from(document.querySelectorAll("#detail article")).find(el => el.dataset.id === m.id);
-      if (current) setupReply(current, m);
+      if (current) {
+        const oldInput = current.querySelector(".reply textarea");
+        const focused = document.activeElement === oldInput;
+        const selection = focused ? [oldInput.selectionStart, oldInput.selectionEnd, oldInput.selectionDirection] : null;
+        setupReply(current, m);
+        const nextInput = current.querySelector(".reply textarea");
+        if (focused && nextInput && document.hasFocus()) {
+          nextInput.focus({ preventScroll: true });
+          if (!failure) nextInput.setSelectionRange(...selection);
+        }
+      }
     };
   };
   renderBox();
@@ -1980,17 +2009,18 @@ function restoreSubmitFocus(saved, currentForm) {
   const control = saved.control.isConnected ? saved.control : currentForm?.querySelector(saved.selector);
   if (!control || control.disabled) return;
   control.focus({ preventScroll: true });
-  if (saved.selection) control.setSelectionRange(...saved.selection);
+  // Do not replace the caret position after the draft changed while sending.
 }
 function paintBoardReplyState(context, state) {
   const form = [...document.querySelectorAll("form[data-board-reply]")]
     .find((item) => item.isConnected && item.dataset.boardAgent === context.board && item.dataset.boardReply === context.card_id);
   if (!form) return;
   const input = form.querySelector("textarea"), send = form.querySelector('[type="submit"]'), close = form.querySelector("[data-close-reply]");
-  input.disabled = send.disabled = !!state.sending;
+  input.disabled = false; send.disabled = !!state.sending;
   close.disabled = !!state.sending;
+  send.classList.toggle("sending", !!state.sending);
   send.textContent = state.sending ? "Sending…" : "Send reply";
-  if (!state.sending && input.value !== state.text) input.value = state.text;
+  if (input.value !== state.text) input.value = state.text;
   form.querySelector(".err").textContent = state.error || "";
   form.querySelector('[role="status"]').textContent = state.sent || "";
 }
@@ -2266,8 +2296,9 @@ function bindWork(box) {
       drafts[key] = state.text = input.value;
     };
     if (state.sending) {
-      send.disabled = input.disabled = true;
+      send.disabled = true; input.disabled = false;
       close.disabled = true;
+      send.classList.add("sending");
       send.textContent = "Sending…";
     }
     if (state.focus) { state.focus = false; input.focus({ preventScroll: true }); }
@@ -2313,31 +2344,29 @@ function bindWork(box) {
         return [...document.querySelectorAll("form[data-board-reply]")]
           .find((item) => item.dataset.boardAgent === context.board && item.dataset.boardReply === id) || null;
       };
+      const submitted = state.text;
       state.sending = true;
       state.error = "";
       state.sent = "";
+      state.text = input.value = "";
+      delete drafts[key];
+      connectChatComposer(context.board);
       form.querySelector(".err").textContent = "";
       form.querySelector('[role="status"]').textContent = "";
-      send.disabled = input.disabled = true;
+      send.disabled = true; input.disabled = false;
       close.disabled = true;
+      send.classList.add("sending");
       send.textContent = "Sending…";
-      try {
-        await api(`/api/agents/${encodeURIComponent(context.board)}/send`, { subject: `Board ${context.card_id}: ${context.title}`, body: text + "\n\n" + boardContextText(context) });
-      } catch (e) {
-        if (boardReplies.get(id) !== state) { releaseSubmitFocus(submittedFocus); return; }
-        state.error = "Not sent: " + e.message;
-        state.sending = false;
-        paintBoardReplyState(context, state);
-        connectChatComposer(context.board);
-        restoreSubmitFocus(submittedFocus, submittedForm());
-        return;
-      }
+      const failure = await sendMessage(context.board, `Board ${context.card_id}: ${context.title}`, text + "\n\n" + boardContextText(context));
       if (boardReplies.get(id) !== state) { releaseSubmitFocus(submittedFocus); return; }
-      input.value = state.text = "";
-      delete drafts[key];
       state.sending = false;
-      state.error = "";
-      state.sent = "Sent. You can keep talking here.";
+      state.error = failure;
+      if (failure) {
+        drafts[key] = state.text = restoreDraft(submitted, state.text);
+        const chat = document.getElementById("write");
+        if (chat?.dataset.draftKey === key) chat.querySelector("textarea").value = state.text;
+      }
+      state.sent = failure ? "" : "Sent. You can keep talking here.";
       paintBoardReplyState(context, state);
       connectChatComposer(context.board);
       if (page.id === context.board) page.fresh = true;

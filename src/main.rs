@@ -321,9 +321,35 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 None => board::all(&db, board::DONE_ALL).await?,
             };
+            let dependencies = board::awaited(&db, &cards).await;
+            let warning = dependencies.as_ref().err().map(|e| format!(
+                "Waiting dependency validity is unknown: {}. Retry board or inspect the named dependencies before acting on waits.",
+                e.message
+            ));
             if args.iter().any(|a| a == "--json") {
-                let views: Vec<Value> = cards.iter().map(|c| board::view(c, &agents)).collect();
-                return print_json(json!({"cards": views}));
+                let views: Vec<Value> = cards
+                    .iter()
+                    .map(|c| match &dependencies {
+                        Ok((awaited_cards, awaited_projects)) => {
+                            board::view_with_wait(c, &agents, awaited_cards, awaited_projects)
+                        }
+                        Err(_) => {
+                            let mut view = board::view(c, &agents);
+                            if c.state == board::WAITING {
+                                view["nobody_ends_wait"] = Value::Null;
+                            }
+                            view
+                        }
+                    })
+                    .collect();
+                let mut reply = json!({"cards": views});
+                if let Some(warning) = warning {
+                    reply["waiting_dependency_warning"] = json!(warning);
+                }
+                return print_json(reply);
+            }
+            if let Some(warning) = warning {
+                eprintln!("{warning}");
             }
             if cards.is_empty() {
                 println!("No cards.");
@@ -335,7 +361,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 println!("{} ({})", a.name, a.id);
                 for card in mine {
-                    println!("  {}", board::line(card, &agents));
+                    let line = match &dependencies {
+                        Ok((awaited_cards, awaited_projects)) => {
+                            board::line(card, &agents, awaited_cards, awaited_projects)
+                        }
+                        Err(_) => board::line_unknown_wait(card, &agents),
+                    };
+                    println!("  {line}");
                 }
             }
             Ok(())
