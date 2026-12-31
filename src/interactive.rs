@@ -5,8 +5,10 @@
 use libc::qos_class_t::{self, QOS_CLASS_BACKGROUND, QOS_CLASS_USER_INITIATED};
 use std::io;
 use std::sync::Once;
+use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::runtime::Builder;
+use tokio::sync::watch;
 
 fn request_class(class: qos_class_t) {
     // SAFETY: this only affects the calling pthread. Zero is the normal offset
@@ -29,7 +31,11 @@ pub fn background_workers(builder: &mut Builder) {
         .on_thread_start(|| request_class(QOS_CLASS_BACKGROUND));
 }
 
-pub async fn serve(listener: TcpListener, page: axum::Router) -> io::Result<()> {
+pub async fn serve(
+    listener: TcpListener,
+    page: axum::Router,
+    shutdown: watch::Receiver<bool>,
+) -> io::Result<()> {
     // A select branch can cancel this future while the server is running.
     // Tokio runtimes cannot be dropped synchronously from an async context.
     struct OwnerRuntime(Option<tokio::runtime::Runtime>);
@@ -51,11 +57,25 @@ pub async fn serve(listener: TcpListener, page: axum::Router) -> io::Result<()> 
             .enable_all()
             .build()?,
     ));
-    let result = owner
+    let graceful = shutdown.clone();
+    let mut server = owner
         .0
         .as_ref()
         .expect("owner runtime exists")
-        .spawn(async move { axum::serve(TcpListener::from_std(socket)?, page).await })
-        .await;
-    result?
+        .spawn(async move {
+            axum::serve(TcpListener::from_std(socket)?, page)
+                .with_graceful_shutdown(crate::wait_for_shutdown(graceful))
+                .await
+        });
+    tokio::select! {
+        result = &mut server => return result?,
+        _ = crate::wait_for_shutdown(shutdown) => {}
+    }
+    match tokio::time::timeout(Duration::from_millis(750), &mut server).await {
+        Ok(result) => result?,
+        Err(_) => {
+            server.abort();
+            Ok(())
+        }
+    }
 }

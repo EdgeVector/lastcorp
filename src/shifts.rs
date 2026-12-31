@@ -128,6 +128,7 @@ pub struct Runtime {
     told_failure: std::sync::atomic::AtomicBool,
     /// The secretary's recent decisions for each agent, newest last.
     decisions: Mutex<HashMap<String, std::collections::VecDeque<crate::secretary::Decision>>>,
+    listen_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 // The private directory and its socket are removed only if they still have the
@@ -250,7 +251,11 @@ pub(crate) fn tool_guide() -> String {
 }
 
 impl Runtime {
-    pub async fn start(db: LastDbClient, router: Arc<Router>) -> Result<Arc<Self>, LastDbError> {
+    pub async fn start(
+        db: LastDbClient,
+        router: Arc<Router>,
+        shutdown: watch::Receiver<bool>,
+    ) -> Result<Arc<Self>, LastDbError> {
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
         // Database initialization can block or complete after cancellation. Do it
         // before creating the control socket so it cannot strand a listener.
@@ -317,6 +322,7 @@ impl Runtime {
             owes_owner: Default::default(),
             asking: Mutex::new(HashSet::new()),
             decisions: Mutex::new(HashMap::new()),
+            listen_task: Mutex::new(None),
             live: Default::default(),
             failures: Default::default(),
             told_failure: Default::default(),
@@ -326,7 +332,8 @@ impl Runtime {
             listener: Some(listener),
             _dir: socket_dir,
         };
-        tokio::spawn(async move { listen.listen(listener).await });
+        let listen_handle = tokio::spawn(async move { listen.listen(listener, shutdown).await });
+        *runtime.listen_task.lock().await = Some(listen_handle);
         let waker = runtime.clone();
         tokio::spawn(async move { waker.run().await });
         tokio::spawn(crate::news::run(runtime.clone()));
@@ -1403,22 +1410,52 @@ Apps you can call with the `app` tool: {apps}.\n\
 
     // ------------------------------------------------------------ tool socket
 
-    async fn listen(self: Arc<Self>, listener: OwnedListener) {
-        loop {
-            let Ok((stream, _)) = listener
-                .listener
-                .as_ref()
-                .expect("listener is present")
-                .accept()
-                .await
-            else {
-                continue;
-            };
-            let runtime = self.clone();
-            tokio::spawn(async move {
-                let _ = runtime.connection(stream).await;
-            });
+    pub async fn shutdown(&self) {
+        if let Some(task) = self.listen_task.lock().await.take() {
+            let _ = task.await;
         }
+    }
+
+    async fn listen(
+        self: Arc<Self>,
+        mut listener: OwnedListener,
+        mut shutdown: watch::Receiver<bool>,
+    ) {
+        let mut connections = tokio::task::JoinSet::new();
+        loop {
+            if *shutdown.borrow() {
+                break;
+            }
+            tokio::select! {
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        break;
+                    }
+                }
+                Some(_) = connections.join_next(), if !connections.is_empty() => {}
+                accepted = listener
+                    .listener
+                    .as_ref()
+                    .expect("listener is present")
+                    .accept() =>
+                {
+                    let Ok((stream, _)) = accepted else {
+                        continue;
+                    };
+                    let runtime = self.clone();
+                    connections.spawn(async move {
+                        let _ = runtime.connection(stream).await;
+                    });
+                }
+            }
+        }
+        drop(listener.listener.take());
+        let _ = tokio::time::timeout(Duration::from_millis(750), async {
+            while connections.join_next().await.is_some() {}
+        })
+        .await;
+        connections.abort_all();
+        drop(listener);
     }
 
     async fn connection(self: Arc<Self>, mut stream: UnixStream) -> std::io::Result<()> {
