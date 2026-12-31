@@ -835,9 +835,9 @@ final class AppModel: ObservableObject {
     }
 
     func sendReportMessage(_ text: String) async -> MessageSendResult {
-        let recipient = "lastcorp-improvement-lead-efb2d2"
+        let recipient = "ceo"
         guard chat.rosterFound, chat.thread(recipient) != nil else {
-            return .failed("The Improvement Lead is not available in this company’s chat. Your report is still here.")
+            return .failed("The CEO is not available in this company’s chat. Your report is still here.")
         }
         return await sendMessage(text, to: recipient, fromComposer: false)
     }
@@ -877,6 +877,9 @@ final class AppModel: ObservableObject {
         await reload()
         if openAgent != agentID {
             await loadConversation(agentID)
+        }
+        guard self.database == database else {
+            return .uncertain("The connection changed while sending. The message may have been written to the previous company and may still be delivered later, even if you discard the draft. Check that company’s chat before sending again.")
         }
         Task { await self.refresh(force: true) }
         if case .uncertain = result, self.database == database, stranded[agentID] == nil { return .sent }

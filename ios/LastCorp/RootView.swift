@@ -121,6 +121,15 @@ final class ReportDraft: ObservableObject {
     @Published var presenterID: UUID?
     @Published var pendingSnapshot: ReportSnapshot?
     @Published var stageAtOpen: AppModel.Stage?
+    @Published var sendingReport = false
+    @Published var sendResult: AppModel.MessageSendResult?
+
+    func send(_ body: String, using model: AppModel) async {
+        guard !sendingReport, sendResult == nil else { return }
+        sendingReport = true
+        sendResult = await model.sendReportMessage(body)
+        sendingReport = false
+    }
 
     func open(screen: String, status: String, stage: AppModel.Stage, presenterID: UUID) {
         guard !showingReport else { return }
@@ -265,31 +274,25 @@ private struct ReportView: View {
     @State private var showingExport = false
     @State private var exportUnavailable = false
     @State private var review: ReportReview?
-    @State private var sendingReport = false
-    @State private var deliveryMessage: String?
-    @State private var reportResult: String?
-    @State private var reportWasSent = false
-
-    private func sendReport(_ captured: ReportReview) async {
-        reportWasSent = false
-        sendingReport = true
-        defer { sendingReport = false }
-        let result = await model.sendReportMessage(captured.body)
-        switch result {
-        case .sent:
-            reportWasSent = true
-            reportResult = "The message was written to the phone conversation. Delivery to the agent is shown in chat."
-        case .failed(let message):
-            deliveryMessage = message
-        case .uncertain(let message):
-            reportResult = message
-        }
-    }
-
     var body: some View {
         NavigationStack {
             Form {
-                if let candidate = report.pendingSnapshot {
+                if report.sendingReport || report.sendResult != nil {
+                    Section("Message delivery") {
+                        if report.sendingReport {
+                            Text("Sending your message. Please wait for the result.")
+                        } else if let result = report.sendResult {
+                            switch result {
+                            case .sent:
+                                Text("The message was written to the phone conversation. Delivery to the agent is shown in chat.")
+                                Button("OK") { report.sendResult = nil; report.discard() }
+                            case .failed(let message), .uncertain(let message):
+                                Text(message)
+                                Button("OK") { report.sendResult = nil }
+                            }
+                        }
+                    }
+                } else if let candidate = report.pendingSnapshot {
                     Section("You have a draft") {
                         Text("Choose which app state to attach when you resume. Your draft text and report type will stay the same.")
                         if let snapshot = report.snapshot {
@@ -334,7 +337,6 @@ private struct ReportView: View {
                     Section("Review draft") {
                         Text("Review your description and attached state together. This does not send or save the report.")
                         Button("Review report") {
-                            deliveryMessage = nil
                             review = ReportReview(kind: report.kind, message: report.message, snapshot: report.snapshot)
                         }
                         Button("Discard draft", role: .destructive) { confirmingDiscard = true }
@@ -348,14 +350,14 @@ private struct ReportView: View {
                         }
                     }
                     Section("Delivery") {
-                        Text("Review the message before sending it to the Improvement Lead in ordinary chat. Close keeps your draft while the app remains in memory; it is lost if the app closes or the system removes it from memory.")
+                        Text("Review the message before sending it to the CEO in ordinary chat. Close keeps your draft while the app remains in memory; it is lost if the app closes or the system removes it from memory.")
                     }
                 }
             }
             .sheet(item: $review) { captured in
                 NavigationStack {
                     Form {
-                        Section("Message to Improvement Lead") {
+                        Section("Message to CEO") {
                             Text(captured.body).textSelection(.enabled)
                         }
                         Section {
@@ -365,21 +367,22 @@ private struct ReportView: View {
                                 Text("This message exceeds the chat limit of 60,000 UTF-8 bytes. Close this preview and shorten the description.")
                                     .foregroundStyle(.red)
                             }
-                            if let reportResult {
-                                Text(reportResult)
-                                Button("OK") {
-                                    self.reportResult = nil
-                                    review = nil
-                                    if reportWasSent { report.discard() }
+                            if report.sendingReport {
+                                Text("Sending your message. Please wait for the result.")
+                            } else if let result = report.sendResult {
+                                switch result {
+                                case .sent:
+                                    Text("The message was written to the phone conversation. Delivery to the agent is shown in chat.")
+                                    Button("OK") { report.sendResult = nil; review = nil; report.discard() }
+                                case .failed(let message), .uncertain(let message):
+                                    Text(message)
+                                    Button("OK") { report.sendResult = nil; review = nil }
                                 }
                             } else {
                                 Button("Send message") {
-                                    Task { await sendReport(captured) }
+                                    Task { await report.send(captured.body, using: model) }
                                 }
-                                .disabled(captured.body.utf8.count > 60_000 || sendingReport)
-                            }
-                            if let deliveryMessage {
-                                Text(deliveryMessage).font(.footnote)
+                                .disabled(captured.body.utf8.count > 60_000)
                             }
                         }
                     }
@@ -387,11 +390,11 @@ private struct ReportView: View {
                     .navigationBarTitleDisplayMode(.inline)
                     .toolbar {
                         ToolbarItem(placement: .cancellationAction) {
-                            Button("Close") { review = nil }.disabled(sendingReport || reportResult != nil)
+                            Button("Close") { review = nil }.disabled(report.sendingReport || report.sendResult != nil)
                         }
                     }
                 }
-                .interactiveDismissDisabled(sendingReport || reportResult != nil)
+                .interactiveDismissDisabled(report.sendingReport || report.sendResult != nil)
                 .tint(Palette.ink)
                 .preferredColorScheme(.light)
             }
