@@ -1,12 +1,11 @@
 //! Each agent's secretary decides what new mail does to a running turn.
 //!
-//! Fixed rules come first and need no model: mail from the owner, an alarm or a watch
-//! interrupts at once, and so does mail from an agent the agent named. For other
+//! Fixed rules come first and need no model: mail from the owner, urgent boss mail, an alarm
+//! or a watch interrupts at once, and so does mail from an agent the agent named. For other
 //! mail, one call to the provider's fast model reads the agent's job, the secretary's
 //! instructions and the messages, and puts each message in a queue: `interrupt` (now), or
 //! `high`, `normal` or `low`, which wait for the turn to end and then arrive in that order.
-//! Boss messages with normal or low priority are reviewed; other boss mail interrupts.
-//! The caller must interrupt boss mail if the model cannot give a valid decision.
+//! If the model cannot answer, the mail waits as `normal`; the hold cap still applies.
 use crate::company::{Agent, Mail};
 use crate::time_util::now_rfc3339;
 use serde::Serialize;
@@ -60,12 +59,10 @@ pub fn rule(agent: &Agent, mail: &Mail) -> Option<&'static str> {
         Some("from the owner")
     } else if matches!(mail.kind.as_str(), "alarm" | "watch") {
         Some("an alarm or a watch")
+    } else if agent.parent.as_deref() == Some(mail.from.as_str()) && mail.priority == "urgent" {
+        Some("urgent mail from the boss")
     } else if agent.secretary.interrupt_from.contains(&mail.from) {
         Some("a sender the agent named")
-    } else if agent.parent.as_deref() == Some(mail.from.as_str())
-        && (mail.kind != "message" || !matches!(mail.priority.as_str(), "" | "normal" | "low"))
-    {
-        Some("boss mail requiring immediate delivery")
     } else {
         None
     }
@@ -81,17 +78,12 @@ pub fn prompt(agent: &Agent, mail: &[Mail]) -> String {
     };
     let mut items = String::new();
     for m in mail {
-        let body = &m.body;
+        let body: String = m.body.chars().take(1200).collect();
         items.push_str(&format!(
-            "--- id {} from `{}` ({}, {}, sender priority {}): {}\n{}\n",
+            "--- id {} from `{}` ({}, sender priority {}): {}\n{}\n",
             m.id,
             m.from,
             m.kind,
-            if agent.parent.as_deref() == Some(m.from.as_str()) {
-                "boss"
-            } else {
-                "other sender"
-            },
             if m.priority.is_empty() {
                 "normal"
             } else {
@@ -105,7 +97,7 @@ pub fn prompt(agent: &Agent, mail: &[Mail]) -> String {
         "You are the secretary of {name} (`{id}`), an agent in a company of agents. {name} is in the middle of a turn of work. \
 Decide, for each new message below, whether it must interrupt {name} now or can wait until the turn ends.\n\n\
 An interrupt stops {name}'s current work and restarts its turn with all its mail, so it costs that work. \
-Interrupt for a stop order or a real change to the current plan, including from the boss, and for other things that change what {name} should be doing right now: a blocker it is waiting on, a failure it must react to, something time-critical. For boss mail, interrupt if the message is ambiguous or you are uncertain; only clearly routine messages and acknowledgements can wait, regardless of the sender’s priority. \
+Interrupt only for what changes what {name} should be doing right now: a stop or change of plan, a blocker it is waiting on, a failure it must react to, something time-critical. \
 Everything else waits in a queue: `high` (read first when the turn ends), `normal`, or `low` (routine progress and acknowledgements). \
 The sender's priority is a hint from the sender, not an order.\n\n\
 # {name}'s job\n{job}\n\n# What {name} last said it was doing\n{now}\n\n# Instructions from {name} to you\n{instructions}\n\n# New messages\n{items}\n\
@@ -117,7 +109,7 @@ Do not run any command or tool. Reply with one JSON object and nothing else:\n\
     )
 }
 
-/// The verdicts in the model's reply, by message id. Invalid or duplicate entries are dropped.
+/// The verdicts in the model's reply, by message id. Unknown ids and verdicts are dropped.
 pub fn parse(reply: &str, mail: &[Mail]) -> Vec<(String, String, String)> {
     let start = reply.find('{');
     let end = reply.rfind('}');
@@ -128,27 +120,21 @@ pub fn parse(reply: &str, mail: &[Mail]) -> Vec<(String, String, String)> {
     else {
         return Vec::new();
     };
-    let Some(decisions) = v["decisions"].as_array() else {
-        return Vec::new();
-    };
-    decisions
-        .iter()
+    v["decisions"]
+        .as_array()
+        .into_iter()
+        .flatten()
         .filter_map(|d| {
             let id = d["id"].as_str()?;
             let verdict = d["verdict"].as_str()?.trim().to_lowercase();
-            let why = d["why"].as_str()?.trim();
-            if !mail.iter().any(|m| m.id == id)
-                || decisions
-                    .iter()
-                    .filter(|entry| entry["id"].as_str() == Some(id))
-                    .count()
-                    != 1
-                || !VERDICTS.contains(&verdict.as_str())
-                || why.is_empty()
-            {
+            if !mail.iter().any(|m| m.id == id) || !VERDICTS.contains(&verdict.as_str()) {
                 return None;
             }
-            Some((id.to_string(), verdict, why.to_string()))
+            Some((
+                id.to_string(),
+                verdict,
+                d["why"].as_str().unwrap_or("").to_string(),
+            ))
         })
         .collect()
 }
