@@ -492,3 +492,8 @@ A pinned Codex model that OpenAI has retired no longer stops every Codex turn. W
 - A company has a culture: one of four ready-made ones (Ship it, Craft workshop, Mad lab, Quiet harbor) or the owner's own words. Every agent reads it at each turn, after the charter. A new company chooses it in its first conversation; later it is on the page under **Culture** and in the new command `lastcorp culture`. Without a choice it is Ship it, also for a company that exists already.
 - Every agent is told, whatever the culture, that only the owner makes processes: no new approvals, gates, evidence requirements, trackers or reports, and one that neither the owner nor a repository's required check made is dropped.
 - The culture is an `AgentDoc` record (hash `company`, range `culture`). An earlier version ignores it. No schema, key layout, stored data format, access grant or dependency changes.
+
+## 0.26.1
+
+- Urgent boss mail interrupts immediately; other boss mail is sorted by the secretary like other mail. Owner mail, alarms, watches and named senders continue to interrupt.
+- No schema, key, stored data format, access grant or dependency changes.
