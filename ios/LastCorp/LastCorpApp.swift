@@ -111,7 +111,7 @@ final class AppModel: ObservableObject {
     private var reloadOwed = false
     private var accessMissingSince: Date?
     /// Agent id -> a message that was written while its thread record was not.
-    private var stranded: [String: (n: Int, text: String)] = [:]
+    private var stranded: [String: (n: Int, text: String, composer: Bool)] = [:]
     /// File id -> the fetch of it that is running.
     private var fileFetches: [String: Task<URL, Error>] = [:]
 
@@ -648,7 +648,7 @@ final class AppModel: ObservableObject {
             where (read.thread(agentID)?.sides[side]?.count ?? 0) >= left.n {
                 stranded[agentID] = nil
                 sendErrors[agentID] = nil
-                if drafts[agentID] == left.text {
+                if left.composer && drafts[agentID] == left.text {
                     drafts[agentID] = ""
                 }
             }
@@ -821,45 +821,69 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// Write the text in an agent's composer as one message. One send per agent runs at a
-    /// time, whichever view asked. The text leaves the composer when it was written; a
-    /// failure stays in `sendErrors` and keeps the text.
+    enum MessageSendResult {
+        case sent
+        case failed(String)
+        case uncertain(String)
+    }
+
+    /// Send the composer through the same path used by report messages.
     func send(to agentID: String) async {
-        guard let database, !sending.contains(agentID) else { return }
         let text = drafts[agentID] ?? ""
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        _ = await sendMessage(text, to: agentID, fromComposer: true)
+    }
+
+    func sendReportMessage(_ text: String) async -> MessageSendResult {
+        let recipient = "ceo"
+        guard chat.rosterFound, chat.thread(recipient) != nil else {
+            return .failed("The CEO is not available in this company’s chat. Your report is still here.")
+        }
+        return await sendMessage(text, to: recipient, fromComposer: false)
+    }
+
+    private func sendMessage(_ text: String, to agentID: String, fromComposer: Bool) async -> MessageSendResult {
+        guard let database else { return .failed("Chat is unavailable. Your report is still here.") }
+        guard !sending.contains(agentID) else { return .failed("A message is already being sent to this conversation. Try again shortly.") }
         sending.insert(agentID)
         defer { sending.remove(agentID) }
         sendErrors[agentID] = nil
+        let result: MessageSendResult
         do {
             let outcome = try await ChatStore.send(
                 session: session, database: database, agentID: agentID, phoneSide: side, body: text
             )
-            guard self.database == database else { return }
+            guard self.database == database else {
+                return .uncertain("The connection changed while sending. The message may still be delivered later, even if you discard the draft. Check chat before sending again.")
+            }
             switch outcome {
             case .sent:
-                // A message stranded earlier stays tracked until a send or a read settles it.
                 stranded[agentID] = nil
-                if drafts[agentID] == text {
+                if fromComposer && drafts[agentID] == text {
                     drafts[agentID] = ""
                 }
+                result = .sent
             case .stranded(let n, let problem):
-                // The read below adopts it when it can, and then clears the composer.
-                stranded[agentID] = (n, text)
+                stranded[agentID] = (n, text, fromComposer)
                 sendErrors[agentID] = problem
+                result = .uncertain("The message may have been written, but sending did not finish: \(problem). It may still be delivered later, even if you discard the draft. Check chat before sending again.")
             }
         } catch {
             if self.database == database {
                 sendErrors[agentID] = error.localizedDescription
             }
-            return
+            return .uncertain("Sending could not be confirmed: \(error.localizedDescription). The message may still be delivered later, even if you discard the draft. Check chat before sending again.")
         }
         await reload()
         if openAgent != agentID {
             await loadConversation(agentID)
         }
-        // Push the new records without holding the composer, and show what the turn brings.
+        guard self.database == database else {
+            return .uncertain("The connection changed while sending. The message may have been written to the previous company and may still be delivered later, even if you discard the draft. Check that company’s chat before sending again.")
+        }
         Task { await self.refresh(force: true) }
+        if case .uncertain = result, self.database == database, stranded[agentID] == nil { return .sent }
+        return result
     }
 
     /// The report of an unattended run, written once, after the first read that found a roster.
