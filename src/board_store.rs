@@ -258,7 +258,7 @@ fn first(revisions: Vec<String>) -> String {
     revisions.into_iter().next().unwrap_or_default()
 }
 
-/// Copy records without replacing or removing anything already at the destination, and check it.
+/// Make `to` hold exactly the `source` records of `schema`, where it holds `there`, and check it.
 async fn copy(
     source: &[StoredRecord],
     mut there: HashMap<String, (Value, String)>,
@@ -272,23 +272,15 @@ async fn copy(
         let fields = mutation::object(row.record.clone())?;
         match there.remove(&row.key.hash) {
             None => writes.push(mutation::create(schema, key, fields)),
-            Some((record, _)) if record != row.record => {
-                return Err(error(
-                    409,
-                    "board_copy_conflict",
-                    format!("{schema} {} differs at the destination", row.key.hash),
-                ));
+            Some((record, revision)) if record != row.record => {
+                writes.push(mutation::replace(schema, key, fields, &revision))
             }
             Some(_) => {}
         }
     }
-    // A destination-only record may have been acknowledged; its origin is not known.
-    if !there.is_empty() {
-        return Err(error(
-            409,
-            "board_copy_conflict",
-            format!("{schema} has destination-only records"),
-        ));
+    // Left from an earlier try: gone from the source meanwhile.
+    for (id, (_, revision)) in &there {
+        writes.push(mutation::delete(schema, mutation::key(id), revision));
     }
     for batch in writes.chunks(BATCH) {
         let mut all = vec![lease_write(Some(lease.as_str()))?];
