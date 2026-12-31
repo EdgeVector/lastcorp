@@ -117,7 +117,7 @@ Do not run any command or tool. Reply with one JSON object and nothing else:\n\
     )
 }
 
-/// The verdicts in the model's reply, by message id. Unknown ids and verdicts are dropped.
+/// The verdicts in the model's reply, by message id. Invalid or duplicate entries are dropped.
 pub fn parse(reply: &str, mail: &[Mail]) -> Vec<(String, String, String)> {
     let start = reply.find('{');
     let end = reply.rfind('}');
@@ -128,21 +128,27 @@ pub fn parse(reply: &str, mail: &[Mail]) -> Vec<(String, String, String)> {
     else {
         return Vec::new();
     };
-    v["decisions"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    let Some(decisions) = v["decisions"].as_array() else {
+        return Vec::new();
+    };
+    decisions
+        .iter()
         .filter_map(|d| {
             let id = d["id"].as_str()?;
             let verdict = d["verdict"].as_str()?.trim().to_lowercase();
-            if !mail.iter().any(|m| m.id == id) || !VERDICTS.contains(&verdict.as_str()) {
+            let why = d["why"].as_str()?.trim();
+            if !mail.iter().any(|m| m.id == id)
+                || decisions
+                    .iter()
+                    .filter(|entry| entry["id"].as_str() == Some(id))
+                    .count()
+                    != 1
+                || !VERDICTS.contains(&verdict.as_str())
+                || why.is_empty()
+            {
                 return None;
             }
-            Some((
-                id.to_string(),
-                verdict,
-                d["why"].as_str().unwrap_or("").to_string(),
-            ))
+            Some((id.to_string(), verdict, why.to_string()))
         })
         .collect()
 }
