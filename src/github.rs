@@ -914,14 +914,45 @@ pub async fn merged_from(repo: &str, branches: &[String]) -> Result<Vec<Merged>,
     Ok(merged)
 }
 
-/// `github_pr {repo, number}`: state, mergeability, checks, latest reviews and comments.
+/// Whether the signed release that this computer runs has a merged commit in it. Null when no
+/// installed app comes from the repository; `includes_this` is null when GitHub did not answer.
+async fn installed_here(token: &str, repo: &str, commit: &str) -> Value {
+    let Some(release) = crate::deps::installed_from(repo) else {
+        return Value::Null;
+    };
+    let includes = if commit.is_empty() {
+        None
+    } else {
+        let path = format!("repos/{repo}/compare/{commit}...{}?per_page=1", release.sha);
+        gh_json(token, &["api", &path, "--jq", "{status: .status}"], None)
+            .await
+            .ok()
+            .and_then(|reply| match reply["status"].as_str() {
+                Some("ahead" | "identical") => Some(true),
+                Some("behind" | "diverged") => Some(false),
+                _ => None,
+            })
+    };
+    json!({"app": release.app_id, "version": release.version, "revision": release.sha,
+        "signed": true, "includes_this": includes})
+}
+
+/// `github_pr {repo, number}`: state, mergeability, checks, latest reviews and comments. For a
+/// merged one also whether the release that runs on this computer has it.
 pub async fn pr(args: &Value) -> Result<Value, LastDbError> {
     let repo = repository(args)?;
     let number = number(args)?;
     let token = token().await?;
     let pr = pr_state(&token, &repo, number).await?;
+    let installed = if pr["merged"] == true {
+        let commit = pr["mergeCommit"]["oid"].as_str().unwrap_or("");
+        installed_here(&token, &repo, commit).await
+    } else {
+        Value::Null
+    };
     Ok(
         json!({"repo": repo, "number": number, "url": pr["url"], "title": pr["title"],
+        "installed_here": installed,
         "state": pr["state"], "merged": pr["merged"], "draft": pr["isDraft"],
         "mergeable": pr["mergeable"], "merge_state": pr["mergeStateStatus"],
         "head": pr["headRefOid"], "branch": pr["headRefName"], "base": pr["baseRefName"],

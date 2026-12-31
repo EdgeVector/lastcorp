@@ -474,3 +474,9 @@ A pinned Codex model that OpenAI has retired no longer stops every Codex turn. W
 - The iPhone app uses LastDB SDK 0.2.0 and Devices 0.3.0. It says when it is offline or when LastDB Cloud needs a plan, still shows the chats that did arrive, and reads them again only when a record changed.
 - LastCorp accepts Devices 0.3 beside 0.2. The Devices app itself is the same in both.
 - No schema, key, stored data format or access grant changes.
+
+## 0.25.3
+
+- `github_pr` and `github_merge_plan` say for a merged pull request which signed release of the app this computer runs, and whether that release includes the change. Before, no tool answered that, and finished work waited for "release evidence" that already existed.
+- Every agent's turn now says when a hold ends: one from the owner or from outside the company stays until they lift it; one from inside names its defect and its end, covers only that change, and is lifted when the repair is in.
+- No schema, key, stored data format, access grant or dependency changes.

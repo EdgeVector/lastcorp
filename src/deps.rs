@@ -124,6 +124,44 @@ pub fn installed_dependencies() -> Result<Vec<NativeDependency>, LastDbError> {
     Ok(result)
 }
 
+/// The signed release of an app on this computer that was built from a repository.
+pub struct InstalledRelease {
+    pub app_id: String,
+    pub version: String,
+    pub sha: String,
+}
+
+/// Which release built from `repo` this computer runs: this app itself or an app that it
+/// declares as a dependency. The LastDB installer writes the receipt after it has checked the
+/// release's signature against the pinned key; a receipt without that is not reported.
+pub fn installed_from(repo: &str) -> Option<InstalledRelease> {
+    let root = crate::config_env::lastdb_apps_root();
+    let mut ids = vec![crate::registry_catalog::self_app_id().to_string()];
+    ids.extend(crate::registry_catalog::self_declared_dependencies());
+    ids.into_iter().find_map(|id| {
+        let bytes = std::fs::read(root.join(&id).join("current/lastdb-app-install.json")).ok()?;
+        let receipt: Value = serde_json::from_slice(&bytes).ok()?;
+        let source = receipt.pointer("/listing/source").and_then(Value::as_str)?;
+        let sha = receipt["sha"].as_str()?;
+        let version = crate::registry_catalog::receipt_app_version(&receipt)?;
+        let good = receipt["inactive"].as_bool() != Some(true)
+            && receipt["app_id"].as_str() == Some(id.as_str())
+            && receipt.pointer("/listing/status").and_then(Value::as_str) == Some("listed")
+            && crate::registry_catalog::pinned_receipt(&receipt)
+            && source
+                .strip_prefix("https://github.com/")
+                .map(|name| name.strip_suffix(".git").unwrap_or(name))
+                .is_some_and(|name| name.eq_ignore_ascii_case(repo))
+            && sha.len() == 40
+            && sha.bytes().all(|c| c.is_ascii_hexdigit());
+        good.then(|| InstalledRelease {
+            app_id: id.clone(),
+            version: version.into(),
+            sha: sha.into(),
+        })
+    })
+}
+
 pub struct DependencyOutput {
     pub success: bool,
     pub stdout: Vec<u8>,
