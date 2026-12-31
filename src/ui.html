@@ -1427,28 +1427,30 @@ function conversation() {
   const turns = l.turns || [];
   const events = (d.talk || []).map((m) => ({ at: Date.parse(m.sent_at) / 1000 || 0, m }))
     // Place completed work after messages observed before its end time.
-    .concat(turns.filter((t) => t.ended).map((t) => ({ at: t.ended + 0.999, t })))
-    .sort((x, y) => x.at - y.at);
+    .concat(turns.filter((t) => t.ended).map((t) => ({ at: t.ended, t })))
+    .sort((x, y) => x.at - y.at || Number(!!x.t) - Number(!!y.t));
   const items = [];
   let work = null, shownDay = "";
-  const newDay = (at) => {
-    const name = at ? dayName(at) : "";
-    if (!name || name === shownDay) return;
-    shownDay = name;
-    items.push({ key: "day-" + new Date(at * 1000).toDateString(), cls: "daySep", html: esc(name) });
+  const dayKey = (at) => at ? new Date(at * 1000).toDateString() : "";
+  const newDay = (at, anchor) => {
+    const date = dayKey(at);
+    if (!date || date === shownDay) return;
+    shownDay = date;
+    items.push({ key: "day-" + date + "-" + anchor, cls: "daySep", html: esc(dayName(at)) });
   };
   const close = () => {
     if (!work) return;
     const last = work.turns.at(-1).ended;
-    newDay(work.turns[0].started);
     // A snapshot has no stable turn ID. The full snapshot identifies this visible fold;
     // a changed snapshot starts closed instead of inheriting another turn's state.
     const identity = JSON.stringify([a.id, work.turns, items.filter(x => x.cls === "did").length]);
-    items.push(fold("work-" + identity, "did", `Worked for ${span(work.secs)}, until ${dayName(last) === shownDay ? "" : day(last)}${clock(last)}`, work.turns.flatMap((t) => t.steps)));
+    newDay(last, "work-" + identity);
+    items.push(fold("work-" + identity, "did", `Worked for ${span(work.secs)}, until ${clock(last)}`, work.turns.flatMap((t) => t.steps)));
     work = null;
   };
   for (const { at, m, t } of events) {
     if (t) {
+      if (work && dayKey(work.turns.at(-1).ended) !== dayKey(t.ended)) close();
       work ||= { secs: 0, turns: [] };
       work.secs += t.ended - t.started;
       work.turns.push(t);
@@ -1458,7 +1460,7 @@ function conversation() {
     const mine = m.from === "owner";
     // The first words are the subject when the owner writes here: do not show them twice.
     const subject = m.subject && !m.body.startsWith(m.subject) ? `<b>${esc(m.subject)}</b>` : "";
-    newDay(at);
+    newDay(at, "message-" + m.id);
     items.push({ key: m.id, cls: mine ? "say mine" : "say", html: `${subject}<span class="body">${prose(m.body)}</span>${at ? `<span class="at">${clock(at)}</span>` : ""}` });
   }
   close();
