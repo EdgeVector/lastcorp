@@ -480,3 +480,9 @@ A pinned Codex model that OpenAI has retired no longer stops every Codex turn. W
 - `github_pr` and `github_merge_plan` say for a merged pull request which signed release of the app this computer runs, and whether that release includes the change. Before, no tool answered that, and finished work waited for "release evidence" that already existed.
 - Every agent's turn now says when a hold ends: one from the owner or from outside the company stays until they lift it; one from inside names its defect and its end, covers only that change, and is lifted when the repair is in.
 - No schema, key, stored data format, access grant or dependency changes.
+
+## 0.25.4
+
+- `installed_here` names the release that the running LastCorp was started from, not one that is installed and has not taken over yet.
+- For a phone or desktop program, the merge plan asks for the upload or publish step itself: a workflow run can succeed with that step skipped.
+- No schema, key, stored data format, access grant or dependency changes.
