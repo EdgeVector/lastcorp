@@ -148,7 +148,9 @@ pub fn installed_from(repo: &str) -> Option<InstalledRelease> {
             && receipt["app_id"].as_str() == Some(id.as_str())
             && receipt.pointer("/listing/status").and_then(Value::as_str) == Some("listed")
             && crate::registry_catalog::pinned_receipt(&receipt)
-            && crate::native_app_host::source_repository(source)
+            && source
+                .strip_prefix("https://github.com/")
+                .map(|name| name.strip_suffix(".git").unwrap_or(name))
                 .is_some_and(|name| name.eq_ignore_ascii_case(repo))
             && sha.len() == 40
             && sha.bytes().all(|c| c.is_ascii_hexdigit());

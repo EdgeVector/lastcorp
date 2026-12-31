@@ -374,7 +374,7 @@ async fn cli_json(request: &Value, args: &[String]) -> Result<Value, String> {
         .map_err(|_| "Native registry inspection returned invalid JSON".into())
 }
 
-pub(crate) fn source_repository(source: &str) -> Option<&str> {
+fn source_repository(source: &str) -> Option<&str> {
     source
         .strip_prefix("https://github.com/")?
         .strip_suffix(".git")
