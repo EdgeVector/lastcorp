@@ -5,7 +5,8 @@
 //! mail, one call to the provider's fast model reads the agent's job, the secretary's
 //! instructions and the messages, and puts each message in a queue: `interrupt` (now), or
 //! `high`, `normal` or `low`, which wait for the turn to end and then arrive in that order.
-//! If the model cannot answer, the mail waits as `normal`; the hold cap still applies.
+//! Boss mail interrupts unless the sender marks a message low priority for model review.
+//! The caller must interrupt boss mail if the model cannot give a valid decision.
 use crate::company::{Agent, Mail};
 use crate::time_util::now_rfc3339;
 use serde::Serialize;
@@ -61,6 +62,10 @@ pub fn rule(agent: &Agent, mail: &Mail) -> Option<&'static str> {
         Some("an alarm or a watch")
     } else if agent.secretary.interrupt_from.contains(&mail.from) {
         Some("a sender the agent named")
+    } else if agent.parent.as_deref() == Some(mail.from.as_str())
+        && (mail.kind != "message" || mail.priority != "low")
+    {
+        Some("boss mail without low priority")
     } else {
         None
     }
@@ -76,7 +81,7 @@ pub fn prompt(agent: &Agent, mail: &[Mail]) -> String {
     };
     let mut items = String::new();
     for m in mail {
-        let body: String = m.body.chars().take(1200).collect();
+        let body = &m.body;
         items.push_str(&format!(
             "--- id {} from `{}` ({}, {}, sender priority {}): {}\n{}\n",
             m.id,
@@ -100,7 +105,7 @@ pub fn prompt(agent: &Agent, mail: &[Mail]) -> String {
         "You are the secretary of {name} (`{id}`), an agent in a company of agents. {name} is in the middle of a turn of work. \
 Decide, for each new message below, whether it must interrupt {name} now or can wait until the turn ends.\n\n\
 An interrupt stops {name}'s current work and restarts its turn with all its mail, so it costs that work. \
-Interrupt for a stop order or a real change to the current plan, including from the boss, and for other things that change what {name} should be doing right now: a blocker it is waiting on, a failure it must react to, something time-critical. Routine boss messages and acknowledgements can wait. \
+Interrupt for a stop order or a real change to the current plan, including from the boss, and for other things that change what {name} should be doing right now: a blocker it is waiting on, a failure it must react to, something time-critical. For boss mail, interrupt if the message is ambiguous or you are uncertain; only clearly routine messages and acknowledgements can wait, even if the sender marked it low priority. \
 Everything else waits in a queue: `high` (read first when the turn ends), `normal`, or `low` (routine progress and acknowledgements). \
 The sender's priority is a hint from the sender, not an order.\n\n\
 # {name}'s job\n{job}\n\n# What {name} last said it was doing\n{now}\n\n# Instructions from {name} to you\n{instructions}\n\n# New messages\n{items}\n\
