@@ -1,6 +1,6 @@
 //! Each agent's secretary decides what new mail does to a running turn.
 //!
-//! Fixed rules come first and need no model: mail from the owner, the agent's boss, an alarm
+//! Fixed rules come first and need no model: mail from the owner, urgent boss mail, an alarm
 //! or a watch interrupts at once, and so does mail from an agent the agent named. For other
 //! mail, one call to the provider's fast model reads the agent's job, the secretary's
 //! instructions and the messages, and puts each message in a queue: `interrupt` (now), or
@@ -59,8 +59,8 @@ pub fn rule(agent: &Agent, mail: &Mail) -> Option<&'static str> {
         Some("from the owner")
     } else if matches!(mail.kind.as_str(), "alarm" | "watch") {
         Some("an alarm or a watch")
-    } else if agent.parent.as_deref() == Some(mail.from.as_str()) {
-        Some("from the boss")
+    } else if agent.parent.as_deref() == Some(mail.from.as_str()) && mail.priority == "urgent" {
+        Some("urgent mail from the boss")
     } else if agent.secretary.interrupt_from.contains(&mail.from) {
         Some("a sender the agent named")
     } else {
