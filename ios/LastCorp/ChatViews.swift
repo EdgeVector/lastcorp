@@ -342,7 +342,7 @@ struct ChatsView: View {
             }
             if model.requiresReconnect {
                 VStack(alignment: .leading, spacing: 0) {
-                    Text("This phone's saved connection predates Direct Sync and is out of date. Connect again with a new code from your Mac.")
+                    Text("This phone's saved connection is out of date or the chat database has moved. Connect again with a new code from your Mac.")
                         .font(.footnote)
                         .foregroundStyle(onCharcoal ? Palette.dim : Palette.secondary)
                     Button("Connect again") {

@@ -234,8 +234,8 @@ final class PhoneSession: @unchecked Sendable {
 
     /// Send what this phone wrote and read what others wrote. `changed` says whether any record
     /// on this phone changed since the last call. `trouble` is what to tell the person, or empty:
-    /// some chats can arrive in a sync that could not do everything. A phone still waiting for
-    /// its grant is no trouble here: `role` tells.
+    /// some chats can arrive in a sync that could not do everything. Initial device setup
+    /// waits for its grant separately; a sync refusal here must remain visible.
     func syncTick() async throws -> (changed: Bool, trouble: String) {
         try await core.run { [self] in
             let db = try opened()
@@ -256,7 +256,8 @@ final class PhoneSession: @unchecked Sendable {
     /// What to tell the person about the sync of one database, or nil when there is nothing.
     private static func trouble(_ database: DatabaseSync) -> String? {
         switch database.outcome {
-        case .ok, .noAccess: return nil
+        case .ok: return nil
+        case .noAccess: return "LastDB Cloud has not allowed this phone to sync. Messages on this phone may not have been sent."
         case .offline: return "Offline. What you write is sent when this phone is online again."
         case .paymentRequired: return "Chats are not syncing: LastDB Cloud needs a plan. What you write stays on this phone until then."
         case .linkOutdated: return "The chat database moved. On your Mac, choose Connect a phone, then scan the new code."
