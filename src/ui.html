@@ -149,7 +149,7 @@
   textarea:focus, input:focus { outline:2px solid var(--teal); outline-offset:1px; }
   textarea { min-height:96px; }
   .cultures { display:grid; grid-template-columns:repeat(auto-fit, minmax(190px, 1fr)); gap:10px; max-width:860px; }
-  .culture { min-height:44px; padding:14px 16px; text-align:left; background:var(--card); color:var(--ink); border:1px solid var(--line); border-radius:7px; }
+  .culture { display:flex; flex-direction:column; justify-content:flex-start; min-height:44px; padding:14px 16px; text-align:left; background:var(--card); color:var(--ink); border:1px solid var(--line); border-radius:7px; }
   .culture b, .culture span { display:block; }
   .culture span { margin-top:3px; color:var(--muted); font-weight:400; }
   .culture[aria-pressed=true] { border-color:var(--ink); box-shadow:inset 0 5px 0 var(--lime); }
@@ -1516,7 +1516,7 @@ function renderTalk() {
   // Only what changed is replaced, so a selection or an open list stays.
   let place = box.firstChild;
   const items = conversation();
-  if (page.id === "ceo" && page.verified && !items.length && !(page.d.talk || []).length) {
+  if (page.id === "ceo" && page.verified && !(page.d.talk || []).length) {
     const html = cultureStart();
     if (html) items.push({ key: "culture", cls: "cultureStart", html });
   }
@@ -2579,8 +2579,8 @@ async function renderInbox(foreground = false) {
 // The company's culture: one of the ready-made ones, or the owner's own words. A new company
 // also chooses it in its first, empty conversation with the CEO.
 const culture = { d: null, loading: false, saving: false, error: "" };
-const cultureCards = () => `<div class="cultures" role="group" aria-label="Company culture">${culture.d.presets.map((p) =>
-  `<button type="button" class="culture" data-culture="${esc(p.id)}" aria-pressed="${culture.d.chosen && culture.d.preset === p.id}"${culture.saving ? " disabled" : ""}><b>${esc(p.name)}</b><span>${esc(p.tagline)}</span></button>`).join("")}</div>`;
+const cultureCards = (marked) => `<div class="cultures" role="group" aria-label="Company culture">${culture.d.presets.map((p) =>
+  `<button type="button" class="culture" data-culture="${esc(p.id)}" aria-pressed="${marked && culture.d.preset === p.id}"${culture.saving ? " disabled" : ""}><b>${esc(p.name)}</b><span>${esc(p.tagline)}</span></button>`).join("")}</div>`;
 function cultureStart() {
   if (!culture.d) {
     if (!culture.loading && !culture.error) {
@@ -2590,7 +2590,7 @@ function cultureStart() {
     }
     return "";
   }
-  return `<div class="infoState" style="max-width:none"><b>What kind of company is this?</b><span>Pick a culture. Every agent reads it at the start of its work, and you can change it at any time under Culture.</span></div><div style="margin-top:10px">${cultureCards()}</div><p class="muted" role="status">${culture.error ? esc(culture.error) : culture.d.chosen ? `${esc(culture.d.name)} it is. Now tell the CEO what you want to build.` : "Without a choice it is Ship it. Then tell the CEO what you want to build."}</p>`;
+  return `<div class="infoState" style="max-width:none"><b>What kind of company is this?</b><span>Pick a culture. Every agent reads it at the start of its work, and you can change it at any time under Culture.</span></div><div style="margin-top:10px">${cultureCards(culture.d.chosen)}</div><p class="muted" role="status">${culture.error ? esc(culture.error) : culture.d.chosen ? `Your culture: ${esc(culture.d.name)}. Now tell the CEO what you want to build.` : "Without a choice it is Ship it. Then tell the CEO what you want to build."}</p>`;
 }
 async function saveCulture(body) {
   if (culture.saving) return false;
@@ -2605,7 +2605,7 @@ function paintCulture() {
   const box = document.getElementById("cultureBox");
   if (!box || !culture.d) return;
   const focused = document.activeElement?.dataset?.culture;
-  setHtml(box, `${cultureCards()}<p class="cultureText"><b>${esc(culture.d.name)}</b>\n${esc(culture.d.text)}</p><p role="status">${esc(culture.error || (culture.saving ? "Saving…" : ""))}</p>`);
+  setHtml(box, `${cultureCards(true)}<p class="cultureText"><b>${esc(culture.d.name)}</b>\n${esc(culture.d.text)}</p><p role="status">${esc(culture.error || (culture.saving ? "Saving…" : ""))}</p>`);
   if (focused) box.querySelector(`[data-culture="${CSS.escape(focused)}"]`)?.focus({ preventScroll: true });
 }
 document.addEventListener("click", (e) => {
