@@ -503,3 +503,8 @@ A pinned Codex model that OpenAI has retired no longer stops every Codex turn. W
 - An agent can wait for a pull request: `github_wait` ends when all checks passed, when one failed, or when it was merged or closed, and sends one message. `github_open_pr` sets the wait for the checks by itself. LastCorp looks at GitHub once a minute for all agents together, without a model, and only while somebody waits.
 - Agents are told not to set alarms for checks and not to mail that checks are still running.
 - An agent's record has a new optional list, `pulls`. An earlier version ignores it and drops it when it saves the agent. No schema, key layout, access grant or dependency changes.
+
+## 0.26.3
+
+- Two more ready-made cultures: Amazon style, with all sixteen leadership principles, and Bridgewater style. Both are retold in LastCorp's own words.
+- An earlier version does not know them and uses Ship it instead. No schema, key, stored data format, access grant or dependency changes.
