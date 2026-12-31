@@ -1247,6 +1247,7 @@ const PENDING_OWNER_SENDS_TTL_MS = 24 * 60 * 60 * 1000;
 const UNCERTAIN_SEND_ERROR =
   "Delivery could not be confirmed. Your draft was restored; sending it unchanged will safely retry without duplicating the message.";
 const pendingOwnerSendsMem = new Map();
+const pendingOwnerSendsOverflow = new Map();
 let pendingOwnerSendsMemOnly = false;
 
 function sha256HexFallback(bytes) {
@@ -1296,12 +1297,9 @@ function sha256HexFallback(bytes) {
   return [h0, h1, h2, h3, h4, h5, h6, h7].map((v) => v.toString(16).padStart(8, "0")).join("");
 }
 
-async function sendPayloadDigest(to, subject, body) {
-  const normSubject = typeof subject === "string" && subject.trim()
-    ? subject
-    : Array.from(body).slice(0, 80).join("");
+async function hashLengthPrefixedStrings(strings) {
   const enc = new TextEncoder();
-  const parts = [enc.encode(to), enc.encode(normSubject), enc.encode(body)];
+  const parts = strings.map((s) => enc.encode(String(s)));
   const bytes = new Uint8Array(parts.reduce((n, p) => n + 8 + p.length, 0));
   const view = new DataView(bytes.buffer);
   let offset = 0;
@@ -1318,6 +1316,16 @@ async function sendPayloadDigest(to, subject, body) {
     } catch (_) { /* non-secure or restricted context: use deterministic JS SHA-256 */ }
   }
   return sha256HexFallback(bytes);
+}
+
+async function sendLookupDigest(to, subject, bodyText, retryMeta) {
+  if (retryMeta) {
+    return hashLengthPrefixedStrings(["draft", to, retryMeta.draftKey, retryMeta.visibleText]);
+  }
+  const normSubject = typeof subject === "string" && subject.trim()
+    ? subject
+    : Array.from(bodyText).slice(0, 80).join("");
+  return hashLengthPrefixedStrings(["payload", to, normSubject, bodyText]);
 }
 
 function validSendOpId(opId) {
@@ -1339,13 +1347,23 @@ function makeSendOpId() {
   return ("s-" + Date.now().toString(36) + "-" + hex.slice(0, 24)).slice(0, 64);
 }
 
+function hasPendingSendSnapshot(item) {
+  return !!(item && typeof item.body === "string" && (item.subject === null || typeof item.subject === "string"));
+}
+
 function loadPendingOwnerSends(now = Date.now()) {
   const entries = new Map();
   const accept = (digest, item) => {
     if (typeof digest !== "string" || !digest || !item || !validSendOpId(item.opId)) return;
     if (typeof item.ts !== "number" || !Number.isFinite(item.ts)) return;
     if (now - item.ts > PENDING_OWNER_SENDS_TTL_MS) return;
-    entries.set(digest, { opId: item.opId, ts: item.ts });
+    const entry = { opId: item.opId, ts: item.ts };
+    if (typeof item.scope === "string" && item.scope) entry.scope = item.scope;
+    if (hasPendingSendSnapshot(item)) {
+      entry.subject = item.subject;
+      entry.body = item.body;
+    }
+    entries.set(digest, entry);
   };
   if (!pendingOwnerSendsMemOnly) {
     try {
@@ -1357,6 +1375,9 @@ function loadPendingOwnerSends(now = Date.now()) {
           for (const [digest, item] of Object.entries(parsed)) accept(digest, item);
         }
       }
+      for (const [digest, item] of pendingOwnerSendsOverflow) {
+        if (!entries.has(digest)) accept(digest, item);
+      }
       pendingOwnerSendsMem.clear();
       for (const [k, v] of entries) pendingOwnerSendsMem.set(k, v);
       return entries;
@@ -1365,6 +1386,9 @@ function loadPendingOwnerSends(now = Date.now()) {
     }
   }
   for (const [digest, item] of pendingOwnerSendsMem) accept(digest, item);
+  for (const [digest, item] of pendingOwnerSendsOverflow) {
+    if (!entries.has(digest)) accept(digest, item);
+  }
   return entries;
 }
 
@@ -1373,34 +1397,97 @@ function savePendingOwnerSends(entries) {
     .sort((a, b) => a[1].ts - b[1].ts)
     .slice(-PENDING_OWNER_SENDS_MAX);
   pendingOwnerSendsMem.clear();
-  const obj = Object.create(null);
-  for (const [digest, item] of sorted) {
-    pendingOwnerSendsMem.set(digest, item);
-    obj[digest] = item;
+  pendingOwnerSendsOverflow.clear();
+  for (const [digest, item] of sorted) pendingOwnerSendsMem.set(digest, item);
+  if (sorted.length === 0) {
+    try {
+      localStorage.removeItem(PENDING_OWNER_SENDS_KEY);
+      pendingOwnerSendsMemOnly = false;
+    } catch (_) {
+      pendingOwnerSendsMemOnly = true;
+    }
+    return;
   }
-  try {
-    if (sorted.length === 0) localStorage.removeItem(PENDING_OWNER_SENDS_KEY);
-    else localStorage.setItem(PENDING_OWNER_SENDS_KEY, JSON.stringify(obj));
-    pendingOwnerSendsMemOnly = false;
-  } catch (_) {
-    pendingOwnerSendsMemOnly = true;
+  for (let start = 0; start < sorted.length; start++) {
+    const obj = Object.create(null);
+    for (let i = start; i < sorted.length; i++) obj[sorted[i][0]] = sorted[i][1];
+    try {
+      localStorage.setItem(PENDING_OWNER_SENDS_KEY, JSON.stringify(obj));
+      for (let i = 0; i < start; i++) pendingOwnerSendsOverflow.set(sorted[i][0], sorted[i][1]);
+      pendingOwnerSendsMemOnly = false;
+      return;
+    } catch (_) { /* trim oldest persisted entry on quota error */ }
   }
+  try { localStorage.removeItem(PENDING_OWNER_SENDS_KEY); } catch (_) { /* ignore */ }
+  pendingOwnerSendsMemOnly = true;
 }
 
-function claimPendingOwnerSend(digest) {
+function claimPendingOwnerSend(digest, subject, bodyText, retryMeta, scope) {
   const now = Date.now();
   const entries = loadPendingOwnerSends(now);
   const existing = entries.get(digest);
-  const opId = existing ? existing.opId : makeSendOpId();
-  entries.set(digest, { opId, ts: now });
+  const normSubject = subject == null ? undefined : String(subject);
+  if (existing) {
+    const existingSnap = hasPendingSendSnapshot(existing);
+    const entry = { opId: existing.opId, ts: now };
+    const nextScope = existing.scope || scope;
+    if (nextScope) entry.scope = nextScope;
+    if (existingSnap) {
+      entry.subject = existing.subject;
+      entry.body = existing.body;
+    }
+    entries.set(digest, entry);
+    savePendingOwnerSends(entries);
+    return {
+      opId: existing.opId,
+      subject: existingSnap
+        ? (existing.subject === null ? undefined : existing.subject)
+        : (retryMeta ? undefined : normSubject),
+      body: existingSnap
+        ? existing.body
+        : (retryMeta ? retryMeta.visibleText : bodyText),
+    };
+  }
+  const opId = makeSendOpId();
+  const entry = { opId, ts: now };
+  if (scope) entry.scope = scope;
+  if (retryMeta && (normSubject !== undefined || bodyText !== retryMeta.visibleText)) {
+    entry.subject = normSubject === undefined ? null : normSubject;
+    entry.body = bodyText;
+  }
+  entries.set(digest, entry);
   savePendingOwnerSends(entries);
-  return opId;
+  return { opId, subject: normSubject, body: bodyText };
 }
 
-function clearPendingOwnerSend(digest) {
+function clearPendingOwnerSend(digest, scope = null) {
   const entries = loadPendingOwnerSends();
-  if (!entries.delete(digest) && !pendingOwnerSendsMem.has(digest)) return;
-  pendingOwnerSendsMem.delete(digest);
+  let changed = entries.delete(digest);
+  if (pendingOwnerSendsMem.delete(digest)) changed = true;
+  if (pendingOwnerSendsOverflow.delete(digest)) changed = true;
+  if (scope) {
+    for (const [k, v] of entries) {
+      if (v.scope === scope) {
+        entries.delete(k);
+        pendingOwnerSendsMem.delete(k);
+        pendingOwnerSendsOverflow.delete(k);
+        changed = true;
+      }
+    }
+    for (const [k, v] of pendingOwnerSendsMem) {
+      if (v.scope === scope) {
+        pendingOwnerSendsMem.delete(k);
+        changed = true;
+      }
+    }
+    for (const [k, v] of pendingOwnerSendsOverflow) {
+      if (v.scope === scope) {
+        pendingOwnerSendsOverflow.delete(k);
+        changed = true;
+      }
+    }
+  }
+  if (!changed) return;
   savePendingOwnerSends(entries);
 }
 
@@ -1416,12 +1503,19 @@ function waitBeforeSendRetry(ms, signal) {
   });
 }
 
-async function sendMessage(to, subject, body) {
+async function sendMessage(to, subject, body, retryMeta) {
+  const subjectText = subject == null ? undefined : String(subject);
   const bodyText = typeof body === "string" ? body : String(body ?? "");
-  const digest = await sendPayloadDigest(to, subject, bodyText);
-  const opId = claimPendingOwnerSend(digest);
+  const meta = retryMeta && typeof retryMeta.draftKey === "string" && retryMeta.draftKey && typeof retryMeta.visibleText === "string"
+    ? retryMeta
+    : null;
+  const scope = meta ? `${to}\n${meta.draftKey}` : null;
+  const lookupDigest = await sendLookupDigest(to, subjectText, bodyText, meta);
+  const claimed = claimPendingOwnerSend(lookupDigest, subjectText, bodyText, meta, scope);
   const payload = JSON.stringify(
-    subject === undefined ? { body: bodyText, op_id: opId } : { subject, body: bodyText, op_id: opId }
+    claimed.subject === undefined
+      ? { body: claimed.body, op_id: claimed.opId }
+      : { subject: claimed.subject, body: claimed.body, op_id: claimed.opId }
   );
   const url = `/api/agents/${encodeURIComponent(to)}/send`;
   const controller = new AbortController();
@@ -1447,7 +1541,7 @@ async function sendMessage(to, subject, body) {
       }
       const data = await response.json().catch(() => ({}));
       if (response.ok && typeof data.sent === "string" && data.sent) {
-        clearPendingOwnerSend(digest);
+        clearPendingOwnerSend(lookupDigest, scope);
         return "";
       }
       if (
@@ -1455,7 +1549,7 @@ async function sendMessage(to, subject, body) {
         (response.status === 404 && data.code === "agent_not_found") ||
         (response.status === 409 && data.code === "op_id_conflict")
       ) {
-        clearPendingOwnerSend(digest);
+        clearPendingOwnerSend(lookupDigest);
         return "Not sent: " + (data.error || "The message was rejected.");
       }
       return UNCERTAIN_SEND_ERROR;
@@ -1970,7 +2064,8 @@ function connectChatComposer(id) {
     delete drafts[key];
     paint();
     const failure = await sendMessage(id, submittedContext ? `Board ${submittedContext.card_id}: ${submittedContext.title}` : undefined,
-      submittedContext ? body + "\n\n" + boardContextText(submittedContext) : body);
+      submittedContext ? body + "\n\n" + boardContextText(submittedContext) : body,
+      { draftKey: key, visibleText: body });
     state.sending = false;
     state.error = failure;
     state.sent = failure ? "" : (submittedContext ? "Sent. You can keep talking here." : "");
@@ -2197,7 +2292,7 @@ function setupReply(card, m) {
       const body = new Blob([text, context]).size <= 60000 ? text + context : text;
       state.text = input.value = "";
       sync();
-      const failure = await sendMessage(agent.id, subject, body);
+      const failure = await sendMessage(agent.id, subject, body, { draftKey: "reply:" + m.id, visibleText: text });
       state.sending = false;
       state.error = failure;
       if (failure) state.text = restoreDraft(submitted, state.text);
@@ -2630,7 +2725,8 @@ function bindWork(box) {
       close.disabled = true;
       send.classList.add("sending");
       send.textContent = "Sending…";
-      const failure = await sendMessage(context.board, `Board ${context.card_id}: ${context.title}`, text + "\n\n" + boardContextText(context));
+      const failure = await sendMessage(context.board, `Board ${context.card_id}: ${context.title}`, text + "\n\n" + boardContextText(context),
+        { draftKey: key, visibleText: text });
       if (boardReplies.get(id) !== state) { releaseSubmitFocus(submittedFocus); return; }
       state.sending = false;
       state.error = failure;
