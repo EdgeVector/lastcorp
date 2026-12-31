@@ -121,6 +121,15 @@ final class ReportDraft: ObservableObject {
     @Published var presenterID: UUID?
     @Published var pendingSnapshot: ReportSnapshot?
     @Published var stageAtOpen: AppModel.Stage?
+    @Published var sendingReport = false
+    @Published var sendResult: AppModel.MessageSendResult?
+
+    func send(_ body: String, using model: AppModel) async {
+        guard !sendingReport, sendResult == nil else { return }
+        sendingReport = true
+        sendResult = await model.sendReportMessage(body)
+        sendingReport = false
+    }
 
     func open(screen: String, status: String, stage: AppModel.Stage, presenterID: UUID) {
         guard !showingReport else { return }
@@ -245,9 +254,18 @@ private struct ReportReview: Identifiable {
     let kind: String
     let message: String
     let snapshot: ReportSnapshot?
+
+    var body: String {
+        var parts = ["Report type: \(kind)", "Description:\n\(message.trimmingCharacters(in: .whitespacesAndNewlines))"]
+        if let snapshot {
+            parts.append("App state:\nScreen: \(snapshot.screen)\nStatus: \(snapshot.status)")
+        }
+        return parts.joined(separator: "\n\n").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
 }
 
 private struct ReportView: View {
+    @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var report: ReportDraft
     @State private var confirmingDiscard = false
     @State private var confirmingStartNew = false
@@ -256,11 +274,25 @@ private struct ReportView: View {
     @State private var showingExport = false
     @State private var exportUnavailable = false
     @State private var review: ReportReview?
-
     var body: some View {
         NavigationStack {
             Form {
-                if let candidate = report.pendingSnapshot {
+                if report.sendingReport || report.sendResult != nil {
+                    Section("Message delivery") {
+                        if report.sendingReport {
+                            Text("Sending your message. Please wait for the result.")
+                        } else if let result = report.sendResult {
+                            switch result {
+                            case .sent:
+                                Text("The message was written to the phone conversation. Delivery to the agent is shown in chat.")
+                                Button("OK") { report.sendResult = nil; report.discard() }
+                            case .failed(let message), .uncertain(let message):
+                                Text(message)
+                                Button("OK") { report.sendResult = nil }
+                            }
+                        }
+                    }
+                } else if let candidate = report.pendingSnapshot {
                     Section("You have a draft") {
                         Text("Choose which app state to attach when you resume. Your draft text and report type will stay the same.")
                         if let snapshot = report.snapshot {
@@ -317,46 +349,52 @@ private struct ReportView: View {
                             else { showingExport = true }
                         }
                     }
-                    Section("Delivery unavailable") {
-                        Text("Sending is unavailable until a private delivery path is ready. Close keeps your draft while the app remains in memory. It is lost if the app closes or the system removes it from memory, including while it is in the background.")
-                        Button("Send report") {}
-                            .disabled(true)
-                            .accessibilityHint("Sending is not available yet.")
+                    Section("Delivery") {
+                        Text("Review the message before sending it to the CEO in ordinary chat. Close keeps your draft while the app remains in memory; it is lost if the app closes or the system removes it from memory.")
                     }
                 }
             }
             .sheet(item: $review) { captured in
                 NavigationStack {
                     Form {
-                        Section("Report type") { Text(captured.kind) }
-                        Section("Your description") {
-                            if captured.message.isEmpty {
-                                Text("No description entered.")
-                            } else {
-                                Text(captured.message).textSelection(.enabled)
-                            }
-                        }
-                        Section("Attached app state") {
-                            if let snapshot = captured.snapshot {
-                                LabeledContent("Screen", value: snapshot.screen)
-                                LabeledContent("Status", value: snapshot.status)
-                            } else {
-                                Text("No app state attached.")
-                            }
+                        Section("Message to CEO") {
+                            Text(captured.body).textSelection(.enabled)
                         }
                         Section {
-                            Text("Check your description for private information. This preview is local and does not send or save anything. Close it to make changes.")
+                            Text("This is an ordinary chat message with the same readers and delivery behavior as other phone messages. Check the message for private information before sending. If sending is interrupted, the message may be delivered later even if you discard the draft.")
                                 .font(.footnote)
+                            if captured.body.utf8.count > 60_000 {
+                                Text("This message exceeds the chat limit of 60,000 UTF-8 bytes. Close this preview and shorten the description.")
+                                    .foregroundStyle(.red)
+                            }
+                            if report.sendingReport {
+                                Text("Sending your message. Please wait for the result.")
+                            } else if let result = report.sendResult {
+                                switch result {
+                                case .sent:
+                                    Text("The message was written to the phone conversation. Delivery to the agent is shown in chat.")
+                                    Button("OK") { report.sendResult = nil; review = nil; report.discard() }
+                                case .failed(let message), .uncertain(let message):
+                                    Text(message)
+                                    Button("OK") { report.sendResult = nil; review = nil }
+                                }
+                            } else {
+                                Button("Send message") {
+                                    Task { await report.send(captured.body, using: model) }
+                                }
+                                .disabled(captured.body.utf8.count > 60_000)
+                            }
                         }
                     }
                     .navigationTitle("Review report")
                     .navigationBarTitleDisplayMode(.inline)
                     .toolbar {
                         ToolbarItem(placement: .cancellationAction) {
-                            Button("Close") { review = nil }
+                            Button("Close") { review = nil }.disabled(report.sendingReport || report.sendResult != nil)
                         }
                     }
                 }
+                .interactiveDismissDisabled(report.sendingReport || report.sendResult != nil)
                 .tint(Palette.ink)
                 .preferredColorScheme(.light)
             }
