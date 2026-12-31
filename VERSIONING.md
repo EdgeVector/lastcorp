@@ -497,3 +497,9 @@ A pinned Codex model that OpenAI has retired no longer stops every Codex turn. W
 
 - Urgent boss mail interrupts immediately; other boss mail is sorted by the secretary like other mail. Owner mail, alarms, watches and named senders continue to interrupt.
 - No schema, key, stored data format, access grant or dependency changes.
+
+## 0.26.2
+
+- An agent can wait for a pull request: `github_wait` ends when all checks passed, when one failed, or when it was merged or closed, and sends one message. `github_open_pr` sets the wait for the checks by itself. LastCorp looks at GitHub once a minute for all agents together, without a model, and only while somebody waits.
+- Agents are told not to set alarms for checks and not to mail that checks are still running.
+- An agent's record has a new optional list, `pulls`. An earlier version ignores it and drops it when it saves the agent. No schema, key layout, access grant or dependency changes.
