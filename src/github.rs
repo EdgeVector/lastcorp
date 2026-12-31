@@ -766,6 +766,11 @@ impl PullBrief {
     pub fn behind(&self) -> bool {
         matches!(self.merge_state.as_str(), "BEHIND" | "DIRTY")
     }
+
+    /// Up to date for sure: GitHub says UNKNOWN while it still works that out.
+    pub fn caught_up(&self) -> bool {
+        !self.behind() && !matches!(self.merge_state.as_str(), "" | "UNKNOWN")
+    }
 }
 
 /// These pull requests of one repository, in one request.

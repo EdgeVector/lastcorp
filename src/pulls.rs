@@ -5,7 +5,7 @@ use crate::company::{self, error, Agent, PullWatch, LEFT};
 use crate::github::{self, PullBrief};
 use crate::lastdb::{LastDbClient, LastDbError};
 use crate::shifts::Runtime;
-use crate::time_util::now_epoch_secs;
+use crate::time_util::{now_epoch_secs, now_rfc3339};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -160,6 +160,10 @@ async fn look(rt: &Runtime, green: &mut HashMap<String, String>) -> Result<(), L
             if let Some(brief) = briefs.get(&watch.number) {
                 let twice = green.get(&watch.id) == Some(&brief.head);
                 said = news(watch, brief, twice);
+                if watch.behind && brief.caught_up() {
+                    // From now on, falling behind is news.
+                    caught_up(rt, agent, watch).await;
+                }
                 if brief.checks == "SUCCESS" {
                     green.insert(watch.id.clone(), brief.head.clone());
                 } else {
@@ -179,37 +183,46 @@ async fn look(rt: &Runtime, green: &mut HashMap<String, String>) -> Result<(), L
     Ok(())
 }
 
+async fn caught_up(rt: &Runtime, agent: &Agent, watch: &PullWatch) {
+    let saved = company::update_agent(&rt.db, &agent.id, |a| {
+        for p in a.pulls.iter_mut().filter(|p| p.id == watch.id) {
+            p.behind = false;
+        }
+        Ok(())
+    })
+    .await;
+    if let Err(e) = saved {
+        eprintln!("lastcorp: pull requests: {}: {}", e.code, e.message);
+    }
+}
+
 async fn tell(
     rt: &Runtime,
     agent: &Agent,
     watch: &PullWatch,
     said: &str,
 ) -> Result<(), LastDbError> {
-    // The list of agents can be a moment old: only a wait that is still there is answered.
-    let mut there = false;
-    company::update_agent(&rt.db, &agent.id, |a| {
-        there = a.state != LEFT && a.pulls.iter().any(|p| p.id == watch.id);
-        a.pulls.retain(|p| p.id != watch.id);
-        Ok(())
-    })
-    .await?;
-    if !there {
-        return Ok(());
-    }
     let name = format!("{}#{}", watch.repo, watch.number);
     let body = format!(
         "https://github.com/{}/pull/{}\n{said}\nYou waited for: {}",
         watch.repo, watch.number, watch.what
     );
-    company::send(
-        &rt.db,
-        "watch",
-        &agent.id,
-        "watch",
-        &format!("News on {name}"),
-        &body,
-    )
-    .await?;
+    // One write list ends the wait and brings the message, so neither happens alone. A conflict
+    // or a failure leaves the wait as it is, for the next look.
+    let Some((mut now, revision)) = company::read_agent(&rt.db, &agent.id).await? else {
+        return Ok(());
+    };
+    // The list of agents can be a moment old: only a wait that is still there is answered.
+    if now.state == LEFT || !now.pulls.iter().any(|p| p.id == watch.id) {
+        return Ok(());
+    }
+    now.pulls.retain(|p| p.id != watch.id);
+    now.updated_at = now_rfc3339();
+    let subject = format!("News on {name}");
+    let mail = company::mail_write("watch", &agent.id, "watch", &subject, &body, "")?.1;
+    rt.db
+        .write_list(vec![company::agent_write(&now, Some(&revision))?, mail])
+        .await?;
     rt.nudge(Some(&agent.id));
     Ok(())
 }
