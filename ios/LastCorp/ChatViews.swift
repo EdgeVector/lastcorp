@@ -63,7 +63,7 @@ struct ChatsView: View {
         .onGeometryChange(for: Bool.self) { $0.size.height > $0.size.width } action: { isTall = $0 }
         .onGeometryChange(for: CGSize.self) { ClockCorner.size(in: $0) } action: { clock = $0 }
         // The window prefers dark for a light status bar; the views themselves stay light.
-        .environment(\.colorScheme, .light)
+        .environment(\.colorScheme, .dark)
         .sheet(isPresented: $composing) {
             AgentPicker { agentID in
                 selectAgent(agentID)
@@ -299,7 +299,7 @@ struct ChatsView: View {
             }
             .background(
                 UnevenRoundedRectangle(topLeadingRadius: 28, topTrailingRadius: 28, style: .continuous)
-                    .fill(Palette.paper)
+                    .fill(Palette.canvas)
                     .ignoresSafeArea(edges: .bottom)
             )
         }
@@ -408,7 +408,7 @@ struct ChatsView: View {
                         .pickerStyle(.segmented)
                         .padding(.horizontal, 20)
                         .padding(.vertical, 8)
-                        .background(Palette.paper)
+                        .background(Palette.canvas)
                     }
                     if employeeTab == .chat {
                         ConversationView(
@@ -642,7 +642,7 @@ private struct ChatsHeader: View {
                 Button(action: compose) {
                     Image(systemName: "square.and.pencil")
                         .font(.system(size: 19, weight: .semibold))
-                        .foregroundStyle(Palette.ink)
+                        .foregroundStyle(Palette.onLime)
                         .frame(width: 46, height: 46)
                         .background(Palette.lime, in: Circle())
                 }
@@ -721,13 +721,11 @@ private struct FilterPill: View {
     let action: () -> Void
 
     private var fill: Color {
-        if onCharcoal { return selected ? Palette.lime : Palette.charcoal2 }
-        return selected ? Palette.charcoal : Palette.card
+        selected ? Palette.lime : Palette.charcoal2
     }
 
     private var text: Color {
-        if onCharcoal { return selected ? Palette.ink : Palette.paper }
-        return selected ? Palette.paper : Palette.ink
+        selected ? Palette.onLime : Palette.paper
     }
 
     var body: some View {
@@ -845,7 +843,7 @@ private struct ChatRow: View {
 
     private var surface: Color {
         if onCharcoal { return selected ? Palette.charcoal2 : Palette.charcoal }
-        return Palette.paper
+        return Palette.canvas
     }
 
     private var primary: Color { onCharcoal ? Palette.paper : Palette.ink }
@@ -869,7 +867,7 @@ private struct ChatRow: View {
         if thread.isWorking {
             var lead = AttributedString(text.isEmpty ? "Working" : "Working · ")
             lead.inlinePresentationIntent = .stronglyEmphasized
-            lead.swiftUI.foregroundColor = onCharcoal ? Palette.lime : Palette.ink
+            lead.swiftUI.foregroundColor = Palette.lime
             out += lead
         }
         var rest = AttributedString(text)
@@ -905,7 +903,7 @@ private struct ChatRow: View {
                     if unread > 0 {
                         Text(verbatim: String(unread))
                             .font(.caption.weight(.heavy))
-                            .foregroundStyle(Palette.ink)
+                            .foregroundStyle(Palette.onLime)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 3)
                             .frame(minWidth: 22)
@@ -959,7 +957,7 @@ private struct AgentPicker: View {
             }
             .listStyle(.plain)
             .scrollContentBackground(.hidden)
-            .background(Palette.paper)
+            .background(Palette.canvas)
             .overlay {
                 if agents.isEmpty {
                     Text("No conversations yet. The Mac has not shared any.")
@@ -977,8 +975,8 @@ private struct AgentPicker: View {
                 }
             }
         }
-        .tint(Palette.ink)
-        .preferredColorScheme(.light)
+        .tint(Palette.lime)
+        .preferredColorScheme(.dark)
     }
 }
 

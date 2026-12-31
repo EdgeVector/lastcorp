@@ -362,7 +362,7 @@ struct ConversationView: View {
                 Button(action: send) {
                     Image(systemName: "arrow.up")
                         .font(.body.weight(.bold))
-                        .foregroundStyle(Palette.ink)
+                        .foregroundStyle(Palette.onLime)
                         .frame(width: 46, height: 46)
                         .background(Palette.lime, in: Circle())
                 }
@@ -374,7 +374,7 @@ struct ConversationView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
-        .background(Palette.paper, ignoresSafeAreaEdges: .bottom)
+        .background(Palette.canvas, ignoresSafeAreaEdges: .bottom)
     }
 
     private var newMessagesMarker: some View {
@@ -507,7 +507,8 @@ private struct MessageBubble: View {
             .textSelection(.enabled)
             .padding(.horizontal, 14)
             .padding(.vertical, 11)
-            .background(mine ? Palette.charcoal : Palette.card, in: shape)
+            .background(mine ? Palette.charcoal2 : Palette.card, in: shape)
+            .overlay(shape.stroke(Palette.hairline, lineWidth: 1))
             ForEach(files) { entry in
                 FileChip(entry: entry) { openFile(entry) }
             }
@@ -661,7 +662,7 @@ struct AboutAgentView: View {
                 .padding(.horizontal, 16)
                 .padding(.bottom, 24)
             }
-            .background(Palette.paper)
+            .background(Palette.canvas)
             .navigationTitle("About")
             .navigationBarTitleDisplayMode(.inline)
             .toolbarBackground(Palette.paper, for: .navigationBar)
@@ -671,8 +672,8 @@ struct AboutAgentView: View {
                 }
             }
         }
-        .tint(Palette.ink)
-        .preferredColorScheme(.light)
+        .tint(Palette.lime)
+        .preferredColorScheme(.dark)
         .fullScreenCover(isPresented: $showingFiles) {
             FilesView(agentID: thread.id)
         }

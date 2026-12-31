@@ -1,23 +1,26 @@
 import SwiftUI
 import UIKit
 
-/// The app's Cool Slate + Electric Lime colors (shared with `src/ui.html`). Slate is the dark
-/// surface and ink is the text on light surfaces and lime fills. Lime is a fill with ink on top,
-/// or an accent on slate. It is never text on paper or white.
+/// The app's Cool Slate + Electric Lime colors (shared with `src/ui.html`). Slate is the
+/// dark surface across every screen, `ink`/`paper` are primary light text, and `onLime` is
+/// dark text on Electric Lime fills and pastel agent avatars.
 enum Palette {
+    static let canvas = Color(hex: 0x11141A)
     static let charcoal = Color(hex: 0x171B23)
-    /// Cards and unselected pills on dark slate.
+    /// Cards, user bubbles, and unselected pills on dark slate.
     static let charcoal2 = Color(hex: 0x1F242F)
     /// Inactive marks and borders on dark slate.
     static let charcoal3 = Color(hex: 0x2E3545)
-    static let paper = Color(hex: 0xF4F6FA)
-    static let ink = Color(hex: 0x11141A)
-    /// Secondary text on paper.
-    static let secondary = Color(hex: 0x5C6678)
-    /// Secondary text on dark slate.
+    static let paper = Color(hex: 0xEEF1F6)
+    static let ink = Color(hex: 0xEEF1F6)
+    /// Dark text on Electric Lime and bright avatar shapes.
+    static let onLime = Color(hex: 0x11141A)
+    /// Secondary text on canvas.
+    static let secondary = Color(hex: 0x97A1B3)
+    /// Secondary text on dark slate chrome.
     static let dim = Color(hex: 0x97A1B3)
-    static let hairline = Color(hex: 0xD8DEE9)
-    static let card = Color(hex: 0xFFFFFF)
+    static let hairline = Color(hex: 0x2E3545)
+    static let card = Color(hex: 0x171B23)
     static let lime = Color(hex: 0xD3FF68)
 
     private static let avatars: [Color] = [
@@ -221,7 +224,7 @@ struct Avatar: View {
     let agent: ChatAgent
     let size: CGFloat
     var working = false
-    var surface = Palette.paper
+    var surface = Palette.canvas
 
     private var shape: AgentShape { AgentShape(tint: agent.tint) }
 
@@ -242,7 +245,7 @@ struct Avatar: View {
         .overlay(
             Text(verbatim: agent.initials)
                 .font(.system(size: size * 0.33, weight: .heavy))
-                .foregroundStyle(Palette.ink)
+                .foregroundStyle(Palette.onLime)
                 .offset(y: size * shape.initialsDrop)
         )
         .overlay(alignment: .bottomTrailing) {
@@ -322,13 +325,12 @@ enum ClockCorner {
     }
 }
 
-/// Paper for the content and charcoal beside it. A phone that opens shows its status bar at
-/// the side, on the charcoal.
+/// Deep Cool Slate canvas for content and slate chrome beside it.
 struct PaperBackground: View {
     var body: some View {
         ZStack {
             Palette.charcoal.ignoresSafeArea()
-            Palette.paper.ignoresSafeArea(edges: .vertical)
+            Palette.canvas.ignoresSafeArea(edges: .vertical)
         }
     }
 }

@@ -24,7 +24,7 @@ private struct LimeButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(.headline)
-            .foregroundStyle(Palette.ink)
+            .foregroundStyle(Palette.onLime)
             .frame(maxWidth: .infinity, minHeight: 52)
             .background(Palette.lime, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             .opacity(configuration.isPressed ? 0.8 : 1)
@@ -168,7 +168,7 @@ private struct WelcomeStep: View {
         HStack(alignment: .firstTextBaseline, spacing: 14) {
             Text(String(number))
                 .font(.subheadline.weight(.bold).monospacedDigit())
-                .foregroundStyle(Palette.ink)
+                .foregroundStyle(Palette.onLime)
                 .frame(minWidth: 28, minHeight: 28)
                 .background(Palette.lime, in: Circle())
             VStack(alignment: .leading, spacing: 2) {
@@ -478,7 +478,7 @@ private struct PasteView: View {
                 Spacer()
             }
             .padding(20)
-            .background(Palette.paper)
+            .background(Palette.canvas)
             .navigationTitle("Paste a code")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -492,8 +492,8 @@ private struct PasteView: View {
             .onAppear { focused = true }
             .onDisappear { text = "" }
         }
-        .tint(Palette.ink)
-        .preferredColorScheme(.light)
+        .tint(Palette.lime)
+        .preferredColorScheme(.dark)
     }
 }
 
