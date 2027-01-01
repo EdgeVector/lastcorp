@@ -14,7 +14,7 @@ use tokio::sync::Mutex;
 const LOOKUP_LIFE: Duration = Duration::from_secs(2 * 60 * 60);
 
 /// What only the owner can decide, by the word an agent uses for it.
-const OWNER_DECIDES: [(&str, &str); 6] = [
+const OWNER_DECIDES: [(&str, &str); 7] = [
     ("spend", "spends money"),
     ("public", "is public or reaches people outside"),
     (
@@ -27,7 +27,11 @@ const OWNER_DECIDES: [(&str, &str); 6] = [
     ),
     ("against_decision", "goes against a decision of the owner"),
     ("goal", "changes what the company aims at"),
+    (STEP, "is a step that only you can do"),
 ];
+
+/// Not a decision: something the owner has to do before the work can go on.
+const STEP: &str = "step";
 
 /// What agents asked the owner about although it is theirs, said where a question starts.
 const OWN_WORK: &str = "Your team's own pull requests, branches, cards and helpers never need the owner: update, close and replace them yourself. Closing a pull request with `github_close_pr` keeps its branch and can be undone.";
@@ -103,9 +107,17 @@ pub async fn ask_owner(
         return Err(error(
             400,
             "yours_to_decide",
-            format!("`needs` says why only the owner can decide this: {}. If none fits, decide it yourself, record the decision as yours and go on. {OWN_WORK}", list.join(", ")),
+            format!("`needs` says why this needs the owner: {}. If none fits, decide it yourself, record the decision as yours and go on. {OWN_WORK}", list.join(", ")),
         ));
     };
+    let step = needs == STEP;
+    if step && args["card"].as_str().unwrap_or("").trim().is_empty() {
+        return Err(error(
+            400,
+            "step_needs_card",
+            "A step for the owner needs `card`: the work that waits for it. The card stays under \"Needs you\" on the owner's page until the step is done. Add one with `card` if there is none.",
+        ));
+    }
     let mut lookups = rt.lookups.0.lock().await;
     lookups.retain(|_, l| l.at.elapsed() < LOOKUP_LIFE);
     if let Some(id) = args["lookup"].as_str() {
@@ -131,9 +143,15 @@ pub async fn ask_owner(
         }
         let lookup = lookups.remove(id).expect("checked above");
         drop(lookups);
-        let mut body = format!(
-            "{question}\n\nWhy I need you: it {why}.\n\nI recommend: {recommendation}\n\nUntil you answer: {meanwhile}\n\nWhat I checked: {checked}"
-        );
+        let mut body = if step {
+            format!(
+                "{question}\n\nHow: {recommendation}\n\nUntil it is done: {meanwhile}\n\nWhat I checked: {checked}"
+            )
+        } else {
+            format!(
+                "{question}\n\nWhy I need you: it {why}.\n\nI recommend: {recommendation}\n\nUntil you answer: {meanwhile}\n\nWhat I checked: {checked}"
+            )
+        };
         if lookup.found == 0 {
             body.push_str("\n\nThe search in Brain and the code found nothing on this.");
         }
@@ -145,7 +163,11 @@ pub async fn ask_owner(
         }
         let body = crate::files::report(&rt.db, me, desk, &body, None).await?;
         let subject: String = question.chars().take(120).collect();
-        let subject = format!("Question: {subject}");
+        let subject = format!(
+            "{}: {subject}",
+            if step { "To do for you" } else { "Question" }
+        );
+        let need: String = question.chars().take(600).collect();
         let mut sent = String::new();
         let mut question = || {
             let (id, mail) =
@@ -161,12 +183,18 @@ pub async fn ask_owner(
                 board::check_may_ask(c, asker)?;
                 c.move_to(board::WAITING);
                 c.waiting_on = company::OWNER.into();
+                c.set_need(&need);
                 question()
             })
             .await?;
         }
         rt.wrote_owner(me).await;
         rt.nudge(Some(company::OWNER));
+        if step {
+            return Ok(
+                json!({"sent": sent, "to": company::OWNER, "next": "Go on with everything that does not need this step. The card waits for `owner` until the step is done: an answer such as \"ok\" or \"sure\" does not end the wait. When the owner says it is done, or you can see that it is, check it yourself and move the card."}),
+            );
+        }
         return Ok(
             json!({"sent": sent, "to": company::OWNER, "next": "Go on with everything that does not need this answer. Nobody goes on a break because of it. If the owner answers with a question, explain it and leave the card waiting for `owner`: only a decision ends the wait. Pass the decision on to the employee who has the card."}),
         );
