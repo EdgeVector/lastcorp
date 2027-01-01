@@ -146,9 +146,9 @@ fn news(watch: &PullWatch, now: &PullBrief, twice: bool) -> Option<String> {
     if watch.until == CHECKS {
         return match now.checks.as_str() {
             "FAILURE" | "ERROR" => Some(format!(
-                "A check failed on head {head}: {}.",
+                "A check failed on head {head}: {}. github_pr shows the end of its log: read that before you change anything.",
                 if now.failed.is_empty() {
-                    "github_pr shows which".to_string()
+                    "its name did not arrive".to_string()
                 } else {
                     now.failed.join(", ")
                 }
