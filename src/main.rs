@@ -661,7 +661,7 @@ fn acquire_serve_lock(pid_file: &std::path::Path) -> Result<(), Box<dyn std::err
 }
 
 async fn serve(db: LastDbClient, args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    use std::io::Read;
+    use std::io::{Read, Write};
     use std::os::unix::fs::OpenOptionsExt;
 
     let pid_file = pid_file();
@@ -691,6 +691,25 @@ async fn serve(db: LastDbClient, args: &[String]) -> Result<(), Box<dyn std::err
             }
         }
     }
+    // Publish atomically without opening or truncating the existing PID path.
+    // Leave the file in place on exit: the PID remains live through runtime
+    // shutdown, and a stale PID is already handled by the legacy readers.
+    let parent = pid_file.parent().ok_or("missing PID directory")?;
+    let temporary = parent.join(format!(".lastcorp-serve.pid.{}", std::process::id()));
+    let mut publication = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&temporary)?;
+    let published = (|| -> std::io::Result<()> {
+        writeln!(publication, "{}", std::process::id())?;
+        std::fs::rename(&temporary, &pid_file)
+    })();
+    if published.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    published?;
     let port = flag(args, "--port")
         .or_else(|| env::var("LAST_CORP_PORT").ok())
         .and_then(|s| s.parse::<u16>().ok())
@@ -705,8 +724,7 @@ async fn serve(db: LastDbClient, args: &[String]) -> Result<(), Box<dyn std::err
     };
     // With `--port 0` the system picks the port.
     let port = listener.local_addr()?.port();
-    // Legacy servers do not honor the lock. A quiescent handover is required;
-    // do not write or remove their untrusted PID path.
+    // Legacy servers do not honor the lock; a quiescent handover is required.
     if db.has_own_database() {
         if let Err(e) = db.place_schemas().await {
             // The company works on with the schemas that are there; a new one comes later.
