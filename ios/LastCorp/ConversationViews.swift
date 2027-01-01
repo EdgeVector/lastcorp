@@ -1,4 +1,7 @@
+import ImageIO
+import PhotosUI
 import SwiftUI
+import UIKit
 
 /// One row of a conversation: a day separator or a message.
 private enum ConversationEntry: Identifiable {
@@ -34,6 +37,10 @@ struct ConversationView: View {
     @State private var askingToConnectAgain = false
     @State private var connectingAgain = false
     @State private var askedWebLink: URL?
+    @State private var pickedPhoto: PhotosPickerItem?
+    @State private var preparingPhoto = false
+    @State private var photoError = ""
+    @State private var photoLoadGeneration = 0
 
     /// True while the newest message is in view. The conversation then stays there when the
     /// phone is folded or turned, the keyboard opens or a message arrives.
@@ -114,7 +121,14 @@ struct ConversationView: View {
     private var sendError: String { model.sendErrors[thread.id] ?? "" }
 
     private var canSend: Bool {
-        !model.sending.contains(thread.id) && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        !model.sending.contains(thread.id)
+            && !preparingPhoto
+            && (!draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                || model.photoDrafts[thread.id] != nil)
+    }
+
+    private var indexedFileIDs: Set<String> {
+        Set(model.files.entries.map(\.id))
     }
 
     private var conversationVisible: Bool {
@@ -145,6 +159,8 @@ struct ConversationView: View {
                                 delivered: model.delivered(message, in: thread),
                                 skipped: model.skipped(message, in: thread),
                                 files: model.files.references(in: message.body),
+                                indexedFileIDs: indexedFileIDs,
+                                viewerClosed: openedFile == nil,
                                 openFile: { openedFile = $0 }
                             )
                         }
@@ -252,6 +268,16 @@ struct ConversationView: View {
                 connectingAgain = false
             }
         }
+        .onChange(of: thread.id) { _, _ in
+            photoLoadGeneration += 1
+            pickedPhoto = nil
+            preparingPhoto = false
+            photoError = ""
+        }
+        .onChange(of: pickedPhoto) { _, item in
+            guard let item else { return }
+            loadPickedPhoto(item, for: thread.id)
+        }
     }
 
     /// "Working · 12 min", or the state and how long ago it was written.
@@ -341,7 +367,91 @@ struct ConversationView: View {
                     .font(.footnote)
                     .foregroundStyle(Palette.ink)
             }
+            if !photoError.isEmpty {
+                Text(verbatim: photoError)
+                    .font(.footnote)
+                    .foregroundStyle(Palette.ink)
+            }
+            if preparingPhoto {
+                HStack(spacing: 10) {
+                    ProgressView()
+                        .tint(Palette.ink)
+                        .accessibilityHidden(true)
+                    Text("Preparing photo")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(Palette.secondary)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(Palette.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .stroke(Palette.hairline, lineWidth: 1)
+                )
+            } else if let photo = model.photoDrafts[thread.id] {
+                HStack(spacing: 10) {
+                    Image(uiImage: photo.preview)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: 52, height: 52)
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .stroke(Palette.hairline, lineWidth: 1)
+                        )
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(verbatim: photo.name)
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(Palette.ink)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Text(verbatim: ByteCountFormatter.string(
+                            fromByteCount: Int64(photo.data.count), countStyle: .file
+                        ))
+                        .font(.caption)
+                        .foregroundStyle(Palette.secondary)
+                    }
+                    Button {
+                        model.photoDrafts[thread.id] = nil
+                        photoError = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.title3)
+                            .foregroundStyle(Palette.secondary)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(model.sending.contains(thread.id))
+                    .accessibilityLabel("Remove photo")
+                }
+                .padding(.leading, 8)
+                .padding(.vertical, 6)
+                .padding(.trailing, 2)
+                .background(Palette.card, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .stroke(Palette.hairline, lineWidth: 1)
+                )
+            }
             HStack(alignment: .bottom, spacing: 10) {
+                PhotosPicker(selection: $pickedPhoto, matching: .images) {
+                    Image(systemName: "photo.on.rectangle.angled")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(Palette.ink)
+                        .frame(width: 46, height: 46)
+                        .background(Palette.card, in: Circle())
+                        .overlay(
+                            Circle()
+                                .stroke(Palette.hairline, lineWidth: 1)
+                        )
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .disabled(model.sending.contains(thread.id) || preparingPhoto)
+                .opacity(model.sending.contains(thread.id) || preparingPhoto ? 0.45 : 1)
+                .accessibilityLabel("Add photo")
                 TextField(
                     String("Message " + thread.agent.name),
                     text: $draft,
@@ -465,7 +575,35 @@ struct ConversationView: View {
 
     private func send() {
         let agentID = thread.id
+        photoError = ""
         Task { await model.send(to: agentID) }
+    }
+
+    private func loadPickedPhoto(_ item: PhotosPickerItem, for agentID: String) {
+        photoLoadGeneration += 1
+        let generation = photoLoadGeneration
+        pickedPhoto = nil
+        preparingPhoto = true
+        photoError = ""
+        Task {
+            let rawData = try? await item.loadTransferable(type: Data.self)
+            let prepared: DraftPhoto?
+            if let rawData, !rawData.isEmpty {
+                prepared = await Task.detached(priority: .userInitiated) {
+                    DraftPhoto.prepare(from: rawData)
+                }.value
+            } else {
+                prepared = nil
+            }
+            guard thread.id == agentID, photoLoadGeneration == generation else { return }
+            preparingPhoto = false
+            if let prepared {
+                model.photoDrafts[agentID] = prepared
+                model.clearSendError(for: agentID)
+            } else {
+                photoError = "Could not load that photo. Try another image."
+            }
+        }
     }
 }
 
@@ -475,9 +613,15 @@ private struct MessageBubble: View {
     let skipped: Bool
     /// The files the message names.
     let files: [ChatFileEntry]
+    let indexedFileIDs: Set<String>
+    let viewerClosed: Bool
     let openFile: (ChatFileEntry) -> Void
 
     private var mine: Bool { !message.fromAgent }
+
+    private var displayBody: String {
+        FileIndex.cleanedMessageBody(message.body, files: files)
+    }
 
     private var caption: String {
         let time = message.date.map(ChatFormat.clock) ?? message.sentAt
@@ -500,22 +644,33 @@ private struct MessageBubble: View {
 
     var body: some View {
         VStack(alignment: mine ? .trailing : .leading, spacing: 4) {
-            Group {
-                if mine {
-                    Text(verbatim: message.body)
-                } else {
-                    Text(ChatFormat.markdown(message.body))
+            if !displayBody.isEmpty || files.isEmpty {
+                Group {
+                    if mine {
+                        Text(verbatim: displayBody)
+                    } else {
+                        Text(ChatFormat.markdown(displayBody))
+                    }
                 }
+                .font(.subheadline)
+                .foregroundStyle(mine ? Palette.paper : Palette.ink)
+                .textSelection(.enabled)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 11)
+                .background(mine ? Palette.charcoal2 : Palette.card, in: shape)
+                .overlay(shape.stroke(Palette.hairline, lineWidth: 1))
             }
-            .font(.subheadline)
-            .foregroundStyle(mine ? Palette.paper : Palette.ink)
-            .textSelection(.enabled)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 11)
-            .background(mine ? Palette.charcoal2 : Palette.card, in: shape)
-            .overlay(shape.stroke(Palette.hairline, lineWidth: 1))
             ForEach(files) { entry in
-                FileChip(entry: entry) { openFile(entry) }
+                if entry.kind == .image {
+                    InlinePhotoView(
+                        entry: entry,
+                        indexed: indexedFileIDs.contains(entry.id),
+                        viewerClosed: viewerClosed,
+                        open: { openFile(entry) }
+                    )
+                } else {
+                    FileChip(entry: entry) { openFile(entry) }
+                }
             }
             Text(verbatim: caption)
                 .font(.caption2)
@@ -526,6 +681,75 @@ private struct MessageBubble: View {
         .frame(maxWidth: 560, alignment: mine ? .trailing : .leading)
         .padding(mine ? .leading : .trailing, 52)
         .frame(maxWidth: .infinity, alignment: mine ? .trailing : .leading)
+    }
+}
+
+/// An inline preview for an image file named in a conversation message, falling back to a
+/// file chip until the image is cached or downloaded.
+private struct InlinePhotoView: View {
+    @EnvironmentObject private var model: AppModel
+    let entry: ChatFileEntry
+    let indexed: Bool
+    let viewerClosed: Bool
+    let open: () -> Void
+    @State private var image: UIImage?
+
+    private var loadKey: String {
+        "\(entry.id):\(indexed ? 1 : 0):\(viewerClosed ? 1 : 0):\(model.lastError.isEmpty ? 1 : 0)"
+    }
+
+    var body: some View {
+        Group {
+            if let image {
+                Button(action: open) {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(maxWidth: 280, maxHeight: 240)
+                        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                .stroke(Palette.hairline, lineWidth: 1)
+                        )
+                        .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(Text(verbatim: "Photo, " + entry.name))
+                .accessibilityHint("Opens full screen")
+            } else {
+                FileChip(entry: entry, open: open)
+            }
+        }
+        .task(id: loadKey) {
+            guard image == nil else { return }
+            let url: URL?
+            if let cached = FileCache.cached(entry) {
+                url = cached
+            } else {
+                url = try? await model.fileURL(for: entry)
+            }
+            guard let url, !Task.isCancelled else { return }
+            let decoded = await Task.detached(priority: .userInitiated) {
+                Self.decodeThumbnail(at: url, maxPixelSize: 960)
+            }.value
+            guard !Task.isCancelled, let decoded else { return }
+            image = decoded
+        }
+    }
+
+    nonisolated private static func decodeThumbnail(at url: URL, maxPixelSize: Int) -> UIImage? {
+        if let source = CGImageSourceCreateWithURL(url as CFURL, nil) {
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+            ]
+            if let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
+                return UIImage(cgImage: cgImage)
+            }
+        }
+        return UIImage(contentsOfFile: url.path)
     }
 }
 

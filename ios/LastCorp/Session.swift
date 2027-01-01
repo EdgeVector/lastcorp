@@ -296,7 +296,13 @@ final class PhoneSession: @unchecked Sendable {
 
     /// Create or replace one record.
     static func store(
-        _ node: LastDB, database: String, schema: String, hash: String, range: String?, json: String
+        _ node: LastDB,
+        database: String,
+        schema: String,
+        hash: String,
+        range: String?,
+        json: String,
+        inlineFile: AttachedBytes? = nil
     ) throws {
         _ = try node.putRecord(RecordWrite(
             database: database,
@@ -305,7 +311,7 @@ final class PhoneSession: @unchecked Sendable {
             range: range,
             recordJson: json,
             file: nil,
-            inlineFile: nil
+            inlineFile: inlineFile
         ))
     }
 

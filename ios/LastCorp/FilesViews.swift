@@ -201,9 +201,11 @@ struct FileChip: View {
                         .lineLimit(2)
                         .truncationMode(.middle)
                         .multilineTextAlignment(.leading)
-                    Text(verbatim: entry.sizeText)
-                        .font(.caption)
-                        .foregroundStyle(Palette.secondary)
+                    if entry.size > 0 || !entry.createdAt.isEmpty {
+                        Text(verbatim: entry.sizeText)
+                            .font(.caption)
+                            .foregroundStyle(Palette.secondary)
+                    }
                 }
             }
             .padding(8)
