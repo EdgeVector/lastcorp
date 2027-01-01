@@ -71,6 +71,20 @@ pub fn build_router(rt: Arc<Runtime>, port: u16) -> Router {
             "/api/feedback",
             post(crate::feedback::submit).fallback(crate::feedback::method_not_allowed),
         )
+        .route(
+            "/api/files",
+            get(files_index)
+                .post(upload_file)
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    crate::files::MAX_BYTES + 4096,
+                )),
+        )
+        .route(
+            "/api/files/upload",
+            post(upload_file).layer(axum::extract::DefaultBodyLimit::max(
+                crate::files::MAX_BYTES + 4096,
+            )),
+        )
         .with_state(rt.clone())
         .merge(crate::files::router(rt.db.clone()))
         // Last, so that it covers every route above.
@@ -149,6 +163,91 @@ pub(crate) fn fail(e: LastDbError) -> Response {
 
 pub(crate) fn ok(v: Value) -> Response {
     ([(header::CACHE_CONTROL, "no-store")], Json(v)).into_response()
+}
+
+#[derive(Deserialize, Default)]
+struct UploadQuery {
+    #[serde(default)]
+    name: Option<String>,
+}
+
+async fn files_index(State(rt): App) -> Response {
+    crate::files::index_response(&rt.db).await
+}
+
+async fn upload_file(
+    State(rt): App,
+    query: Result<Query<UploadQuery>, axum::extract::rejection::QueryRejection>,
+    headers: HeaderMap,
+    body: Result<axum::body::Bytes, axum::extract::rejection::BytesRejection>,
+) -> Response {
+    let bytes = match body {
+        Ok(bytes) => bytes,
+        Err(rejection) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+            return fail(company::error(
+                413,
+                "file_size",
+                "Deliverables can be at most 32 MiB",
+            ));
+        }
+        Err(rejection) => {
+            return fail(company::error(400, "file_body", rejection.body_text()));
+        }
+    };
+    if bytes.is_empty() {
+        return fail(company::error(
+            400,
+            "file_empty",
+            "Choose a non-empty image file",
+        ));
+    }
+    if bytes.len() > crate::files::MAX_BYTES {
+        return fail(company::error(
+            413,
+            "file_size",
+            "Deliverables can be at most 32 MiB",
+        ));
+    }
+    let header_name = headers
+        .get("x-file-name")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let raw_name = query
+        .ok()
+        .and_then(|Query(q)| q.name)
+        .filter(|s| !s.trim().is_empty())
+        .or(header_name);
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok());
+    let Some(media) = crate::files::detect_uploaded_image(
+        raw_name.as_deref().unwrap_or(""),
+        content_type,
+        &bytes,
+    ) else {
+        return fail(company::error(
+            415,
+            "unsupported_image",
+            "Unsupported image format. Upload PNG, JPEG, WebP, GIF, HEIC, HEIF, AVIF, SVG, BMP, or TIFF.",
+        ));
+    };
+    let clean_name = crate::files::sanitize_image_filename(raw_name.as_deref(), media);
+    match crate::files::save(&rt.db, OWNER, &clean_name, &bytes).await {
+        Ok(doc) => {
+            rt.chat.note_files();
+            let id = doc.id();
+            ok(json!({
+                "id": id,
+                "name": doc.name,
+                "size": doc.size,
+                "media_type": media,
+                "url": format!("/files/{id}"),
+                "markdown": doc.image_markdown(),
+                "link": doc.link(),
+            }))
+        }
+        Err(e) => fail(e),
+    }
 }
 
 /// Model identities selected for provider calls that are active right now. This is deliberately

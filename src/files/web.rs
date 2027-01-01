@@ -10,7 +10,6 @@ use serde_json::json;
 pub fn router(db: LastDbClient) -> Router {
     Router::new()
         .route("/files", get(|| async { Html(include_str!("index.html")) }))
-        .route("/api/files", get(index))
         .route("/files/{id}", get(view))
         .route("/files/{id}/download", get(download))
         .with_state(db)
@@ -20,13 +19,17 @@ pub fn router(db: LastDbClient) -> Router {
 pub async fn serve(db: LastDbClient, port: u16) -> std::io::Result<()> {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
     println!("LastCorp files: http://{}/files", listener.local_addr()?);
-    axum::serve(listener, router(db)).await
+    let app = Router::new()
+        .route("/api/files", get(index))
+        .with_state(db.clone())
+        .merge(router(db));
+    axum::serve(listener, app).await
 }
 
-async fn index(State(db): State<LastDbClient>) -> Response {
+pub(crate) async fn index_response(db: &LastDbClient) -> Response {
     let result: Result<_> = async {
         let mut files = Vec::new();
-        for row in list(&db).await? {
+        for row in list(db).await? {
             let doc = metadata(&row)?;
             files.push(json!({"id":doc.id(), "name":doc.name, "agent":doc.agent,
                 "size":doc.size, "created":row.record["updated_at"]}));
@@ -37,6 +40,10 @@ async fn index(State(db): State<LastDbClient>) -> Response {
     result.map(crate::web::ok).unwrap_or_else(fail)
 }
 
+async fn index(State(db): State<LastDbClient>) -> Response {
+    index_response(&db).await
+}
+
 async fn view(State(db): State<LastDbClient>, Path(id): Path<String>) -> Response {
     response(&db, &id, false).await.unwrap_or_else(fail)
 }
@@ -44,29 +51,9 @@ async fn download(State(db): State<LastDbClient>, Path(id): Path<String>) -> Res
     response(&db, &id, true).await.unwrap_or_else(fail)
 }
 
-/// A name does not have to say that a file is text: a patch, a script and a file without an
-/// extension are text too. A file is binary only if its bytes are not text.
-fn media_type(name: &str, data: &[u8]) -> &'static str {
-    match name
-        .rsplit('.')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "pdf" => "application/pdf",
-        "jpg" | "jpeg" => "image/jpeg",
-        "png" => "image/png",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        _ if !data.contains(&0) && std::str::from_utf8(data).is_ok() => "text/plain; charset=utf-8",
-        _ => "application/octet-stream",
-    }
-}
-
 async fn response(db: &LastDbClient, id: &str, download: bool) -> Result<Response> {
     let (doc, data) = load(db, id).await?;
-    let media = media_type(&doc.name, &data);
+    let media = super::media_type(&doc.name, &data);
     let mode = if download || media == "application/octet-stream" {
         "attachment"
     } else {

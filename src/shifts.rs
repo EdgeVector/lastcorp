@@ -33,6 +33,43 @@ const TICK: Duration = Duration::from_secs(2);
 /// Turns in a row that end with neither `rest` nor `leave` and no new mail before the agent
 /// is rested and its parent told. This stops a confused agent from spinning; it is not a budget.
 const MAX_IDLE_CONTINUES: u32 = 12;
+const MAX_STAGED_FILES_PER_TURN: usize = 16;
+const MAX_STAGED_BYTES_PER_TURN: usize = 64 * 1024 * 1024;
+
+struct StagedAttachment {
+    rel_path: String,
+    media_type: &'static str,
+    size: usize,
+    is_image: bool,
+}
+
+fn extract_file_ids(text: &str) -> Vec<String> {
+    const PREFIX: &str = "/files/";
+    let mut ids = Vec::new();
+    let mut seen = HashSet::new();
+    let mut rest = text;
+    while let Some(pos) = rest.find(PREFIX) {
+        let after = &rest[pos + PREFIX.len()..];
+        if after.len() >= 64 {
+            let candidate = &after.as_bytes()[..64];
+            let next_is_hex = after.as_bytes().get(64).is_some_and(u8::is_ascii_hexdigit);
+            if !next_is_hex
+                && candidate
+                    .iter()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            {
+                let id = &after[..64];
+                if seen.insert(id) {
+                    ids.push(id.to_string());
+                }
+                rest = &after[64..];
+                continue;
+            }
+        }
+        rest = after;
+    }
+    ids
+}
 
 struct Turn {
     cancel: watch::Sender<bool>,
@@ -1004,8 +1041,9 @@ impl Runtime {
             let (live, id) = (self.live.clone(), id.to_string());
             Arc::new(move |step| live.step(&id, step))
         };
-        let prompt = self.prompt(&agent, &unread).await;
         std::fs::create_dir_all(&agent.desk).map_err(|e| error(500, "desk", e.to_string()))?;
+        let staged = self.stage_unread_files(&agent, &unread).await;
+        let prompt = self.prompt(&agent, &unread, &staged).await;
         let desk = PathBuf::from(&agent.desk)
             .canonicalize()
             .unwrap_or_else(|_| PathBuf::from(&agent.desk));
@@ -1328,7 +1366,71 @@ impl Runtime {
         }
     }
 
-    async fn prompt(&self, agent: &Agent, unread: &[Mail]) -> String {
+    async fn stage_unread_files(
+        &self,
+        agent: &Agent,
+        unread: &[Mail],
+    ) -> HashMap<String, StagedAttachment> {
+        let mut staged = HashMap::new();
+        if unread.is_empty() || agent.desk.trim().is_empty() {
+            return staged;
+        }
+        let desk = std::path::Path::new(&agent.desk);
+        let verdicts = self.verdicts.lock().await.clone();
+        let mut sorted: Vec<&Mail> = unread.iter().collect();
+        sorted.sort_by_key(|m| {
+            (
+                verdicts
+                    .get(&m.id)
+                    .map(|d| crate::secretary::rank(&d.verdict))
+                    .unwrap_or(2),
+                m.sent_at.clone(),
+            )
+        });
+        let mut total_bytes = 0usize;
+        let mut tried = HashSet::new();
+        for m in sorted {
+            for file_id in extract_file_ids(&m.body) {
+                if staged.len() >= MAX_STAGED_FILES_PER_TURN
+                    || total_bytes >= MAX_STAGED_BYTES_PER_TURN
+                {
+                    return staged;
+                }
+                if !tried.insert(file_id.clone()) {
+                    continue;
+                }
+                let Ok((doc, bytes)) = crate::files::load(&self.db, &file_id).await else {
+                    continue;
+                };
+                if total_bytes.saturating_add(bytes.len()) > MAX_STAGED_BYTES_PER_TURN {
+                    continue;
+                }
+                let image_mime = crate::files::image_media_type(&doc.name, &bytes);
+                let media_type =
+                    image_mime.unwrap_or_else(|| crate::files::media_type(&doc.name, &bytes));
+                if let Ok(rel_path) = crate::files::stage_inbox_file(desk, &file_id, &doc, &bytes) {
+                    total_bytes = total_bytes.saturating_add(bytes.len());
+                    staged.insert(
+                        file_id,
+                        StagedAttachment {
+                            rel_path,
+                            media_type,
+                            size: bytes.len(),
+                            is_image: image_mime.is_some(),
+                        },
+                    );
+                }
+            }
+        }
+        staged
+    }
+
+    async fn prompt(
+        &self,
+        agent: &Agent,
+        unread: &[Mail],
+        staged: &HashMap<String, StagedAttachment>,
+    ) -> String {
         let charter = company::read_charter(&self.db)
             .await
             .ok()
@@ -1428,6 +1530,19 @@ impl Runtime {
                 "--- {} from `{}` ({}) at {}{tag}: {}\n{}\n",
                 m.id, m.from, m.kind, m.sent_at, m.subject, m.body
             ));
+            for file_id in extract_file_ids(&m.body) {
+                if let Some(info) = staged.get(&file_id) {
+                    let kind = if info.is_image {
+                        "Attached image"
+                    } else {
+                        "Attached file"
+                    };
+                    mail.push_str(&format!(
+                        "[{kind} in your desk: {} ({}, {} bytes, /files/{file_id}) — inspect this relative path directly with your workspace file/image reader]\n",
+                        info.rel_path, info.media_type, info.size
+                    ));
+                }
+            }
         }
         if mail.is_empty() {
             mail = "(no new mail; you are continuing your own work)\n".into();

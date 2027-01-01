@@ -5,7 +5,7 @@ use super::{error, io_error, save, valid_name, Document, LastDbClient, Result, M
 use crate::company;
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::path::{Path, PathBuf};
@@ -82,6 +82,147 @@ fn open_child(parent: &File, name: &str, directory: bool) -> Result<File> {
     }
     // SAFETY: openat returned a new descriptor owned solely by this File.
     Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+fn safe_inbox_name(name: &str) -> String {
+    let (raw_stem, raw_ext) = match name.rsplit_once('.') {
+        Some((s, e))
+            if !e.is_empty() && e.len() <= 16 && e.bytes().all(|b| b.is_ascii_alphanumeric()) =>
+        {
+            (s, Some(e))
+        }
+        _ => (name, None),
+    };
+    let mut stem = String::new();
+    let mut prev_underscore = false;
+    for ch in raw_stem.chars() {
+        if stem.len() >= 160 {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-') {
+            stem.push(ch);
+            prev_underscore = false;
+        } else if !prev_underscore {
+            stem.push('_');
+            prev_underscore = true;
+        }
+    }
+    let stem = stem.trim_matches(['_', '.']);
+    let stem = if stem.is_empty() { "file" } else { stem };
+    match raw_ext {
+        Some(ext) => format!("{stem}.{ext}"),
+        None => stem.to_string(),
+    }
+}
+
+/// Stage a LastDB file into `<desk>/inbox/<12hex>-<safe_name>` without following symlinks.
+/// `snapshot` and `publish` only inspect `<desk>` and `<desk>/deliverables`, so staged inbox
+/// files are never republished as outgoing deliverables.
+pub fn stage_inbox_file(desk: &Path, id: &str, doc: &Document, bytes: &[u8]) -> Result<String> {
+    if !managed(desk) {
+        return Err(refused());
+    }
+    let id = id.to_ascii_lowercase();
+    if id.len() != 64 || !id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(error(
+            404,
+            "file_missing",
+            "File not found in this database",
+        ));
+    }
+    if bytes.len() > MAX_BYTES {
+        return Err(error(
+            413,
+            "file_size",
+            "Deliverables can be at most 32 MiB",
+        ));
+    }
+    let root = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(company::desks_root())
+        .map_err(io_error)?;
+    let dir = open_child(
+        &root,
+        desk.file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(refused)?,
+        true,
+    )?;
+    let inbox_c = std::ffi::CString::new("inbox").map_err(|_| refused())?;
+    // SAFETY: dir is a live directory descriptor and inbox_c is a NUL-terminated component.
+    let created = unsafe { libc::mkdirat(dir.as_raw_fd(), inbox_c.as_ptr(), 0o700) };
+    if created < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EEXIST) {
+            return Err(io_error(err));
+        }
+    }
+    let inbox = open_child(&dir, "inbox", true)?;
+    let entry_name = format!("{}-{}", &id[..12], safe_inbox_name(&doc.name));
+    let rel_path = format!("inbox/{entry_name}");
+    if let Ok(existing) = open_child(&inbox, &entry_name, false) {
+        if let Ok(meta) = existing.metadata() {
+            if meta.is_file() && meta.nlink() == 1 && meta.len() == bytes.len() as u64 {
+                let mut current = Vec::with_capacity(bytes.len());
+                if existing
+                    .take((bytes.len() + 1) as u64)
+                    .read_to_end(&mut current)
+                    .is_ok()
+                    && current == bytes
+                {
+                    return Ok(rel_path);
+                }
+            }
+        }
+    }
+    let tmp_name = format!(".tmp-{}-{}", &id[..12], uuid::Uuid::new_v4().simple());
+    let tmp_c = std::ffi::CString::new(tmp_name).map_err(|_| refused())?;
+    let entry_c = std::ffi::CString::new(entry_name).map_err(|_| refused())?;
+    let create_flags =
+        libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    // SAFETY: inbox is a live directory descriptor, tmp_c is a NUL-terminated single component,
+    // and variadic mode 0o600 is passed as c_uint per C default argument promotion.
+    let fd = unsafe {
+        libc::openat(
+            inbox.as_raw_fd(),
+            tmp_c.as_ptr(),
+            create_flags,
+            0o600 as libc::c_uint,
+        )
+    };
+    if fd < 0 {
+        return Err(io_error(std::io::Error::last_os_error()));
+    }
+    // SAFETY: openat returned a new descriptor owned solely by this File.
+    let mut file = unsafe { File::from_raw_fd(fd) };
+    let written = file.write_all(bytes);
+    drop(file);
+    if let Err(e) = written {
+        // SAFETY: inbox and tmp_c are valid across unlinkat.
+        unsafe {
+            libc::unlinkat(inbox.as_raw_fd(), tmp_c.as_ptr(), 0);
+        }
+        return Err(io_error(e));
+    }
+    // SAFETY: inbox is a live directory descriptor and both names are single components.
+    let renamed = unsafe {
+        libc::renameat(
+            inbox.as_raw_fd(),
+            tmp_c.as_ptr(),
+            inbox.as_raw_fd(),
+            entry_c.as_ptr(),
+        )
+    };
+    if renamed < 0 {
+        let err = std::io::Error::last_os_error();
+        // SAFETY: inbox and tmp_c are valid across unlinkat.
+        unsafe {
+            libc::unlinkat(inbox.as_raw_fd(), tmp_c.as_ptr(), 0);
+        }
+        return Err(io_error(err));
+    }
+    Ok(rel_path)
 }
 
 pub async fn publish(db: &LastDbClient, agent: &str, desk: &Path, path: &Path) -> Result<Document> {
