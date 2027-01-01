@@ -312,18 +312,9 @@ impl Phones {
     async fn keep(&self, _flow: &Flow<'_>, node_key: &str) -> Result<u64, LastDbError> {
         let until = now_epoch_ms() + RENEW_MS;
         let days = RENEW_DAYS.to_string();
-        if devices(&["confirm", node_key, "--renew-days", &days, "--json"])
-            .await
-            .is_ok()
-        {
-            return Ok(until);
-        }
-        // A phone from before Devices kept the list is not on it.
-        self.0
-            .db
-            .grant_write(node_key, None, Some(until))
-            .await
-            .map_err(readable)?;
+        // A failed confirmation can be partial, or the device may not be on the list.
+        // Neither case authorizes a separate grant or a connected status.
+        devices(&["confirm", node_key, "--renew-days", &days, "--json"]).await?;
         Ok(until)
     }
 
@@ -374,7 +365,16 @@ impl Phones {
             if member.renew_until_ms.is_some() || self.hello(&member.key).await?.is_none() {
                 continue;
             }
-            member.renew_until_ms = Some(self.keep(flow, &member.key).await?);
+            match self.keep(flow, &member.key).await {
+                Ok(until) => member.renew_until_ms = Some(until),
+                Err(e) => {
+                    eprintln!(
+                        "lastcorp: phone: confirmation could not be completed ({})",
+                        e.code
+                    );
+                    continue;
+                }
+            }
             let mut stage = self.stage();
             let code = match &*stage {
                 Stage::Pending(code)
