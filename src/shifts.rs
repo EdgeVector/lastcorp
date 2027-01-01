@@ -1035,7 +1035,7 @@ impl Runtime {
                 &env,
                 rx,
                 timeout_ms,
-                "normal",
+                self.tier(&agent).await,
                 Some(report),
             )
             .await;
@@ -1311,6 +1311,21 @@ impl Runtime {
             .await?;
         }
         Ok(())
+    }
+
+    /// The model of AI Settings for an agent's turn. A worker on a card that many workers came
+    /// back from gets the one for deep reasoning; it uses up a subscription faster, so nobody
+    /// else does.
+    async fn tier(&self, agent: &Agent) -> &'static str {
+        let Some(card) = agent.card.as_deref().filter(|_| !agent.is_employee()) else {
+            return "normal";
+        };
+        match self.roster_snapshot().await {
+            Ok(all) if crate::board::came_back(card, &all).len() >= crate::board::MANY_WORKERS => {
+                "hard"
+            }
+            _ => "normal",
+        }
     }
 
     async fn prompt(&self, agent: &Agent, unread: &[Mail]) -> String {
