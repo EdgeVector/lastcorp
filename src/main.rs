@@ -633,13 +633,43 @@ fn acquire_serve_lock(pid_file: &std::path::Path) -> Result<(), Box<dyn std::err
                 .into(),
         );
     }
-    // SAFETY: file owns a valid descriptor.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        let error = std::io::Error::last_os_error();
-        if error.kind() == std::io::ErrorKind::WouldBlock {
-            return Err("lastcorp serve is already running; stop it and try again".into());
+    // POSIX record locks identify their owner, even before it publishes a PID.
+    // No other descriptor for this inode may be closed while this lock is held:
+    // closing any such descriptor releases this process's record locks.
+    let mut acquired = false;
+    for _ in 0..8 {
+        // SAFETY: zero is valid for flock's fields; the fields below specify
+        // a write lock over the whole file, through the current end and beyond.
+        let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+        lock.l_type = libc::F_WRLCK as _;
+        lock.l_whence = libc::SEEK_SET as _;
+        // SAFETY: file and the pointer to lock remain valid for this call.
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLK, &lock) } == 0 {
+            acquired = true;
+            break;
         }
-        return Err(error.into());
+        let error = std::io::Error::last_os_error();
+        if !matches!(
+            error.raw_os_error(),
+            Some(libc::EACCES) | Some(libc::EAGAIN)
+        ) {
+            return Err(error.into());
+        }
+        // The owner can exit between the failed acquisition and this query.
+        // Retry acquisition if the kernel reports that the lock is now free.
+        // SAFETY: file and the pointer to lock remain valid for this call.
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETLK, &mut lock) } == -1 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        if lock.l_type != libc::F_UNLCK as _ {
+            if lock.l_pid > 0 {
+                return Err(format!("lastcorp serve already runs as PID {}", lock.l_pid).into());
+            }
+            return Err("lastcorp serve lock owner could not be identified".into());
+        }
+    }
+    if !acquired {
+        return Err("lastcorp serve lock changed repeatedly; try again".into());
     }
     let path = std::fs::symlink_metadata(parent.join("lastcorp-serve.lock"))?;
     let parent_now = std::fs::symlink_metadata(parent)?;
