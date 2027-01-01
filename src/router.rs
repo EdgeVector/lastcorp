@@ -139,6 +139,7 @@ pub struct CodexModel {
     pub listed: bool,
 }
 
+static CODEX_CATALOG_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static CODEX_CATALOG: std::sync::Mutex<Option<(Instant, Vec<CodexModel>)>> =
     std::sync::Mutex::new(None);
 
@@ -153,11 +154,91 @@ const UNKNOWN_AUTH_CHECK_CACHE_TTL: Duration = Duration::from_secs(2);
 const AGY_QUOTA_CACHE_TTL: Duration = Duration::from_secs(60);
 /// How long a turn's own quota refusal outweighs a quota report that still shows some left.
 const EXHAUSTED_RECHECK_SECS: u64 = 15 * 60;
-static AGY_AUTH_CHECK_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-static AGY_AUTH_CHECK_CACHE: Mutex<Option<(Instant, SignIn)>> = Mutex::new(None);
+const PROVIDER_SLOT_COUNT: usize = 4;
+
+type LocalAuthCacheEntry = (Instant, String, SignIn, String);
+type HostAuthCacheEntry = (Instant, String, SignIn, String, Option<Vec<Quota>>);
+
+static LOCAL_AUTH_CHECK_LOCKS: [tokio::sync::Mutex<()>; PROVIDER_SLOT_COUNT] = [
+    tokio::sync::Mutex::const_new(()),
+    tokio::sync::Mutex::const_new(()),
+    tokio::sync::Mutex::const_new(()),
+    tokio::sync::Mutex::const_new(()),
+];
+static LOCAL_AUTH_CHECK_CACHES: [Mutex<Option<LocalAuthCacheEntry>>; PROVIDER_SLOT_COUNT] = [
+    Mutex::new(None),
+    Mutex::new(None),
+    Mutex::new(None),
+    Mutex::new(None),
+];
+static HOST_AUTH_CHECK_LOCKS: [tokio::sync::Mutex<()>; PROVIDER_SLOT_COUNT] = [
+    tokio::sync::Mutex::const_new(()),
+    tokio::sync::Mutex::const_new(()),
+    tokio::sync::Mutex::const_new(()),
+    tokio::sync::Mutex::const_new(()),
+];
+static HOST_AUTH_CHECK_CACHES: [Mutex<Option<HostAuthCacheEntry>>; PROVIDER_SLOT_COUNT] = [
+    Mutex::new(None),
+    Mutex::new(None),
+    Mutex::new(None),
+    Mutex::new(None),
+];
 type AgyQuotaCache = Option<(Instant, Option<Vec<Quota>>)>;
-/// Held during a read, so that simultaneous checks share one answer.
-static AGY_QUOTA_CACHE: tokio::sync::Mutex<AgyQuotaCache> = tokio::sync::Mutex::const_new(None);
+/// Held while asking Antigravity for its usage, so simultaneous checks share one subprocess.
+static AGY_QUOTA_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static AGY_QUOTA_CACHE: Mutex<AgyQuotaCache> = Mutex::new(None);
+
+fn provider_slot(provider_id: &str) -> Option<usize> {
+    match provider_id {
+        "codex" => Some(0),
+        "claude" => Some(1),
+        "agy" => Some(2),
+        "grok" => Some(3),
+        _ => None,
+    }
+}
+
+fn auth_cache_ttl(sign_in: SignIn) -> Duration {
+    if sign_in == SignIn::Unknown {
+        UNKNOWN_AUTH_CHECK_CACHE_TTL
+    } else {
+        AUTH_CHECK_CACHE_TTL
+    }
+}
+
+fn cached_local_sign_in(slot: usize, bin: &str) -> Option<(SignIn, String)> {
+    LOCAL_AUTH_CHECK_CACHES[slot]
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .filter(|(checked, cached_bin, sign_in, _)| {
+            cached_bin == bin && checked.elapsed() < auth_cache_ttl(*sign_in)
+        })
+        .map(|(_, _, sign_in, note)| (*sign_in, note.clone()))
+}
+
+fn clear_local_auth_cache(slot: usize) {
+    *LOCAL_AUTH_CHECK_CACHES[slot]
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+fn cached_host_sign_in(slot: usize, bin: &str) -> Option<(SignIn, String, Option<Vec<Quota>>)> {
+    HOST_AUTH_CHECK_CACHES[slot]
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .filter(|(checked, cached_bin, sign_in, _, _)| {
+            cached_bin == bin && checked.elapsed() < auth_cache_ttl(*sign_in)
+        })
+        .map(|(_, _, sign_in, note, quota)| (*sign_in, note.clone(), quota.clone()))
+}
+
+fn clear_host_auth_cache(slot: usize) {
+    *HOST_AUTH_CHECK_CACHES[slot]
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+}
 
 /// One limit of an AI program's plan, as the program itself reports it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -195,12 +276,21 @@ fn parse_agy_usage(raw: &str) -> Vec<Quota> {
 }
 
 /// Last known Antigravity plan limits without starting a process.
-async fn cached_agy_quota() -> Option<Vec<Quota>> {
+fn cached_agy_quota() -> Option<Vec<Quota>> {
     AGY_QUOTA_CACHE
         .lock()
-        .await
+        .unwrap_or_else(|e| e.into_inner())
         .as_ref()
         .and_then(|(_, quota)| quota.clone())
+}
+
+fn cached_fresh_agy_quota() -> Option<Option<Vec<Quota>>> {
+    AGY_QUOTA_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .filter(|(at, _)| at.elapsed() < AGY_QUOTA_CACHE_TTL)
+        .map(|(_, quota)| quota.clone())
 }
 
 /// What is left of a signed-in program's plan. This starts no model. Only Antigravity has a
@@ -209,12 +299,16 @@ pub(crate) async fn quota_here(provider_id: &str) -> Option<Vec<Quota>> {
     if provider_id != "agy" {
         return None;
     }
-    let bin = resolve_binary_path(provider_id)?;
-    let mut cache = AGY_QUOTA_CACHE.lock().await;
-    if let Some((at, quota)) = cache.as_ref() {
-        if at.elapsed() < AGY_QUOTA_CACHE_TTL {
-            return quota.clone();
-        }
+    let Some(bin) = resolve_binary_path(provider_id) else {
+        *AGY_QUOTA_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        return None;
+    };
+    if let Some(quota) = cached_fresh_agy_quota() {
+        return quota;
+    }
+    let _singleflight = AGY_QUOTA_LOCK.lock().await;
+    if let Some(quota) = cached_fresh_agy_quota() {
+        return quota;
     }
     let mut cmd = Command::new(&bin);
     cmd.arg("usage")
@@ -228,7 +322,8 @@ pub(crate) async fn quota_here(provider_id: &str) -> Option<Vec<Quota>> {
         }
         _ => None,
     };
-    *cache = Some((Instant::now(), quota.clone()));
+    *AGY_QUOTA_CACHE.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some((Instant::now(), quota.clone()));
     quota
 }
 
@@ -279,39 +374,20 @@ fn apply_agy_quota(rec: &mut Value, quota: &[Quota], now: &str) {
     rec["remaining_note"] = json!(preserve_manual_disabled_tag(rec, &note));
 }
 
-fn cached_agy_sign_in() -> Option<SignIn> {
-    AGY_AUTH_CHECK_CACHE
-        .lock()
-        .ok()
-        .and_then(|cache| *cache)
-        .filter(|(checked, sign_in)| {
-            let ttl = if *sign_in == SignIn::Unknown {
-                UNKNOWN_AUTH_CHECK_CACHE_TTL
-            } else {
-                AUTH_CHECK_CACHE_TTL
-            };
-            checked.elapsed() < ttl
-        })
-        .map(|(_, sign_in)| sign_in)
-}
-
 /// The owner has just finished a sign-in: the next check must not reuse the answer before it.
 /// A check that is still running stores its answer first, so this waits for it.
 pub(crate) async fn forget_sign_in_answers() {
-    let _running = AGY_AUTH_CHECK_LOCK.lock().await;
-    if let Ok(mut cache) = AGY_AUTH_CHECK_CACHE.lock() {
-        *cache = None;
+    for (slot, lock) in HOST_AUTH_CHECK_LOCKS.iter().enumerate() {
+        let _running = lock.lock().await;
+        clear_host_auth_cache(slot);
+    }
+    for (slot, lock) in LOCAL_AUTH_CHECK_LOCKS.iter().enumerate() {
+        let _running = lock.lock().await;
+        clear_local_auth_cache(slot);
     }
     // The new sign-in may be to another account.
-    *AGY_QUOTA_CACHE.lock().await = None;
-}
-
-fn agy_sign_in_note(sign_in: SignIn) -> &'static str {
-    match sign_in {
-        SignIn::Yes => "Antigravity sign-in found",
-        SignIn::No => NOT_SIGNED_IN,
-        SignIn::Unknown => "Antigravity did not answer its sign-in check",
-    }
+    let _running_quota = AGY_QUOTA_LOCK.lock().await;
+    *AGY_QUOTA_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 fn seed_model(seed: &ProviderSeed, fallback: &'static str) -> &'static str {
@@ -461,17 +537,22 @@ fn parse_codex_catalog(raw: &str) -> Vec<CodexModel> {
 /// The models this Codex login can use, from `codex debug models`. Cached;
 /// empty when Codex is missing or the call fails.
 pub async fn codex_catalog() -> Vec<CodexModel> {
-    if let Ok(guard) = CODEX_CATALOG.lock() {
-        if let Some((at, models)) = guard.as_ref() {
-            let ttl = if models.is_empty() {
-                CODEX_CATALOG_RETRY
-            } else {
-                CODEX_CATALOG_TTL
-            };
-            if at.elapsed() < ttl {
-                return models.clone();
-            }
-        }
+    let cached = || {
+        let guard = CODEX_CATALOG.lock().ok()?;
+        let (at, models) = guard.as_ref()?;
+        let ttl = if models.is_empty() {
+            CODEX_CATALOG_RETRY
+        } else {
+            CODEX_CATALOG_TTL
+        };
+        (at.elapsed() < ttl).then(|| models.clone())
+    };
+    if let Some(models) = cached() {
+        return models;
+    }
+    let _singleflight = CODEX_CATALOG_LOCK.lock().await;
+    if let Some(models) = cached() {
+        return models;
     }
     let models = fetch_codex_catalog().await;
     if let Ok(mut guard) = CODEX_CATALOG.lock() {
@@ -751,6 +832,64 @@ fn should_auto_enable_agy(rec: &Value, agy_installed: bool) -> bool {
 /// is common on a busy computer, and the host is away for about ten seconds when it changes
 /// to a new version.
 const HOST_PATIENCE: Duration = Duration::from_secs(15);
+const HOST_PROBLEM_TTL: Duration = Duration::from_secs(35);
+
+#[derive(Clone, Debug)]
+struct HostProblem {
+    observed_at: Instant,
+    wake_at: String,
+    reason: String,
+}
+
+static HOST_PROBLEM: Mutex<Option<HostProblem>> = Mutex::new(None);
+
+fn clear_host_problem() {
+    *HOST_PROBLEM.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+fn plain_host_error(why: &str) -> String {
+    match why {
+        "Provider host status timed out" => "it did not answer in time".into(),
+        "Provider host is unavailable" => "it is not answering right now".into(),
+        "Provider host is not running" => "it is starting or not running right now".into(),
+        "Provider host is not installed" => "it is not installed".into(),
+        "Provider host status is unknown" => "its status could not be read".into(),
+        other => truncate_clean(other, 140),
+    }
+}
+
+fn record_host_problem(reason: String) {
+    let mut slot = HOST_PROBLEM.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::provider_host::configured() {
+        *slot = Some(HostProblem {
+            observed_at: Instant::now(),
+            wake_at: format_rfc3339_secs(now_epoch_secs() + 30),
+            reason,
+        });
+    } else {
+        *slot = None;
+    }
+}
+
+fn active_host_problem() -> Option<HostProblem> {
+    if !crate::provider_host::configured() {
+        return None;
+    }
+    let mut slot = HOST_PROBLEM.lock().unwrap_or_else(|e| e.into_inner());
+    match slot.as_ref() {
+        Some(problem) if problem.observed_at.elapsed() < HOST_PROBLEM_TTL => Some(problem.clone()),
+        Some(_) => {
+            *slot = None;
+            None
+        }
+        None => None,
+    }
+}
+
+/// Why a running turn waits on the configured native provider host right now, in plain words.
+pub(crate) fn current_host_delay() -> Option<String> {
+    active_host_problem().map(|problem| problem.reason)
+}
 
 /// Ask the provider host whether it takes turns, again until it does or `patience` is over.
 /// This runs before any provider starts, so asking again repeats no work.
@@ -758,16 +897,21 @@ async fn host_readiness(patience: Duration) -> Result<Value, String> {
     let started = Instant::now();
     loop {
         let answer = crate::provider_host::readiness().await;
-        let problem = match &answer {
+        let (problem, owner_reason) = match &answer {
             Ok(host)
                 if host["matching_binary"].as_bool() == Some(true)
                     && host["accepting"].as_bool() == Some(true) =>
             {
+                clear_host_problem();
                 return answer;
             }
-            Ok(host) => crate::provider_host::refusal_reason(host),
-            Err(why) => why.clone(),
+            Ok(host) => {
+                let why = crate::provider_host::refusal_reason(host);
+                (why.clone(), why)
+            }
+            Err(why) => (why.clone(), plain_host_error(why)),
         };
+        record_host_problem(owner_reason);
         if patience.is_zero() || !crate::provider_host::configured() {
             return answer;
         }
@@ -853,6 +997,7 @@ impl AgentRouter {
         // Derive the lights again even on a cache hit. Time and access level
         // can change without a ProviderCredit write.
         let now = now_rfc3339();
+        let host_problem = active_host_problem();
         let mut lights: Vec<(u32, Value)> = DEFAULT_PROVIDERS
             .iter()
             .enumerate()
@@ -862,10 +1007,17 @@ impl AgentRouter {
                     .and_then(Option::as_ref)
                     .map(|row| &row.record)
                     .filter(|record| record["provider_id"].as_str() == Some(seed.id));
-                let (state, reason, until) = record
+                let (mut state, mut reason, mut until) = record
                     .map_or(("off", "not_set_up".to_string(), String::new()), |record| {
                         provider_light(seed.id, record, &now)
                     });
+                if state == "available" && crate::agent_cli::runs_turns(seed.id) {
+                    if let Some(problem) = &host_problem {
+                        state = "down";
+                        reason = "transient_errors".to_string();
+                        until = problem.wake_at.clone();
+                    }
+                }
                 let rank = record
                     .and_then(|record| record["priority_rank"].as_str())
                     .and_then(|rank| rank.parse().ok())
@@ -889,6 +1041,33 @@ impl AgentRouter {
             first["active"] = json!(true);
         }
         Ok(json!({ "providers": providers }))
+    }
+
+    /// Whether an active provider-host delay is old enough to re-check behind `/api/ai/status`.
+    pub fn host_recheck_due(&self) -> bool {
+        active_host_problem().is_some_and(|p| p.observed_at.elapsed() >= Duration::from_secs(5))
+    }
+
+    /// Ping a configured native provider host once so `/api/ai/status` recovers when an
+    /// overloaded host answers again while turns wait on backoff.
+    pub async fn refresh_host_health(&self) {
+        static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        static FINISHED_AT: Mutex<Option<Instant>> = Mutex::new(None);
+        if !crate::provider_host::configured() {
+            clear_host_problem();
+            return;
+        }
+        let entered = Instant::now();
+        let _singleflight = LOCK.lock().await;
+        if FINISHED_AT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|done| done >= entered)
+        {
+            return;
+        }
+        let _ = host_readiness(Duration::ZERO).await;
+        *FINISHED_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
     }
 
     /// Whether the sign-ins are due for a new check for the lights. A turn checks only the
@@ -917,7 +1096,7 @@ impl AgentRouter {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         let rows = self.configured_rows().await?;
-        let agy_quota = cached_agy_quota().await;
+        let agy_quota = cached_agy_quota();
         let known_catalog = known_codex_catalog();
         let catalog = known_catalog.clone().unwrap_or_default();
         let catalog_choices: Vec<String> = catalog
@@ -1528,6 +1707,9 @@ impl AgentRouter {
         let answer = crate::provider_host::sign_in(action, provider_id)
             .await
             .map_err(|why| refuse(503, "provider_sign_in_unavailable", why))?;
+        if action == "start" || answer["open"].as_bool() != Some(true) {
+            forget_sign_in_answers().await;
+        }
         match answer["sign_in"].as_str() {
             Some("yes") => self.remember_sign_in(provider_id, SignIn::Yes),
             Some("no") => self.remember_sign_in(provider_id, SignIn::No),
@@ -2424,7 +2606,12 @@ impl SignIn {
 async fn check_provider_auth_zero_token(
     provider_id: &str,
 ) -> (String, SignIn, String, Option<Vec<Quota>>) {
+    let slot = provider_slot(provider_id);
     let Some(bin) = resolve_binary_path(provider_id) else {
+        if let Some(slot) = slot {
+            clear_local_auth_cache(slot);
+            clear_host_auth_cache(slot);
+        }
         let note = "CLI binary missing".to_string();
         return (String::new(), SignIn::No, note, None);
     };
@@ -2437,6 +2624,44 @@ async fn check_provider_auth_zero_token(
         };
         return (bin, sign_in, note, quota);
     }
+    if let Some(slot) = slot {
+        if let Some((sign_in, note, quota)) = cached_host_sign_in(slot, &bin) {
+            return (bin, sign_in, note, quota);
+        }
+        let _singleflight = HOST_AUTH_CHECK_LOCKS[slot].lock().await;
+        let Some(bin) = resolve_binary_path(provider_id) else {
+            clear_host_auth_cache(slot);
+            return (
+                String::new(),
+                SignIn::No,
+                "CLI binary missing".to_string(),
+                None,
+            );
+        };
+        if let Some((sign_in, note, quota)) = cached_host_sign_in(slot, &bin) {
+            return (bin, sign_in, note, quota);
+        }
+        let (sign_in, note, quota) = check_sign_in_via_host(provider_id).await;
+        if provider_id == "agy" && sign_in == SignIn::Yes && quota.is_some() {
+            *AGY_QUOTA_CACHE.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((Instant::now(), quota.clone()));
+        }
+        *HOST_AUTH_CHECK_CACHES[slot]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((
+            Instant::now(),
+            bin.clone(),
+            sign_in,
+            note.clone(),
+            quota.clone(),
+        ));
+        return (bin, sign_in, note, quota);
+    }
+    let (sign_in, note, quota) = check_sign_in_via_host(provider_id).await;
+    (bin, sign_in, note, quota)
+}
+
+async fn check_sign_in_via_host(provider_id: &str) -> (SignIn, String, Option<Vec<Quota>>) {
     match crate::provider_host::sign_in("check", provider_id).await {
         Ok(answer) => {
             let sign_in = match answer["sign_in"].as_str() {
@@ -2447,10 +2672,9 @@ async fn check_provider_auth_zero_token(
             let note = answer["note"].as_str().unwrap_or("").to_string();
             // A host of an earlier version sends no quota.
             let quota = serde_json::from_value(answer["quota"].clone()).ok();
-            (bin, sign_in, note, quota)
+            (sign_in, note, quota)
         }
         Err(why) => (
-            bin,
             SignIn::Unknown,
             format!("The provider host did not check the sign-in of {provider_id}: {why}"),
             None,
@@ -2460,13 +2684,39 @@ async fn check_provider_auth_zero_token(
 
 /// Ask the program itself, in this process's own surroundings.
 pub(crate) async fn check_sign_in_here(provider_id: &str) -> (String, SignIn, String) {
+    let slot = provider_slot(provider_id);
     let Some(bin) = resolve_binary_path(provider_id) else {
+        if let Some(slot) = slot {
+            clear_local_auth_cache(slot);
+        }
         return (String::new(), SignIn::No, "CLI binary missing".to_string());
     };
+    let Some(slot) = slot else {
+        return (bin, SignIn::Yes, "Ready".to_string());
+    };
+    if let Some((sign_in, note)) = cached_local_sign_in(slot, &bin) {
+        return (bin, sign_in, note);
+    }
+    let _singleflight = LOCAL_AUTH_CHECK_LOCKS[slot].lock().await;
+    let Some(bin) = resolve_binary_path(provider_id) else {
+        clear_local_auth_cache(slot);
+        return (String::new(), SignIn::No, "CLI binary missing".to_string());
+    };
+    if let Some((sign_in, note)) = cached_local_sign_in(slot, &bin) {
+        return (bin, sign_in, note);
+    }
+    let (sign_in, note) = probe_sign_in_here(provider_id, &bin).await;
+    *LOCAL_AUTH_CHECK_CACHES[slot]
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) =
+        Some((Instant::now(), bin.clone(), sign_in, note.clone()));
+    (bin, sign_in, note)
+}
 
+async fn probe_sign_in_here(provider_id: &str, bin: &str) -> (SignIn, String) {
     match provider_id {
         "codex" => {
-            let mut cmd = Command::new(&bin);
+            let mut cmd = Command::new(bin);
             cmd.args(["login", "status"]);
             cmd.env("PATH", standard_path_env());
             cmd.kill_on_drop(true);
@@ -2484,23 +2734,21 @@ pub(crate) async fn check_sign_in_here(provider_id: &str) -> (String, SignIn, St
                     && !said.contains("not logged in")
                 {
                     return (
-                        bin,
                         SignIn::Yes,
                         "ChatGPT login verified · click Probe Credits to test live quota"
                             .to_string(),
                     );
                 }
-                return (bin, SignIn::No, truncate_clean(&combined, 120));
+                return (SignIn::No, truncate_clean(&combined, 120));
             }
             (
-                bin,
                 SignIn::Unknown,
                 "Codex did not answer its sign-in check".to_string(),
             )
         }
         "claude" => {
             let tok = resolve_claude_oauth_token().await;
-            let mut cmd = Command::new(&bin);
+            let mut cmd = Command::new(bin);
             cmd.args(["auth", "status"]);
             cmd.env("PATH", standard_path_env());
             cmd.env_remove("ANTHROPIC_API_KEY");
@@ -2519,56 +2767,41 @@ pub(crate) async fn check_sign_in_here(provider_id: &str) -> (String, SignIn, St
                         "Keychain OAuth verified"
                     };
                     return (
-                        bin,
                         SignIn::Yes,
                         format!("{} · click Probe Credits to test live quota", src),
                     );
                 }
                 return (
-                    bin,
                     SignIn::No,
                     "Claude OAuth not logged in (check CLAUDE_CODE_OAUTH_TOKEN or local secret provider)"
                         .to_string(),
                 );
             }
             (
-                bin,
                 SignIn::Unknown,
                 "Claude did not answer its sign-in check".to_string(),
             )
         }
         "agy" => {
-            if let Some(sign_in) = cached_agy_sign_in() {
-                return (bin, sign_in, agy_sign_in_note(sign_in).to_string());
-            }
-            let _singleflight = AGY_AUTH_CHECK_LOCK.lock().await;
-            if let Some(sign_in) = cached_agy_sign_in() {
-                return (bin, sign_in, agy_sign_in_note(sign_in).to_string());
-            }
-            let mut cmd = Command::new(&bin);
+            let mut cmd = Command::new(bin);
             cmd.args(["login", "--status"]);
             cmd.env("PATH", standard_path_env());
             cmd.env("AGY_CLI_DISABLE_AUTO_UPDATE", "1");
             cmd.stdin(Stdio::null());
             cmd.kill_on_drop(true);
-            let (sign_in, note) =
-                match tokio::time::timeout(Duration::from_millis(8000), cmd.output()).await {
-                    Ok(Ok(out)) if out.status.success() => {
-                        (SignIn::Yes, "Antigravity sign-in found")
-                    }
-                    Ok(Ok(_)) => (SignIn::No, NOT_SIGNED_IN),
-                    _ => (
-                        SignIn::Unknown,
-                        "Antigravity did not answer its sign-in check",
-                    ),
-                };
-            if let Ok(mut cache) = AGY_AUTH_CHECK_CACHE.lock() {
-                *cache = Some((Instant::now(), sign_in));
+            match tokio::time::timeout(Duration::from_millis(8000), cmd.output()).await {
+                Ok(Ok(out)) if out.status.success() => {
+                    (SignIn::Yes, "Antigravity sign-in found".to_string())
+                }
+                Ok(Ok(_)) => (SignIn::No, NOT_SIGNED_IN.to_string()),
+                _ => (
+                    SignIn::Unknown,
+                    "Antigravity did not answer its sign-in check".to_string(),
+                ),
             }
-            (bin, sign_in, note.to_string())
         }
         "grok" => {
-            let mut cmd = Command::new(&bin);
+            let mut cmd = Command::new(bin);
             cmd.args(["whoami", "--format", "json"]);
             cmd.env("PATH", standard_path_env());
             cmd.env("GROK_DISABLE_AUTOUPDATER", "1");
@@ -2578,19 +2811,18 @@ pub(crate) async fn check_sign_in_here(provider_id: &str) -> (String, SignIn, St
                     // The exit code is 0 either way; the answer is in the JSON.
                     let said = serde_json::from_slice::<Value>(&out.stdout).unwrap_or(Value::Null);
                     if said["isAuthenticated"] == true {
-                        (bin, SignIn::Yes, "Grok Build sign-in found".to_string())
+                        (SignIn::Yes, "Grok Build sign-in found".to_string())
                     } else {
-                        (bin, SignIn::No, NOT_SIGNED_IN.to_string())
+                        (SignIn::No, NOT_SIGNED_IN.to_string())
                     }
                 }
                 _ => (
-                    bin,
                     SignIn::Unknown,
                     "Grok Build did not answer its sign-in check".to_string(),
                 ),
             }
         }
-        _ => (bin, SignIn::Yes, "Ready".to_string()),
+        _ => (SignIn::Yes, "Ready".to_string()),
     }
 }
 
