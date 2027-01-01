@@ -1058,7 +1058,12 @@ async fn failed_logs(token: &str, repo: &str, pr: &Value) -> Vec<Value> {
 
 /// The job id in `https://github.com/<repo>/actions/runs/<run>/job/<job>`.
 fn actions_job(repo: &str, url: &str) -> Option<u64> {
-    let rest = url.strip_prefix(&format!("https://github.com/{repo}/actions/runs/"))?;
+    let rest = url.strip_prefix("https://github.com/")?;
+    // GitHub answers in its own spelling of the repository, whatever the caller wrote.
+    let (found, rest) = rest.split_once("/actions/runs/")?;
+    if !found.eq_ignore_ascii_case(repo) {
+        return None;
+    }
     let (_, job) = rest.split_once("/job/")?;
     job.split(['?', '#']).next()?.parse().ok()
 }
