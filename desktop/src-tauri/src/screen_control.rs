@@ -199,6 +199,20 @@ pub fn begin(
     }))
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn signed_lastcorp_process(pid: u32) -> bool {
+    i32::try_from(pid)
+        .ok()
+        .filter(|p| *p > 0)
+        .and_then(|p| platform::signed_process_matches(p, platform::PROVIDER_REQUIREMENT).ok())
+        .unwrap_or(false)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn signed_lastcorp_process(_pid: u32) -> bool {
+    false
+}
+
 #[cfg(not(target_os = "macos"))]
 mod platform {
     use super::LeaseObserver;
@@ -244,7 +258,7 @@ mod platform {
     const IDLE_READ: Duration = Duration::from_secs(5);
     const REPLY_WRITE: Duration = Duration::from_secs(2);
     const IO_POLL: Duration = Duration::from_millis(100);
-    const PROVIDER_REQUIREMENT: &str = "identifier \"com.edgevector.lastcorp\" and anchor apple generic and certificate leaf[subject.OU] = \"AMF33YZX7Z\"";
+    pub(super) const PROVIDER_REQUIREMENT: &str = "identifier \"com.edgevector.lastcorp\" and anchor apple generic and certificate leaf[subject.OU] = \"AMF33YZX7Z\"";
     const DESKTOP_REQUIREMENT: &str = "identifier \"com.edgevector.lastcorp.desktop\" and anchor apple generic and certificate leaf[subject.OU] = \"AMF33YZX7Z\"";
 
     #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
@@ -1292,7 +1306,10 @@ mod platform {
         }
     }
 
-    fn signed_process_matches(pid: libc::pid_t, requirement: &str) -> Result<bool, String> {
+    pub(super) fn signed_process_matches(
+        pid: libc::pid_t,
+        requirement: &str,
+    ) -> Result<bool, String> {
         type Cf = *const c_void;
         type MutableCf = *mut c_void;
         #[link(name = "CoreFoundation", kind = "framework")]
