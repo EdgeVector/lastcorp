@@ -556,3 +556,10 @@ A pinned Codex model that OpenAI has retired no longer stops every Codex turn. W
 
 - On Antigravity, an agent is told that a command outside the sandbox or a file outside its desk can never be approved and that asking ends its turn. When Antigravity still ends a turn at such an action, the turn's closing words say so, and a note tells the agent's next turn which mail to read again and not to ask again. Before, the half sentence said until then counted as a finished turn, and an agent could repeat the same stop until its limit of turns.
 - No schema, key layout, stored data format, access grant or dependency changes.
+
+## 0.26.13
+
+- `ask_owner` accepts `needs: "step"` for something that only the owner can do. It requires a card, which waits for the owner until the step is done; a yes to a question no longer hides a step that the question mentioned.
+- "Needs you" shows what is asked first, and then the work that stands still. `ask_owner` keeps that sentence as the first line of the card's `detail` while the card waits for the owner.
+- The first agent's turn lists every card that waits for the owner, so an answer to "what is blocked?" starts with what the owner must do.
+- Earlier versions show the added line as ordinary detail. No schema, key layout, access grant or dependency changes.

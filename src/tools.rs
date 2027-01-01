@@ -30,7 +30,7 @@ pub const GUIDE: &str = "\
 - publish_file {path} : save an existing binary or text output (up to 32 MiB) from your desk or its deliverables/ folder in LastDB. Use the returned link, never a local path.
 - read_file {id} : read a saved text file back (up to 128 KiB). id is the file's id or its /files/ link. Use it to check a deliverable instead of trusting a report.
 - send {to, subject?, body, priority?} : mail to an agent id, \"parent\" or \"owner\". priority is urgent, normal (default) or low: a hint to the recipient's secretary, which decides whether the mail interrupts. Mail always wakes a resting recipient.
-- ask_owner {question, needs, recommendation, meanwhile, search, lookup?, checked?, card?} : the only way to ask the owner something. needs is why only the owner can decide: spend, public, commitment, irreversible, against_decision or goal. meanwhile is what goes on without the answer. search lists 2 to 4 short phrases for the subject. The first call sends nothing: it looks in Brain and the company's repositories and returns what it found. If that does not settle it, repeat the call with lookup and checked. card is the card that waits for the answer, on your board or on another board where it waits for you: it moves to Waiting for the owner with the question. Name it whenever work waits.\n\
+- ask_owner {question, needs, recommendation, meanwhile, search, lookup?, checked?, card?} : the only way to ask the owner something. needs is why only the owner can decide: spend, public, commitment, irreversible, against_decision, goal, or step: something that only the owner can do, such as a sign-in or a setting in an outside account, a payment, or an action on a device in their hands. For a step, question is what you need them to do, in one plain sentence; recommendation is how, with links, in the order to do it; and card is required. One call for one step or one decision: never put a step inside a question, because a yes to the question does not do the step. meanwhile is what goes on without the answer. search lists 2 to 4 short phrases for the subject. The first call sends nothing: it looks in Brain and the company's repositories and returns what it found. If that does not settle it, repeat the call with lookup and checked. card is the card that waits for the answer, on your board or on another board where it waits for you: it moves to Waiting for the owner with the question. Name it whenever work waits.\n\
 - mail {limit?} : your latest mail, read and unread.
 - note {text} : write a note for your future turns. notes {limit?} : read them.
 - alarm {when, what} : wake yourself later. when: \"in 10m\", \"every 1h\", \"9am\", \"every day 9am\" or an RFC 3339 time.
@@ -551,6 +551,7 @@ pub async fn handle(
             let part_of = optional(args, "project", 64)?;
             let card = board::update_check_wait(db, &id, |c| {
                 board::check_mine(c, me)?;
+                let need = c.need().map(str::to_string);
                 for (field, new) in [
                     (&mut c.title, &new_title),
                     (&mut c.result, &result),
@@ -577,6 +578,11 @@ pub async fn handle(
                     }
                     c.waiting_on = what.clone();
                 }
+                // New detail does not hide what the owner is asked for.
+                if let (Some(need), Some(_)) = (&need, &detail) {
+                    c.set_need(need);
+                }
+                c.keep_need();
                 if c.state == board::WAITING && c.waiting_on.is_empty() {
                     return Err(error(
                         400,

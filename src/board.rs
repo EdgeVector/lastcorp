@@ -36,6 +36,8 @@ pub const LINE: usize = 500;
 pub const WAITS_FOR: usize = 100;
 pub const RESULT: usize = 2_000;
 pub const DETAIL: usize = 8_000;
+/// Starts the line in `detail` that says what the owner is asked for. The page knows it too.
+const NEED: &str = "Needed from the owner: ";
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Card {
@@ -94,6 +96,39 @@ impl Card {
         }
         if state != WAITING {
             self.waiting_on.clear();
+        }
+        self.keep_need();
+    }
+
+    /// Put what the owner is asked for at the start of `detail`, where "Needs you" shows it.
+    pub fn set_need(&mut self, need: &str) {
+        self.drop_need();
+        let need = need.split_whitespace().collect::<Vec<_>>().join(" ");
+        self.detail = format!("{NEED}{need}\n\n{}", self.detail)
+            .trim_end()
+            .to_string();
+    }
+
+    /// The line says what the owner is asked for now: it goes when the card no longer waits
+    /// for the owner.
+    pub fn keep_need(&mut self) {
+        if self.state != WAITING || self.waiting_on.trim() != OWNER {
+            self.drop_need();
+        }
+    }
+
+    /// The first line of `detail`, when it says what the owner is asked for.
+    pub fn need(&self) -> Option<&str> {
+        self.detail.strip_prefix(NEED)?.lines().next()
+    }
+
+    fn drop_need(&mut self) {
+        if self.detail.starts_with(NEED) {
+            self.detail = self
+                .detail
+                .split_once("\n\n")
+                .map(|(_, rest)| rest.to_string())
+                .unwrap_or_default();
         }
     }
 
@@ -922,6 +957,45 @@ pub async fn prompt(db: &LastDbClient, agent: &Agent, agents: &[Agent]) -> Strin
     }
     out.push('\n');
     out.push_str(&awaiting_me(db, agent, agents).await);
+    if agent.parent.is_none() {
+        out.push_str(&awaiting_owner(db).await);
+    }
+    out
+}
+
+/// Everything that is open with the owner, for the agent that answers them. What the owner must
+/// do is easily mentioned in a report and then forgotten, so the answer starts from records.
+async fn awaiting_owner(db: &LastDbClient) -> String {
+    const LINES: usize = 20;
+    let waiting = match waiting_for(db, OWNER).await {
+        Ok(cards) => cards,
+        Err(e) => {
+            return format!(
+                "# Open with the owner\n(it could not be read: {})\n\n",
+                e.message
+            )
+        }
+    };
+    let mut out = String::from(
+        "# Open with the owner\n\
+The owner sees exactly these cards under \"Needs you\". When they ask what is blocked, or whether you need anything, start with these: what you need from them, and what stands still until then. Work that waits for a step of the owner and is not here is not raised: call `ask_owner` for it first.\n",
+    );
+    if waiting.is_empty() {
+        out.push_str("(nothing)\n");
+    }
+    for card in waiting.iter().take(LINES) {
+        out.push_str(&format!(
+            "- {} on the board of {}, since {}: {}\n",
+            card.card_id,
+            card.board,
+            card.moved_at.get(..10).unwrap_or("an unknown day"),
+            first_line(card.need().unwrap_or(&card.title), 300)
+        ));
+    }
+    if waiting.len() > LINES {
+        out.push_str(&format!("- and {} more\n", waiting.len() - LINES));
+    }
+    out.push('\n');
     out
 }
 

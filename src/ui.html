@@ -2576,6 +2576,11 @@ function boardTalk(c) {
     return `<div class="boardSay${mine ? " mine" : ""}"><b>${mine ? "You" : esc(nameOf(c.board))}</b>${subject}<span>${prose(m.body)}</span>${at ? `<span class="at">${esc(day(at) + clock(at))}</span>` : ""}</div>`;
   }).join("");
 }
+// The line that ask_owner puts at the start of a card's detail.
+function needOf(c) {
+  const mark = "Needed from the owner: ", detail = String(c.detail || "");
+  return detail.startsWith(mark) ? detail.slice(mark.length).split("\n")[0].trim() : "";
+}
 function boardReplyCard(c) {
   const state = boardReplies.get(c.card_id);
   const cardAttrs = ` data-card-id="${esc(c.card_id)}" data-card-state="${esc(c.state)}"${c.project ? ` data-project-id="${esc(c.project)}"` : ""}`;
@@ -2583,8 +2588,10 @@ function boardReplyCard(c) {
   // Board, where page.d supplies that agent's real conversation.
   const open = state?.open && view.kind === "agent" && view.id === c.board && view.tab === "board";
   const task = open ? `<div class="boardReply"><h4>Full task context</h4>${factList(boardContextFacts(c))}<h4>Full conversation</h4><div class="boardThread" role="log" aria-label="Full conversation with ${esc(nameOf(c.board))}">${boardTalk(c)}</div><form data-board-agent="${esc(c.board)}" data-board-reply="${esc(c.card_id)}"><label for="reply-${esc(c.card_id)}"><b>Your reply</b></label><textarea id="reply-${esc(c.card_id)}" required aria-label="Reply about ${esc(c.title)}" placeholder="Write your answer…"></textarea><div class="review"><button type="submit" class="primary">Send reply</button><button type="button" data-open-chat>Open full Chat</button><button type="button" data-close-reply>Close</button></div><span role="status">${esc(state.sent)}</span><span class="err" role="alert">${esc(state.error)}</span></form></div>` : `<div class="review"><button type="button" class="primary" data-open-reply="${esc(c.card_id)}">Reply</button></div>${foldOf("for:" + c.card_id, "about", "About this card", factList(cardFacts(c)), cardAttrs)}`;
-  const sub = open ? `Reply open with ${nameOf(c.board)} until you close it` : `${nameOf(c.board)} waits for your answer`;
-  return `<section class="card waits" data-reply-card="${esc(c.card_id)}"${cardAttrs}><b>${esc(c.title)}</b><span class="sub">${esc(sub)}</span>${task}</section>`;
+  const sub = open ? `Reply open with ${nameOf(c.board)} until you close it` : `${nameOf(c.board)} waits for you`;
+  // What is asked comes first: the card's own title says only which work stands still.
+  const need = needOf(c);
+  return `<section class="card waits" data-reply-card="${esc(c.card_id)}"${cardAttrs}><b>${esc(need || c.title)}</b>${need ? `<span class="sub">For: ${esc(c.title)}</span>` : ""}<span class="sub">${esc(sub)}</span>${task}</section>`;
 }
 function workCard(c, d) {
   const subs = [], age = c.state === "done" ? when(stamp(c.moved_at)) : ageOf(c), since = age ? ", " + age : "";
