@@ -661,7 +661,7 @@ fn acquire_serve_lock(pid_file: &std::path::Path) -> Result<(), Box<dyn std::err
         if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETLK, &mut lock) } == -1 {
             return Err(std::io::Error::last_os_error().into());
         }
-        if lock.l_type != libc::F_UNLCK as _ {
+        if lock.l_type != libc::F_UNLCK as libc::c_short {
             if lock.l_pid > 0 {
                 return Err(format!("lastcorp serve already runs as PID {}", lock.l_pid).into());
             }
