@@ -591,3 +591,8 @@ A pinned Codex model that OpenAI has retired no longer stops every Codex turn. W
 
 - A worker on a card that 5 or more workers came back from runs on the Deep reasoning model of AI Settings. Every other turn stays on the Standard model. Before, no agent used the Deep reasoning model.
 - No schema, key layout, stored data format, access grant or dependency changes.
+
+## 0.26.19
+
+- Splits the bottom-left sidebar toolbar into two stacked rows: company pages and Bug Report on the upper row, and AI provider status lights beside AI Settings on the lower row.
+- No schema, key layout, stored data format, access grant or dependency changes.

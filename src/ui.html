@@ -102,16 +102,23 @@
   .av.failed::after { background:var(--pink); }
   .av.turn::after { animation:beat 1.6s ease-in-out infinite; }
   @keyframes beat { 50% { transform:scale(.72); } }
-  /* Sidebar footer toolbar: company pages at the left, AI providers at the right. */
-  #tools { display:flex; align-items:center; gap:2px; padding:7px 10px; border-top:1px solid var(--line); background:var(--bg); }
-  #tools button, #tools a { position:relative; display:grid; place-items:center; flex:none; width:26px; height:26px; border:0; border-radius:6px; padding:0; background:transparent; color:var(--dim); transition:background .12s, color .12s; }
+  /* Sidebar footer toolbar: company pages on the upper row, AI controls on the lower row. */
+  #tools { flex:none; display:flex; flex-direction:column; border-top:1px solid var(--line); background:var(--bg); }
+  .toolsRow { display:flex; align-items:center; gap:4px; padding:6px 10px; min-width:0; }
+  #toolsAi { border-top:1px solid var(--line-subtle); gap:6px; }
+  #tools button, #tools a { position:relative; display:grid; place-items:center; flex:none; width:28px; height:28px; border:0; border-radius:7px; padding:0; background:transparent; color:var(--dim); transition:background .12s, border-color .12s, color .12s; }
   #tools button:hover, #tools a:hover, #tools .sel { background:var(--charcoal2); color:var(--ink); }
+  #bugBtn { margin-left:auto; }
   #tools svg { width:15px; height:15px; fill:none; stroke:currentColor; stroke-width:1.65; stroke-linecap:round; stroke-linejoin:round; }
+  #tools #settingsBtn { display:inline-flex; align-items:center; gap:5px; width:auto; padding:0 9px; margin-left:auto; border:1px solid var(--line-subtle); font-size:12px; font-weight:600; letter-spacing:-.01em; white-space:nowrap; }
+  #tools #settingsBtn:hover, #tools #settingsBtn.sel { background:var(--charcoal2); border-color:var(--line); color:var(--ink); }
+  #tools #settingsBtn svg { width:14px; height:14px; flex:none; }
   #tools .label { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); white-space:nowrap; }
   #tools .badge { position:absolute; top:-2px; right:-3px; min-width:13px; padding:0 3px; border-radius:6px; font-size:9px; line-height:13px; text-align:center; pointer-events:none; }
   /* The light of a provider: green is available, a check on the green is in use, red is
      signed out or out of credits, and a gray ring is not connected. */
-  #aiLights { display:flex; gap:2px; margin-left:auto; }
+  #aiLights { display:flex; align-items:center; flex-wrap:wrap; gap:2px; min-width:0; }
+  #aiLights button { width:27px; height:27px; }
   #aiLights i { position:absolute; right:1px; bottom:1px; width:7px; height:7px; border-radius:50%; background:var(--bg); border:1.5px solid #7d879b; box-shadow:0 0 0 1.5px var(--bg); }
   #aiLights .available i { background:#35d07f; border-color:#35d07f; }
   #aiLights .down i { background:var(--pink); border-color:var(--pink); }
@@ -411,7 +418,7 @@
   #fb-send:disabled { opacity:.6; cursor:progress; transform:none; }
   .fbTrap { position:absolute; left:-9999px; width:1px; height:1px; opacity:0; pointer-events:none; }
   @media (max-width: 900px) { .line1 { grid-template-columns:auto minmax(0,1fr); } .line1 .state { grid-column:2; } #boardPane { padding:16px; } }
-  @media (max-width: 900px) { main { grid-template-columns:minmax(0,1fr); grid-template-rows:auto minmax(0,1fr); } #side { max-height:44vh; border-right:0; border-bottom:1px solid var(--line); } #sideHead { padding:12px 14px 8px; } #side h1 { font-size:22px; margin-bottom:8px; } .models { grid-template-columns:minmax(0,1fr); gap:8px; } #detail { padding:20px; } #talk, #write { padding-left:16px; padding-right:16px; } #chatContext { margin-left:16px; margin-right:16px; } #feedback { padding:14px; } }
+  @media (max-width: 900px) { main { grid-template-columns:minmax(0,1fr); grid-template-rows:auto minmax(0,1fr); } #side { max-height:44vh; border-right:0; border-bottom:1px solid var(--line); } #sideHead { padding:12px 14px 8px; } #side h1 { font-size:22px; margin-bottom:8px; } .toolsRow { padding:5px 12px; } .models { grid-template-columns:minmax(0,1fr); gap:8px; } #detail { padding:20px; } #talk, #write { padding-left:16px; padding-right:16px; } #chatContext { margin-left:16px; margin-right:16px; } #feedback { padding:14px; } }
 </style>
 </head>
 <body>
@@ -424,14 +431,18 @@
     </header>
     <div id="tree"><div class="ghost"></div><div class="ghost"></div><div class="ghost"></div><div class="ghost"></div></div>
     <nav id="tools" aria-label="The company's pages">
-      <button id="inboxBtn" type="button" title="Inbox"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="3" width="13" height="10" rx="2"/><path d="m2 4.5 6 4.5 6-4.5"/></svg><span class="label">Inbox</span><span class="badge" id="inboxCount" hidden></span></button>
-      <button id="boardsBtn" type="button" title="Work"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="2.5" width="3.6" height="11" rx="1"/><rect x="6.2" y="2.5" width="3.6" height="7" rx="1"/><rect x="10.9" y="2.5" width="3.6" height="9" rx="1"/></svg><span class="label">Work</span></button>
-      <a href="/files" title="Files" target="_blank" rel="noopener"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 4.5a1 1 0 0 1 1-1h3l1.5 1.7h6.5a1 1 0 0 1 1 1v6.3a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1z"/></svg><span class="label">Files</span></a>
-      <button id="charterBtn" type="button" title="Culture and charter"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 1.5h5.5L12.5 4.5v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-11a1 1 0 0 1 1-1z"/><path d="M5.5 7.5h5M5.5 10.5h5"/></svg><span class="label">Culture</span></button>
-      <button id="phoneBtn" type="button" title="Phone"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="4" y="1.5" width="8" height="13" rx="2"/><path d="M7.2 12.2h1.6"/></svg><span class="label">Phone</span></button>
-      <button id="settingsBtn" type="button" title="AI Settings"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 4.5h6M11.5 4.5h3M1.5 11.5h3M8.5 11.5h6"/><circle cx="9.5" cy="4.5" r="2"/><circle cx="6.5" cy="11.5" r="2"/></svg><span class="label">AI Settings</span></button>
-      <button id="bugBtn" type="button" aria-label="Report a bug" aria-expanded="false" aria-controls="feedback" title="Report a bug, with a snapshot of LastCorp's state"><svg viewBox="0 0 18 18" aria-hidden="true"><path d="M6.6 5.2a2.4 2.4 0 0 1 4.8 0"/><rect x="5.4" y="5.2" width="7.2" height="9.3" rx="3.6"/><path d="M9 8v6.5M5.4 8.4 2.8 7M5.4 10.6H2.4M5.6 12.8 3 14.4M12.6 8.4 15.2 7M12.6 10.6h3M12.4 12.8 15 14.4M6.8 3.4 5.8 2.2M11.2 3.4l1-1.2"/></svg><span class="label">Bug Report</span></button>
-      <div id="aiLights" role="group" aria-label="AI providers"></div>
+      <div id="toolsPages" class="toolsRow">
+        <button id="inboxBtn" type="button" title="Inbox"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="3" width="13" height="10" rx="2"/><path d="m2 4.5 6 4.5 6-4.5"/></svg><span class="label">Inbox</span><span class="badge" id="inboxCount" hidden></span></button>
+        <button id="boardsBtn" type="button" title="Work"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="2.5" width="3.6" height="11" rx="1"/><rect x="6.2" y="2.5" width="3.6" height="7" rx="1"/><rect x="10.9" y="2.5" width="3.6" height="9" rx="1"/></svg><span class="label">Work</span></button>
+        <a href="/files" title="Files" target="_blank" rel="noopener"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 4.5a1 1 0 0 1 1-1h3l1.5 1.7h6.5a1 1 0 0 1 1 1v6.3a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1z"/></svg><span class="label">Files</span></a>
+        <button id="charterBtn" type="button" title="Culture and charter"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 1.5h5.5L12.5 4.5v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-11a1 1 0 0 1 1-1z"/><path d="M5.5 7.5h5M5.5 10.5h5"/></svg><span class="label">Culture</span></button>
+        <button id="phoneBtn" type="button" title="Phone"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="4" y="1.5" width="8" height="13" rx="2"/><path d="M7.2 12.2h1.6"/></svg><span class="label">Phone</span></button>
+        <button id="bugBtn" type="button" aria-label="Report a bug" aria-expanded="false" aria-controls="feedback" title="Report a bug, with a snapshot of LastCorp's state"><svg viewBox="0 0 18 18" aria-hidden="true"><path d="M6.6 5.2a2.4 2.4 0 0 1 4.8 0"/><rect x="5.4" y="5.2" width="7.2" height="9.3" rx="3.6"/><path d="M9 8v6.5M5.4 8.4 2.8 7M5.4 10.6H2.4M5.6 12.8 3 14.4M12.6 8.4 15.2 7M12.6 10.6h3M12.4 12.8 15 14.4M6.8 3.4 5.8 2.2M11.2 3.4l1-1.2"/></svg><span class="label">Bug Report</span></button>
+      </div>
+      <div id="toolsAi" class="toolsRow">
+        <div id="aiLights" role="group" aria-label="AI providers"></div>
+        <button id="settingsBtn" type="button" title="AI Settings"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 4.5h6M11.5 4.5h3M1.5 11.5h3M8.5 11.5h6"/><circle cx="9.5" cy="4.5" r="2"/><circle cx="6.5" cy="11.5" r="2"/></svg><span>AI Settings</span></button>
+      </div>
     </nav>
   </div>
   <div id="pane">
