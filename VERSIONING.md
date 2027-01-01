@@ -601,3 +601,10 @@ A pinned Codex model that OpenAI has retired no longer stops every Codex turn. W
 
 - `github_pr` returns the end of the log of each failed check that ran in GitHub Actions (at most three), as `checks.failed_logs`, and the message about a failed check points to it. Before, an agent saw only the name of the failed check.
 - No schema, key layout, stored data format, access grant or dependency changes.
+
+## 0.26.21
+
+- Messaging composers across macOS, web, and iOS support attaching photos by file/photo picker, clipboard paste, or drag-and-drop, with composer thumbnail previews and inline conversation image display.
+- Adds `POST /api/files/upload` with image format detection (`image/*`) and automatic staging of attached `/files/<64-hex>` deliverables into each recipient agent's `<desk>/inbox/` folder before a turn runs.
+- `LastCorp.app` `0.8.5` passes native macOS Finder and Photos file drops directly to the workspace webview (`dragDropEnabled: false`) and waits to reload while an unsent photo is attached or uploading.
+- No schema, key layout, stored data format, access grant or dependency changes.

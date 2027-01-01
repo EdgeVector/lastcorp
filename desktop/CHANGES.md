@@ -5,6 +5,11 @@ an update that is ready, else the notes of the version that runs. Write for the 
 company, one line for each thing they can see. The top section is the version in
 `src-tauri/tauri.conf.json`; the desktop workflow checks that.
 
+## 0.8.5
+
+- Add photos to a conversation by choosing a file, pasting from the clipboard, or dragging a photo into the window, and see photos right inside messages.
+- The window waits to reload while a photo is attached and not yet sent.
+
 ## 0.8.4
 
 - After LastCorp is updated, the window shows the new version by itself once you are not at it. You no longer have to quit and open it again.
