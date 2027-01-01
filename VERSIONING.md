@@ -579,3 +579,10 @@ A pinned Codex model that OpenAI has retired no longer stops every Codex turn. W
 
 - `work` names the agent that answers for every listed pull request that an agent opened, also without `paths`, for files that do not overlap and for old ones. Before, `belongs_to` was null there, which read as the work of an outsider and contradicted `github_pr`. What counts as in the way is unchanged.
 - No schema, key layout, stored data format, access grant or dependency changes.
+
+## 0.26.17
+
+- `spawn` counts the workers that came back from a card. When there are 5 or more and the card is still open, the first call starts nobody: it returns what the last ones reported and says what else can be done (ship a part as its own card, decide the open point, `ask_owner`, drop it). With `unlike`, one sentence on what is different this time, the worker starts. Before, nothing counted them, and one card could take more than 30 workers that reported the same obstacle.
+- A worker's turn shows what the last workers on its card reported, so that it builds on them.
+- An employee's turn shows the results of workers that have left on its board, as `board` and the page already did. Before, a result was only in the mail of one turn.
+- No schema, key layout, stored data format, access grant or dependency changes.

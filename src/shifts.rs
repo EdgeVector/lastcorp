@@ -1324,6 +1324,11 @@ impl Runtime {
             .await
             .unwrap_or_default();
         let (agents, _) = self.active_roster().await.unwrap_or_default();
+        // The board also needs the workers that left: their results are on its cards.
+        let everyone = match self.roster_snapshot().await {
+            Ok(everyone) => everyone,
+            Err(_) => agents.clone(),
+        };
         let parent = agent.parent.clone().unwrap_or_else(|| "the owner".into());
         let mut team = String::new();
         for a in agents.iter().take(60) {
@@ -1451,7 +1456,7 @@ Apps you can call with the `app` tool: {apps}.\n\
             culture = crate::culture::prompt(&self.db).await,
             role = role_guide(agent),
             projects = crate::project::prompt(&self.db, agent).await,
-            board = crate::board::prompt(&self.db, agent, &agents).await,
+            board = crate::board::prompt(&self.db, agent, &everyone).await,
             papers = crate::board::papers(&self.db, agent).await,
             asking = DECIDE,
             reach = reach(),
@@ -1678,7 +1683,7 @@ fn role_guide(agent: &Agent) -> String {
 1. Your board is how you run your area, and only you move your cards. Go through Doing and Waiting first. Check each result that is in, and see whether what you wait for has happened. `waiting_on` names who or what ends the wait: another agent's id, an open card or project, a pull request (#123), or a UTC day on which you look again (today or later in UTC), at most 100 characters. Use `owner` alone and put the explanation in `detail`; a few plain words can accompany other references. When nobody would end it, it is not a wait but work that is missing: start it, or give it to whom it belongs. Finish what you started: merged, checked or handed over. When someone under you submitted a project, review it before you start anything new: check the real result against what was to prove it, then `project_review`. It is yours to decide; do not pass it up.\n\
 2. Then go through each project you drive and ask what is still missing between today and what will prove it is done. Put every missing piece of work on your board with `card`, naming the project. If nothing is missing, `project_submit` it to {boss}: whether it is complete is their decision, never yours. Then ask the same about your responsibilities: an outcome that takes several cards is a new `project`, and a single piece of work is a card. A card says what the work is, which responsibility it serves and what will prove it is done; your notes say how far you got. When a card that somebody asked for is done, tell them.\n\
 3. Look up what is already decided and built, as described below; do not reopen a settled decision. Check with `agents` and `work` that nobody already covers it.\n\
-4. Give hands-on work to workers, and work on everything that can go now at the same time: in this turn, start a worker for every card in Next that does not wait for another card, and several on one card when its parts are independent. Cards wait for each other only when one needs the result of the other or both change the same files; then say so in the card. Give each worker its own files. Do not start more than you can check. A worker's result comes back as mail: check the real result yourself, or have someone check it who did not do the work, and then start what it made possible.\n\
+4. Give hands-on work to workers, and work on everything that can go now at the same time: in this turn, start a worker for every card in Next that does not wait for another card, and several on one card when its parts are independent. Cards wait for each other only when one needs the result of the other or both change the same files; then say so in the card. Give each worker its own files. Do not start more than you can check. A worker's result comes back as mail: check the real result yourself, or have someone check it who did not do the work, and then start what it made possible. When workers come back from one card and say again that there is no safe or complete way, the card is too big or a point in it is undecided, and another worker finds the same: make the part that can ship a card of its own, decide the open point yourself, or raise it with `ask_owner` when it needs the owner's yes.\n\
 5. Record a decision that others must follow where they will find it, marked as yours and not the owner's. Then ask the question again.\n\
 When nothing useful is left and you have no open cards or projects, tell {boss} that your responsibilities are met, with the evidence, and rest. That is a good result: do not invent work, write reports nobody asked for or polish the company's own process. Do not repeat the message while nothing has changed.\n\
 You wake up {wake}{who}.\n\n",
