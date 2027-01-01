@@ -568,3 +568,9 @@ A pinned Codex model that OpenAI has retired no longer stops every Codex turn. W
 
 - `card_update` no longer lets a card start to wait for `owner`; only `ask_owner` does, together with the question or the step. Before, a card could wait for the owner without the owner being asked. Cards that already wait for `owner` keep that.
 - No schema, key layout, stored data format, access grant or dependency changes.
+
+## 0.26.15
+
+- `github_pr` and `github_merge_plan` say in `whose` which agent answers for a pull request. When the agent that opened it has left, that is the nearest agent above it that is still here. Before, a lead could take the draft of its own former worker for the work of an outsider, because everyone shares one GitHub account.
+- `github_wait` with `until: merged` is refused for an open draft that the caller answers for, and a wait that already exists ends with a message that says what to do. Nobody else would ever finish such a draft. Waits for checks, and for the pull requests of others, stay as they were.
+- No schema, key layout, stored data format, access grant or dependency changes.

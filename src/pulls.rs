@@ -17,10 +17,61 @@ const MOST: usize = 20;
 /// A wait ends after this time in any case, so that a forgotten one does not stay for ever.
 const LONGEST_SECS: u64 = 3 * 86_400;
 
+/// The agent whose mark a pull request has, and the agent that answers for it now: itself, or
+/// when it has left, the nearest agent above it that is still here.
+pub fn holder<'a>(agents: &'a [Agent], mark: &str) -> Option<(&'a Agent, &'a Agent)> {
+    let opener = agents.iter().find(|a| github::pull_mark(&a.id) == mark)?;
+    let mut agent = opener;
+    for _ in 0..agents.len() {
+        if agent.state != LEFT {
+            return Some((opener, agent));
+        }
+        let boss = agent.parent.as_deref()?;
+        agent = agents.iter().find(|a| a.id == boss)?;
+    }
+    None
+}
+
+/// Whose a pull request is, for the agent `me` that looks at it. All agents and the owner share
+/// one GitHub account, so its author there says nothing.
+pub fn whose(agents: &[Agent], me: &str, mark: Option<&str>, open: bool) -> Value {
+    let Some(mark) = mark else {
+        return json!({"belongs_to": null, "note": "No agent of this company opened it with github_open_pr."});
+    };
+    let Some((opener, holder)) = holder(agents, mark) else {
+        return json!({"belongs_to": null, "note": "An agent opened it, but nobody here answers for it any more."});
+    };
+    let yours = holder.id == me;
+    let left = opener.state == LEFT;
+    let note = match (yours, left) {
+        _ if !open => String::new(),
+        (true, true) => "An agent under you opened it and has left, so it is yours now. Nobody else works on it: a wait or a comment does not move it. Finish it on its own branch, or close it with github_close_pr.".into(),
+        (true, false) => "You opened it, so finishing it is yours.".into(),
+        (false, _) => format!("If you need it, write to {} with `send`; a comment on GitHub wakes nobody here.", holder.id),
+    };
+    json!({"belongs_to": holder.id, "yours": yours, "author_left": left, "note": note})
+}
+
+const YOUR_OWN_DRAFT: &str = "It is still a draft, which nobody merges, and it is yours: you opened it, or an agent under you did and has left. So nobody else ends this wait. Finish it on its own branch: update it, have it reviewed, then close the draft with github_close_pr and open the branch again without `draft`. Or close it, when something else replaces it. If it stays a draft because only the owner may allow the change, ask with `ask_owner` and the card that waits for it.";
+
+/// Whether `me` waits for the merge of a draft that only `me` can finish.
+fn own_draft(agents: &[Agent], me: &str, until: &str, now: &PullBrief) -> bool {
+    until == MERGED
+        && now.state == "OPEN"
+        && now.draft
+        && now
+            .mark
+            .as_deref()
+            .and_then(|mark| holder(agents, mark))
+            .is_some_and(|(_, holder)| holder.id == me)
+}
+
 /// Wait for a pull request. One that is merged or closed, or has a failed check when the wait is
-/// for checks, needs no wait: `reached` says so.
+/// for checks, needs no wait: `reached` says so. The merge of a draft that only the caller can
+/// finish is refused, because it would never come.
 pub async fn wait(
     db: &LastDbClient,
+    agents: &[Agent],
     me: &str,
     repo: &str,
     number: u64,
@@ -44,6 +95,9 @@ pub async fn wait(
                 format!("{repo}#{number} does not exist"),
             )
         })?;
+    if own_draft(agents, me, until, &brief) {
+        return Err(error(409, "nobody_ends_this_wait", YOUR_OWN_DRAFT));
+    }
     let watch = PullWatch {
         id: format!("pull-{}", &uuid::Uuid::new_v4().simple().to_string()[..6]),
         repo: repo.into(),
@@ -73,7 +127,8 @@ pub async fn wait(
     })
     .await?;
     Ok(
-        json!({"reached": false, "watch": watch, "checks": brief.checks, "next":
+        json!({"reached": false, "watch": watch, "checks": brief.checks,
+        "whose": whose(agents, me, brief.mark.as_deref(), true), "next":
         "You get one message when it happens, also while you rest. Go on with other work or rest; do not set an alarm for it, look again or report that you wait."}),
     )
 }
@@ -143,6 +198,11 @@ async fn look(rt: &Runtime, green: &mut HashMap<String, String>) -> Result<(), L
             numbers.push(p.number);
         }
     }
+    if repos.is_empty() {
+        return Ok(());
+    }
+    // Also those that left: a draft of one of them falls to the agent above it.
+    let everyone = rt.roster_snapshot().await?;
     for (repo, numbers) in repos {
         // One repository that cannot be read does not hold back the others.
         let briefs = match github::pull_briefs(repo, &numbers).await {
@@ -159,7 +219,10 @@ async fn look(rt: &Runtime, green: &mut HashMap<String, String>) -> Result<(), L
             let mut said = None;
             if let Some(brief) = briefs.get(&watch.number) {
                 let twice = green.get(&watch.id) == Some(&brief.head);
-                said = news(watch, brief, twice);
+                said = news(watch, brief, twice).or_else(|| {
+                    own_draft(&everyone, &agent.id, &watch.until, brief)
+                        .then(|| YOUR_OWN_DRAFT.to_string())
+                });
                 if watch.behind && brief.caught_up() {
                     // From now on, falling behind is news.
                     caught_up(rt, agent, watch).await;

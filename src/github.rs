@@ -5,7 +5,7 @@
 //! Merge planning is observational and non-authoritative. The generic merge operation always
 //! refuses without mutation: merging happens outside the company, by the owner or the
 //! repository's own merge automation.
-use crate::company::error;
+use crate::company::{error, Agent};
 use crate::lastdb::LastDbError;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -678,11 +678,22 @@ const AGENT_COMMENT_NOTICE: &str = "---\n_Posted by a LastCorp agent, not the re
 const MAX_COMMENT_BODY_BYTES: usize = 60_000;
 const GITHUB_COMMENT_MAX_CHARS: usize = 65_536;
 
+const PULL_MARK_PREFIX: &str = "<!-- lastcorp-opened-by ";
+
 /// The last line of a pull request that `agent` opened: says to LastCorp whose it is, and to
 /// readers on GitHub no name of anyone in the company.
 pub fn pull_mark(agent: &str) -> String {
     let hash = format!("{:x}", Sha256::digest(agent.as_bytes()));
-    format!("<!-- lastcorp-opened-by {} -->", &hash[..16])
+    format!("{PULL_MARK_PREFIX}{} -->", &hash[..16])
+}
+
+/// The mark in the present description, to say whose a pull request is. Anyone who can edit the
+/// description can change it, so closing one asks `opener_mark` instead.
+fn mark_in(body: &str) -> Option<String> {
+    body.lines()
+        .map(str::trim)
+        .rfind(|line| line.starts_with(PULL_MARK_PREFIX))
+        .map(str::to_string)
 }
 
 /// The last line of a comment that `agent` posted: says to LastCorp that an agent wrote it, and
@@ -834,7 +845,7 @@ pub async fn open_pr(me: &str, args: &Value) -> Result<Value, LastDbError> {
     )
 }
 
-const PR_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){number url title state isDraft mergeable mergeStateStatus headRefName baseRefName headRefOid reviewDecision merged mergeCommit{oid} commits(last:1){nodes{commit{statusCheckRollup{state contexts(first:100){totalCount pageInfo{hasNextPage} nodes{__typename ... on CheckRun{name status conclusion isRequired(pullRequestNumber:$number) detailsUrl} ... on StatusContext{context state isRequired(pullRequestNumber:$number) targetUrl}}}}}}} comments(last:10){nodes{author{login} body createdAt}} reviews(last:10){nodes{author{login} state body}}}}}";
+const PR_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){number url title body state isDraft mergeable mergeStateStatus headRefName baseRefName headRefOid reviewDecision merged mergeCommit{oid} commits(last:1){nodes{commit{statusCheckRollup{state contexts(first:100){totalCount pageInfo{hasNextPage} nodes{__typename ... on CheckRun{name status conclusion isRequired(pullRequestNumber:$number) detailsUrl} ... on StatusContext{context state isRequired(pullRequestNumber:$number) targetUrl}}}}}}} comments(last:10){nodes{author{login} body createdAt}} reviews(last:10){nodes{author{login} state body}}}}}";
 
 async fn pr_state(token: &str, repo: &str, number: u64) -> Result<Value, LastDbError> {
     let (owner, name) = repo.split_once('/').expect("owner/name");
@@ -866,6 +877,9 @@ pub struct PullBrief {
     pub checks: String,
     /// The names of failed checks.
     pub failed: Vec<String>,
+    pub draft: bool,
+    /// The mark of the agent that opened it, if one did.
+    pub mark: Option<String>,
 }
 
 impl PullBrief {
@@ -890,7 +904,7 @@ pub async fn pull_briefs(
     for some in numbers.chunks(25) {
         let fields: String = some
             .iter()
-            .map(|n| format!("p{n}:pullRequest(number:{n}){{number state headRefOid mergeStateStatus commits(last:1){{nodes{{commit{{statusCheckRollup{{state contexts(first:100){{nodes{{... on CheckRun{{name conclusion}} ... on StatusContext{{context state}}}}}}}}}}}}}}}} "))
+            .map(|n| format!("p{n}:pullRequest(number:{n}){{number state isDraft body headRefOid mergeStateStatus commits(last:1){{nodes{{commit{{statusCheckRollup{{state contexts(first:100){{nodes{{... on CheckRun{{name conclusion}} ... on StatusContext{{context state}}}}}}}}}}}}}}}} "))
             .collect();
         let query = format!(
             "query($owner:String!,$name:String!){{repository(owner:$owner,name:$name){{{fields}}}}}"
@@ -929,6 +943,8 @@ pub async fn pull_briefs(
                     merge_state: word(&pull["mergeStateStatus"]),
                     checks: word(&rollup["state"]),
                     failed,
+                    draft: pull["isDraft"] == true,
+                    mark: pull["body"].as_str().and_then(mark_in),
                 },
             );
         }
@@ -1124,9 +1140,9 @@ async fn installed_here(token: &str, repo: &str, commit: &str) -> Value {
         "signed": true, "includes_this": includes})
 }
 
-/// `github_pr {repo, number}`: state, mergeability, checks, latest reviews and comments. For a
-/// merged one also whether the release that runs on this computer has it.
-pub async fn pr(args: &Value) -> Result<Value, LastDbError> {
+/// `github_pr {repo, number}`: state, whose it is, mergeability, checks, latest reviews and
+/// comments. For a merged one also whether the release that runs on this computer has it.
+pub async fn pr(agents: &[Agent], me: &str, args: &Value) -> Result<Value, LastDbError> {
     let repo = repository(args)?;
     let number = number(args)?;
     let token = token().await?;
@@ -1138,9 +1154,11 @@ pub async fn pr(args: &Value) -> Result<Value, LastDbError> {
         Value::Null
     };
     let comments = annotate_pr_comments(&pr["comments"]["nodes"]);
+    let mark = pr["body"].as_str().and_then(mark_in);
+    let whose = crate::pulls::whose(agents, me, mark.as_deref(), pr["state"] == "OPEN");
     Ok(
         json!({"repo": repo, "number": number, "url": pr["url"], "title": pr["title"],
-        "installed_here": installed,
+        "installed_here": installed, "whose": whose,
         "state": pr["state"], "merged": pr["merged"], "draft": pr["isDraft"],
         "mergeable": pr["mergeable"], "merge_state": pr["mergeStateStatus"],
         "head": pr["headRefOid"], "branch": pr["headRefName"], "base": pr["baseRefName"],
@@ -1150,8 +1168,8 @@ pub async fn pr(args: &Value) -> Result<Value, LastDbError> {
 }
 
 /// `github_merge_plan`: return a read-only, non-authoritative pull request snapshot.
-pub async fn merge_plan(args: &Value) -> Result<Value, LastDbError> {
-    let snapshot = pr(args).await?;
+pub async fn merge_plan(agents: &[Agent], me: &str, args: &Value) -> Result<Value, LastDbError> {
+    let snapshot = pr(agents, me, args).await?;
     Ok(json!({
         "authoritative": false,
         "eligible": false,
