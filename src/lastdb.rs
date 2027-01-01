@@ -8,10 +8,10 @@
 
 use lastdb_api::limits::READS_PER_REQUEST;
 use lastdb_api::{
-    DatabaseName, DatabaseSelector, DatabasesDeclareRequest, DatabasesGrantRequest,
+    DatabaseName, DatabaseSelector, DatabasesDeclareRequest,
     DatabasesGrantsRequest, DatabasesRemoveMemberRequest, DatabasesSchema, GranteeSelector,
     KeyInput, OrderValue, Range, RangeAll, RangeBounds, RangeFieldPrefix, RangePrefix, RangeSorted,
-    ReadByKey, ReadByRange, ReadKeyList, ReadRecordsPage, Record, Role, SchemaName,
+    ReadByKey, ReadByRange, ReadKeyList, ReadRecordsPage, Record, SchemaName,
 };
 use lastdb_app_client::{
     ApiError, CallOptions, ChangesRequest, Client, Error, ErrorCode, ReadItem, ReadRequest,
@@ -907,35 +907,6 @@ impl LastDbClient {
     /// names, not in the default one.
     pub fn has_own_database(&self) -> bool {
         self.database.is_some()
-    }
-
-    /// Let the node with `node_key` write this client's database (`POST /app/v6/x/databases`,
-    /// action `grant`). With `period_ms` the grant ends that long from now, else after the
-    /// node's default period. With `renew_until_ms` the node renews the grant, one period at a
-    /// time, until then; without it the grant ends by itself.
-    /// A busy refusal is sent once more only, so that the caller answers soon.
-    pub async fn grant_write(
-        &self,
-        node_key: &str,
-        period_ms: Option<u64>,
-        renew_until_ms: Option<u64>,
-    ) -> Result<(), LastDbError> {
-        let mut request = DatabasesGrantRequest::new(Self::grantee(node_key)?, Role::Write);
-        request.database = self.selector();
-        request.period_ms = period_ms;
-        request.renew_until_ms = renew_until_ms;
-        let options = CallOptions {
-            retry: Some(Retry {
-                attempts: 2,
-                ..Retry::DEFAULT
-            }),
-            ..CallOptions::NONE
-        };
-        blocking(&self.client, move |c| {
-            c.databases_grant_action(&request, &options)
-        })
-        .await?;
-        Ok(())
     }
 
     /// Stop renewing the grant of the node with `node_key` (action `remove_member`). Its
