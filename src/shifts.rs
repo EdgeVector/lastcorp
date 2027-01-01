@@ -1106,6 +1106,19 @@ impl Runtime {
                 let summary = publication.unwrap_or_else(|e| {
                     format!("{summary}\nFile publication failed: {}", e.message)
                 });
+                if crate::agent_cli::was_cut_short(&reply.reply) {
+                    // The mail counts as read, because a replay could repeat a side effect and
+                    // stop at the same place. So the next turn must know what was cut.
+                    let ids: Vec<&str> = unread.iter().map(|m| m.id.as_str()).collect();
+                    let mail = match ids.len() {
+                        0 => String::new(),
+                        _ => format!(
+                            " The mail of that turn is marked read; read it again with `mail`: {}.",
+                            ids.join(", ")
+                        ),
+                    };
+                    let _ = company::add_note(&self.db, id, &format!("[runtime] The model program stopped this turn before its end: it asked for an action that nobody can approve, such as a command outside the sandbox or a file outside your desk. That step did not run and will never be approved. Do not ask for it again; do the work without it, or say what you could not do.{mail}")).await;
+                }
                 // A provider can return prose even when every command was refused.
                 // Acknowledge this batch once, retain the reply for diagnosis and
                 // wait for new mail. Replaying a turn could repeat a side effect.

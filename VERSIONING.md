@@ -551,3 +551,8 @@ A pinned Codex model that OpenAI has retired no longer stops every Codex turn. W
 
 - `github_comment` and `github_close_pr` append a plain agent-attribution notice (`_Posted by a LastCorp agent, not the repository owner._`) and an anonymous `<!-- lastcorp-comment-by ... -->` marker without exposing internal agent names, and `github_pr` (and `github_merge_plan`) annotates each returned pull request comment with `from_lastcorp_agent`.
 - No schema, key layout, stored data format, access grant or dependency changes.
+
+## 0.26.12
+
+- On Antigravity, an agent is told that a command outside the sandbox or a file outside its desk can never be approved and that asking ends its turn. When Antigravity still ends a turn at such an action, the turn's closing words say so, and a note tells the agent's next turn which mail to read again and not to ask again. Before, the half sentence said until then counted as a finished turn, and an agent could repeat the same stop until its limit of turns.
+- No schema, key layout, stored data format, access grant or dependency changes.
