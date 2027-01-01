@@ -528,3 +528,9 @@ A pinned Codex model that OpenAI has retired no longer stops every Codex turn. W
 
 - An employee's turn lists the cards on other boards that wait for it. `ask_owner` accepts such a card, so the question to the owner and the work that waits for it stay together. An explanation that the owner asked for no longer ends an open question.
 - No schema, key, stored data format, access grant or dependency changes.
+
+## 0.26.8
+
+- Desktop startup verifies macOS process birth, executable installation or signature, exclusive TCP listener ownership, and the LastCorp HTTP responder identity (HTML title and foreign-origin `403`) for both newly spawned and attached startup servers, failing closed on foreign or unverified processes (#335).
+- When the phone chat bridge passes over an invalid phone message so later valid messages are not blocked, it records the message number under `_skipped` in the side `a` thread's `delivered_json` (keeping up to 512 recent numbers per side) without waking or reviving the agent. The iPhone app shows `Not delivered` instead of `Delivered` for skipped messages, and Mac conversation polling skips delayed-mail inbox fallback scans for them.
+- Earlier versions ignore `_skipped` in `delivered_json`. No schema, key layout, access grant or dependency changes.

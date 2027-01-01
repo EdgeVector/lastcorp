@@ -143,6 +143,7 @@ struct ConversationView: View {
                             MessageBubble(
                                 message: message,
                                 delivered: model.delivered(message, in: thread),
+                                skipped: model.skipped(message, in: thread),
                                 files: model.files.references(in: message.body),
                                 openFile: { openedFile = $0 }
                             )
@@ -471,6 +472,7 @@ struct ConversationView: View {
 private struct MessageBubble: View {
     let message: ChatMessage
     let delivered: Bool
+    let skipped: Bool
     /// The files the message names.
     let files: [ChatFileEntry]
     let openFile: (ChatFileEntry) -> Void
@@ -479,6 +481,9 @@ private struct MessageBubble: View {
 
     private var caption: String {
         let time = message.date.map(ChatFormat.clock) ?? message.sentAt
+        if skipped {
+            return time + " · Not delivered"
+        }
         return delivered ? time + " · Delivered" : time
     }
 
