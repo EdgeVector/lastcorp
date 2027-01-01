@@ -173,6 +173,8 @@ final class AppModel: ObservableObject {
     @Published private(set) var boardState: BoardSnapshotState = .unavailable
     /// The files the agents created, as the index lists them.
     @Published private(set) var files = FileIndex()
+    /// Incremented as chat and file sync reads complete so unloaded inline previews retry.
+    @Published private(set) var syncRevision = 0
     /// Agent id -> the messages of the conversation that is open or was open.
     @Published var conversations: [String: [ChatMessage]] = [:]
     /// Agent id -> the latest successful load of the conversation while it was open.
@@ -456,6 +458,7 @@ final class AppModel: ObservableObject {
         sendErrors = [:]
         stranded = [:]
         files = FileIndex()
+        syncRevision = 0
         fileFetches = [:]
         FileCache.removeAll()
         openAgent = nil
@@ -796,6 +799,8 @@ final class AppModel: ObservableObject {
         if let openAgent, !(await loadConversation(openAgent)) {
             reloadOwed = true
         }
+        guard self.database == database else { return }
+        syncRevision += 1
     }
 
     /// Select a board and read it immediately. Sync turns refresh the selected board.

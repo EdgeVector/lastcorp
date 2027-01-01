@@ -695,7 +695,8 @@ private struct InlinePhotoView: View {
     @State private var image: UIImage?
 
     private var loadKey: String {
-        "\(entry.id):\(indexed ? 1 : 0):\(viewerClosed ? 1 : 0):\(model.lastError.isEmpty ? 1 : 0)"
+        let retryTick = image == nil ? model.syncRevision : 0
+        return "\(entry.id):\(indexed ? 1 : 0):\(viewerClosed ? 1 : 0):\(retryTick)"
     }
 
     var body: some View {

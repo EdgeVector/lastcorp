@@ -184,10 +184,12 @@ impl Bridge {
                         &mail.body,
                         photo.media_type.as_deref(),
                     );
-                    let doc =
-                        crate::files::save(&rt.db, crate::company::OWNER, &name, &photo.bytes)
-                            .await?;
-                    self.note_files();
+                    let doc = crate::files::Document {
+                        name: name.clone(),
+                        agent: crate::company::OWNER.to_owned(),
+                        size: photo.bytes.len(),
+                        sha256: format!("{:x}", Sha256::digest(&photo.bytes)),
+                    };
                     ensure_image_link(&mut mail, &doc);
                     if mail.body.len() > OWNER_MAIL_BYTES || mail.subject.len() > OWNER_MAIL_BYTES {
                         eprintln!(
@@ -197,6 +199,8 @@ impl Bridge {
                         reached = n;
                         continue;
                     }
+                    crate::files::save(&rt.db, crate::company::OWNER, &name, &photo.bytes).await?;
+                    self.note_files();
                 }
                 let now = now_epoch_ms();
                 let filed_ms = match pending {
