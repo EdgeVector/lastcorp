@@ -495,7 +495,9 @@ async fn claude(bin: &str, scope: &Scope<'_>) -> Result<Launch, OperationalFailu
 // - Its sandbox opens the temp folder it is given, so the turn gets one of its own.
 // - Its shell reaches the network through its own proxy: web addresses only, no local ones.
 // - Its file tools are held by rules, not by the sandbox. A read outside the workspace has
-//   no rule, and Antigravity then ends the turn with nothing said.
+//   no rule, and a command can ask to leave the sandbox. Nobody can approve either, so
+//   Antigravity ends the turn there and still reports success. No rule turns the request to
+//   leave the sandbox into an ordinary refusal, so the agent is told not to make it.
 // - Full access is not built for it: the turn is limited whatever the owner chose.
 // ---------------------------------------------------------------------------------------
 
@@ -516,6 +518,7 @@ commandExecutionPolicy: sandbox
 
 # System Prompt
 You work only inside your workspace. Read and change files there with your tools or with shell commands.
+Every command runs in the sandbox. Never set BypassSandbox, and never read or write a file outside your workspace with a file tool: nobody can approve it, and asking ends your turn at once. When something cannot work in the sandbox, leave it out, say so, and do the rest.
 ";
 
 async fn antigravity(bin: &str, scope: &Scope<'_>) -> Result<Launch, OperationalFailure> {
@@ -843,8 +846,26 @@ pub(crate) struct Reader {
     /// Grok Build ends with all its words joined; its reply is the last whole message.
     last: Option<String>,
     pub failure: String,
-    /// The program ended the turn at an action it would have to ask a person about.
+    /// The program ended the turn at an action it would have to ask a person about. Words
+    /// that the agent said before it are in `reply`.
     pub refused: Option<String>,
+}
+
+const CUT_SHORT: &str =
+    "(The model program stopped this turn here, at an action that nobody can approve: ";
+
+/// The reply of a turn that the program ended at such an action: the agent's words so far,
+/// and what happened. Without it, half a sentence looks like a finished turn.
+pub(crate) fn cut_short(said: &str, action: &str) -> String {
+    format!("{}\n\n{CUT_SHORT}{action}.)", said.trim())
+}
+
+/// Whether a reply comes from `cut_short`.
+pub(crate) fn was_cut_short(reply: &str) -> bool {
+    reply
+        .trim_end()
+        .rsplit_once("\n\n")
+        .is_some_and(|(_, last)| last.starts_with(CUT_SHORT))
 }
 
 fn step(id: &str, kind: &str, text: &str, state: &str) -> Step {
@@ -1092,13 +1113,18 @@ impl Reader {
                 let result = &event["result"];
                 let said = result["response"].as_str().unwrap_or("").trim();
                 let done = result["status"] == "SUCCESS";
-                let denied = result["denied_actions"][0]["action"].as_str();
-                if let (true, Some(action)) = (said.is_empty(), denied) {
-                    // Antigravity cancelled the turn at an action it would have to ask about.
-                    self.refused = Some(action.chars().take(80).collect());
+                // Antigravity cancelled the turn at an action it would have to ask about. An
+                // action that a rule refuses is not listed here, and the turn goes on after it.
+                self.refused = result["denied_actions"][0]["action"]
+                    .as_str()
+                    .map(|action| action.chars().take(80).collect());
+                if said.is_empty() && self.refused.is_some() {
+                    // No reply: the caller reports the action.
                 } else if done {
                     self.reply = Some(said.to_string());
                 } else {
+                    // The program's own failure says more about it than the action.
+                    self.refused = None;
                     self.fail(result["error"].as_str().unwrap_or("no reply"));
                     self.fail(result["status"].as_str().unwrap_or(""));
                 }

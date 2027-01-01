@@ -3683,7 +3683,10 @@ async fn invoke_tracked_operational(
                 )
             })?;
     } else if let Some(said) = events.reply {
-        reply = said;
+        reply = match events.refused {
+            Some(action) => crate::agent_cli::cut_short(&said, &action),
+            None => said,
+        };
     } else if let Some(action) = events.refused {
         // The work so far stays; the same program would stop at the same place again.
         return Err(OperationalFailure::runtime(
