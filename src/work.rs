@@ -477,6 +477,18 @@ pub async fn look(db: &LastDbClient, agent: &str, args: &Value) -> Result<Value,
                         in_the_way.push(line);
                     }
                 }
+                // Not checked against the first description: the present one is enough to say whose
+                // it is, but not to take it out of the way.
+                if owner.is_none() && !bot {
+                    let mark = pull["body"].as_str().and_then(crate::github::mark_in);
+                    if let Some((_, holder)) =
+                        mark.and_then(|mark| crate::pulls::holder(&agents, &mark))
+                    {
+                        yours = holder.id == agent;
+                        covers = above.contains(&session(&holder.id));
+                        owner = Some(holder.id.clone());
+                    }
+                }
                 rows.push(
                     json!({"number": number, "title": pull["title"], "branch": pull["headRefName"],
                     "author": pull["author"]["login"], "draft": pull["isDraft"],
