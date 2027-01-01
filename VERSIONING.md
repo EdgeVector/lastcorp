@@ -546,3 +546,8 @@ A pinned Codex model that OpenAI has retired no longer stops every Codex turn. W
 - Operational turn completions preserve active unexpired provider health backoffs (`exhausted`, `rate_limited`, `transient_errors`) and hard fences (`disabled`, `missing_binary`, `auth_error`) while still updating call counters and healing expired cooldowns, so concurrent or fast-tier calls cannot clear an active cooldown.
 - Live provider probes test the `normal` acting tier while a provider has an active fence and clear that fence only when the pre-probe record revision is unchanged (never clearing `disabled` or `missing_binary`), and failure recording never overwrites manual or missing-binary fences or downgrades or shortens a stronger active authentication or backoff fence.
 - No schema, key layout, stored data format, access grant or dependency changes.
+
+## 0.26.11
+
+- `github_comment` and `github_close_pr` append a plain agent-attribution notice (`_Posted by a LastCorp agent, not the repository owner._`) and an anonymous `<!-- lastcorp-comment-by ... -->` marker without exposing internal agent names, and `github_pr` (and `github_merge_plan`) annotates each returned pull request comment with `from_lastcorp_agent`.
+- No schema, key layout, stored data format, access grant or dependency changes.

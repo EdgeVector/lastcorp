@@ -50,12 +50,12 @@ pub const GUIDE: &str = "\
 - github_clone {repo} : clone owner/name into your desk (or fetch it again).
 - github_push {path, branch, force?} : push a committed branch from a clone in your desk.
 - github_open_pr {repo, branch, title, body, base?, draft?} : open a pull request (returns the open one if it exists). A change to a LastDB app reaches people only when the version in its lastdb-app.json goes up: raise it in the pull request, or in one that follows for several changes.
-- github_pr {repo, number} : state, mergeability, required checks, reviews, comments. For a merged one, installed_here says which signed release this computer runs and whether that release includes it.
+- github_pr {repo, number} : state, mergeability, required checks, reviews, comments (each marked from_lastcorp_agent when an agent posted it). For a merged one, installed_here says which signed release this computer runs and whether that release includes it.
 - github_wait {repo, number, until?, what} : rest or do other work until a pull request needs you. until is checks (default: all checks passed, or one failed) or merged; it also ends when the pull request is closed. LastCorp looks once a minute and sends you one message. github_open_pr sets the wait for the checks by itself; after a later github_push set it again.
 - github_merge_plan {repo, number, expected_head?, acceptance_id?} : read-only pull request snapshot, with what you still have to do in `next`; it never reports merge eligibility.
 - github_merge {repo, number, expected_head?, acceptance_id?, method?} : always refuses without a GitHub mutation. The owner, or the repository's own merge automation, merges outside this company; no agent does, so do not look for one. Your part is to keep the pull request ready: github_merge_plan says what is missing. When an agent under you has left, its branches and pull requests are yours to finish: update, push or close them yourself.
 - github_close_pr {repo, number, reason} : close a pull request that you or an agent under you opened with github_open_pr, without a merge, for example to replace it. Yours to decide: do not ask the owner. The reason goes on the pull request as a comment; the branch stays, and it can be opened again.
-- github_comment {repo, number, body} : comment on a pull request or issue.
+- github_comment {repo, number, body} : comment on a pull request or issue; the comment is marked as coming from a LastCorp agent and not the owner.
 - github_search {text} : find files in all of the company's repositories that mention these words, to see what is already built or documented.\n\
 - github_read {path} : one GitHub API read, for example repos/owner/name/issues?state=open.
 ";
@@ -1065,9 +1065,9 @@ pub async fn handle(
                 .filter(|a| a.id == me || is_under(&agents, &a.id, me))
                 .map(|a| crate::github::pull_mark(&a.id))
                 .collect();
-            crate::github::close_pr(&team, args).await
+            crate::github::close_pr(me, &team, args).await
         }
-        "github_comment" => crate::github::comment(args).await,
+        "github_comment" => crate::github::comment(me, args).await,
         "github_read" => crate::github::read(args).await,
         "github_search" => crate::github::search(args).await,
         _ => Err(error(
