@@ -584,12 +584,108 @@ fn pid_file() -> std::path::PathBuf {
     }
 }
 
+// Keep the lock until process exit, including runtime shutdown. Never unlink it:
+// another process could otherwise lock a different inode at the same path.
+static SERVE_LOCK: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
+
+fn acquire_serve_lock(pid_file: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+
+    let parent = pid_file
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or("missing lock directory")?;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(parent)?;
+    let dir = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(parent)?;
+    let meta = dir.metadata()?;
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o022 != 0 {
+        return Err("lastcorp serve lock directory must be owned by the current user and not writable by others".into());
+    }
+    let name = std::ffi::CString::new("lastcorp-serve.lock")?;
+    // SAFETY: dir is open and name is a valid, NUL-terminated filename.
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDWR | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            0o600,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    use std::os::fd::FromRawFd;
+    // SAFETY: openat returned a new, owned descriptor.
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let held = file.metadata()?;
+    if !held.is_file() || held.uid() != uid || held.nlink() != 1 || held.mode() & 0o022 != 0 {
+        return Err(
+            "lastcorp serve lock must be a private, singly linked file owned by the current user"
+                .into(),
+        );
+    }
+    // SAFETY: file owns a valid descriptor.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::WouldBlock {
+            return Err("lastcorp serve is already running; stop it and try again".into());
+        }
+        return Err(error.into());
+    }
+    let path = std::fs::symlink_metadata(parent.join("lastcorp-serve.lock"))?;
+    let parent_now = std::fs::symlink_metadata(parent)?;
+    if !path.is_file()
+        || held.dev() != path.dev()
+        || held.ino() != path.ino()
+        || !parent_now.is_dir()
+        || meta.dev() != parent_now.dev()
+        || meta.ino() != parent_now.ino()
+    {
+        return Err(
+            "lastcorp serve lock or its directory changed; cannot establish ownership".into(),
+        );
+    }
+    SERVE_LOCK
+        .set(file)
+        .map_err(|_| "lastcorp serve lock already held in this process")?;
+    Ok(())
+}
+
 async fn serve(db: LastDbClient, args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+
     let pid_file = pid_file();
-    if let Ok(raw) = std::fs::read_to_string(&pid_file) {
+    acquire_serve_lock(&pid_file)?;
+    let legacy = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&pid_file);
+    if let Some(file) = match legacy {
+        Ok(file) => Some(file),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    } {
+        if !file.metadata()?.is_file() {
+            return Err("legacy lastcorp serve PID path is not a regular file".into());
+        }
+        let mut raw = String::new();
+        file.take(64).read_to_string(&mut raw)?;
         if let Ok(old) = raw.trim().parse::<i32>() {
             // SAFETY: signal 0 only checks that the process exists.
-            if old as u32 != std::process::id() && unsafe { libc::kill(old, 0) } == 0 {
+            if old > 0 && old as u32 != std::process::id() && {
+                let result = unsafe { libc::kill(old, 0) };
+                result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+            } {
                 eprintln!("error: lastcorp serve already runs as PID {old}");
                 std::process::exit(1);
             }
@@ -609,7 +705,8 @@ async fn serve(db: LastDbClient, args: &[String]) -> Result<(), Box<dyn std::err
     };
     // With `--port 0` the system picks the port.
     let port = listener.local_addr()?.port();
-    let _ = std::fs::write(&pid_file, format!("{}\n", std::process::id()));
+    // Legacy servers do not honor the lock. A quiescent handover is required;
+    // do not write or remove their untrusted PID path.
     if db.has_own_database() {
         if let Err(e) = db.place_schemas().await {
             // The company works on with the schemas that are there; a new one comes later.
