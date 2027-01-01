@@ -667,11 +667,117 @@ pub async fn push(desk: &Path, args: &Value) -> Result<Value, LastDbError> {
     result
 }
 
+const COMMENT_MARK_PREFIX: &str = "<!-- lastcorp-comment-by ";
+const COMMENT_MARK_SUFFIX: &str = " -->";
+const COMMENT_MARK_HEX_LEN: usize = 16;
+const COMMENT_MARK_LEN: usize =
+    COMMENT_MARK_PREFIX.len() + COMMENT_MARK_HEX_LEN + COMMENT_MARK_SUFFIX.len();
+const AGENT_COMMENT_RULE: &str = "---";
+const AGENT_COMMENT_LINE: &str = "_Posted by a LastCorp agent, not the repository owner._";
+const AGENT_COMMENT_NOTICE: &str = "---\n_Posted by a LastCorp agent, not the repository owner._";
+const MAX_COMMENT_BODY_BYTES: usize = 60_000;
+const GITHUB_COMMENT_MAX_CHARS: usize = 65_536;
+
 /// The last line of a pull request that `agent` opened: says to LastCorp whose it is, and to
 /// readers on GitHub no name of anyone in the company.
 pub fn pull_mark(agent: &str) -> String {
     let hash = format!("{:x}", Sha256::digest(agent.as_bytes()));
     format!("<!-- lastcorp-opened-by {} -->", &hash[..16])
+}
+
+/// The last line of a comment that `agent` posted: says to LastCorp that an agent wrote it, and
+/// to readers on GitHub no name of anyone in the company.
+pub fn comment_mark(agent: &str) -> String {
+    let hash = format!("{:x}", Sha256::digest(agent.as_bytes()));
+    format!(
+        "{COMMENT_MARK_PREFIX}{}{COMMENT_MARK_SUFFIX}",
+        &hash[..COMMENT_MARK_HEX_LEN]
+    )
+}
+
+fn is_valid_comment_mark(candidate: &str) -> bool {
+    let Some(rest) = candidate.strip_prefix(COMMENT_MARK_PREFIX) else {
+        return false;
+    };
+    let Some(hex) = rest.strip_suffix(COMMENT_MARK_SUFFIX) else {
+        return false;
+    };
+    hex.len() == COMMENT_MARK_HEX_LEN && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn is_agent_comment_body(body: &str) -> bool {
+    body.match_indices(COMMENT_MARK_PREFIX).any(|(idx, _)| {
+        body.get(idx..idx + COMMENT_MARK_LEN)
+            .is_some_and(is_valid_comment_mark)
+    })
+}
+
+fn strip_trailing_comment_stamp(body: &str) -> &str {
+    let mut cur = body.trim_end();
+    loop {
+        let (before_mark, last_line) = match cur.rfind('\n') {
+            Some(idx) => (&cur[..idx], &cur[idx + 1..]),
+            None => ("", cur),
+        };
+        if !is_valid_comment_mark(last_line.trim_start()) {
+            break;
+        }
+        let without_mark = before_mark.trim_end();
+        let (above_notice, notice_line) = match without_mark.rfind('\n') {
+            Some(idx) => (
+                without_mark[..idx].trim_end_matches('\r'),
+                &without_mark[idx + 1..],
+            ),
+            None => ("", without_mark),
+        };
+        if notice_line == AGENT_COMMENT_LINE {
+            let (above_rule, rule_line) = match above_notice.rfind('\n') {
+                Some(idx) => (&above_notice[..idx], &above_notice[idx + 1..]),
+                None => ("", above_notice),
+            };
+            if rule_line == AGENT_COMMENT_RULE {
+                cur = above_rule.trim_end();
+            } else {
+                cur = without_mark;
+            }
+        } else {
+            cur = without_mark;
+        }
+    }
+    cur
+}
+
+fn format_agent_comment_body(me: &str, body: &str) -> String {
+    let base = strip_trailing_comment_stamp(body);
+    let mark = comment_mark(me);
+    if base.is_empty() {
+        format!("{AGENT_COMMENT_NOTICE}\n{mark}")
+    } else {
+        format!("{base}\n\n{AGENT_COMMENT_NOTICE}\n{mark}")
+    }
+}
+
+fn annotate_pr_comments(nodes: &Value) -> Value {
+    let Some(items) = nodes.as_array() else {
+        return nodes.clone();
+    };
+    Value::Array(
+        items
+            .iter()
+            .map(|item| match item {
+                Value::Object(map) => {
+                    let mut enriched = map.clone();
+                    let from_agent = enriched
+                        .get("body")
+                        .and_then(Value::as_str)
+                        .is_some_and(is_agent_comment_body);
+                    enriched.insert("from_lastcorp_agent".to_string(), Value::Bool(from_agent));
+                    Value::Object(enriched)
+                }
+                other => other.clone(),
+            })
+            .collect(),
+    )
 }
 
 /// `github_open_pr {repo, branch, title, body, base?, draft?}`.
@@ -1031,6 +1137,7 @@ pub async fn pr(args: &Value) -> Result<Value, LastDbError> {
     } else {
         Value::Null
     };
+    let comments = annotate_pr_comments(&pr["comments"]["nodes"]);
     Ok(
         json!({"repo": repo, "number": number, "url": pr["url"], "title": pr["title"],
         "installed_here": installed,
@@ -1038,7 +1145,7 @@ pub async fn pr(args: &Value) -> Result<Value, LastDbError> {
         "mergeable": pr["mergeable"], "merge_state": pr["mergeStateStatus"],
         "head": pr["headRefOid"], "branch": pr["headRefName"], "base": pr["baseRefName"],
         "review_decision": pr["reviewDecision"], "checks": checks(&pr),
-        "comments": pr["comments"]["nodes"], "reviews": pr["reviews"]["nodes"]}),
+        "comments": comments, "reviews": pr["reviews"]["nodes"]}),
     )
 }
 
@@ -1119,7 +1226,7 @@ pub async fn opener_mark(repo: &str, number: u64) -> Result<Option<String>, Last
 
 /// `github_close_pr {repo, number, reason}`: close a pull request that one of the agents behind
 /// `team` opened. It never merges and never deletes the branch, so it can be opened again.
-pub async fn close_pr(team: &[String], args: &Value) -> Result<Value, LastDbError> {
+pub async fn close_pr(me: &str, team: &[String], args: &Value) -> Result<Value, LastDbError> {
     let repo = repository(args)?;
     let number = number(args)?;
     let reason = text(args, "reason", 10_000)?;
@@ -1146,7 +1253,7 @@ pub async fn close_pr(team: &[String], args: &Value) -> Result<Value, LastDbErro
             "Neither you nor an agent under you opened this pull request with github_open_pr. Write to the agent or person whose work it is; if it is nobody's here, leave it open.",
         ));
     }
-    comment(&json!({"repo": repo, "number": number, "body": reason})).await?;
+    comment(me, &json!({"repo": repo, "number": number, "body": reason})).await?;
     let closed = gh_json(
         &token,
         &["api", "-X", "PATCH", &path, "--input", "-"],
@@ -1166,10 +1273,27 @@ pub async fn close_pr(team: &[String], args: &Value) -> Result<Value, LastDbErro
 }
 
 /// `github_comment {repo, number, body}`.
-pub async fn comment(args: &Value) -> Result<Value, LastDbError> {
+pub async fn comment(me: &str, args: &Value) -> Result<Value, LastDbError> {
     let repo = repository(args)?;
     let number = number(args)?;
-    let body = text(args, "body", 60_000)?;
+    let raw_body = text(args, "body", MAX_COMMENT_BODY_BYTES)?;
+    if strip_trailing_comment_stamp(&raw_body).is_empty() {
+        return Err(error(
+            400,
+            "invalid_arguments",
+            format!("`body` needs 1-{MAX_COMMENT_BODY_BYTES} bytes"),
+        ));
+    }
+    let body = format_agent_comment_body(me, &raw_body);
+    if body.chars().count() > GITHUB_COMMENT_MAX_CHARS {
+        return Err(error(
+            400,
+            "invalid_arguments",
+            format!(
+                "`body` exceeds GitHub's {GITHUB_COMMENT_MAX_CHARS}-character comment limit after attribution"
+            ),
+        ));
+    }
     let token = token().await?;
     let reply = gh_json(
         &token,
