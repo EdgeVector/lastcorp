@@ -163,9 +163,10 @@ async fn ai_status(State(rt): App) -> Response {
         let rt = rt.clone();
         tokio::spawn(async move {
             // The list of Codex's models is then ready when AI Settings opens.
-            let (checked, _) = tokio::join!(
+            let (checked, _, _) = tokio::join!(
                 rt.router.refresh_zero_token_auth(),
-                crate::router::codex_catalog()
+                crate::router::codex_catalog(),
+                rt.router.refresh_host_health(),
             );
             if let Err(error) = checked {
                 eprintln!(
@@ -173,6 +174,11 @@ async fn ai_status(State(rt): App) -> Response {
                     error.message
                 );
             }
+        });
+    } else if rt.router.host_recheck_due() {
+        let rt = rt.clone();
+        tokio::spawn(async move {
+            rt.router.refresh_host_health().await;
         });
     }
     rt.router.lights().await.map(ok).unwrap_or_else(fail)

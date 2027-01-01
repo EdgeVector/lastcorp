@@ -534,3 +534,9 @@ A pinned Codex model that OpenAI has retired no longer stops every Codex turn. W
 - Desktop startup verifies macOS process birth, executable installation or signature, exclusive TCP listener ownership, and the LastCorp HTTP responder identity (HTML title and foreign-origin `403`) for both newly spawned and attached startup servers, failing closed on foreign or unverified processes (#335).
 - When the phone chat bridge passes over an invalid phone message so later valid messages are not blocked, it records the message number under `_skipped` in the side `a` thread's `delivered_json` (keeping up to 512 recent numbers per side) without waking or reviving the agent. The iPhone app shows `Not delivered` instead of `Delivered` for skipped messages, and Mac conversation polling skips delayed-mail inbox fallback scans for them.
 - Earlier versions ignore `_skipped` in `delivered_json`. No schema, key layout, access grant or dependency changes.
+
+## 0.26.9
+
+- Provider sign-in checks, Antigravity quota checks, and Codex model catalog reads share per-provider singleflight locks and short caches across local and sandboxed provider-host checks, clearing cached sign-in answers when a login starts or finishes so concurrent requests do not start duplicate CLI checks.
+- When a configured native provider host is unreachable or busy, `/api/ai/status` marks acting providers temporarily down instead of available, re-checks host health in the background so status lights recover automatically, and projects a plain-language delayed-reply notice on stalled running turns before the first model step.
+- No schema, key layout, stored data format, access grant or dependency changes.

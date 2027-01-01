@@ -2,6 +2,7 @@
 //! for the owner's page only. It lives in memory, holds no command output and is never stored.
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
@@ -10,6 +11,8 @@ const KEEP: usize = 40;
 /// Finished turns the owner can look back on, for each agent.
 const TURNS: usize = 30;
 const TEXT: usize = 600;
+/// Seconds without a first model step before a running turn explains the wait.
+const REPLY_DELAY_NOTICE_SECS: u64 = 20;
 
 /// Receives each step of a running turn, in the order they happen.
 pub type Report = Arc<dyn Fn(Step) + Send + Sync>;
@@ -111,6 +114,38 @@ pub struct Step {
     pub state: String,
     #[serde(default)]
     pub at: u64,
+}
+
+#[derive(Serialize)]
+struct ProjectedTurn<'a> {
+    started: u64,
+    ended: Option<u64>,
+    steps: Cow<'a, VecDeque<Step>>,
+}
+
+fn delayed_step(started: u64, current_epoch_secs: u64, host_delay: Option<&str>) -> Option<Step> {
+    if let Some(why) = host_delay {
+        return Some(Step {
+            id: "waiting".into(),
+            kind: "does".into(),
+            text: short(&format!("Reply delayed: waiting for the AI host ({why})")),
+            state: "running".into(),
+            at: current_epoch_secs,
+        });
+    }
+    let waited = current_epoch_secs.saturating_sub(started);
+    if waited >= REPLY_DELAY_NOTICE_SECS {
+        return Some(Step {
+            id: "waiting".into(),
+            kind: "does".into(),
+            text: format!(
+                "Reply delayed: waiting for the AI program to answer ({waited}s on a busy Mac or provider)"
+            ),
+            state: "running".into(),
+            at: started + REPLY_DELAY_NOTICE_SECS,
+        });
+    }
+    None
 }
 
 #[derive(Default, Serialize)]
@@ -223,17 +258,56 @@ impl Live {
 
     /// One line for the list of agents: the agent's own last words, else its last step.
     pub fn headline(&self, id: &str) -> Option<String> {
+        let current_epoch_secs = crate::time_util::now_epoch_secs();
+        let host_delay = crate::router::current_host_delay();
         self.with(|all| {
             let now = all.get(id)?.back().filter(|now| now.ended.is_none())?;
-            let said = now.steps.iter().rev().find(|s| s.kind == "says");
-            said.or(now.steps.back())
-                .map(|s| s.text.chars().take(160).collect())
+            if let Some(said) = now.steps.iter().rev().find(|s| s.kind == "says") {
+                return Some(said.text.chars().take(160).collect());
+            }
+            if now.steps.len() <= 1 {
+                if let Some(waiting) =
+                    delayed_step(now.started, current_epoch_secs, host_delay.as_deref())
+                {
+                    return Some(waiting.text.chars().take(160).collect());
+                }
+            }
+            now.steps.back().map(|s| s.text.chars().take(160).collect())
         })
     }
 
     /// The last turns of an agent, oldest first; one without an end is running.
     pub fn view(&self, id: &str) -> Value {
-        self.with(|all| json!({"turns": all.get(id)}))
+        let current_epoch_secs = crate::time_util::now_epoch_secs();
+        let host_delay = crate::router::current_host_delay();
+        self.with(|all| {
+            let Some(turns) = all.get(id) else {
+                return json!({ "turns": Value::Null });
+            };
+            let projected: Vec<ProjectedTurn<'_>> = turns
+                .iter()
+                .map(|now| {
+                    let steps = if now.ended.is_none() && now.steps.len() <= 1 {
+                        match delayed_step(now.started, current_epoch_secs, host_delay.as_deref()) {
+                            Some(waiting) => {
+                                let mut with_wait = now.steps.clone();
+                                with_wait.push_back(waiting);
+                                Cow::Owned(with_wait)
+                            }
+                            None => Cow::Borrowed(&now.steps),
+                        }
+                    } else {
+                        Cow::Borrowed(&now.steps)
+                    };
+                    ProjectedTurn {
+                        started: now.started,
+                        ended: now.ended,
+                        steps,
+                    }
+                })
+                .collect();
+            json!({ "turns": projected })
+        })
     }
 }
 
