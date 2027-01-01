@@ -689,7 +689,7 @@ pub fn pull_mark(agent: &str) -> String {
 
 /// The mark in the present description, to say whose a pull request is. Anyone who can edit the
 /// description can change it, so closing one asks `opener_mark` instead.
-fn mark_in(body: &str) -> Option<String> {
+pub fn mark_in(body: &str) -> Option<String> {
     body.lines()
         .map(str::trim)
         .rfind(|line| line.starts_with(PULL_MARK_PREFIX))
@@ -1032,7 +1032,7 @@ pub async fn pull_files(repo: &str, number: u64) -> Result<Vec<String>, LastDbEr
 pub async fn open_pulls(repo: &str) -> Result<Vec<Value>, LastDbError> {
     let token = token().await?;
     let (owner, name) = repo.split_once('/').unwrap_or((repo, ""));
-    let query = "query($owner:String!,$name:String!){repository(owner:$owner,name:$name){pullRequests(states:OPEN,first:PULLS_PAGE,orderBy:{field:UPDATED_AT,direction:DESC}){nodes{number title isDraft headRefName updatedAt author{login __typename} files(first:100){totalCount nodes{path}}}}}}";
+    let query = "query($owner:String!,$name:String!){repository(owner:$owner,name:$name){pullRequests(states:OPEN,first:PULLS_PAGE,orderBy:{field:UPDATED_AT,direction:DESC}){nodes{number title body isDraft headRefName updatedAt author{login __typename} files(first:100){totalCount nodes{path}}}}}}";
     let reply = gh_json(
         &token,
         &[

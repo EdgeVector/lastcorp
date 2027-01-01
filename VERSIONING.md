@@ -574,3 +574,8 @@ A pinned Codex model that OpenAI has retired no longer stops every Codex turn. W
 - `github_pr` and `github_merge_plan` say in `whose` which agent answers for a pull request. When the agent that opened it has left, that is the nearest agent above it that is still here. Before, a lead could take the draft of its own former worker for the work of an outsider, because everyone shares one GitHub account.
 - `github_wait` with `until: merged` is refused for an open draft that the caller answers for, and a wait that already exists ends with a message that says what to do. Nobody else would ever finish such a draft. Waits for checks, and for the pull requests of others, stay as they were.
 - No schema, key layout, stored data format, access grant or dependency changes.
+
+## 0.26.16
+
+- `work` names the agent that answers for every listed pull request that an agent opened, also without `paths`, for files that do not overlap and for old ones. Before, `belongs_to` was null there, which read as the work of an outsider and contradicted `github_pr`. What counts as in the way is unchanged.
+- No schema, key layout, stored data format, access grant or dependency changes.
