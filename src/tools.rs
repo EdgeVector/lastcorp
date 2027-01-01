@@ -15,7 +15,7 @@ pub const GUIDE: &str = "\
 - whoami {} : your own record.
 - agents {include_left?, limit?} : everyone in the company, and how many finished workers were left out (left_workers). include_left: true includes the newest workers that left (limit default 100, at most 200).
 - inspect {id} : one agent, with its notes and latest mail.
-- spawn {name, short_name, instructions, card?, desk?, employee?, wake?} : start a new agent under you; it starts working at once. short_name is what the owner's phone lists it as: 1 to 18 characters, plain words for its role, different from every other agent's. employee: true hires a permanent employee: instructions are its responsibilities, and it wakes up regularly (wake, default \"every 4h\") to ask what it can do next. Default false starts a worker for one job, which leaves when the job is done. An employee names the card on its board that the worker is for, and the card moves to Doing; several workers may share one card, and helpers of a worker are on the same card. desk: \"own\" (default, a new empty directory) or \"mine\" (share your desk).
+- spawn {name, short_name, instructions, card?, unlike?, desk?, employee?, wake?} : start a new agent under you; it starts working at once. short_name is what the owner's phone lists it as: 1 to 18 characters, plain words for its role, different from every other agent's. employee: true hires a permanent employee: instructions are its responsibilities, and it wakes up regularly (wake, default \"every 4h\") to ask what it can do next. Default false starts a worker for one job, which leaves when the job is done. An employee names the card on its board that the worker is for, and the card moves to Doing; several workers may share one card, and helpers of a worker are on the same card. A new worker sees what the last ones on its card reported. When 5 or more came back and the card is still open, the first call starts nobody and returns what they said; unlike is then what this worker does that they did not. desk: \"own\" (default, a new empty directory) or \"mine\" (share your desk).
 - assign {id, responsibilities?, wake?, short_name?} : change an employee under you, or the short_name of any agent under you. responsibilities replaces the whole text and is mailed to it. wake is how often it wakes up by itself (\"every 2h\", \"every day 9am\"), or \"off\" to give it a break: it then works only when mail arrives. New responsibilities or a new wake end a break. The first agent also assigns its own.
 - board {id?, state?, project?, limit?} : look at a board: how many cards are in each column (done counts the newest 200), the open cards with the workers on them, and the newest finished ones. Dependency marks reflect records read at the time and may become stale. Default your own; id is any employee, or \"all\" for the whole company. state (next, doing, waiting or done) and project show only those cards; limit is how many finished ones (default 20, at most 200).
 - card {title, serves, done_when, detail?, project?, to?} : put a card in Next on your board: one piece of work, whole enough to be finished and checked, never a step or a checkpoint. serves is the responsibility it serves, done_when what will prove it is done, project the project of that board it is part of. to asks another employee: the card goes on their board and they get mail; they decide.
@@ -263,6 +263,13 @@ pub async fn handle(
             let name = text(args, "name", 80)?;
             let instructions = text(args, "instructions", 20_000)?;
             let hires = args["employee"].as_bool().unwrap_or(false);
+            let unlike = optional(args, "unlike", 500)?;
+            let instructions = match &unlike {
+                Some(unlike) if !hires => {
+                    format!("{instructions}\n\nDifferent from the workers before you: {unlike}")
+                }
+                _ => instructions,
+            };
             let card = match optional(args, "card", 64)? {
                 _ if hires => None,
                 // A helper works on the card that the worker who starts it is on.
@@ -272,6 +279,23 @@ pub async fn handle(
                     board::check_mine(&card, me)?;
                     if !card.is_open() {
                         return Err(error(409, "card_done", format!("Card {id} is finished")));
+                    }
+                    if unlike.is_none() {
+                        let everyone = rt.roster_snapshot().await?;
+                        let back = board::came_back(&id, &everyone);
+                        if back.len() >= board::MANY_WORKERS {
+                            return Err(error(
+                                409,
+                                "many_workers",
+                                format!(
+                                    "Nobody was started. {} workers came back from card {id}, and it is still open. The last ones said:\n{}\
+A worker with the same job comes back with the same answer. So look first: can a part ship by itself? Make it its own card and start a worker on that. Is a point undecided? Decide it, and write it in the card's `detail`. Does it need the owner's yes? `ask_owner` with this card. Will it not be done? `card_drop`. \
+If this worker does something that these did not, such as reviewing a new change, repeat the call with `unlike`: what is different this time, in one sentence.",
+                                    back.len(),
+                                    board::last_results(&back)
+                                ),
+                            ));
+                        }
                     }
                     Some(id)
                 }
