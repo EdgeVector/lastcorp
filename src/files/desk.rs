@@ -115,6 +115,24 @@ fn safe_inbox_name(name: &str) -> String {
     }
 }
 
+fn matches_existing_inbox_file(inbox: &File, entry_name: &str, bytes: &[u8]) -> bool {
+    let Ok(existing) = open_child(inbox, entry_name, false) else {
+        return false;
+    };
+    let Ok(meta) = existing.metadata() else {
+        return false;
+    };
+    if !meta.is_file() || meta.nlink() != 1 || meta.len() != bytes.len() as u64 {
+        return false;
+    }
+    let mut current = Vec::with_capacity(bytes.len());
+    existing
+        .take((bytes.len() + 1) as u64)
+        .read_to_end(&mut current)
+        .is_ok()
+        && current == bytes
+}
+
 /// Stage a LastDB file into `<desk>/inbox/<12hex>-<safe_name>` without following symlinks.
 /// `snapshot` and `publish` only inspect `<desk>` and `<desk>/deliverables`, so staged inbox
 /// files are never republished as outgoing deliverables.
@@ -161,36 +179,16 @@ pub fn stage_inbox_file(desk: &Path, id: &str, doc: &Document, bytes: &[u8]) -> 
     let inbox = open_child(&dir, "inbox", true)?;
     let entry_name = format!("{}-{}", &id[..12], safe_inbox_name(&doc.name));
     let rel_path = format!("inbox/{entry_name}");
-    if let Ok(existing) = open_child(&inbox, &entry_name, false) {
-        if let Ok(meta) = existing.metadata() {
-            if meta.is_file() && meta.nlink() == 1 && meta.len() == bytes.len() as u64 {
-                let mut current = Vec::with_capacity(bytes.len());
-                if existing
-                    .take((bytes.len() + 1) as u64)
-                    .read_to_end(&mut current)
-                    .is_ok()
-                    && current == bytes
-                {
-                    return Ok(rel_path);
-                }
-            }
-        }
+    if matches_existing_inbox_file(&inbox, &entry_name, bytes) {
+        return Ok(rel_path);
     }
     let tmp_name = format!(".tmp-{}-{}", &id[..12], uuid::Uuid::new_v4().simple());
     let tmp_c = std::ffi::CString::new(tmp_name).map_err(|_| refused())?;
     let entry_c = std::ffi::CString::new(entry_name).map_err(|_| refused())?;
     let create_flags =
         libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-    // SAFETY: inbox is a live directory descriptor, tmp_c is a NUL-terminated single component,
-    // and variadic mode 0o600 is passed as c_uint per C default argument promotion.
-    let fd = unsafe {
-        libc::openat(
-            inbox.as_raw_fd(),
-            tmp_c.as_ptr(),
-            create_flags,
-            0o600 as libc::c_uint,
-        )
-    };
+    // SAFETY: inbox is a live directory descriptor and tmp_c is a NUL-terminated single component.
+    let fd = unsafe { libc::openat(inbox.as_raw_fd(), tmp_c.as_ptr(), create_flags, 0o600) };
     if fd < 0 {
         return Err(io_error(std::io::Error::last_os_error()));
     }

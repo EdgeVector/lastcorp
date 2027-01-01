@@ -35,6 +35,7 @@ const TICK: Duration = Duration::from_secs(2);
 const MAX_IDLE_CONTINUES: u32 = 12;
 const MAX_STAGED_FILES_PER_TURN: usize = 16;
 const MAX_STAGED_BYTES_PER_TURN: usize = 64 * 1024 * 1024;
+const MAX_STAGE_CANDIDATES_PER_TURN: usize = 32;
 
 struct StagedAttachment {
     rel_path: String,
@@ -50,23 +51,20 @@ fn extract_file_ids(text: &str) -> Vec<String> {
     let mut rest = text;
     while let Some(pos) = rest.find(PREFIX) {
         let after = &rest[pos + PREFIX.len()..];
-        if after.len() >= 64 {
-            let candidate = &after.as_bytes()[..64];
-            let next_is_hex = after.as_bytes().get(64).is_some_and(u8::is_ascii_hexdigit);
-            if !next_is_hex
-                && candidate
-                    .iter()
-                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-            {
-                let id = &after[..64];
-                if seen.insert(id) {
-                    ids.push(id.to_string());
-                }
-                rest = &after[64..];
-                continue;
+        let valid_hex = after
+            .as_bytes()
+            .get(..64)
+            .is_some_and(|c| c.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+            && !after.as_bytes().get(64).is_some_and(u8::is_ascii_hexdigit);
+        if valid_hex {
+            let id = &after[..64];
+            if seen.insert(id) {
+                ids.push(id.to_string());
             }
+            rest = &after[64..];
+        } else {
+            rest = after;
         }
-        rest = after;
     }
     ids
 }
@@ -1396,10 +1394,20 @@ impl Runtime {
                 {
                     return staged;
                 }
-                if !tried.insert(file_id.clone()) {
+                if tried.contains(&file_id) {
                     continue;
                 }
-                let Ok((doc, bytes)) = crate::files::load(&self.db, &file_id).await else {
+                if tried.len() >= MAX_STAGE_CANDIDATES_PER_TURN {
+                    return staged;
+                }
+                tried.insert(file_id.clone());
+                let Ok(doc) = crate::files::load_metadata(&self.db, &file_id).await else {
+                    continue;
+                };
+                if total_bytes.saturating_add(doc.size) > MAX_STAGED_BYTES_PER_TURN {
+                    continue;
+                }
+                let Ok(bytes) = crate::files::contents(&self.db, &doc).await else {
                     continue;
                 };
                 if total_bytes.saturating_add(bytes.len()) > MAX_STAGED_BYTES_PER_TURN {

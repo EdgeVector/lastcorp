@@ -255,14 +255,15 @@ pub fn detect_uploaded_image(
     if let Some(media) = binary_image_magic_media_type(name, content_type, data) {
         return Some(media);
     }
-    if is_svg_bytes(data) {
-        let base = name.rsplit(['/', '\\']).next().unwrap_or("").trim();
-        let has_other_ext = base.rsplit_once('.').is_some_and(|(stem, ext)| {
-            !stem.is_empty() && !ext.is_empty() && !ext.eq_ignore_ascii_case("svg")
-        });
-        if !has_other_ext || normalized_image_content_type(content_type) == Some("image/svg+xml") {
-            return Some("image/svg+xml");
-        }
+    if !is_svg_bytes(data) {
+        return None;
+    }
+    let base = name.rsplit(['/', '\\']).next().unwrap_or("").trim();
+    let has_other_ext = base.rsplit_once('.').is_some_and(|(stem, ext)| {
+        !stem.is_empty() && !ext.is_empty() && !ext.eq_ignore_ascii_case("svg")
+    });
+    if !has_other_ext || normalized_image_content_type(content_type) == Some("image/svg+xml") {
+        return Some("image/svg+xml");
     }
     None
 }
@@ -369,9 +370,7 @@ pub fn sanitize_image_filename(raw_name: Option<&str>, media: &str) -> String {
             prev_space = false;
         }
     }
-    let mut stem = cleaned
-        .trim_matches(|c: char| c == '.' || c == ' ')
-        .to_string();
+    let mut stem = cleaned.trim_matches(['.', ' ']).to_string();
     if stem.is_empty() || stem.eq_ignore_ascii_case("clipboard") {
         stem = "photo".to_string();
     }
@@ -382,9 +381,7 @@ pub fn sanitize_image_filename(raw_name: Option<&str>, media: &str) -> String {
             cut -= 1;
         }
         stem.truncate(cut);
-        stem = stem
-            .trim_matches(|c: char| c == '.' || c == ' ')
-            .to_string();
+        stem = stem.trim_matches(['.', ' ']).to_string();
         if stem.is_empty() {
             stem = "photo".to_string();
         }
@@ -542,8 +539,8 @@ pub async fn contents(db: &LastDbClient, doc: &Document) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// One file by its ID, checked against its digest.
-pub async fn load(db: &LastDbClient, id: &str) -> Result<(Document, Vec<u8>)> {
+/// One file's verified directory entry by its ID, without fetching its binary parts.
+pub async fn load_metadata(db: &LastDbClient, id: &str) -> Result<Document> {
     let missing = || error(404, "file_missing", "File not found in this database");
     if id.len() != 64 || !id.bytes().all(|c| c.is_ascii_hexdigit()) {
         return Err(missing());
@@ -552,7 +549,12 @@ pub async fn load(db: &LastDbClient, id: &str) -> Result<(Document, Vec<u8>)> {
         .read_one(DOC, COMPANY, Some(&format!("file/{id}")))
         .await?
         .ok_or_else(missing)?;
-    let doc = metadata(&row)?;
+    metadata(&row)
+}
+
+/// One file by its ID, checked against its digest.
+pub async fn load(db: &LastDbClient, id: &str) -> Result<(Document, Vec<u8>)> {
+    let doc = load_metadata(db, id).await?;
     let bytes = contents(db, &doc).await?;
     Ok((doc, bytes))
 }

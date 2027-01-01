@@ -731,10 +731,11 @@ If this worker does something that these did not, such as reviewing a new change
             let trimmed = raw.trim_end_matches(')').trim_end_matches("/download");
             let id = trimmed.rsplit('/').next().unwrap_or("");
             let (doc, bytes) = crate::files::load(db, id).await?;
-            if !bytes.contains(&0) && bytes.len() <= 128 * 1024 {
-                if let Ok(content) = std::str::from_utf8(&bytes) {
-                    return Ok(json!({"file": doc, "text": content}));
-                }
+            let inline_text = (!bytes.contains(&0) && bytes.len() <= 128 * 1024)
+                .then(|| std::str::from_utf8(&bytes).ok())
+                .flatten();
+            if let Some(content) = inline_text {
+                return Ok(json!({"file": doc, "text": content}));
             }
             std::fs::create_dir_all(&desk).map_err(|e| error(500, "desk", e.to_string()))?;
             let doc_id = doc.id();
