@@ -513,7 +513,7 @@ final class AppModel: ObservableObject {
         for _ in 1...Self.syncTurnsPerWait {
             await register()
             do {
-                let trouble = try await session.syncTick().trouble
+                let trouble = try await session.syncTick(database: database).trouble
                 lastError = trouble.isEmpty ? registrationError : trouble
             } catch {
                 lastError = error.localizedDescription
@@ -557,7 +557,7 @@ final class AppModel: ObservableObject {
             await reload()
             for _ in 0..<Self.downloadTurns where !chat.rosterFound {
                 do {
-                    let trouble = try await session.syncTick().trouble
+                    let trouble = try await session.syncTick(database: database).trouble
                     lastError = trouble.isEmpty ? registrationError : trouble
                 } catch {
                     lastError = error.localizedDescription
@@ -600,7 +600,7 @@ final class AppModel: ObservableObject {
         await register()
         var changed = force || !chat.rosterFound || reloadOwed
         do {
-            let turn = try await session.syncTick()
+            let turn = try await session.syncTick(database: database)
             changed = changed || turn.changed
             lastError = turn.trouble.isEmpty ? registrationError : turn.trouble
         } catch {
@@ -910,7 +910,7 @@ final class AppModel: ObservableObject {
                     messageNumber = n
                 }
                 for _ in 0..<20 {
-                    _ = try await session.syncTick()
+                    _ = try await session.syncTick(database: database)
                 }
             } catch {
                 lastError = error.localizedDescription

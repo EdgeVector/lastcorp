@@ -62,8 +62,8 @@ final class PhoneSession: @unchecked Sendable {
     private var db: LastDB?
     /// How far this phone has read each database's change list. Used on the core thread only.
     private var heard: [String: (list: String, through: UInt64)] = [:]
-    /// Changes read by a call that then failed. The next call reports them.
-    private var owed = false
+    /// Databases with changes read by a call that then failed. The next call reports them.
+    private var owed: Set<String> = []
 
     static func environment(_ name: String) -> String? {
         let value = ProcessInfo.processInfo.environment[name]?
@@ -157,6 +157,8 @@ final class PhoneSession: @unchecked Sendable {
         try await core.run { [self] in
             if let open = db { try open.close() }
             db = nil
+            heard.removeAll()
+            owed.removeAll()
         }
     }
 
@@ -169,6 +171,8 @@ final class PhoneSession: @unchecked Sendable {
         try await core.run { [self] in
             if let open = db { try open.close() }
             db = nil
+            heard.removeAll()
+            owed.removeAll()
             if FileManager.default.fileExists(atPath: home.path) {
                 try FileManager.default.removeItem(at: home)
             }
@@ -233,23 +237,23 @@ final class PhoneSession: @unchecked Sendable {
     }
 
     /// Send what this phone wrote and read what others wrote. `changed` says whether any record
-    /// on this phone changed since the last call. `trouble` is what to tell the person, or empty:
-    /// some chats can arrive in a sync that could not do everything. Initial device setup
-    /// waits for its grant separately; a sync refusal here must remain visible.
-    func syncTick() async throws -> (changed: Bool, trouble: String) {
+    /// in `database` changed since the last call. `trouble` is what to tell the person about
+    /// `database`, or empty: some chats can arrive in a sync that could not do everything. Initial
+    /// device setup waits for its grant separately; a sync refusal here must remain visible.
+    func syncTick(database: String) async throws -> (changed: Bool, trouble: String) {
         try await core.run { [self] in
             let db = try opened()
             // One turn for each database: a chat send waits behind this call.
             let report = try Self.redacted { try db.sync(budget: .zero) }
-            for database in try Self.redacted({ try db.listDatabases() }) {
-                let news = try Self.redacted {
-                    try db.changes(database: database.id, after: heard[database.id]?.through ?? 0)
-                }
-                if heard[database.id]?.list != news.id || news.gap || !news.changes.isEmpty { owed = true }
-                heard[database.id] = (news.id, news.head)
+            let news = try Self.redacted {
+                try db.changes(database: database, after: heard[database]?.through ?? 0)
             }
-            defer { owed = false }
-            return (owed, report.databases.lazy.compactMap(Self.trouble).first ?? "")
+            if heard[database]?.list != news.id || news.gap || !news.changes.isEmpty {
+                owed.insert(database)
+            }
+            heard[database] = (news.id, news.head)
+            let trouble = report.databases.first(where: { $0.id == database }).flatMap(Self.trouble) ?? ""
+            return (owed.remove(database) != nil, trouble)
         }
     }
 
