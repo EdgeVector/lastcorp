@@ -15,8 +15,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::PathBuf;
 
 pub use desk::{publish, report, snapshot, stage_inbox_file};
-pub(crate) use web::index_response;
-pub use web::{router, serve};
+pub use web::{index_response, router, serve};
 
 pub const MAX_BYTES: usize = 32 * 1024 * 1024;
 const BATCH: usize = 8;
@@ -108,16 +107,16 @@ fn is_svg_bytes(data: &[u8]) -> bool {
     };
     let mut rest = text.trim_start_matches('\u{feff}').trim_start();
     loop {
-        if rest.starts_with("<?") {
-            let Some(end) = rest.find("?>") else {
+        if let Some(after) = rest.strip_prefix("<?") {
+            let Some(end) = after.find("?>") else {
                 return false;
             };
-            rest = rest[end + 2..].trim_start();
-        } else if rest.starts_with("<!--") {
-            let Some(end) = rest.find("-->") else {
+            rest = after[end + 2..].trim_start();
+        } else if let Some(after) = rest.strip_prefix("<!--") {
+            let Some(end) = after.find("-->") else {
                 return false;
             };
-            rest = rest[end + 3..].trim_start();
+            rest = after[end + 3..].trim_start();
         } else if rest
             .as_bytes()
             .get(..9)
@@ -218,20 +217,20 @@ fn binary_image_magic_media_type(
     if data.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Some("image/png");
     }
-    if data.starts_with(&[0xff, 0xd8, 0xff]) {
+    if data.starts_with(b"\xff\xd8\xff") {
         return Some("image/jpeg");
     }
     if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
         return Some("image/gif");
     }
-    if data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+    if data.len() >= 12 && data.starts_with(b"RIFF") && &data[8..12] == b"WEBP" {
         return Some("image/webp");
     }
     if let Some(ftyp) = ftyp_image_media_type(name, content_type, data) {
         return Some(ftyp);
     }
     if data.len() >= 26
-        && &data[0..2] == b"BM"
+        && data.starts_with(b"BM")
         && data[6..10] == [0, 0, 0, 0]
         && matches!(
             u32::from_le_bytes([data[14], data[15], data[16], data[17]]),
@@ -311,13 +310,15 @@ pub fn sanitize_image_filename(raw_name: Option<&str>, media: &str) -> String {
         "image/tiff" => ("tiff", &["tif", "tiff"]),
         _ => ("img", &[]),
     };
-    let base = raw_name
+    let mut base = raw_name
         .unwrap_or("")
         .rsplit(['/', '\\'])
         .next()
         .unwrap_or("")
         .trim();
-    let base = base.trim_start_matches(|c: char| c == '.' || c.is_whitespace());
+    while let Some(rest) = base.strip_prefix('.') {
+        base = rest.trim_start();
+    }
     let bare_ext = !base.contains('.')
         && matches!(
             base.to_ascii_lowercase().as_str(),
@@ -376,11 +377,7 @@ pub fn sanitize_image_filename(raw_name: Option<&str>, media: &str) -> String {
     }
     let max_stem = 200usize.saturating_sub(chosen_ext.len() + 1);
     if stem.len() > max_stem {
-        let mut cut = max_stem;
-        while cut > 0 && !stem.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        stem.truncate(cut);
+        stem.truncate(stem.floor_char_boundary(max_stem));
         stem = stem.trim_matches(['.', ' ']).to_string();
         if stem.is_empty() {
             stem = "photo".to_string();

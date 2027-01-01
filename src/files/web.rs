@@ -26,7 +26,7 @@ pub async fn serve(db: LastDbClient, port: u16) -> std::io::Result<()> {
     axum::serve(listener, app).await
 }
 
-pub(crate) async fn index_response(db: &LastDbClient) -> Response {
+pub async fn index_response(db: &LastDbClient) -> Response {
     let result: Result<_> = async {
         let mut files = Vec::new();
         for row in list(db).await? {

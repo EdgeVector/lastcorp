@@ -731,9 +731,9 @@ If this worker does something that these did not, such as reviewing a new change
             let trimmed = raw.trim_end_matches(')').trim_end_matches("/download");
             let id = trimmed.rsplit('/').next().unwrap_or("");
             let (doc, bytes) = crate::files::load(db, id).await?;
-            let inline_text = (!bytes.contains(&0) && bytes.len() <= 128 * 1024)
-                .then(|| std::str::from_utf8(&bytes).ok())
-                .flatten();
+            let inline_text = (bytes.len() <= 128 * 1024 && !bytes.contains(&0))
+                .then_some(bytes.as_slice())
+                .and_then(|s| std::str::from_utf8(s).ok());
             if let Some(content) = inline_text {
                 return Ok(json!({"file": doc, "text": content}));
             }

@@ -51,11 +51,13 @@ fn extract_file_ids(text: &str) -> Vec<String> {
     let mut rest = text;
     while let Some(pos) = rest.find(PREFIX) {
         let after = &rest[pos + PREFIX.len()..];
-        let valid_hex = after
+        let valid_hex = after.as_bytes().get(..64).is_some_and(|c| {
+            c.iter()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        }) && after
             .as_bytes()
-            .get(..64)
-            .is_some_and(|c| c.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
-            && !after.as_bytes().get(64).is_some_and(u8::is_ascii_hexdigit);
+            .get(64)
+            .is_none_or(|b| !b.is_ascii_hexdigit());
         if valid_hex {
             let id = &after[..64];
             if seen.insert(id) {
@@ -1380,8 +1382,7 @@ impl Runtime {
             (
                 verdicts
                     .get(&m.id)
-                    .map(|d| crate::secretary::rank(&d.verdict))
-                    .unwrap_or(2),
+                    .map_or(2, |d| crate::secretary::rank(&d.verdict)),
                 m.sent_at.clone(),
             )
         });
@@ -1522,8 +1523,7 @@ impl Runtime {
             (
                 verdicts
                     .get(&m.id)
-                    .map(|d| crate::secretary::rank(&d.verdict))
-                    .unwrap_or(2),
+                    .map_or(2, |d| crate::secretary::rank(&d.verdict)),
                 m.sent_at.clone(),
             )
         });

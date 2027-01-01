@@ -109,10 +109,7 @@ fn safe_inbox_name(name: &str) -> String {
     }
     let stem = stem.trim_matches(['_', '.']);
     let stem = if stem.is_empty() { "file" } else { stem };
-    match raw_ext {
-        Some(ext) => format!("{stem}.{ext}"),
-        None => stem.to_string(),
-    }
+    raw_ext.map_or_else(|| stem.to_string(), |ext| format!("{stem}.{ext}"))
 }
 
 fn matches_existing_inbox_file(inbox: &File, entry_name: &str, bytes: &[u8]) -> bool {
@@ -133,7 +130,7 @@ fn matches_existing_inbox_file(inbox: &File, entry_name: &str, bytes: &[u8]) -> 
         && current == bytes
 }
 
-/// Stage a LastDB file into `<desk>/inbox/<12hex>-<safe_name>` without following symlinks.
+/// Stage a `LastDB` file into `<desk>/inbox/<12hex>-<safe_name>` without following symlinks.
 /// `snapshot` and `publish` only inspect `<desk>` and `<desk>/deliverables`, so staged inbox
 /// files are never republished as outgoing deliverables.
 pub fn stage_inbox_file(desk: &Path, id: &str, doc: &Document, bytes: &[u8]) -> Result<String> {
@@ -141,7 +138,7 @@ pub fn stage_inbox_file(desk: &Path, id: &str, doc: &Document, bytes: &[u8]) -> 
         return Err(refused());
     }
     let id = id.to_ascii_lowercase();
-    if id.len() != 64 || !id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+    if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(error(
             404,
             "file_missing",
