@@ -540,3 +540,9 @@ A pinned Codex model that OpenAI has retired no longer stops every Codex turn. W
 - Provider sign-in checks, Antigravity quota checks, and Codex model catalog reads share per-provider singleflight locks and short caches across local and sandboxed provider-host checks, clearing cached sign-in answers when a login starts or finishes so concurrent requests do not start duplicate CLI checks.
 - When a configured native provider host is unreachable or busy, `/api/ai/status` marks acting providers temporarily down instead of available, re-checks host health in the background so status lights recover automatically, and projects a plain-language delayed-reply notice on stalled running turns before the first model step.
 - No schema, key layout, stored data format, access grant or dependency changes.
+
+## 0.26.10
+
+- Operational turn completions preserve active unexpired provider health backoffs (`exhausted`, `rate_limited`, `transient_errors`) and hard fences (`disabled`, `missing_binary`, `auth_error`) while still updating call counters and healing expired cooldowns, so concurrent or fast-tier calls cannot clear an active cooldown.
+- Live provider probes test the `normal` acting tier while a provider has an active fence and clear that fence only when the pre-probe record revision is unchanged (never clearing `disabled` or `missing_binary`), and failure recording never overwrites manual or missing-binary fences or downgrades or shortens a stronger active authentication or backoff fence.
+- No schema, key layout, stored data format, access grant or dependency changes.
