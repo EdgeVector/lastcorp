@@ -563,3 +563,8 @@ A pinned Codex model that OpenAI has retired no longer stops every Codex turn. W
 - "Needs you" shows what is asked first, and then the work that stands still. `ask_owner` keeps that sentence as the first line of the card's `detail` while the card waits for the owner.
 - The first agent's turn lists every card that waits for the owner, so an answer to "what is blocked?" starts with what the owner must do.
 - Earlier versions show the added line as ordinary detail. No schema, key layout, access grant or dependency changes.
+
+## 0.26.14
+
+- `card_update` no longer lets a card start to wait for `owner`; only `ask_owner` does, together with the question or the step. Before, a card could wait for the owner without the owner being asked. Cards that already wait for `owner` keep that.
+- No schema, key layout, stored data format, access grant or dependency changes.

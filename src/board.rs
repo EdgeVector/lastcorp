@@ -565,7 +565,7 @@ pub async fn check_wait(
     Err(error(
         400,
         "nobody_ends_this_wait",
-        format!("`waiting_on` does not name a recognized end in the records just read. This check is a snapshot; dependencies can change. Name another agent's id, the id of an open card or project, a pull request (#123), or a UTC day such as 2026-12-31 on which you look again (today or later in UTC); a few plain words may accompany these. For an owner decision, use `owner` alone and put the explanation in `detail`. {SETTLE_A_WAIT}"),
+        format!("`waiting_on` does not name a recognized end in the records just read. This check is a snapshot; dependencies can change. Name another agent's id, the id of an open card or project, a pull request (#123), or a UTC day such as 2026-12-31 on which you look again (today or later in UTC); a few plain words may accompany these. When only the owner can end it, use `ask_owner` with this card. {SETTLE_A_WAIT}"),
     ))
 }
 

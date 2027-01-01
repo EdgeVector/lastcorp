@@ -19,7 +19,7 @@ pub const GUIDE: &str = "\
 - assign {id, responsibilities?, wake?, short_name?} : change an employee under you, or the short_name of any agent under you. responsibilities replaces the whole text and is mailed to it. wake is how often it wakes up by itself (\"every 2h\", \"every day 9am\"), or \"off\" to give it a break: it then works only when mail arrives. New responsibilities or a new wake end a break. The first agent also assigns its own.
 - board {id?, state?, project?, limit?} : look at a board: how many cards are in each column (done counts the newest 200), the open cards with the workers on them, and the newest finished ones. Dependency marks reflect records read at the time and may become stale. Default your own; id is any employee, or \"all\" for the whole company. state (next, doing, waiting or done) and project show only those cards; limit is how many finished ones (default 20, at most 200).
 - card {title, serves, done_when, detail?, project?, to?} : put a card in Next on your board: one piece of work, whole enough to be finished and checked, never a step or a checkpoint. serves is the responsibility it serves, done_when what will prove it is done, project the project of that board it is part of. to asks another employee: the card goes on their board and they get mail; they decide.
-- card_update {id, state?, waiting_on?, result?, link?, title?, serves?, done_when?, detail?, project?} : change or move a card on your board. state is next, doing, waiting or done. waiting needs waiting_on, which names who or what ends the wait: owner (after ask_owner), another agent's id, the id of an open card or project, a pull request (#123), or a UTC day (2026-12-31) on which you look again (today or later in UTC); put `owner` alone and other explanation in `detail`; a few plain words may stand beside the other references. Dependency validation is a best-effort snapshot, not atomic with the card update; dependencies can change. done needs result: what was achieved and how you checked it. link is a pull request or a saved file.
+- card_update {id, state?, waiting_on?, result?, link?, title?, serves?, done_when?, detail?, project?} : change or move a card on your board. state is next, doing, waiting or done. waiting needs waiting_on, which names who or what ends the wait: owner (only ask_owner sets that), another agent's id, the id of an open card or project, a pull request (#123), or a UTC day (2026-12-31) on which you look again (today or later in UTC); put `owner` alone and other explanation in `detail`; a few plain words may stand beside the other references. Dependency validation is a best-effort snapshot, not atomic with the card update; dependencies can change. done needs result: what was achieved and how you checked it. link is a pull request or a saved file.
 - card_drop {id, why} : take a card off your board that will not be done. Whoever asked for it gets the reason.
 - projects {id?} : the projects an employee drives, open and finished, and what waits for its review. Default your own.
 - project {title, done_when, detail?, to?} : start a project: an outcome that can be reached, which takes several cards and which you drive to the end. done_when is what will prove it. to gives it to an employee whose supervisor you are.
@@ -574,6 +574,14 @@ pub async fn handle(
                             400,
                             "invalid_arguments",
                             "`waiting_on` goes with state waiting",
+                        ));
+                    }
+                    // A wait that the owner never heard of would last for ever.
+                    if what.trim() == company::OWNER && c.waiting_on.trim() != company::OWNER {
+                        return Err(error(
+                            409,
+                            "owner_not_asked",
+                            "The owner does not know that this card waits for them. Use ask_owner with this id as `card`: it sends the question or the step, and moves the card. To look again later without the owner, name a UTC day",
                         ));
                     }
                     c.waiting_on = what.clone();
