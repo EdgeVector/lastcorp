@@ -115,17 +115,8 @@ fn above(agents: &[company::Agent], agent: &str) -> Vec<String> {
 /// that one has left, its pull requests belong to the nearest agent above it that is still here.
 async fn answers_for(agents: &[company::Agent], repo: &str, number: u64) -> Option<String> {
     let mark = crate::github::opener_mark(repo, number).await.ok()??;
-    let mut agent = agents
-        .iter()
-        .find(|a| crate::github::pull_mark(&a.id) == mark)?;
-    for _ in 0..agents.len() {
-        if agent.state != company::LEFT {
-            return Some(agent.id.clone());
-        }
-        let boss = agent.parent.as_deref()?;
-        agent = agents.iter().find(|a| a.id == boss)?;
-    }
-    None
+    let (_, holder) = crate::pulls::holder(agents, &mark)?;
+    Some(holder.id.clone())
 }
 
 fn work_program() -> Option<PathBuf> {

@@ -50,8 +50,8 @@ pub const GUIDE: &str = "\
 - github_clone {repo} : clone owner/name into your desk (or fetch it again).
 - github_push {path, branch, force?} : push a committed branch from a clone in your desk.
 - github_open_pr {repo, branch, title, body, base?, draft?} : open a pull request (returns the open one if it exists). A change to a LastDB app reaches people only when the version in its lastdb-app.json goes up: raise it in the pull request, or in one that follows for several changes.
-- github_pr {repo, number} : state, mergeability, required checks, reviews, comments (each marked from_lastcorp_agent when an agent posted it). For a merged one, installed_here says which signed release this computer runs and whether that release includes it.
-- github_wait {repo, number, until?, what} : rest or do other work until a pull request needs you. until is checks (default: all checks passed, or one failed) or merged; it also ends when the pull request is closed. LastCorp looks once a minute and sends you one message. github_open_pr sets the wait for the checks by itself; after a later github_push set it again.
+- github_pr {repo, number} : state, whose it is (everyone here and the owner share one GitHub account, so its author there says nothing), mergeability, required checks, reviews, comments (each marked from_lastcorp_agent when an agent posted it). For a merged one, installed_here says which signed release this computer runs and whether that release includes it.
+- github_wait {repo, number, until?, what} : rest or do other work until a pull request needs you. until is checks (default: all checks passed, or one failed) or merged; it also ends when the pull request is closed. A wait for the merge of your own draft, or of one whose author under you has left, is refused: finish it instead. LastCorp looks once a minute and sends you one message. github_open_pr sets the wait for the checks by itself; after a later github_push set it again.
 - github_merge_plan {repo, number, expected_head?, acceptance_id?} : read-only pull request snapshot, with what you still have to do in `next`; it never reports merge eligibility.
 - github_merge {repo, number, expected_head?, acceptance_id?, method?} : always refuses without a GitHub mutation. The owner, or the repository's own merge automation, merges outside this company; no agent does, so do not look for one. Your part is to keep the pull request ready: github_merge_plan says what is missing. When an agent under you has left, its branches and pull requests are yours to finish: update, push or close them yourself.
 - github_close_pr {repo, number, reason} : close a pull request that you or an agent under you opened with github_open_pr, without a merge, for example to replace it. Yours to decide: do not ask the owner. The reason goes on the pull request as a comment; the branch stays, and it can be opened again.
@@ -1049,16 +1049,26 @@ pub async fn handle(
         "github_clone" => crate::github::clone(&desk, me, args).await,
         "github_push" => crate::github::push(&desk, args).await,
         "github_open_pr" => {
+            let agents = rt.roster_snapshot().await?;
             let mut opened = crate::github::open_pr(me, args).await?;
             let repo = opened["repo"].as_str().unwrap_or("").to_string();
             let number = opened["number"].as_u64().unwrap_or(0);
             let what = "the checks of the pull request that you opened";
             // The pull request is open in any case; a wait that failed is only said.
-            opened["wait"] =
-                match crate::pulls::wait(db, me, &repo, number, crate::pulls::CHECKS, what).await {
-                    Ok(wait) => wait,
-                    Err(e) => json!({"error": e.message, "next": "Set it with github_wait."}),
-                };
+            opened["wait"] = match crate::pulls::wait(
+                db,
+                &agents,
+                me,
+                &repo,
+                number,
+                crate::pulls::CHECKS,
+                what,
+            )
+            .await
+            {
+                Ok(wait) => wait,
+                Err(e) => json!({"error": e.message, "next": "Set it with github_wait."}),
+            };
             Ok(opened)
         }
         "github_wait" => {
@@ -1067,10 +1077,13 @@ pub async fn handle(
             let until =
                 optional(args, "until", 20)?.unwrap_or_else(|| crate::pulls::CHECKS.to_string());
             let what = text(args, "what", 500)?;
-            crate::pulls::wait(db, me, &repo, number, &until, &what).await
+            let agents = rt.roster_snapshot().await?;
+            crate::pulls::wait(db, &agents, me, &repo, number, &until, &what).await
         }
-        "github_pr" => crate::github::pr(args).await,
-        "github_merge_plan" => crate::github::merge_plan(args).await.map(merge_steps),
+        "github_pr" => crate::github::pr(&rt.roster_snapshot().await?, me, args).await,
+        "github_merge_plan" => crate::github::merge_plan(&rt.roster_snapshot().await?, me, args)
+            .await
+            .map(merge_steps),
         "github_merge" => crate::github::merge(args).await.map(merge_steps),
         "github_close_pr" => {
             let agents = company::list_agents(db).await?;
@@ -1106,7 +1119,7 @@ fn merge_steps(mut reply: Value) -> Value {
     } else if pr["state"] == "CLOSED" {
         "Closed without a merge. Find out why before you open another one."
     } else if pr["draft"] == true {
-        "Still a draft, which is not merged. Finish it, then have it marked ready for review."
+        "Still a draft, which is not merged. snapshot.whose says who finishes it."
     } else {
         match pr["merge_state"].as_str().unwrap_or("") {
             "BEHIND" => "Behind its base branch, so it waits until you update it. If you or an agent under you opened it, updating it is yours to do, also when that agent has left: github_clone fetches, then merge origin/<base> into the branch in your clone and github_push it without force. The checks run again on the new head.",
