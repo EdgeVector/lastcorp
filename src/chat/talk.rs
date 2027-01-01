@@ -1,6 +1,7 @@
 //! A conversation as the owner's page shows it, read from the chat records.
 use super::records::{
-    count_of, delivered_of, is_phone_id, message_range, phone_side, text, SIDE_AGENT, SIDE_MAC,
+    count_of, delivered_of, is_phone_id, message_range, phone_side, skipped_of, text, SIDE_AGENT,
+    SIDE_MAC,
 };
 use super::{Bridge, WINDOW};
 use crate::company::{self, Mail, OWNER};
@@ -18,6 +19,7 @@ pub(crate) struct Side {
     name: String,
     count: u64,
     delivered: u64,
+    skipped: Vec<u64>,
 }
 
 struct Message {
@@ -26,6 +28,7 @@ struct Message {
     sent_at: String,
     record: Value,
     waits: bool,
+    skipped: bool,
 }
 
 impl Message {
@@ -108,7 +111,7 @@ impl Bridge {
                     row.record["msg_id"] == m.id && row.record["inbox_id"] == m.inbox(agent)
                 })
                 .map(company::mail_from);
-            delayed |= mail.is_none() && !m.waits && phone_side(&m.side).is_some();
+            delayed |= mail.is_none() && !m.waits && !m.skipped && phone_side(&m.side).is_some();
             matching.push(mail);
         }
         // An offline phone may be filed at delivery time, not the time it was sent.
@@ -196,6 +199,7 @@ impl Bridge {
                 name: side.to_owned(),
                 count: count_of(&thread.record),
                 delivered: agent_thread.map_or(0, |t| delivered_of(&t.record, side)),
+                skipped: agent_thread.map_or_else(Vec::new, |t| skipped_of(&t.record, side)),
             });
         }
         Ok(sides)
@@ -209,18 +213,25 @@ impl Bridge {
     ) -> Result<Vec<Message>, LastDbError> {
         let mut wanted = Vec::new();
         for side in sides {
+            let is_phone = phone_side(&side.name).is_some();
             for n in side.count.saturating_sub(limit as u64) + 1..=side.count {
-                let waits = phone_side(&side.name).is_some() && n > side.delivered;
-                wanted.push((side.name.as_str(), waits, message_range(&side.name, n)));
+                let skipped = is_phone && side.skipped.binary_search(&n).is_ok();
+                let waits = is_phone && n > side.delivered;
+                wanted.push((
+                    side.name.as_str(),
+                    waits,
+                    skipped,
+                    message_range(&side.name, n),
+                ));
             }
         }
         let keys: Vec<_> = wanted
             .iter()
-            .map(|(_, _, range)| (SCHEMA_CHAT_MESSAGE, agent, Some(range.as_str())))
+            .map(|(_, _, _, range)| (SCHEMA_CHAT_MESSAGE, agent, Some(range.as_str())))
             .collect();
         let rows = self.db.read_keys(&keys).await?;
         let mut talk = Vec::new();
-        for ((side, waits, _), row) in wanted.into_iter().zip(rows) {
+        for ((side, waits, skipped, _), row) in wanted.into_iter().zip(rows) {
             let Some(row) = row else { continue };
             talk.push(Message {
                 side: side.to_owned(),
@@ -228,6 +239,7 @@ impl Bridge {
                 sent_at: text(&row.record, "sent_at"),
                 record: row.record,
                 waits,
+                skipped,
             });
         }
         talk.sort_by(|a, b| a.sent_at.cmp(&b.sent_at));

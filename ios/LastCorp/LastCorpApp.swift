@@ -800,7 +800,16 @@ final class AppModel: ObservableObject {
 
     /// True when the Mac has put this phone's message in the agent's inbox.
     func delivered(_ message: ChatMessage, in thread: AgentThread) -> Bool {
-        message.side == side && (thread.delivered[side] ?? 0) >= message.n
+        message.side == side
+            && (thread.delivered[side] ?? 0) >= message.n
+            && !(thread.skipped[side]?.contains(message.n) ?? false)
+    }
+
+    /// True when the Mac passed over this phone's message because it was not valid mail.
+    func skipped(_ message: ChatMessage, in thread: AgentThread) -> Bool {
+        message.side == side
+            && (thread.delivered[side] ?? 0) >= message.n
+            && (thread.skipped[side]?.contains(message.n) ?? false)
     }
 
     func openConversation(_ agentID: String) async {

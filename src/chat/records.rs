@@ -62,13 +62,39 @@ pub fn count_of(record: &Value) -> u64 {
         .unwrap_or(0)
 }
 
-/// The highest message number of `side` that is in the agent's inbox, from a side `a` thread.
+/// The key in `delivered_json` that lists, for each side, recent message numbers at or below
+/// `delivered_json[side]` that were not valid mail and were passed over.
+pub const SKIPPED_KEY: &str = "_skipped";
+
+/// The highest message number of `side` that the bridge has processed (placed in the agent's
+/// inbox, or passed over and listed under `_skipped`), from a side `a` thread.
 pub fn delivered_of(record: &Value, side: &str) -> u64 {
     record["delivered_json"]
         .as_str()
         .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
         .and_then(|map| map[side].as_u64())
         .unwrap_or(0)
+}
+
+/// The recent message numbers of `side` that were passed over as invalid mail, sorted and
+/// deduplicated, from a side `a` thread.
+pub fn skipped_of(record: &Value, side: &str) -> Vec<u64> {
+    let Some(raw) = record["delivered_json"].as_str() else {
+        return Vec::new();
+    };
+    let Ok(map) = serde_json::from_str::<Value>(raw) else {
+        return Vec::new();
+    };
+    let Some(list) = map[SKIPPED_KEY][side].as_array() else {
+        return Vec::new();
+    };
+    let mut nums: Vec<u64> = list
+        .iter()
+        .filter_map(|v| v.as_u64().filter(|&n| n > 0))
+        .collect();
+    nums.sort_unstable();
+    nums.dedup();
+    nums
 }
 
 /// A thread that has no message yet.

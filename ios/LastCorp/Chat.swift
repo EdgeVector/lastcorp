@@ -167,8 +167,10 @@ struct AgentThread: Identifiable, Equatable {
     var headline = ""
     /// When the agent's state or summary last changed.
     var activeAt = ""
-    /// Owner side -> the highest message number the Mac has delivered to the agent.
+    /// Owner side -> the highest message number the Mac has processed for the agent.
     var delivered: [String: Int] = [:]
+    /// Owner side -> recent message numbers at or below `delivered` that the Mac passed over.
+    var skipped: [String: Set<Int>] = [:]
     var sides: [String: SideThread] = [:]
 
     var id: String { agent.id }
@@ -331,8 +333,19 @@ enum ChatStore {
                         thread.updatedAt = row.string("updated_at")
                         thread.headline = row.string("headline")
                         thread.activeAt = row.string("active_at")
-                        for (owner, number) in (row.nested("delivered_json") as? [String: Any]) ?? [:] {
+                        let deliveredMap = (row.nested("delivered_json") as? [String: Any]) ?? [:]
+                        for (owner, number) in deliveredMap {
+                            guard !owner.hasPrefix("_") else { continue }
                             thread.delivered[owner] = Fields.int(number)
+                        }
+                        if let skippedMap = deliveredMap["_skipped"] as? [String: Any] {
+                            for (owner, rawList) in skippedMap {
+                                guard !owner.hasPrefix("_"), let list = rawList as? [Any] else { continue }
+                                let numbers = Set(list.map(Fields.int).filter { $0 > 0 })
+                                if !numbers.isEmpty {
+                                    thread.skipped[owner] = numbers
+                                }
+                            }
                         }
                     }
                 }

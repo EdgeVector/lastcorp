@@ -1,6 +1,6 @@
 //! What a phone wrote: find it in the chat database and put it in the agent's inbox.
 use super::records::{
-    count_of, delivered_of, is_phone_id, message_range, phone_side, text, SIDE_AGENT,
+    count_of, delivered_of, is_phone_id, message_range, phone_side, text, SIDE_AGENT, SKIPPED_KEY,
 };
 use super::{Bridge, State, READ_BATCH};
 use crate::company::{self, LEFT, OWNER_MAIL_BYTES, RESTING};
@@ -20,6 +20,9 @@ const OWN_TIME_MS: u64 = 120_000;
 /// The key in `delivered_json` that holds, for each side, the delivery time chosen for one
 /// message before that message is put in the inbox. It is no side, so no phone reads it.
 const PENDING: &str = "_pending";
+/// How many message numbers below `delivered_json[side]` may stay under `_skipped`, so that
+/// `delivered_json` remains bounded while covering both the phone and page conversation windows.
+const SKIPPED_KEEP: u64 = 512;
 
 /// What changed in the chat database since the last look.
 #[derive(Default)]
@@ -89,8 +92,9 @@ impl Bridge {
         Ok(seen)
     }
 
-    /// Put each message of a phone's side that is above `delivered_json[side]` in the agent's
-    /// inbox, wake the agent, then raise `delivered_json`.
+    /// Put each valid message of a phone's side that is above `delivered_json[side]` in the
+    /// agent's inbox, wake the agent when at least one valid message arrived, and raise
+    /// `delivered_json` while recording any invalid messages passed over under `_skipped`.
     ///
     /// Exactly once: the CommMessage key comes from a time and the message's id, and the
     /// write is a create. After a stop between the inbox write and the raise, the same
@@ -141,6 +145,7 @@ impl Bridge {
                 .map(|range| (SCHEMA_CHAT_MESSAGE, agent, Some(range.as_str())))
                 .collect();
             let mut reached = delivered;
+            let mut new_skipped = Vec::new();
             // A message is in the inbox that the agent has not been woken for.
             let mut waits = false;
             for row in self.db.read_keys(&keys).await? {
@@ -152,6 +157,7 @@ impl Bridge {
                     eprintln!(
                         "lastcorp: chat: message {n} of {side} to {agent} is not valid; passed over"
                     );
+                    new_skipped.push(n);
                     reached = n;
                     continue;
                 };
@@ -173,7 +179,7 @@ impl Bridge {
                         if waits {
                             wake(rt, agent, &mut left).await?;
                         }
-                        self.mark_delivered(agent, side, reached, Some((n, at)))
+                        self.mark_delivered(agent, side, reached, Some((n, at)), &new_skipped)
                             .await?;
                         pending = Some((n, at));
                         at
@@ -200,7 +206,8 @@ impl Bridge {
             if waits {
                 wake(rt, agent, &mut left).await?;
             }
-            self.mark_delivered(agent, side, delivered, None).await?;
+            self.mark_delivered(agent, side, delivered, None, &new_skipped)
+                .await?;
             if delivered < upto {
                 break;
             }
@@ -208,14 +215,16 @@ impl Bridge {
         Ok(())
     }
 
-    /// Write `delivered_json[side]`, and under `_pending` the delivery time `at` chosen for
-    /// message `n` of the side, or nothing for the side when all its messages are delivered.
+    /// Write `delivered_json[side]`, under `_pending` the delivery time `at` chosen for
+    /// message `n` of the side (or nothing when all reached messages are handled), and under
+    /// `_skipped` the recent invalid message numbers of the side at or below `delivered`.
     async fn mark_delivered(
         &self,
         agent: &str,
         side: &str,
         delivered: u64,
         pending: Option<(u64, u64)>,
+        new_skipped: &[u64],
     ) -> Result<(), LastDbError> {
         self.update_agent_thread(agent, |thread| {
             let mut map = thread
@@ -235,11 +244,34 @@ impl Bridge {
                     waiting.remove(side);
                 }
             }
+            let mut skipped = map[SKIPPED_KEY].as_object().cloned().unwrap_or_default();
+            let floor = delivered.saturating_sub(SKIPPED_KEEP);
+            let mut nums: Vec<u64> = skipped
+                .get(side)
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_u64)
+                .chain(new_skipped.iter().copied())
+                .filter(|&num| num > 0 && num <= delivered && num > floor)
+                .collect();
+            nums.sort_unstable();
+            nums.dedup();
+            if nums.is_empty() {
+                skipped.remove(side);
+            } else {
+                skipped.insert(side.to_string(), json!(nums));
+            }
             if let Some(fields) = map.as_object_mut() {
                 if waiting.is_empty() {
                     fields.remove(PENDING);
                 } else {
                     fields.insert(PENDING.into(), Value::Object(waiting));
+                }
+                if skipped.is_empty() {
+                    fields.remove(SKIPPED_KEY);
+                } else {
+                    fields.insert(SKIPPED_KEY.into(), Value::Object(skipped));
                 }
             }
             thread.insert("delivered_json".into(), json!(map.to_string()));
