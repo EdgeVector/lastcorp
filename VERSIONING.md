@@ -586,3 +586,8 @@ A pinned Codex model that OpenAI has retired no longer stops every Codex turn. W
 - A worker's turn shows what the last workers on its card reported, so that it builds on them.
 - An employee's turn shows the results of workers that have left on its board, as `board` and the page already did. Before, a result was only in the mail of one turn.
 - No schema, key layout, stored data format, access grant or dependency changes.
+
+## 0.26.18
+
+- A worker on a card that 5 or more workers came back from runs on the Deep reasoning model of AI Settings. Every other turn stays on the Standard model. Before, no agent used the Deep reasoning model.
+- No schema, key layout, stored data format, access grant or dependency changes.
