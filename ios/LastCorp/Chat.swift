@@ -325,7 +325,7 @@ enum ChatStore {
                         side: side,
                         count: row.int("count"),
                         lastAt: row.string("last_at"),
-                        lastPreview: row.string("last_preview")
+                        lastPreview: FileIndex.previewText(row.string("last_preview"))
                     )
                     if side == ChatKeys.agentSide {
                         thread.state = row.string("state")
@@ -368,7 +368,7 @@ enum ChatStore {
                             side: phoneSide,
                             count: found.count,
                             lastAt: lastAt,
-                            lastPreview: String(body.prefix(140))
+                            lastPreview: FileIndex.previewText(String(body.prefix(140)))
                         )
                     }
                 }
@@ -440,7 +440,12 @@ enum ChatStore {
     /// the count and never overwritten. When the newest such message has the text that is
     /// being sent, it is the same send, stopped halfway: it is finished, not written again.
     static func send(
-        session: PhoneSession, database: String, agentID: String, phoneSide: String, body: String
+        session: PhoneSession,
+        database: String,
+        agentID: String,
+        phoneSide: String,
+        body: String,
+        inlineFile: AttachedBytes? = nil
     ) async throws -> SendOutcome {
         let text = body.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, text.utf8.count <= 60_000 else {
@@ -503,7 +508,8 @@ enum ChatStore {
                 schema: ChatSchema.message,
                 hash: agentID,
                 range: ChatKeys.messageRange(side: phoneSide, n: n),
-                json: try encode(message)
+                json: try encode(message),
+                inlineFile: inlineFile
             )
             let thread = try threadJSON(agentID: agentID, side: phoneSide, count: n, lastAt: sentAt, lastBody: text)
             do {

@@ -10,7 +10,10 @@ use crate::schemas::{
 };
 use crate::shifts::Runtime;
 use crate::time_util::{format_rfc3339_millis, now_epoch_ms, parse_rfc3339_millis};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use lastdb_api::{limits::MAX_INLINE_FILE_BYTES, InlineFileInfo};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 
 /// A phone's message that was sent at most this long ago is filed in the inbox under its own
@@ -153,7 +156,21 @@ impl Bridge {
                 // change, which brings the bridge back here.
                 let Some(row) = row else { break };
                 let n = reached + 1;
-                let Some(mail) = phone_mail(&row.record) else {
+                let attached = match row.inline_file.as_ref() {
+                    Some(inline) => match decode_inline_file(inline) {
+                        Some(file) => Some(file),
+                        None => {
+                            eprintln!(
+                                "lastcorp: chat: message {n} of {side} to {agent} has an invalid inline file; passed over"
+                            );
+                            new_skipped.push(n);
+                            reached = n;
+                            continue;
+                        }
+                    },
+                    None => None,
+                };
+                let Some(mut mail) = phone_mail(&row.record, attached.is_some()) else {
                     eprintln!(
                         "lastcorp: chat: message {n} of {side} to {agent} is not valid; passed over"
                     );
@@ -161,6 +178,30 @@ impl Bridge {
                     reached = n;
                     continue;
                 };
+                if let Some(photo) = attached {
+                    let name = image_filename(
+                        photo.name.as_deref(),
+                        &mail.body,
+                        photo.media_type.as_deref(),
+                    );
+                    let doc = crate::files::Document {
+                        name: name.clone(),
+                        agent: crate::company::OWNER.to_owned(),
+                        size: photo.bytes.len(),
+                        sha256: format!("{:x}", Sha256::digest(&photo.bytes)),
+                    };
+                    ensure_image_link(&mut mail, &doc);
+                    if mail.body.len() > OWNER_MAIL_BYTES || mail.subject.len() > OWNER_MAIL_BYTES {
+                        eprintln!(
+                            "lastcorp: chat: message {n} of {side} to {agent} exceeds mail limit; passed over"
+                        );
+                        new_skipped.push(n);
+                        reached = n;
+                        continue;
+                    }
+                    crate::files::save(&rt.db, crate::company::OWNER, &name, &photo.bytes).await?;
+                    self.note_files();
+                }
                 let now = now_epoch_ms();
                 let filed_ms = match pending {
                     Some((of, at)) if of == n => at,
@@ -320,7 +361,7 @@ struct PhoneMail {
 /// The mail of one phone message. None for a message that cannot be mail (no phone id, no
 /// valid time, no text, or more text than the owner's page takes): the caller logs it and
 /// passes it over, so that it does not hold back the messages after it.
-fn phone_mail(record: &Value) -> Option<PhoneMail> {
+fn phone_mail(record: &Value, has_inline_file: bool) -> Option<PhoneMail> {
     let (id, sent_at, body, subject) = (
         text(record, "msg_id"),
         text(record, "sent_at"),
@@ -329,7 +370,7 @@ fn phone_mail(record: &Value) -> Option<PhoneMail> {
     );
     let sent_ms = parse_rfc3339_millis(&sent_at)?;
     if !is_phone_id(&id)
-        || body.trim().is_empty()
+        || (!has_inline_file && body.trim().is_empty())
         || body.len() > OWNER_MAIL_BYTES
         || subject.len() > OWNER_MAIL_BYTES
     {
@@ -347,4 +388,110 @@ fn phone_mail(record: &Value) -> Option<PhoneMail> {
         subject,
         body,
     })
+}
+
+const IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "gif", "webp", "heic", "heif", "avif"];
+
+struct DecodedInlineFile {
+    name: Option<String>,
+    media_type: Option<String>,
+    bytes: Vec<u8>,
+}
+
+fn decode_inline_file(file: &InlineFileInfo) -> Option<DecodedInlineFile> {
+    let bytes = STANDARD.decode(&file.data).ok()?;
+    if bytes.is_empty()
+        || bytes.len() > MAX_INLINE_FILE_BYTES
+        || file.size != bytes.len() as u64
+        || format!("{:x}", Sha256::digest(&bytes)) != file.blob_id
+    {
+        return None;
+    }
+    Some(DecodedInlineFile {
+        name: file.name.clone(),
+        media_type: file.media_type.clone(),
+        bytes,
+    })
+}
+
+fn markdown_image_name(body: &str) -> Option<&str> {
+    let end = body.find("](/files/")?;
+    let before = &body[..end];
+    let start = before.rfind('[')?;
+    let label = before[start + 1..].trim();
+    (!label.is_empty() && !label.contains('\n') && !label.contains('\r')).then_some(label)
+}
+
+fn extension_for_media_type(media_type: Option<&str>) -> &'static str {
+    match media_type
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "image/png" => "png",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        "image/heic" => "heic",
+        "image/heif" => "heif",
+        "image/avif" => "avif",
+        _ => "jpg",
+    }
+}
+
+fn image_filename(inline_name: Option<&str>, body: &str, media_type: Option<&str>) -> String {
+    let raw = inline_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| markdown_image_name(body))
+        .unwrap_or("photo.jpg");
+    let mut cleaned = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_control() {
+            continue;
+        }
+        if matches!(ch, '/' | '\\' | ':' | '[' | ']' | '(' | ')' | '`') {
+            cleaned.push('-');
+        } else {
+            cleaned.push(ch);
+        }
+    }
+    let trimmed = cleaned.trim().trim_start_matches('.').trim();
+    let (raw_stem, ext) = match trimmed.rsplit_once('.') {
+        Some((stem, candidate))
+            if IMAGE_EXTENSIONS
+                .iter()
+                .any(|known| candidate.eq_ignore_ascii_case(known)) =>
+        {
+            (stem.trim(), candidate.to_ascii_lowercase())
+        }
+        _ => (trimmed, extension_for_media_type(media_type).to_owned()),
+    };
+    let mut stem = if raw_stem.is_empty() {
+        "photo".to_owned()
+    } else {
+        raw_stem.to_owned()
+    };
+    while stem.len() > 180 {
+        stem.pop();
+    }
+    let stem = stem.trim().trim_start_matches('.');
+    let stem = if stem.is_empty() { "photo" } else { stem };
+    format!("{stem}.{ext}")
+}
+
+fn ensure_image_link(mail: &mut PhoneMail, doc: &crate::files::Document) {
+    let target = format!("/files/{}", doc.id());
+    if !mail.body.contains(&target) {
+        let label = doc.name.replace(['[', ']', '(', ')', '\\', '`'], "_");
+        let link = format!("![{label}]({target})");
+        if mail.body.trim().is_empty() {
+            mail.body = link;
+        } else {
+            mail.body = format!("{}\n\n{link}", mail.body.trim_end());
+        }
+    }
+    if mail.subject.trim().is_empty() {
+        mail.subject = mail.body.chars().take(80).collect();
+    }
 }

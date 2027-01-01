@@ -596,3 +596,8 @@ A pinned Codex model that OpenAI has retired no longer stops every Codex turn. W
 
 - Splits the bottom-left sidebar toolbar into two stacked rows: company pages and Bug Report on the upper row, and AI provider status lights beside AI Settings on the lower row.
 - No schema, key layout, stored data format, access grant or dependency changes.
+
+## 0.26.20
+
+- `github_pr` returns the end of the log of each failed check that ran in GitHub Actions (at most three), as `checks.failed_logs`, and the message about a failed check points to it. Before, an agent saw only the name of the failed check.
+- No schema, key layout, stored data format, access grant or dependency changes.

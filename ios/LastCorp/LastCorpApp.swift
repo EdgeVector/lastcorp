@@ -1,5 +1,119 @@
+import ImageIO
+import LastDB
 import LastDBDevices
 import SwiftUI
+import UIKit
+
+/// A photo picked in a conversation composer, downscaled to fit a message record's inline
+/// file attachment and hashed with the deterministic owner file id.
+struct DraftPhoto: Equatable, @unchecked Sendable {
+    var id: String
+    var name: String
+    var mediaType: String
+    var data: Data
+    var preview: UIImage
+
+    var entry: ChatFileEntry {
+        ChatFileEntry(
+            id: id,
+            name: name,
+            agentID: "owner",
+            size: data.count,
+            createdAt: "",
+            date: nil,
+            mediaType: mediaType
+        )
+    }
+
+    var markdownLink: String {
+        "![\(name)](/files/\(id))"
+    }
+
+    static func == (lhs: DraftPhoto, rhs: DraftPhoto) -> Bool {
+        lhs.id == rhs.id && lhs.name == rhs.name && lhs.data == rhs.data
+    }
+
+    nonisolated static func prepare(from rawData: Data, now: Date = Date()) -> DraftPhoto? {
+        guard let sourceImage = decodeBaseImage(from: rawData, maxPixelSize: 1600) else {
+            return nil
+        }
+        guard let jpegData = compressJPEG(sourceImage, maxBytes: FileStore.maxInlineBytes) else {
+            return nil
+        }
+        let name = "photo-" + compactUTCStamp(now) + ".jpg"
+        let id = FileStore.ownerFileID(name: name, bytes: jpegData)
+        let preview = renderScaled(sourceImage, maxDimension: 160) ?? sourceImage
+        return DraftPhoto(
+            id: id,
+            name: name,
+            mediaType: "image/jpeg",
+            data: jpegData,
+            preview: preview
+        )
+    }
+
+    nonisolated private static func decodeBaseImage(from data: Data, maxPixelSize: Int) -> UIImage? {
+        if let source = CGImageSourceCreateWithData(data as CFData, nil) {
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+            ]
+            if let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
+                return UIImage(cgImage: cgImage)
+            }
+        }
+        return UIImage(data: data)
+    }
+
+    nonisolated private static func compressJPEG(_ image: UIImage, maxBytes: Int) -> Data? {
+        let dimensions: [CGFloat] = [1600, 1440, 1280, 1080, 920, 768, 640, 512, 384, 256]
+        let standardQualities: [CGFloat] = [0.78, 0.66, 0.54, 0.42]
+        let fallbackQualities: [CGFloat] = [0.78, 0.66, 0.54, 0.42, 0.30, 0.20, 0.10]
+
+        for (index, maxDimension) in dimensions.enumerated() {
+            guard let scaled = renderScaled(image, maxDimension: maxDimension) else { continue }
+            let qualities = index == dimensions.count - 1 ? fallbackQualities : standardQualities
+            for quality in qualities {
+                if let data = scaled.jpegData(compressionQuality: quality),
+                   !data.isEmpty, data.count <= maxBytes {
+                    return data
+                }
+            }
+        }
+        return nil
+    }
+
+    nonisolated private static func renderScaled(_ image: UIImage, maxDimension: CGFloat) -> UIImage? {
+        let pixelWidth = image.size.width * image.scale
+        let pixelHeight = image.size.height * image.scale
+        let longest = max(pixelWidth, pixelHeight)
+        guard longest > 0 else { return nil }
+        let ratio = min(1, maxDimension / longest)
+        let targetSize = CGSize(
+            width: max(1, (pixelWidth * ratio).rounded()),
+            height: max(1, (pixelHeight * ratio).rounded())
+        )
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        return UIGraphicsImageRenderer(size: targetSize, format: format).image { context in
+            UIColor.black.setFill()
+            context.fill(CGRect(origin: .zero, size: targetSize))
+            image.draw(in: CGRect(origin: .zero, size: targetSize))
+        }
+    }
+
+    nonisolated private static func compactUTCStamp(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "yyyyMMdd-HHmmss"
+        return formatter.string(from: date)
+    }
+}
 
 @main
 struct LastCorpApp: App {
@@ -59,6 +173,8 @@ final class AppModel: ObservableObject {
     @Published private(set) var boardState: BoardSnapshotState = .unavailable
     /// The files the agents created, as the index lists them.
     @Published private(set) var files = FileIndex()
+    /// Incremented as chat and file sync reads complete so unloaded inline previews retry.
+    @Published private(set) var syncRevision = 0
     /// Agent id -> the messages of the conversation that is open or was open.
     @Published var conversations: [String: [ChatMessage]] = [:]
     /// Agent id -> the latest successful load of the conversation while it was open.
@@ -67,6 +183,8 @@ final class AppModel: ObservableObject {
     @Published var shown: [String: Int] = [:]
     /// Agent id -> the text in the composer.
     @Published var drafts: [String: String] = [:]
+    /// Agent id -> a picked photo waiting in the composer.
+    @Published var photoDrafts: [String: DraftPhoto] = [:]
     /// The agents a message is being written to.
     @Published private(set) var sending: Set<String> = []
     /// Agent id -> why the last send did not go through.
@@ -111,7 +229,7 @@ final class AppModel: ObservableObject {
     private var reloadOwed = false
     private var accessMissingSince: Date?
     /// Agent id -> a message that was written while its thread record was not.
-    private var stranded: [String: (n: Int, text: String, composer: Bool)] = [:]
+    private var stranded: [String: (n: Int, text: String, photoID: String?, composer: Bool)] = [:]
     /// File id -> the fetch of it that is running.
     private var fileFetches: [String: Task<URL, Error>] = [:]
 
@@ -335,10 +453,12 @@ final class AppModel: ObservableObject {
         conversations = [:]
         shown = [:]
         drafts = [:]
+        photoDrafts = [:]
         sending = []
         sendErrors = [:]
         stranded = [:]
         files = FileIndex()
+        syncRevision = 0
         fileFetches = [:]
         FileCache.removeAll()
         openAgent = nil
@@ -647,8 +767,13 @@ final class AppModel: ObservableObject {
             where (read.thread(agentID)?.sides[side]?.count ?? 0) >= left.n {
                 stranded[agentID] = nil
                 sendErrors[agentID] = nil
-                if left.composer && drafts[agentID] == left.text {
-                    drafts[agentID] = ""
+                if left.composer {
+                    if drafts[agentID] == left.text {
+                        drafts[agentID] = ""
+                    }
+                    if let photoID = left.photoID, photoDrafts[agentID]?.id == photoID {
+                        photoDrafts[agentID] = nil
+                    }
                 }
             }
             if read != chat { chat = read }
@@ -674,6 +799,8 @@ final class AppModel: ObservableObject {
         if let openAgent, !(await loadConversation(openAgent)) {
             reloadOwed = true
         }
+        guard self.database == database else { return }
+        syncRevision += 1
     }
 
     /// Select a board and read it immediately. Sync turns refresh the selected board.
@@ -835,11 +962,16 @@ final class AppModel: ObservableObject {
         case uncertain(String)
     }
 
+    func clearSendError(for agentID: String) {
+        sendErrors[agentID] = nil
+    }
+
     /// Send the composer through the same path used by report messages.
     func send(to agentID: String) async {
         let text = drafts[agentID] ?? ""
-        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        _ = await sendMessage(text, to: agentID, fromComposer: true)
+        let photo = photoDrafts[agentID]
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || photo != nil else { return }
+        _ = await sendMessage(text, photo: photo, to: agentID, fromComposer: true)
     }
 
     func sendReportMessage(_ text: String) async -> MessageSendResult {
@@ -850,16 +982,37 @@ final class AppModel: ObservableObject {
         return await sendMessage(text, to: recipient, fromComposer: false)
     }
 
-    private func sendMessage(_ text: String, to agentID: String, fromComposer: Bool) async -> MessageSendResult {
+    private func sendMessage(
+        _ text: String,
+        photo: DraftPhoto? = nil,
+        to agentID: String,
+        fromComposer: Bool
+    ) async -> MessageSendResult {
         guard let database else { return .failed("Chat is unavailable. Your report is still here.") }
         guard !sending.contains(agentID) else { return .failed("A message is already being sent to this conversation. Try again shortly.") }
         sending.insert(agentID)
         defer { sending.remove(agentID) }
         sendErrors[agentID] = nil
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let messageBody: String
+        let inlineFile: AttachedBytes?
+        if let photo {
+            _ = try? FileCache.write(photo.data, for: photo.entry)
+            messageBody = trimmed.isEmpty ? photo.markdownLink : (trimmed + "\n\n" + photo.markdownLink)
+            inlineFile = AttachedBytes(name: photo.name, mediaType: photo.mediaType, bytes: photo.data)
+        } else {
+            messageBody = text
+            inlineFile = nil
+        }
         let result: MessageSendResult
         do {
             let outcome = try await ChatStore.send(
-                session: session, database: database, agentID: agentID, phoneSide: side, body: text
+                session: session,
+                database: database,
+                agentID: agentID,
+                phoneSide: side,
+                body: messageBody,
+                inlineFile: inlineFile
             )
             guard self.database == database else {
                 return .uncertain("The connection changed while sending. The message may still be delivered later, even if you discard the draft. Check chat before sending again.")
@@ -867,12 +1020,17 @@ final class AppModel: ObservableObject {
             switch outcome {
             case .sent:
                 stranded[agentID] = nil
-                if fromComposer && drafts[agentID] == text {
-                    drafts[agentID] = ""
+                if fromComposer {
+                    if drafts[agentID] == text {
+                        drafts[agentID] = ""
+                    }
+                    if let photo, photoDrafts[agentID]?.id == photo.id {
+                        photoDrafts[agentID] = nil
+                    }
                 }
                 result = .sent
             case .stranded(let n, let problem):
-                stranded[agentID] = (n, text, fromComposer)
+                stranded[agentID] = (n, text, photo?.id, fromComposer)
                 sendErrors[agentID] = problem
                 result = .uncertain("The message may have been written, but sending did not finish: \(problem). It may still be delivered later, even if you discard the draft. Check chat before sending again.")
             }

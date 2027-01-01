@@ -44,7 +44,7 @@ enum FileKind: Equatable {
             self = .html
         } else if type == "application/pdf" || ext == "pdf" {
             self = .pdf
-        } else if type.hasPrefix("image/") {
+        } else if type.hasPrefix("image/") || Self.imageExtensions.contains(ext) {
             self = .image
         } else if type == "application/json" || ext == "json" {
             self = .json
@@ -63,6 +63,23 @@ enum FileKind: Equatable {
         "c", "cpp", "css", "go", "h", "java", "js", "jsonl", "log", "py", "rb", "rs", "sh",
         "sql", "swift", "toml", "ts", "tsx", "jsx", "xml", "yaml", "yml",
     ]
+
+    static let imageExtensions: Set<String> = [
+        "png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "avif",
+    ]
+
+    static func imageMediaType(forName name: String) -> String? {
+        switch (name as NSString).pathExtension.lowercased() {
+        case "png": return "image/png"
+        case "jpg", "jpeg": return "image/jpeg"
+        case "gif": return "image/gif"
+        case "webp": return "image/webp"
+        case "heic": return "image/heic"
+        case "heif": return "image/heif"
+        case "avif": return "image/avif"
+        default: return nil
+        }
+    }
 
     var badge: String {
         switch self {
@@ -95,9 +112,13 @@ struct FileIndex: Equatable {
     var total = 0
 
     /// The listed files a message names, in the order it names them. A reference is the 64
-    /// hex characters of an id, with or without `lastcorp-file:` before it.
+    /// hex characters of an id, with or without `lastcorp-file:` before it. Markdown image
+    /// links (`![name](/files/<id>)`, or `[name](/files/<id>)` with an image extension) also
+    /// resolve before the file index has arrived on the phone.
     func references(in text: String) -> [ChatFileEntry] {
-        guard !entries.isEmpty, text.utf8.count >= 64 else { return [] }
+        guard text.utf8.count >= 64 else { return [] }
+        let links = Self.markdownFileLinks(in: text)
+        guard !entries.isEmpty || !links.isEmpty else { return [] }
         var found: [ChatFileEntry] = []
         var seen = Set<String>()
         var run = ""
@@ -105,9 +126,26 @@ struct FileIndex: Equatable {
             defer { run = "" }
             guard run.utf8.count == 64 else { return }
             let id = run.lowercased()
-            guard !seen.contains(id), let entry = entries.first(where: { $0.id == id }) else { return }
-            seen.insert(id)
-            found.append(entry)
+            guard !seen.contains(id) else { return }
+            if let entry = entries.first(where: { $0.id == id }) {
+                seen.insert(id)
+                found.append(entry)
+            } else if let link = links.first(where: { $0.id == id }), link.isImage {
+                let trimmed = link.label.trimmingCharacters(in: .whitespacesAndNewlines)
+                let name = trimmed.isEmpty ? "photo.jpg" : trimmed
+                let mediaType = FileKind.imageMediaType(forName: name) ?? "image/jpeg"
+                let size = FileCache.cachedSize(id: id, name: name, mediaType: mediaType) ?? 0
+                seen.insert(id)
+                found.append(ChatFileEntry(
+                    id: id,
+                    name: name,
+                    agentID: "",
+                    size: size,
+                    createdAt: "",
+                    date: nil,
+                    mediaType: mediaType
+                ))
+            }
         }
         for character in text {
             if character.isASCII && character.isHexDigit {
@@ -118,6 +156,232 @@ struct FileIndex: Equatable {
         }
         close()
         return found
+    }
+
+    /// Removes standalone or trailing Markdown `/files/<64-hex>` image tags that are already
+    /// shown as inline photo previews or chips under the message bubble.
+    static func cleanedMessageBody(_ text: String, files: [ChatFileEntry]) -> String {
+        let imageIDs = Set(files.filter { $0.kind == .image }.map(\.id))
+        guard !imageIDs.isEmpty, text.contains("/files/") else { return text }
+
+        let rawLines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        var keptLines: [String] = []
+        keptLines.reserveCapacity(rawLines.count)
+
+        for line in rawLines {
+            let imageLinks = markdownFileLinks(in: line).filter {
+                $0.isImageSyntax || imageIDs.contains($0.id)
+            }
+            if imageLinks.isEmpty {
+                keptLines.append(line)
+                continue
+            }
+
+            if sliceOutside(links: imageLinks, in: line).allSatisfy(\.isWhitespace) {
+                continue
+            }
+
+            let bangLinks = imageLinks.filter(\.isImageSyntax)
+            if bangLinks.isEmpty {
+                keptLines.append(line)
+                continue
+            }
+
+            var removed = Set<Int>()
+            var trailingBound = line.endIndex
+            for index in bangLinks.indices.reversed() {
+                let link = bangLinks[index]
+                if line[link.range.upperBound..<trailingBound].allSatisfy(\.isWhitespace) {
+                    removed.insert(index)
+                    trailingBound = link.range.lowerBound
+                } else {
+                    break
+                }
+            }
+            var leadingBound = line.startIndex
+            for index in bangLinks.indices where !removed.contains(index) {
+                let link = bangLinks[index]
+                if line[leadingBound..<link.range.lowerBound].allSatisfy(\.isWhitespace) {
+                    removed.insert(index)
+                    leadingBound = link.range.upperBound
+                } else {
+                    break
+                }
+            }
+
+            var rebuilt = ""
+            var cursor = line.startIndex
+            for (index, link) in bangLinks.enumerated() {
+                rebuilt.append(contentsOf: line[cursor..<link.range.lowerBound])
+                if !removed.contains(index) {
+                    rebuilt.append(link.label.trimmingCharacters(in: .whitespacesAndNewlines))
+                }
+                cursor = link.range.upperBound
+            }
+            rebuilt.append(contentsOf: line[cursor..<line.endIndex])
+            if removed.contains(bangLinks.count - 1) {
+                while rebuilt.last?.isWhitespace == true {
+                    rebuilt.removeLast()
+                }
+            }
+            if removed.contains(0) {
+                while rebuilt.first?.isWhitespace == true {
+                    rebuilt.removeFirst()
+                }
+            }
+            keptLines.append(rebuilt)
+        }
+
+        while let first = keptLines.first, first.allSatisfy(\.isWhitespace) {
+            keptLines.removeFirst()
+        }
+        while let last = keptLines.last, last.allSatisfy(\.isWhitespace) {
+            keptLines.removeLast()
+        }
+        var collapsed: [String] = []
+        var previousBlank = false
+        for line in keptLines {
+            let blank = line.allSatisfy(\.isWhitespace)
+            if blank && previousBlank { continue }
+            collapsed.append(blank ? "" : line)
+            previousBlank = blank
+        }
+        return collapsed.joined(separator: "\n")
+    }
+
+    /// Formats a 140-character thread `last_preview` so Markdown `/files/` image links show
+    /// cleanly in the conversation list instead of raw 64-hex paths.
+    static func previewText(_ text: String) -> String {
+        guard text.contains("](/files/") else { return text }
+        let links = markdownFileLinks(in: text).filter(\.isImage)
+        let imageEntries: [ChatFileEntry] = links.map { link in
+            let label = link.label.trimmingCharacters(in: .whitespacesAndNewlines)
+            let name = label.isEmpty ? "photo.jpg" : label
+            return ChatFileEntry(
+                id: link.id,
+                name: name,
+                agentID: "",
+                size: 0,
+                createdAt: "",
+                date: nil,
+                mediaType: FileKind.imageMediaType(forName: name) ?? "image/jpeg"
+            )
+        }
+        var working = imageEntries.isEmpty ? text : cleanedMessageBody(text, files: imageEntries)
+        var truncatedLabel: String?
+        if let bangRange = working.range(of: "![", options: .backwards),
+           let marker = working.range(of: "](/files/", range: bangRange.upperBound..<working.endIndex),
+           !working[bangRange.upperBound..<marker.lowerBound].contains("\n") {
+            let suffix = working[marker.upperBound...]
+            if suffix.allSatisfy({ $0.isASCII && $0.isHexDigit }) {
+                let rawLabel = working[bangRange.upperBound..<marker.lowerBound]
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                truncatedLabel = rawLabel.isEmpty ? "photo.jpg" : rawLabel
+                working = String(working[..<bangRange.lowerBound])
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        if !working.isEmpty {
+            return working
+        }
+        if let name = imageEntries.first?.name ?? truncatedLabel {
+            return "Photo · " + name
+        }
+        return text
+    }
+
+    private struct MarkdownFileLink {
+        var range: Range<String.Index>
+        var isImageSyntax: Bool
+        var label: String
+        var id: String
+
+        var isImage: Bool {
+            isImageSyntax || FileKind.imageMediaType(forName: label) != nil
+        }
+    }
+
+    private static func sliceOutside(links: [MarkdownFileLink], in text: String) -> String {
+        var out = ""
+        var cursor = text.startIndex
+        for link in links {
+            out.append(contentsOf: text[cursor..<link.range.lowerBound])
+            cursor = link.range.upperBound
+        }
+        out.append(contentsOf: text[cursor..<text.endIndex])
+        return out
+    }
+
+    private static func markdownFileLinks(in text: String) -> [MarkdownFileLink] {
+        guard text.utf8.count >= 74, text.contains("/files/") else { return [] }
+        var found: [MarkdownFileLink] = []
+        var cursor = text.startIndex
+        while cursor < text.endIndex {
+            let ch = text[cursor]
+            if ch == "!" {
+                let next = text.index(after: cursor)
+                if next < text.endIndex, text[next] == "[",
+                   let match = parseMarkdownFileLink(
+                       in: text, from: cursor, openBracket: next, isImageSyntax: true
+                   ) {
+                    found.append(match)
+                    cursor = match.range.upperBound
+                    continue
+                }
+            } else if ch == "[",
+                      let match = parseMarkdownFileLink(
+                          in: text, from: cursor, openBracket: cursor, isImageSyntax: false
+                      ) {
+                found.append(match)
+                cursor = match.range.upperBound
+                continue
+            }
+            cursor = text.index(after: cursor)
+        }
+        return found
+    }
+
+    private static func parseMarkdownFileLink(
+        in text: String,
+        from start: String.Index,
+        openBracket: String.Index,
+        isImageSyntax: Bool
+    ) -> MarkdownFileLink? {
+        var scan = text.index(after: openBracket)
+        var closeBracket: String.Index?
+        while scan < text.endIndex {
+            let ch = text[scan]
+            if ch == "\n" || ch == "\r" || ch == "[" {
+                return nil
+            }
+            if ch == "]" {
+                closeBracket = scan
+                break
+            }
+            scan = text.index(after: scan)
+        }
+        guard let closeBracket else { return nil }
+        let openParen = text.index(after: closeBracket)
+        guard openParen < text.endIndex, text[openParen] == "(" else { return nil }
+        let targetStart = text.index(after: openParen)
+        guard text[targetStart...].hasPrefix("/files/") else { return nil }
+        let idStart = text.index(targetStart, offsetBy: 7)
+        var idEnd = idStart
+        var digits = 0
+        while digits < 64, idEnd < text.endIndex, text[idEnd].isASCII, text[idEnd].isHexDigit {
+            idEnd = text.index(after: idEnd)
+            digits += 1
+        }
+        guard digits == 64, idEnd < text.endIndex, text[idEnd] == ")" else { return nil }
+        let id = String(text[idStart..<idEnd]).lowercased()
+        guard FileStore.isFileID(id) else { return nil }
+        let label = String(text[text.index(after: openBracket)..<closeBracket])
+        return MarkdownFileLink(
+            range: start..<text.index(after: idEnd),
+            isImageSyntax: isImageSyntax,
+            label: label,
+            id: id
+        )
     }
 }
 
@@ -215,6 +479,22 @@ enum FileStore {
         }
     }
 
+    /// Maximum byte length of an inline file attached to a record (`MAX_INLINE_FILE_BYTES`).
+    static let maxInlineBytes = 64 * 1024
+
+    /// The deterministic company file id (`Document::id` in `src/files/mod.rs`) for a file
+    /// saved under `"owner"`.
+    static func ownerFileID(name: String, bytes: Data) -> String {
+        let contentDigest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+        var hasher = SHA256()
+        hasher.update(data: Data("owner".utf8))
+        hasher.update(data: Data([0]))
+        hasher.update(data: Data(name.utf8))
+        hasher.update(data: Data([0]))
+        hasher.update(data: Data(contentDigest.utf8))
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
     static func isFileID(_ id: String) -> Bool {
         id.utf8.count == 64 && id.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
     }
@@ -250,13 +530,51 @@ enum FileCache {
             .appendingPathComponent(safeName(entry.name, mediaType: entry.mediaType), isDirectory: false)
     }
 
-    /// The cached copy, when it is there with the listed size.
+    private static func existingFile(in directory: URL) -> (url: URL, size: Int)? {
+        guard let items = try? FileManager.default.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) else { return nil }
+        for url in items {
+            if let values = try? url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
+               values.isRegularFile == true,
+               let size = values.fileSize, size > 0 {
+                return (url, size)
+            }
+        }
+        return nil
+    }
+
+    static func cachedSize(id: String, name: String, mediaType: String) -> Int? {
+        guard FileStore.isFileID(id), let root = try? root() else { return nil }
+        let dir = root.appendingPathComponent(id, isDirectory: true)
+        let preferred = dir.appendingPathComponent(safeName(name, mediaType: mediaType), isDirectory: false)
+        if let values = try? preferred.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
+           values.isRegularFile == true,
+           let size = values.fileSize, size > 0 {
+            return size
+        }
+        return existingFile(in: dir)?.size
+    }
+
+    /// The cached copy, when it is there with the listed size, or any non-empty cached copy
+    /// under the immutable id when its index entry has not arrived yet.
     static func cached(_ entry: ChatFileEntry) -> URL? {
-        guard let url = try? location(for: entry),
-              let values = try? url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
-              values.isRegularFile == true, values.fileSize == entry.size
-        else { return nil }
-        return url
+        if let url = try? location(for: entry),
+           let values = try? url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
+           values.isRegularFile == true,
+           let size = values.fileSize,
+           entry.size > 0 ? size == entry.size : (entry.createdAt.isEmpty ? size > 0 : size == 0) {
+            return url
+        }
+        if entry.size == 0, entry.createdAt.isEmpty,
+           FileStore.isFileID(entry.id),
+           let dir = try? root().appendingPathComponent(entry.id, isDirectory: true),
+           let found = existingFile(in: dir) {
+            return found.url
+        }
+        return nil
     }
 
     static func write(_ data: Data, for entry: ChatFileEntry) throws -> URL {
