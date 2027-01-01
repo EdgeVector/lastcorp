@@ -188,7 +188,7 @@ fn ftyp_image_media_type(
     };
     if end >= 16 {
         let mut saw_heic = false;
-        for brand in data[16..end].chunks_exact(4) {
+        for brand in data[16..end].as_chunks::<4>().0 {
             if matches!(brand, b"avif" | b"avis" | b"avio") {
                 return Some("image/avif");
             }
