@@ -682,6 +682,13 @@ fn has_health_backoff(status: &str) -> bool {
     matches!(status, "exhausted" | "rate_limited" | "transient_errors")
 }
 
+fn has_active_provider_fence(rec: &Value, now: &str) -> bool {
+    !matches!(
+        provider_health_readiness(rec, now),
+        OperationalReadiness::Ready
+    )
+}
+
 fn provider_health_readiness(provider: &Value, now: &str) -> OperationalReadiness {
     let status = provider["credit_status"].as_str().unwrap_or("auth_ready");
     let status_label = truncate_clean(status, 80);
@@ -1740,14 +1747,17 @@ impl AgentRouter {
             if !cd.is_empty()
                 && parse_rfc3339_secs(&cd).is_some()
                 && cd.as_str() <= now.as_str()
-                && has_health_backoff(&status)
+                && (has_health_backoff(&status)
+                    || matches!(status.as_str(), "auth_ready" | "has_credits"))
             {
-                obj["credit_status"] = json!("auth_ready");
+                if has_health_backoff(&status) {
+                    obj["credit_status"] = json!("auth_ready");
+                    obj["remaining_note"] = json!(preserve_manual_disabled_tag(
+                        &obj,
+                        "Cooldown elapsed · ready to retry"
+                    ));
+                }
                 obj["cooldown_until"] = json!("");
-                obj["remaining_note"] = json!(preserve_manual_disabled_tag(
-                    &obj,
-                    "Cooldown elapsed · ready to retry"
-                ));
             }
             if should_auto_enable_agy(&obj, agy_installed) {
                 if let Ok((healed, _)) = self
@@ -1913,11 +1923,17 @@ impl AgentRouter {
             });
         };
 
-        let fast_model = effective_model(provider_id, "fast", &cur.record).await;
+        let now_before = now_rfc3339();
+        let probe_tier = if has_active_provider_fence(&cur.record, &now_before) {
+            "normal"
+        } else {
+            "fast"
+        };
+        let probe_model = effective_model(provider_id, probe_tier, &cur.record).await;
         let prompt = "Reply with the exact single word READY and nothing else.";
 
         let t0 = Instant::now();
-        let exec_res = invoke_provider_cli(provider_id, &fast_model, prompt, 35_000).await;
+        let exec_res = invoke_provider_cli(provider_id, &probe_model, prompt, 35_000).await;
         let elapsed_ms = t0.elapsed().as_millis() as u64;
 
         let updated = match exec_res {
@@ -1927,20 +1943,21 @@ impl AgentRouter {
                     elapsed_ms,
                     &format!(
                         "Live credit probe OK via `{}` ({}ms)",
-                        fast_model, elapsed_ms
+                        probe_model, elapsed_ms
                     ),
+                    Some(&cur.revision),
                 )
                 .await?;
                 self.write_route_log(
                     "ROUTER_PROBE",
-                    "fast",
+                    probe_tier,
                     provider_id,
-                    &fast_model,
+                    &probe_model,
                     "ok",
                     elapsed_ms,
                     &[json!({
                         "provider": provider_id,
-                        "model": fast_model,
+                        "model": probe_model,
                         "outcome": "ok",
                         "latency_ms": elapsed_ms,
                     })],
@@ -1960,14 +1977,14 @@ impl AgentRouter {
                     .await?;
                 self.write_route_log(
                     "ROUTER_PROBE",
-                    "fast",
+                    probe_tier,
                     provider_id,
-                    &fast_model,
+                    &probe_model,
                     "probe_failed",
                     elapsed_ms,
                     &[json!({
                         "provider": provider_id,
-                        "model": fast_model,
+                        "model": probe_model,
                         "outcome": failure_kind_tag(&fail),
                         "reason": err_summary,
                         "latency_ms": elapsed_ms,
@@ -2282,7 +2299,12 @@ impl AgentRouter {
         }
         if outcome == "ok" {
             let _ = self
-                .record_provider_success(provider_id, elapsed_ms, "Operational turn completed")
+                .record_provider_success(
+                    provider_id,
+                    elapsed_ms,
+                    "Operational turn completed",
+                    None,
+                )
                 .await;
         }
         Ok(RouteResult {
@@ -2302,6 +2324,7 @@ impl AgentRouter {
         provider_id: &str,
         latency_ms: u64,
         note: &str,
+        probe_heal_revision: Option<&str>,
     ) -> Result<(), LastDbError> {
         let now = now_rfc3339();
         self.db
@@ -2311,17 +2334,27 @@ impl AgentRouter {
                     .unwrap_or_else(|| json!({}));
                 let total = parse_u64_field(&rec, "total_calls") + 1;
                 let succ = parse_u64_field(&rec, "success_calls") + 1;
-                rec["credit_status"] = json!("has_credits");
-                rec["cooldown_until"] = json!("");
-                rec["last_error"] = json!("");
-                if provider_id == "agy" && !is_manually_disabled(&rec) {
-                    rec["enabled"] = json!("true");
+                let active_fence = has_active_provider_fence(&rec, &now);
+                let allow_clear_fence = probe_heal_revision.is_some_and(|expected_rev| {
+                    existing.is_none_or(|e| e.revision == expected_rev)
+                        && !matches!(
+                            rec["credit_status"].as_str().unwrap_or(""),
+                            "disabled" | "missing_binary"
+                        )
+                });
+                if !active_fence || allow_clear_fence {
+                    rec["credit_status"] = json!("has_credits");
+                    rec["cooldown_until"] = json!("");
+                    rec["last_error"] = json!("");
+                    if provider_id == "agy" && !is_manually_disabled(&rec) {
+                        rec["enabled"] = json!("true");
+                    }
+                    rec["remaining_note"] = json!(preserve_manual_disabled_tag(&rec, note));
+                    rec["last_checked_at"] = json!(now);
                 }
-                rec["remaining_note"] = json!(preserve_manual_disabled_tag(&rec, note));
                 rec["total_calls"] = json!(total.to_string());
                 rec["success_calls"] = json!(succ.to_string());
                 rec["last_latency_ms"] = json!(latency_ms.to_string());
-                rec["last_checked_at"] = json!(now);
                 rec
             })
             .await?;
@@ -2374,36 +2407,55 @@ impl AgentRouter {
                 let fails = parse_u64_field(&rec, "failover_count") + 1;
                 let status = rec["credit_status"].as_str().unwrap_or("");
                 let previous_cooldown = rec["cooldown_until"].as_str().unwrap_or("");
-                // A concurrent transient observation must not erase an actual
-                // authentication or quota fence established by another call.
-                let preserve_fence = matches!(fail, CallFailureKind::Transient(_))
-                    && (matches!(status, "auth_error" | "missing_binary" | "disabled")
-                        || (matches!(status, "exhausted" | "rate_limited")
-                            && (parse_rfc3339_secs(previous_cooldown).is_none()
-                                || previous_cooldown > now.as_str())));
+                let previous_cooldown_valid_future = parse_rfc3339_secs(previous_cooldown)
+                    .is_some()
+                    && previous_cooldown > now.as_str();
+                let unexpired_previous_backoff = has_health_backoff(status)
+                    && (previous_cooldown.is_empty()
+                        || parse_rfc3339_secs(previous_cooldown).is_none()
+                        || previous_cooldown > now.as_str());
+                // A concurrent failure must not erase manual/binary fences or downgrade
+                // a stronger authentication or unexpired quota/rate-limit fence.
+                let preserve_fence = matches!(status, "disabled" | "missing_binary")
+                    || match fail {
+                        CallFailureKind::Transient(_) => {
+                            status == "auth_error"
+                                || (unexpired_previous_backoff
+                                    && matches!(status, "exhausted" | "rate_limited"))
+                        }
+                        CallFailureKind::RateLimited(_) => {
+                            status == "auth_error"
+                                || (unexpired_previous_backoff && status == "exhausted")
+                        }
+                        CallFailureKind::Exhausted(_) | CallFailureKind::AuthError(_) => false,
+                    };
                 if !preserve_fence {
+                    let mut next_cooldown = quota
+                        .as_deref()
+                        .and_then(|q| agy_spent_limit(&rec, q, &now))
+                        .map(|spent| spent.resets_at.clone())
+                        .unwrap_or_else(|| cooldown.clone());
+                    if previous_cooldown_valid_future
+                        && (next_cooldown.is_empty() || previous_cooldown > next_cooldown.as_str())
+                    {
+                        next_cooldown = previous_cooldown.to_string();
+                    }
                     rec["credit_status"] = json!(new_status);
-                    rec["cooldown_until"] = json!(cooldown);
+                    rec["cooldown_until"] = json!(next_cooldown);
                     rec["last_error"] = json!(summary);
                     rec["remaining_note"] = json!(preserve_manual_disabled_tag(&rec, &summary));
-                }
-                if let Some(spent) = quota
-                    .as_deref()
-                    .and_then(|quota| agy_spent_limit(&rec, quota, &now))
-                {
-                    rec["cooldown_until"] = json!(spent.resets_at);
+                    rec["last_checked_at"] = json!(now);
                 }
                 rec["total_calls"] = json!(total.to_string());
                 rec["failover_count"] = json!(fails.to_string());
                 rec["last_latency_ms"] = json!(latency_ms.to_string());
-                rec["last_checked_at"] = json!(now);
                 rec
             })
             .await?;
         self.invalidate_lights();
 
         // Use the winning conditional write's returned record, not a fresh
-        // read: another model's success may immediately clear its cooldown.
+        // read: concurrent calls or an explicit probe may update the record meanwhile.
         let readiness = provider_readiness(&stored.record, &now);
         Ok((summary, readiness))
     }
