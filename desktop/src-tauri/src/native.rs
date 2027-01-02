@@ -36,7 +36,7 @@ const OPEN_INBOX: &str = "document.getElementById('inboxBtn')?.click()";
 const OPEN_SETTINGS: &str =
     "(b => b ? b.click() : location.assign('/settings'))(document.getElementById('settingsBtn'))";
 
-/// Load the page again, unless the owner has text there that is not sent or a send still runs.
+/// Load the page again, unless the owner has text or an unsent photo there, or a send still runs.
 /// The names are those of `src/ui.html`; a page without one of them has nothing of that kind.
 const RELOAD: &str = r#"(() => {
   const maps = [
@@ -48,10 +48,11 @@ const RELOAD: &str = r#"(() => {
     // An emptied charter is an edit too. The draft goes when the charter is saved.
     charter = drafts.charter !== undefined;
   } catch { /* no drafts on this page */ }
-  const typed = [...document.querySelectorAll('textarea, input:not([type=checkbox]):not([type=radio])')]
+  const typed = [...document.querySelectorAll('textarea, input:not([type=checkbox]):not([type=radio]):not([type=file])')]
     .some((field) => field.id !== 'charter' && field.value !== field.defaultValue && field.value.trim());
   const kept = texts.concat(maps.map((state) => state?.text)).some((text) => text?.trim());
-  if (!charter && !typed && !kept && !maps.some((state) => state?.sending)) location.reload();
+  const busy = maps.some((state) => state?.sending || state?.uploading || state?.attachments?.length);
+  if (!charter && !typed && !kept && !busy) location.reload();
 })()"#;
 /// The server's page is compared with the window's once in this many reads of the company.
 const COMPARE: u32 = 3;
@@ -158,6 +159,7 @@ fn make_window(app: &AppHandle) -> tauri::Result<()> {
     app.manage(Loaded::default());
     for config in &app.config().app.windows {
         WebviewWindowBuilder::from_config(app, config)?
+            .disable_drag_drop_handler()
             .on_page_load(|window, payload| {
                 if payload.event() == PageLoadEvent::Finished {
                     page_loaded(window.app_handle(), payload.url());

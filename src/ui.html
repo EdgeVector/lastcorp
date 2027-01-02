@@ -145,6 +145,11 @@
   .fileLink { font-weight:600; overflow-wrap:anywhere; color:var(--lime); }
   .fileSave { font-size:12.5px; color:var(--muted); }
   .fileLink:hover, .fileSave:hover { color:var(--lime); text-decoration:underline; }
+  .inlinePhoto { display:inline-flex; flex-direction:column; gap:5px; margin:6px 0; max-width:min(100%, 360px); vertical-align:top; }
+  .photoThumb { display:block; line-height:0; }
+  .photoThumb[hidden] { display:none; }
+  .photoThumb img { display:block; max-width:100%; max-height:260px; width:auto; height:auto; border-radius:10px; border:1px solid var(--line); background:rgba(0, 0, 0, 0.2); object-fit:contain; }
+  .photoMeta { font-size:12.5px; line-height:1.35; }
   #fileReader { position:fixed; inset:0; z-index:10; display:grid; place-items:center; padding:24px; background:rgba(8, 10, 14, 0.72); backdrop-filter:blur(4px); }
   #fileReader[hidden] { display:none; }
   #fileReaderPanel { width:min(800px, 100%); max-height:min(84vh, 900px); display:flex; flex-direction:column; background:var(--card); border:1px solid var(--line); border-radius:14px; box-shadow:0 24px 64px rgba(0, 0, 0, 0.55); }
@@ -245,6 +250,37 @@
   #write textarea { flex:1; min-width:0; min-height:44px; resize:none; border-radius:14px; padding:11px 16px; background:var(--card); border:1px solid var(--line); box-shadow:0 8px 24px rgba(0, 0, 0, 0.24); }
   #write .err { flex-basis:100%; }
   #write .err:empty { display:none; }
+  .attachBtn { display:inline-flex; align-items:center; justify-content:center; gap:6px; color:var(--muted); background:var(--card); border:1px solid var(--line); }
+  .attachBtn:hover:not(:disabled) { background:var(--wash); border-color:#424c62; color:var(--ink); }
+  .attachBtn:disabled { opacity:.5; cursor:default; transform:none; }
+  .attachBtn:focus-visible { outline:2px solid var(--lime); outline-offset:2px; }
+  .attachBtn svg { width:18px; height:18px; fill:none; stroke:currentColor; stroke-width:1.75; stroke-linecap:round; stroke-linejoin:round; flex:none; }
+  #write .attachBtn { width:42px; height:42px; padding:0; border-radius:50%; display:grid; place-items:center; flex:none; box-shadow:0 8px 24px rgba(0, 0, 0, 0.24); }
+  .attachBtn.compact { padding:5px 11px; font-size:12.5px; border-radius:8px; background:var(--wash); color:var(--ink); }
+  .attachBtn.compact svg { width:15px; height:15px; }
+  .attStrip { flex-basis:100%; display:flex; flex-wrap:wrap; gap:8px; margin:0; }
+  .attStrip[hidden] { display:none; }
+  .reply .attStrip, .boardReply .attStrip { margin:6px 0 8px; }
+  .attCard { display:inline-flex; align-items:center; gap:9px; max-width:min(100%, 260px); padding:5px 8px 5px 5px; border-radius:10px; background:var(--card); border:1px solid var(--line); box-shadow:0 4px 14px rgba(0, 0, 0, 0.2); }
+  .reply .attCard, .boardReply .attCard { background:var(--bg); }
+  .attCard.isErr { border-color:rgba(244, 93, 117, 0.45); background:rgba(244, 93, 117, 0.08); }
+  .attThumb { width:40px; height:40px; border-radius:7px; overflow:hidden; background:var(--wash); border:1px solid var(--line-subtle); display:grid; place-items:center; flex:none; color:var(--muted); }
+  .attThumb img { width:100%; height:100%; object-fit:cover; display:block; }
+  .attThumb img[hidden] { display:none; }
+  .attThumb svg { width:18px; height:18px; fill:none; stroke:currentColor; stroke-width:1.7; stroke-linecap:round; stroke-linejoin:round; display:none; }
+  .attThumb.fallback svg { display:block; }
+  .attInfo { min-width:0; flex:1; display:flex; flex-direction:column; gap:1px; }
+  .attName { font-size:12.5px; font-weight:600; color:var(--ink); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .attStatus { font-size:11px; color:var(--muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .attStatus.uploading { color:var(--lime); font-weight:600; }
+  .attStatus.err { color:var(--pink); font-weight:600; }
+  .attRemove { width:24px; height:24px; padding:0; border:0; border-radius:6px; background:transparent; color:var(--muted); display:grid; place-items:center; flex:none; font-size:16px; line-height:1; font-weight:600; }
+  .attRemove:hover:not(:disabled) { background:var(--hover); color:var(--ink); }
+  .attRemove:focus-visible { outline:2px solid var(--lime); outline-offset:1px; }
+  #write.dragOver { border-radius:16px; background:rgba(211, 255, 104, 0.05); outline:2px dashed var(--lime); outline-offset:-4px; }
+  #write.dragOver textarea { border-color:var(--lime); box-shadow:0 0 0 2px rgba(211, 255, 104, 0.18); }
+  .reply form.dragOver, .boardReply form.dragOver { border-radius:10px; background:rgba(211, 255, 104, 0.05); outline:2px dashed var(--lime); outline-offset:6px; }
+  .reply form.dragOver textarea, .boardReply form.dragOver textarea { border-color:var(--lime); }
   #send { width:42px; height:42px; padding:0; border:0; border-radius:50%; background:var(--lime); color:var(--on-lime); display:grid; place-items:center; flex:none; }
   #send:hover { background:var(--lime-hover); color:var(--on-lime); transform:translateY(-1px); }
   button.sending::before { content:""; display:inline-block; width:12px; height:12px; margin-right:8px; border:2px solid currentColor; border-right-color:transparent; border-radius:50%; vertical-align:-2px; animation:spin .8s linear infinite; }
@@ -501,6 +537,7 @@
     </div>
   </div>
 </div>
+<input id="pendingAttachmentsGuard" value="" hidden>
 <script>
 "use strict";
 // LastCorp's Mac app lets this page draw the top of its window: the sidebar then runs under the
@@ -542,12 +579,402 @@ function chatSendState(id, context) {
   const key = chatDraftKey(id, context);
   if (context) {
     const reply = boardReplies.get(context.card_id);
-    if (reply?.context?.board === id) return reply;
+    if (reply?.context?.board === id) {
+      ensureAttachments(reply);
+      return reply;
+    }
   }
-  if (!chatSends.has(key)) chatSends.set(key, { text: drafts[key] || "", sending: false, error: "", sent: "", context: context ? { ...context } : null });
+  if (!chatSends.has(key)) chatSends.set(key, { text: drafts[key] || "", attachments: [], uploading: false, sending: false, error: "", sent: "", context: context ? { ...context } : null });
   const state = chatSends.get(key);
+  ensureAttachments(state);
   if (!state.sending) state.context = context ? { ...context } : null;
   return state;
+}
+
+const PHOTO_MAX_BYTES = 32 * 1024 * 1024;
+const PHOTO_EXT_RE = /\.(png|jpe?g|gif|webp|heic|heif|avif|svg|bmp|tiff?)$/i;
+const PHOTO_MIME_EXT = {
+  "image/png": "png",
+  "image/jpeg": "jpg",
+  "image/jpg": "jpg",
+  "image/webp": "webp",
+  "image/gif": "gif",
+  "image/heic": "heic",
+  "image/heif": "heif",
+  "image/avif": "avif",
+  "image/svg+xml": "svg",
+  "image/bmp": "bmp",
+  "image/tiff": "tiff",
+  "image/x-tiff": "tiff",
+};
+const PHOTO_ICON_SVG = '<svg viewBox="0 0 18 18" aria-hidden="true"><rect x="2.2" y="3" width="13.6" height="12" rx="2.4"/><circle cx="6.4" cy="7.1" r="1.3"/><path d="m3.2 13.2 3.7-3.6a1 1 0 0 1 1.4 0l2.1 2.1 1.7-1.6a1 1 0 0 1 1.4 0l1.5 1.5"/></svg>';
+const activeAttachmentsByUid = new Map();
+let nextAttachmentUid = 0;
+
+function ensureAttachments(state) {
+  if (state && !Array.isArray(state.attachments)) state.attachments = [];
+  return state?.attachments || [];
+}
+const readyAttachments = (state) => ensureAttachments(state).filter((a) => a.status === "ready" && a.markdown);
+const failedAttachments = (state) => ensureAttachments(state).filter((a) => a.status === "error");
+
+function hasAnyUnsentOrUploadingAttachments() {
+  for (const map of [chatSends, boardReplies, replies]) {
+    for (const s of map.values()) {
+      if (s?.uploading || s?.attachments?.length) return true;
+    }
+  }
+  return false;
+}
+function syncPendingAttachmentsGuard() {
+  const el = document.getElementById("pendingAttachmentsGuard");
+  if (el) el.value = hasAnyUnsentOrUploadingAttachments() ? "1" : "";
+}
+function isPhotoFile(file) {
+  if (!file) return false;
+  const type = String(file.type || "").split(";", 1)[0].trim().toLowerCase();
+  return type.startsWith("image/") || PHOTO_EXT_RE.test(String(file.name || ""));
+}
+function photoFilename(file, fromPaste = false) {
+  const raw = String(file?.name || "").trim().replace(/[/\\]/g, "_");
+  const type = String(file?.type || "").split(";", 1)[0].trim().toLowerCase();
+  const ext = PHOTO_MIME_EXT[type] || (type.startsWith("image/") ? type.slice(6).replace(/[^a-z0-9]+/g, "") : "") || "png";
+  if (!raw || raw === "blob" || (fromPaste && /^image\.[a-z0-9]+$/i.test(raw))) {
+    return `photo.${ext}`;
+  }
+  return PHOTO_EXT_RE.test(raw) ? raw : `${raw}.${ext}`;
+}
+function formatPhotoBytes(bytes) {
+  const n = Number(bytes || 0);
+  if (n >= 1024 * 1024) return (n / (1024 * 1024)).toFixed(1) + " MB";
+  if (n >= 1024) return Math.max(1, Math.round(n / 1024)) + " KB";
+  return n + " B";
+}
+function revokeAttachments(list) {
+  for (const att of list || []) {
+    if (att.controller) { try { att.controller.abort(); } catch (_) {} att.controller = null; }
+    if (att.previewUrl) { try { URL.revokeObjectURL(att.previewUrl); } catch (_) {} att.previewUrl = ""; }
+    activeAttachmentsByUid.delete(att.uid);
+  }
+}
+function clearStateAttachments(state) {
+  if (!state) return;
+  revokeAttachments(state.attachments);
+  state.attachments = [];
+  state.uploading = false;
+  syncPendingAttachmentsGuard();
+}
+function removeStateAttachment(state, uid) {
+  const list = ensureAttachments(state);
+  const idx = list.findIndex((a) => a.uid === uid);
+  if (idx < 0) return;
+  const [removed] = list.splice(idx, 1);
+  revokeAttachments([removed]);
+  state.uploading = list.some((a) => a.status === "uploading");
+  if (removed.error && state.error === removed.error) {
+    const nextErr = list.find((a) => a.status === "error" && a.error);
+    state.error = nextErr ? nextErr.error : "";
+  }
+  syncPendingAttachmentsGuard();
+  paintStateComposers(state);
+}
+function attThumbSrc(att) {
+  if (!att.localPreviewFailed && att.previewUrl) return att.previewUrl;
+  if (!att.remotePreviewFailed && att.url) return att.url;
+  return "";
+}
+function renderAttachmentStripHtml(state) {
+  const list = ensureAttachments(state);
+  if (!list.length) return "";
+  return list.map((att) => {
+    const src = attThumbSrc(att);
+    const statusCls = att.status === "uploading" ? " uploading" : att.status === "error" ? " err" : "";
+    const statusText = att.status === "uploading" ? "Uploading…" : att.status === "error" ? "Upload failed" : formatPhotoBytes(att.size);
+    return `<div class="attCard${att.status === "error" ? " isErr" : ""}" data-att-uid="${esc(att.uid)}"${att.error ? ` title="${esc(att.error)}"` : ""}>` +
+      `<span class="attThumb${src ? "" : " fallback"}">${src ? `<img src="${esc(src)}" alt="${esc(att.name)}">` : ""}${PHOTO_ICON_SVG}</span>` +
+      `<span class="attInfo"><span class="attName" title="${esc(att.name)}">${esc(att.name)}</span><span class="attStatus${statusCls}">${esc(statusText)}</span></span>` +
+      `<button type="button" class="attRemove" data-remove-att="${esc(att.uid)}" aria-label="Remove ${esc(att.name)}" title="Remove ${esc(att.name)}"${state.sending ? " disabled" : ""}>×</button>` +
+      `</div>`;
+  }).join("");
+}
+function paintAttachmentStrip(form, state) {
+  const strip = form?.querySelector(".attStrip");
+  if (!strip) return;
+  const html = renderAttachmentStripHtml(state);
+  strip.hidden = !html;
+  setHtml(strip, html);
+}
+function handleAttachmentThumbError(img) {
+  const card = img.closest?.("[data-att-uid]");
+  const thumb = img.closest?.(".attThumb");
+  if (!card || !thumb) return;
+  const entry = activeAttachmentsByUid.get(card.dataset.attUid);
+  if (!entry) {
+    img.hidden = true;
+    thumb.classList.add("fallback");
+    return;
+  }
+  const { att } = entry;
+  if (!att.localPreviewFailed) {
+    att.localPreviewFailed = true;
+    if (att.url && !att.remotePreviewFailed) {
+      img.src = att.url;
+      return;
+    }
+  } else {
+    att.remotePreviewFailed = true;
+  }
+  att.previewBroken = true;
+  img.hidden = true;
+  thumb.classList.add("fallback");
+}
+function paintStateComposers(state) {
+  const chatForm = document.getElementById("write");
+  if (chatForm?.isConnected && chatForm._photoCtx?.state === state) {
+    chatForm._photoCtx.onPaint?.();
+  }
+  if (state?.context) {
+    paintBoardReplyState(state.context, state);
+  }
+  for (const replyForm of document.querySelectorAll(".reply form")) {
+    if (replyForm.isConnected && replyForm._photoCtx?.state === state) {
+      replyForm._photoCtx.onPaint?.();
+    }
+  }
+}
+async function uploadPhotoAttachment(state, att, file) {
+  const controller = new AbortController();
+  att.controller = controller;
+  try {
+    const res = await fetch("/api/files/upload?name=" + encodeURIComponent(att.name), {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": file.type || "application/octet-stream" },
+      body: file,
+      signal: controller.signal,
+    });
+    const payload = await res.json().catch(() => ({}));
+    if (controller.signal.aborted || !ensureAttachments(state).includes(att)) return;
+    if (!res.ok) {
+      const msg = payload?.error || res.statusText || `Upload failed (${res.status})`;
+      att.status = "error";
+      att.error = msg;
+      state.error = msg;
+      return;
+    }
+    const url = typeof payload?.url === "string" && /^\/files\/[a-f0-9]{64}$/.test(payload.url)
+      ? payload.url
+      : (typeof payload?.id === "string" && /^[a-f0-9]{64}$/.test(payload.id) ? `/files/${payload.id}` : "");
+    const safeLabel = String(payload?.name || att.name).replace(/[\[\]\\`\r\n]/g, "_");
+    const markdown = typeof payload?.markdown === "string" && payload.markdown
+      ? payload.markdown
+      : (url ? `![${safeLabel}](${url})` : "");
+    if (!url || !markdown) {
+      const msg = "LastCorp returned an invalid upload response.";
+      att.status = "error";
+      att.error = msg;
+      state.error = msg;
+      return;
+    }
+    att.status = "ready";
+    att.url = url;
+    att.markdown = markdown;
+    if (typeof payload?.name === "string" && payload.name.trim()) att.name = payload.name.trim();
+  } catch (err) {
+    if (controller.signal.aborted || err?.name === "AbortError" || !ensureAttachments(state).includes(att)) return;
+    const msg = err?.message || "Photo upload failed.";
+    att.status = "error";
+    att.error = msg;
+    state.error = msg;
+  } finally {
+    if (att.controller === controller) att.controller = null;
+    state.uploading = ensureAttachments(state).some((a) => a.status === "uploading");
+    syncPendingAttachmentsGuard();
+    paintStateComposers(state);
+  }
+}
+function ingestComposerFiles(state, rawFiles, fromPaste = false) {
+  if (!state || state.sending) return;
+  const files = Array.from(rawFiles || []).filter(Boolean);
+  if (!files.length) return;
+  const list = ensureAttachments(state);
+  let batchError = "";
+  const toUpload = [];
+  for (const file of files) {
+    if (!isPhotoFile(file)) {
+      const bad = String(file.name || "").trim();
+      batchError = bad ? `Only image files can be attached (${bad}).` : "Only image files can be attached.";
+      continue;
+    }
+    if (file.size === 0) {
+      batchError = "Empty files cannot be attached.";
+      continue;
+    }
+    if (file.size > PHOTO_MAX_BYTES) {
+      batchError = "Photos can be at most 32 MiB";
+      continue;
+    }
+    const name = photoFilename(file, fromPaste);
+    let previewUrl = "";
+    try { previewUrl = URL.createObjectURL(file); } catch (_) { previewUrl = ""; }
+    const att = {
+      uid: "att-" + (++nextAttachmentUid),
+      name,
+      size: file.size,
+      previewUrl,
+      localPreviewFailed: !previewUrl,
+      remotePreviewFailed: false,
+      previewBroken: !previewUrl,
+      status: "uploading",
+      controller: null,
+      url: "",
+      markdown: "",
+      error: "",
+    };
+    activeAttachmentsByUid.set(att.uid, { state, att });
+    list.push(att);
+    toUpload.push([att, file]);
+  }
+  if (batchError) {
+    state.error = batchError;
+  } else if (toUpload.length && !failedAttachments(state).length) {
+    state.error = "";
+  }
+  state.sent = "";
+  state.uploading = list.some((a) => a.status === "uploading");
+  syncPendingAttachmentsGuard();
+  paintStateComposers(state);
+  for (const [att, file] of toUpload) uploadPhotoAttachment(state, att, file);
+}
+function extractPastedPhotos(clipboardData) {
+  if (!clipboardData) return { files: [], hasPlainText: false };
+  const items = Array.from(clipboardData.items || []);
+  const hasPlainText = items.some((it) => it.kind === "string" && it.type === "text/plain")
+    || (!items.length && Boolean(clipboardData.getData?.("text/plain")));
+  const files = [];
+  for (const it of items) {
+    if (it.kind !== "file") continue;
+    const f = it.getAsFile?.();
+    if (f && (String(it.type || "").toLowerCase().startsWith("image/") || isPhotoFile(f))) files.push(f);
+  }
+  if (!files.length) {
+    for (const f of Array.from(clipboardData.files || [])) {
+      if (isPhotoFile(f)) files.push(f);
+    }
+  }
+  return { files, hasPlainText };
+}
+function hasFileTransfer(e) {
+  const types = e.dataTransfer?.types;
+  return Boolean(types && Array.from(types).includes("Files"));
+}
+function bindComposerPhotos({ form, dropZone, state, onPaint, onActivate }) {
+  if (!form) return;
+  const ctx = { form, dropZone: dropZone || form, state, onPaint, onActivate };
+  form._photoCtx = ctx;
+  const zone = ctx.dropZone;
+  zone._photoDropCtx = ctx;
+  if (!form._photoBound) {
+    form._photoBound = true;
+    const fileInput = form.querySelector('input[type="file"]');
+    const attachBtn = form.querySelector(".attachBtn");
+    if (attachBtn && fileInput) {
+      attachBtn.addEventListener("click", () => {
+        const cur = form._photoCtx;
+        if (!cur || cur.state.sending) return;
+        cur.onActivate?.();
+        fileInput.click();
+      });
+      fileInput.addEventListener("change", () => {
+        const files = Array.from(fileInput.files || []);
+        fileInput.value = "";
+        const cur = form._photoCtx;
+        if (!cur || !files.length) return;
+        cur.onActivate?.();
+        ingestComposerFiles(cur.state, files, false);
+      });
+    }
+    form.addEventListener("click", (e) => {
+      const btn = e.target.closest?.("[data-remove-att]");
+      if (!btn || !form.contains(btn)) return;
+      const cur = form._photoCtx;
+      if (!cur || cur.state.sending) return;
+      cur.onActivate?.();
+      removeStateAttachment(cur.state, btn.dataset.removeAtt);
+    });
+    form.addEventListener("paste", (e) => {
+      const cur = form._photoCtx;
+      if (!cur || cur.state.sending) return;
+      const { files, hasPlainText } = extractPastedPhotos(e.clipboardData);
+      if (!files.length) return;
+      const textarea = form.querySelector("textarea");
+      if (!hasPlainText) {
+        e.preventDefault();
+      } else if (textarea && e.target !== textarea) {
+        e.preventDefault();
+        const clipText = e.clipboardData?.getData?.("text/plain") || "";
+        if (clipText) {
+          textarea.value = textarea.value ? textarea.value + clipText : clipText;
+          textarea.dispatchEvent(new Event("input", { bubbles: true }));
+        }
+      }
+      cur.onActivate?.();
+      ingestComposerFiles(cur.state, files, true);
+    });
+  }
+  if (!zone._photoDropBound) {
+    zone._photoDropBound = true;
+    let depth = 0;
+    const clear = () => {
+      depth = 0;
+      zone._photoDropCtx?.form?.classList.remove("dragOver");
+      zone.classList.remove("dragOver");
+    };
+    zone.addEventListener("dragenter", (e) => {
+      const cur = zone._photoDropCtx;
+      if (!cur || !hasFileTransfer(e) || cur.state.sending) return;
+      e.preventDefault();
+      e.stopPropagation();
+      depth++;
+      cur.form.classList.add("dragOver");
+    });
+    zone.addEventListener("dragover", (e) => {
+      const cur = zone._photoDropCtx;
+      if (!cur || !hasFileTransfer(e) || cur.state.sending) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+      if (!depth) depth = 1;
+      cur.form.classList.add("dragOver");
+    });
+    zone.addEventListener("dragleave", (e) => {
+      if (!depth) return;
+      e.stopPropagation();
+      if (e.relatedTarget && !zone.contains(e.relatedTarget)) {
+        clear();
+        return;
+      }
+      depth = Math.max(0, depth - 1);
+      if (!depth) clear();
+    });
+    zone.addEventListener("drop", (e) => {
+      if (!hasFileTransfer(e)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const cur = zone._photoDropCtx;
+      clear();
+      if (!cur || cur.state.sending) return;
+      const files = Array.from(e.dataTransfer?.files || []);
+      if (!files.length) return;
+      cur.onActivate?.();
+      ingestComposerFiles(cur.state, files, false);
+    });
+  }
+}
+function composeMessageWithPhotos(rawText, ready) {
+  const text = String(rawText || "").trim();
+  const md = ready.map((a) => a.markdown).join("\n");
+  return text && md ? text + "\n\n" + md : (text || md);
 }
 
 function esc(s) {
@@ -579,12 +1006,33 @@ function showViewError(error, target = view) {
 // Only local, content-addressed LastCorp file links are interactive.
 function prose(s) {
   const text = String(s ?? "");
-  let html = "", start = 0;
-  for (const match of text.matchAll(/\[([^\[\]\n]+)\]\(\/files\/([a-f0-9]{64})\)/g)) {
-    const href = "/files/" + match[2];
-    html += plain(text.slice(start, match.index)) +
-      `<a class="fileLink" href="${href}" target="_blank" rel="noopener">${esc(match[1])}</a> <a class="fileSave" href="${href}/download" aria-label="Download ${esc(match[1])}">Download</a>`;
-    start = match.index + match[0].length;
+  let html = "", start = 0, afterBang = false;
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === "\\" && i + 1 < text.length && text[i + 1] !== "\n") { afterBang = false; i++; continue; }
+    if (text[i] !== "[") { afterBang = text[i] === "!"; continue; }
+    const bang = afterBang;
+    afterBang = false;
+    const open = bang ? i - 1 : i;
+    let close = -1, nextOpen = -1, innerBang = false, j = i + 1;
+    for (; j < text.length && text[j] !== "\n"; j++) {
+      if (text[j] === "\\" && j + 1 < text.length && text[j + 1] !== "\n") { innerBang = false; j++; continue; }
+      if (text[j] === "[") { nextOpen = j; break; }
+      if (text[j] === "]") { close = j; break; }
+      innerBang = text[j] === "!";
+    }
+    if (nextOpen !== -1) { afterBang = innerBang; i = nextOpen - 1; continue; }
+    if (close === -1) { i = j; continue; }
+    const tail = text.slice(close + 1, close + 74).match(/^\(\/files\/([a-f0-9]{64})\)$/);
+    if (!tail) { i = close; continue; }
+    const rawLabel = text.slice(i + 1, close).replace(/\\([\[\]\\`])/g, "$1");
+    const label = rawLabel.trim() || "Photo";
+    const href = "/files/" + tail[1];
+    const isImage = bang || PHOTO_EXT_RE.test(label);
+    html += plain(text.slice(start, open)) + (isImage
+      ? `<span class="inlinePhoto"><a class="fileLink photoThumb" href="${href}" data-file-name="${esc(label)}" target="_blank" rel="noopener" aria-label="Open ${esc(label)}"><img src="${href}" alt="${esc(label)}" loading="lazy"></a><span class="photoMeta"><a class="fileLink" href="${href}" target="_blank" rel="noopener">${esc(label)}</a> <a class="fileSave" href="${href}/download" aria-label="Download ${esc(label)}">Download</a></span></span>`
+      : `<a class="fileLink" href="${href}" target="_blank" rel="noopener">${esc(label)}</a> <a class="fileSave" href="${href}/download" aria-label="Download ${esc(label)}">Download</a>`);
+    start = close + 74;
+    i = start - 1;
   }
   return html + plain(text.slice(start));
 }
@@ -628,7 +1076,7 @@ async function openFileReader(link) {
   const request = new AbortController();
   fileReaderRequest = request;
   fileReaderReturnFocus = link;
-  fileReaderTitle.textContent = link.textContent.trim() || "Saved file";
+  fileReaderTitle.textContent = link.dataset.fileName || link.textContent.trim() || "Saved file";
   fileReaderStatus.className = "";
   fileReaderStatus.setAttribute("role", "status");
   fileReaderStatus.textContent = "Loading…";
@@ -1570,7 +2018,7 @@ async function sendMessage(to, subject, body, retryMeta) {
     clearTimeout(timer);
   }
 }
-function restoreDraft(submitted, current) { return submitted + (current ? "\n\n" + current : ""); }
+function restoreDraft(submitted, current) { return submitted && current ? submitted + "\n\n" + current : (submitted || current); }
 let modelsRequest = 0;
 async function renderModels(id) {
   const request = ++modelsRequest;
@@ -1966,7 +2414,7 @@ function buildAgent(id) {
     <div id="chatPane"><div id="chatSync" role="status" hidden></div><div id="talkWrap"><div id="talk" tabindex="0" role="log"></div>
       <button id="newest" type="button" title="Move to the end of this conversation" hidden></button></div>
     <div id="chatContext" hidden></div>
-    <form id="write"><textarea id="msg" aria-label="Message" rows="1"></textarea><button id="send" type="submit" aria-label="Send" title="Send"><svg viewBox="0 0 18 18" aria-hidden="true"><path d="M9 15V3.5M4 8.2l5-5 5 5"/></svg></button><span class="err" role="alert"></span></form></div>
+    <form id="write"><div class="attStrip" hidden></div><input type="file" accept="image/*,.heic,.heif,.avif" multiple hidden><button class="attachBtn" type="button" aria-label="Attach photo" title="Attach photo">${PHOTO_ICON_SVG}</button><textarea id="msg" aria-label="Message" rows="1"></textarea><button id="send" type="submit" aria-label="Send" title="Send"><svg viewBox="0 0 18 18" aria-hidden="true"><path d="M9 15V3.5M4 8.2l5-5 5 5"/></svg></button><span class="err" role="alert"></span></form></div>
     <div id="boardPane" role="tabpanel" aria-labelledby="boardTab" tabindex="0" hidden><div class="row">Opening the board…</div></div></div>`;
   const box = document.getElementById("msg");
   const talk = document.getElementById("talk"), newest = document.getElementById("newest");
@@ -2017,23 +2465,29 @@ function buildAgent(id) {
   box.focus({ preventScroll: true });
 }
 function connectChatComposer(id) {
-  const box = document.getElementById("msg"), form = document.getElementById("write");
+  const box = document.getElementById("msg"), form = document.getElementById("write"), chatPane = document.getElementById("chatPane");
   if (!box || !form || view.kind !== "agent" || view.id !== id) return;
   const context = chatContexts.get(id), key = chatDraftKey(id, context), state = chatSendState(id, context);
-  const send = form.querySelector("#send"), error = form.querySelector(".err");
+  const send = form.querySelector("#send"), attach = form.querySelector(".attachBtn"), error = form.querySelector(".err");
   const grow = () => { box.style.height = "auto"; box.style.height = Math.min(box.scrollHeight + 2, 220) + "px"; };
   const paint = () => {
     if (context) paintBoardReplyState(context, state);
     if (!form.isConnected || form.dataset.draftKey !== key) return;
-    box.disabled = false; send.disabled = !!state.sending;
+    const busy = !!(state.sending || state.uploading);
+    box.disabled = false;
+    if (attach) attach.disabled = !!state.sending;
+    send.disabled = busy;
     const close = context && document.querySelector("#chatContext button");
-    if (close) close.disabled = !!state.sending;
-    send.setAttribute("aria-label", state.sending ? "Sending…" : "Send");
-    send.title = state.sending ? "Sending…" : "Send";
+    if (close) close.disabled = busy;
+    const label = state.sending ? "Sending…" : state.uploading ? "Uploading photo…" : "Send";
+    send.setAttribute("aria-label", label);
+    send.title = label;
+    paintAttachmentStrip(form, state);
     error.textContent = state.error || "";
     if (document.activeElement !== box && box.value !== state.text) box.value = state.text;
     grow();
   };
+  bindComposerPhotos({ form, dropZone: chatPane || form, state, onPaint: paint });
   const changed = form.dataset.draftKey !== key;
   form.dataset.draftKey = key;
   if (changed) {
@@ -2051,8 +2505,15 @@ function connectChatComposer(id) {
   box.onkeydown = (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); form.requestSubmit(); } };
   form.onsubmit = async (e) => {
     e.preventDefault();
-    const body = state.text.trim();
-    if (!body || state.sending) return;
+    const text = state.text.trim(), ready = readyAttachments(state);
+    if (state.sending || state.uploading || (!text && !ready.length)) return;
+    const failed = failedAttachments(state);
+    if (failed.length) {
+      state.error = failed[0].error || "Remove the failed photo before sending.";
+      paint();
+      return;
+    }
+    const body = composeMessageWithPhotos(text, ready);
     const submittedContext = state.context ? { ...state.context } : null;
     const submittedFocus = captureSubmitFocus(form);
     const submittedForm = () => {
@@ -2068,11 +2529,14 @@ function connectChatComposer(id) {
       else paint();
     };
     const submitted = state.text;
+    const submittedAttachments = ensureAttachments(state).slice();
     state.sending = true;
     state.error = "";
     state.sent = "";
     state.text = box.value = "";
+    state.attachments = [];
     delete drafts[key];
+    syncPendingAttachmentsGuard();
     paint();
     const failure = await sendMessage(id, submittedContext ? `Board ${submittedContext.card_id}: ${submittedContext.title}` : undefined,
       submittedContext ? body + "\n\n" + boardContextText(submittedContext) : body,
@@ -2080,7 +2544,16 @@ function connectChatComposer(id) {
     state.sending = false;
     state.error = failure;
     state.sent = failure ? "" : (submittedContext ? "Sent. You can keep talking here." : "");
-    if (failure) { drafts[key] = state.text = restoreDraft(submitted, state.text); const current = submittedForm()?.querySelector("textarea"); if (current) current.value = state.text; }
+    if (failure) {
+      state.text = restoreDraft(submitted, state.text);
+      if (state.text) drafts[key] = state.text;
+      state.attachments = [...submittedAttachments, ...ensureAttachments(state)];
+      syncPendingAttachmentsGuard();
+      const current = submittedForm()?.querySelector("textarea");
+      if (current) current.value = state.text;
+    } else {
+      revokeAttachments(submittedAttachments);
+    }
     paintAfterSend();
     if (page.id === id) page.fresh = true;
     try { await refresh(); } catch (e) { /* the send settled; normal polling reconnects the view */ }
@@ -2118,9 +2591,9 @@ function renderChatContext(id) {
   if (!card) { box.replaceChildren(); connectChatComposer(id); return; }
   box.innerHTML = `<div class="row"><span><b>Continuing Board card ${esc(card.card_id)}</b> · ${esc(card.title)}</span><button type="button" aria-label="Stop attaching this Board card">Close context</button></div>`;
   const state = chatSendState(id, card), close = box.querySelector("button");
-  close.disabled = !!state.sending;
+  close.disabled = !!(state.sending || state.uploading);
   close.onclick = () => {
-    if (state.sending) return;
+    if (state.sending || state.uploading) return;
     chatContexts.delete(id);
     const reply = boardReplies.get(card.card_id);
     if (reply?.open && reply.context?.board === id) {
@@ -2242,26 +2715,30 @@ function setupReply(card, m) {
           if (!card.isConnected) return;
         }
         const to = replyRecipient(m)?.id;
-        replies.set(m.id, { open: true, to, choose: !to, text: "" });
+        replies.set(m.id, { open: true, to, choose: !to, text: "", attachments: [], uploading: false });
         renderBox();
         card.querySelector(".readMail")?.click();
         box.querySelector("textarea").focus();
       };
       return;
     }
+    ensureAttachments(state);
     const agent = agentById(state.to);
     const recipient = agent && !state.choose ? `<b>${esc(agent.name)}</b> (${esc(agent.id)})` :
       `<select required aria-label="Reply recipient"><option value="">Choose an agent</option>${[...company.agents, ...departed.values()].map(a =>
         `<option value="${esc(a.id)}">${esc(a.name)} (${esc(a.id)})</option>`).join("")}</select>`;
     box.innerHTML = `<form>
       <div class="row">Reply to ${recipient}</div>
-      <textarea required aria-label="Reply to ${esc(m.subject)}" placeholder="Write a reply…"></textarea>
-      <div class="row"><button class="primary" type="submit">Send reply</button><button type="button">Cancel</button><span class="err" role="alert"></span></div>
+      <textarea aria-label="Reply to ${esc(m.subject)}" placeholder="Write a reply…"></textarea>
+      <div class="attStrip" hidden></div>
+      <input type="file" accept="image/*,.heic,.heif,.avif" multiple hidden>
+      <div class="row"><button class="primary" type="submit">Send reply</button><button type="button" class="attachBtn compact" aria-label="Attach photo" title="Attach photo">${PHOTO_ICON_SVG}<span>Photo</span></button><button type="button" data-cancel-reply>Cancel</button><span class="err" role="alert"></span></div>
     </form>`;
     const form = box.querySelector("form");
     const input = form.querySelector("textarea");
     const send = form.querySelector('[type="submit"]');
-    const cancel = form.querySelector('[type="button"]');
+    const attach = form.querySelector(".attachBtn");
+    const cancel = form.querySelector("[data-cancel-reply]");
     const error = form.querySelector(".err");
     const select = form.querySelector("select");
     if (select) {
@@ -2273,41 +2750,62 @@ function setupReply(card, m) {
       };
     }
     input.value = state.text;
-    error.textContent = state.error || "";
     function sync() {
+      const ready = readyAttachments(state);
       if (select) select.disabled = !!state.sending;
-      input.disabled = false; cancel.disabled = !!state.sending;
-      send.disabled = state.sending || !agent || !state.text.trim();
-      send.classList.toggle("sending", !!state.sending);
-      send.textContent = state.sending ? "Sending…" : "Send reply";
+      input.disabled = false;
+      if (attach) attach.disabled = !!state.sending;
+      cancel.disabled = !!state.sending;
+      send.disabled = !!(state.sending || state.uploading || !agent || (!state.text.trim() && !ready.length));
+      send.classList.toggle("sending", !!(state.sending || state.uploading));
+      send.textContent = state.sending ? "Sending…" : state.uploading ? "Uploading photo…" : "Send reply";
+      paintAttachmentStrip(form, state);
+      error.textContent = state.error || "";
     }
+    bindComposerPhotos({ form, dropZone: form, state, onPaint: sync });
     sync();
     input.oninput = () => { state.text = input.value; sync(); };
     cancel.onclick = () => {
+      clearStateAttachments(state);
       replies.delete(m.id);
       renderBox();
       box.querySelector("button").focus();
     };
     form.onsubmit = async (event) => {
       event.preventDefault();
-      if (send.disabled) return;
+      const rawText = state.text.trim(), ready = readyAttachments(state);
+      if (send.disabled || state.sending || state.uploading || !agent || (!rawText && !ready.length)) return;
+      const failed = failedAttachments(state);
+      if (failed.length) {
+        state.error = error.textContent = failed[0].error || "Remove the failed photo before sending.";
+        return;
+      }
+      const text = composeMessageWithPhotos(rawText, ready);
       const submitted = state.text;
+      const submittedAttachments = ensureAttachments(state).slice();
       state.sending = true;
       state.error = error.textContent = "";
       const subject = /^re:/i.test(m.subject) ? m.subject : "Re: " + m.subject;
       const quote = Array.from(m.body).slice(0, 2000).join("");
-      const text = state.text.trim();
       const context = "\n\nIn reply to " + m.id + " (quoted)\n> " +
         quote.replaceAll("\n", "\n> ") + (quote.length < m.body.length ? "…" : "");
       // Keep the full reply when the quote would push it past the owner's send limit.
       const body = new Blob([text, context]).size <= 60000 ? text + context : text;
       state.text = input.value = "";
+      state.attachments = [];
+      syncPendingAttachmentsGuard();
       sync();
       const failure = await sendMessage(agent.id, subject, body, { draftKey: "reply:" + m.id, visibleText: text });
       state.sending = false;
       state.error = failure;
-      if (failure) state.text = restoreDraft(submitted, state.text);
-      else if (!state.text) replies.set(m.id, { sent: `Sent to ${agent.name} (${agent.id})` });
+      if (failure) {
+        state.text = restoreDraft(submitted, state.text);
+        state.attachments = [...submittedAttachments, ...ensureAttachments(state)];
+        syncPendingAttachmentsGuard();
+      } else {
+        revokeAttachments(submittedAttachments);
+        if (!state.text && !ensureAttachments(state).length) replies.set(m.id, { sent: `Sent to ${agent.name} (${agent.id})` });
+      }
       // Polling or a trip to another view can replace the card while sending.
       const current = Array.from(document.querySelectorAll("#detail article")).find(el => el.dataset.id === m.id);
       if (current) {
@@ -2337,7 +2835,7 @@ const asking = new Set();
 // transient UI state (draft, error and sending state), never a second thread.
 const boardReplies = new Map();
 function retireBoardReplyState(id, state) {
-  if (!state.open && !state.sending && boardReplies.get(id) === state) boardReplies.delete(id);
+  if (!state.open && !state.sending && !state.uploading && !state.attachments?.length && boardReplies.get(id) === state) boardReplies.delete(id);
 }
 // Several cards for one agent can stay open. chatContexts selects the exact card carried into
 // Chat; choosing another moves it to the end so a later Close can reveal the prior open card.
@@ -2394,12 +2892,17 @@ function paintBoardReplyState(context, state) {
   const form = [...document.querySelectorAll("form[data-board-reply]")]
     .find((item) => item.isConnected && item.dataset.boardAgent === context.board && item.dataset.boardReply === context.card_id);
   if (!form) return;
-  const input = form.querySelector("textarea"), send = form.querySelector('[type="submit"]'), close = form.querySelector("[data-close-reply]");
-  input.disabled = false; send.disabled = !!state.sending;
-  close.disabled = !!state.sending;
-  send.classList.toggle("sending", !!state.sending);
-  send.textContent = state.sending ? "Sending…" : "Send reply";
+  const input = form.querySelector("textarea"), send = form.querySelector('[type="submit"]'), attach = form.querySelector(".attachBtn"), close = form.querySelector("[data-close-reply]");
+  const ready = readyAttachments(state);
+  const busy = !!(state.sending || state.uploading);
+  input.disabled = false;
+  if (attach) attach.disabled = !!state.sending;
+  send.disabled = !!(busy || (!state.text.trim() && !ready.length));
+  close.disabled = busy;
+  send.classList.toggle("sending", busy);
+  send.textContent = state.sending ? "Sending…" : state.uploading ? "Uploading photo…" : "Send reply";
   if (input.value !== state.text) input.value = state.text;
+  paintAttachmentStrip(form, state);
   form.querySelector(".err").textContent = state.error || "";
   form.querySelector('[role="status"]').textContent = state.sent || "";
 }
@@ -2408,6 +2911,8 @@ function boardReplyFocus(pane) {
   if (!form || !pane.contains(form)) return null;
   const selector = control.matches("textarea") ? "textarea" :
     control.matches('[type="submit"]') ? '[type="submit"]' :
+    control.matches(".attachBtn") ? ".attachBtn" :
+    control.matches("[data-remove-att]") ? `[data-remove-att="${CSS.escape(control.dataset.removeAtt)}"]` :
     control.matches("[data-open-chat]") ? "[data-open-chat]" :
     control.matches("[data-close-reply]") ? "[data-close-reply]" : "";
   if (!selector) return null;
@@ -2598,7 +3103,7 @@ function boardReplyCard(c) {
   // The company-wide Work page can start this flow, but the composer belongs to the agent's
   // Board, where page.d supplies that agent's real conversation.
   const open = state?.open && view.kind === "agent" && view.id === c.board && view.tab === "board";
-  const task = open ? `<div class="boardReply"><h4>Full task context</h4>${factList(boardContextFacts(c))}<h4>Full conversation</h4><div class="boardThread" role="log" aria-label="Full conversation with ${esc(nameOf(c.board))}">${boardTalk(c)}</div><form data-board-agent="${esc(c.board)}" data-board-reply="${esc(c.card_id)}"><label for="reply-${esc(c.card_id)}"><b>Your reply</b></label><textarea id="reply-${esc(c.card_id)}" required aria-label="Reply about ${esc(c.title)}" placeholder="Write your answer…"></textarea><div class="review"><button type="submit" class="primary">Send reply</button><button type="button" data-open-chat>Open full Chat</button><button type="button" data-close-reply>Close</button></div><span role="status">${esc(state.sent)}</span><span class="err" role="alert">${esc(state.error)}</span></form></div>` : `<div class="review"><button type="button" class="primary" data-open-reply="${esc(c.card_id)}">Reply</button></div>${foldOf("for:" + c.card_id, "about", "About this card", factList(cardFacts(c)), cardAttrs)}`;
+  const task = open ? `<div class="boardReply"><h4>Full task context</h4>${factList(boardContextFacts(c))}<h4>Full conversation</h4><div class="boardThread" role="log" aria-label="Full conversation with ${esc(nameOf(c.board))}">${boardTalk(c)}</div><form data-board-agent="${esc(c.board)}" data-board-reply="${esc(c.card_id)}"><label for="reply-${esc(c.card_id)}"><b>Your reply</b></label><textarea id="reply-${esc(c.card_id)}" aria-label="Reply about ${esc(c.title)}" placeholder="Write your answer…"></textarea><div class="attStrip" hidden></div><input type="file" accept="image/*,.heic,.heif,.avif" multiple hidden><div class="review"><button type="submit" class="primary">Send reply</button><button type="button" class="attachBtn compact" aria-label="Attach photo" title="Attach photo">${PHOTO_ICON_SVG}<span>Photo</span></button><button type="button" data-open-chat>Open full Chat</button><button type="button" data-close-reply>Close</button></div><span role="status">${esc(state.sent)}</span><span class="err" role="alert">${esc(state.error)}</span></form></div>` : `<div class="review"><button type="button" class="primary" data-open-reply="${esc(c.card_id)}">Reply</button></div>${foldOf("for:" + c.card_id, "about", "About this card", factList(cardFacts(c)), cardAttrs)}`;
   const sub = open ? `Reply open with ${nameOf(c.board)} until you close it` : `${nameOf(c.board)} waits for you`;
   // What is asked comes first: the card's own title says only which work stands still.
   const need = needOf(c);
@@ -2659,9 +3164,13 @@ function bindWork(box) {
     const key = boardDraftKey(context);
     let state = boardReplies.get(id);
     if (!state) {
-      state = { open: true, focus: true, context: { ...context }, text: drafts[key] || "", error: "", sent: "" };
+      const prior = chatSends.get(key);
+      state = { open: true, focus: true, context: { ...context }, text: drafts[key] || prior?.text || "", attachments: prior?.attachments || [], uploading: Boolean(prior?.uploading), error: "", sent: "" };
+      for (const att of state.attachments) activeAttachmentsByUid.set(att.uid, { state, att });
+      chatSends.delete(key);
       boardReplies.set(id, state);
     } else {
+      ensureAttachments(state);
       state.open = true;
       state.focus = true;
       if (!state.sending) state.context = { ...context };
@@ -2672,24 +3181,26 @@ function bindWork(box) {
   for (const form of box.querySelectorAll("form[data-board-reply]")) {
     const id = form.dataset.boardReply, context = [...(box._boardWaits || [])].find((c) => c.card_id === id);
     if (!context) continue;
-    const state = boardReplies.get(id), input = form.querySelector("textarea"), send = form.querySelector('[type="submit"]'), close = form.querySelector("[data-close-reply]"), key = boardDraftKey(context);
+    const state = boardReplies.get(id), input = form.querySelector("textarea"), close = form.querySelector("[data-close-reply]"), key = boardDraftKey(context);
+    ensureAttachments(state);
     if (!state.sending) state.context = { ...context };
     if (chatContexts.get(context.board)?.card_id === id) chatContexts.set(context.board, { ...context });
-    input.value = drafts[key] ?? state.text ?? "";
+    state.text = input.value = drafts[key] ?? state.text ?? "";
+    const syncBoardComposer = () => {
+      paintBoardReplyState(context, state);
+      if (chatContexts.get(context.board)?.card_id === id) connectChatComposer(context.board);
+    };
+    bindComposerPhotos({ form, dropZone: form, state, onPaint: syncBoardComposer, onActivate: () => activateBoardReplyContext(context) });
     input.onfocus = () => activateBoardReplyContext(context);
     input.oninput = () => {
       activateBoardReplyContext(context);
       drafts[key] = state.text = input.value;
+      paintBoardReplyState(context, state);
     };
-    if (state.sending) {
-      send.disabled = true; input.disabled = false;
-      close.disabled = true;
-      send.classList.add("sending");
-      send.textContent = "Sending…";
-    }
+    paintBoardReplyState(context, state);
     if (state.focus) { state.focus = false; input.focus({ preventScroll: true }); }
     close.onclick = async () => {
-      if (state.sending) return;
+      if (state.sending || state.uploading) return;
       // WebKit pointer activation does not always focus a button. Guard the whole
       // replacement anyway, while still respecting focus the user moves elsewhere.
       const focusReturn = captureFocusReturn(close, false);
@@ -2722,8 +3233,15 @@ function bindWork(box) {
     };
     form.onsubmit = async (event) => {
       event.preventDefault();
-      const text = input.value.trim();
-      if (!text || state.sending) return;
+      const rawText = input.value.trim(), ready = readyAttachments(state);
+      if (state.sending || state.uploading || (!rawText && !ready.length)) return;
+      const failed = failedAttachments(state);
+      if (failed.length) {
+        state.error = failed[0].error || "Remove the failed photo before sending.";
+        paintBoardReplyState(context, state);
+        return;
+      }
+      const text = composeMessageWithPhotos(rawText, ready);
       const submittedFocus = captureSubmitFocus(form);
       const submittedForm = () => {
         if (boardReplies.get(id) !== state) return null;
@@ -2731,27 +3249,36 @@ function bindWork(box) {
           .find((item) => item.dataset.boardAgent === context.board && item.dataset.boardReply === id) || null;
       };
       const submitted = state.text;
+      const submittedAttachments = ensureAttachments(state).slice();
       state.sending = true;
       state.error = "";
       state.sent = "";
       state.text = input.value = "";
+      state.attachments = [];
       delete drafts[key];
+      syncPendingAttachmentsGuard();
+      paintBoardReplyState(context, state);
       connectChatComposer(context.board);
-      form.querySelector(".err").textContent = "";
-      form.querySelector('[role="status"]').textContent = "";
-      send.disabled = true; input.disabled = false;
-      close.disabled = true;
-      send.classList.add("sending");
-      send.textContent = "Sending…";
       const failure = await sendMessage(context.board, `Board ${context.card_id}: ${context.title}`, text + "\n\n" + boardContextText(context),
         { draftKey: key, visibleText: text });
-      if (boardReplies.get(id) !== state) { releaseSubmitFocus(submittedFocus); return; }
+      if (boardReplies.get(id) !== state) {
+        if (!failure) revokeAttachments(submittedAttachments);
+        releaseSubmitFocus(submittedFocus);
+        return;
+      }
       state.sending = false;
       state.error = failure;
       if (failure) {
-        drafts[key] = state.text = restoreDraft(submitted, state.text);
+        state.text = restoreDraft(submitted, state.text);
+        if (state.text) drafts[key] = state.text;
+        state.attachments = [...submittedAttachments, ...ensureAttachments(state)];
+        syncPendingAttachmentsGuard();
+        const current = submittedForm()?.querySelector("textarea");
+        if (current) current.value = state.text;
         const chat = document.getElementById("write");
         if (chat?.dataset.draftKey === key) chat.querySelector("textarea").value = state.text;
+      } else {
+        revokeAttachments(submittedAttachments);
       }
       state.sent = failure ? "" : "Sent. You can keep talking here.";
       paintBoardReplyState(context, state);
@@ -2823,9 +3350,9 @@ async function renderBoard(id, foreground = false) {
 }
 function paintBoard(id, d) {
   const pane = document.getElementById("boardPane");
-  // What the owner writes or sends here stays until that interaction settles.
+  // What the owner writes, uploads or sends here stays until that interaction settles.
   const sending = [...pane.querySelectorAll("form[data-board-reply]")]
-    .some((form) => boardReplies.get(form.dataset.boardReply)?.sending);
+    .some((form) => { const s = boardReplies.get(form.dataset.boardReply); return s?.sending || s?.uploading; });
   if (sending) return;
   const savedThreadScrolls = boardThreadScrolls(pane);
   const savedReplyFocus = boardReplyFocus(pane);
@@ -2915,7 +3442,7 @@ async function renderInbox(foreground = false) {
   const d = await readView("/api/owner/mail?limit=100", foreground);
   if (view.kind !== "inbox" || request !== inboxRequest) return;
   const detail = document.getElementById("detail");
-  if (document.activeElement?.closest(".reply form")) return;
+  if (document.activeElement?.closest(".reply form") || [...replies.values()].some((s) => s?.sending || s?.uploading)) return;
   const focused = document.activeElement;
   const focusedId = focused?.closest("article")?.dataset.id;
   const html = `<h2>Your inbox</h2><div class="row"><button id="readBtn">Mark all read</button><span class="err" role="alert"></span></div><h3>Mail to the owner</h3>${mailCards(d.mail, true)}`;
@@ -3471,6 +3998,26 @@ document.getElementById("tree").onchange = (e) => {
   if (includeLeft) loadHistory();
   renderTree();
 };
+document.addEventListener("error", (e) => {
+  if (e.target?.tagName === "IMG") {
+    const thumb = e.target.closest("a.photoThumb");
+    if (thumb) { thumb.hidden = true; return; }
+    handleAttachmentThumbError(e.target);
+  }
+}, true);
+document.addEventListener("dragover", (e) => {
+  if (!hasFileTransfer(e)) return;
+  e.preventDefault();
+  if (e.dataTransfer) e.dataTransfer.dropEffect = "none";
+});
+document.addEventListener("drop", (e) => {
+  if (!hasFileTransfer(e)) return;
+  e.preventDefault();
+  for (const el of document.querySelectorAll(".dragOver")) el.classList.remove("dragOver");
+});
+window.addEventListener("dragend", () => {
+  for (const el of document.querySelectorAll(".dragOver")) el.classList.remove("dragOver");
+});
 document.addEventListener("click", (e) => {
   const link = e.target.closest("a.fileLink");
   if (!link || e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
@@ -3767,6 +4314,7 @@ const captureWatchState = () => captureState();
   addEventListener("error", (e) => {
     const t = e.target;
     if (t && t !== window && (t.src || t.href)) {
+      if (t.tagName === "IMG" && (String(t.src).startsWith("blob:") || t.closest?.(".attThumb, a.photoThumb"))) return;
       const ref = String(t.src || t.href).replace(location.origin, "").split("?")[0];
       failed("did not load: " + ref);
     } else if (e.message) {
@@ -3808,6 +4356,9 @@ const captureWatchState = () => captureState();
     if (b.hasAttribute("data-close-reply")) return "board-close-reply";
     if (b.hasAttribute("data-retry-view") || b.hasAttribute("data-retry-board") || b.hasAttribute("data-retry-phones")) return "retry";
     if (b.closest("form.review")) return "project-review:" + cleanWatchText(b.value || "btn", 16);
+    if (b.classList.contains("attachBtn")) return "attach-photo";
+    if (b.classList.contains("attRemove")) return "remove-photo";
+    if (b.hasAttribute("data-cancel-reply")) return "mail-cancel-reply";
     if (b.classList.contains("readMail")) return "read-mail";
     if (b.classList.contains("replyBtn")) return "mail-reply";
     if (b.getAttribute("href") === "/files") return "nav:files";
@@ -3822,7 +4373,7 @@ const captureWatchState = () => captureState();
     const label = labelOf(b);
     const row = (buttons[label] = buttons[label] || { n: 0, silent: 0, worst: 0 });
     row.n++;
-    if (b.tagName === "A" && (b.target === "_blank" || b.hasAttribute("download") || b.classList.contains("fileSave"))) {
+    if (b.classList.contains("attachBtn") || (b.tagName === "A" && (b.target === "_blank" || b.hasAttribute("download") || b.classList.contains("fileSave")))) {
       note("press", [label, 0]);
       return;
     }
