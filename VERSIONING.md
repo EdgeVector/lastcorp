@@ -632,3 +632,9 @@ A pinned Codex model that OpenAI has retired no longer stops every Codex turn. W
 
 - The first agent's turn lists the known open defects from Papercuts: how many, by repository, and the newest of p0 and p1. It decides who takes a break, and its guide already said that nobody with known open defects does, but no turn showed them. When no card of the company is in Next or Doing, the turn also says to give a defect that needs no yes of the owner to the employee of its area.
 - No schema, key layout, stored data format, access grant or dependency changes.
+
+## 0.26.26
+
+- Agents see and answer the review comments on the lines of a pull request. `github_pr` returns those that are not resolved as `open_review_comments`; `github_merge_plan` and the message that the checks passed name them. The new tool `github_answer_review` answers one on a pull request of the agent's own team and resolves it. A comment that a person wrote is answered and stays open.
+- `github_open_pr` with `draft: true` makes an open pull request of the agent's team a draft again, which holds it while a finding is repaired. Before, the call changed nothing and did not say so.
+- No schema, key layout, stored data format, access grant or dependency changes.

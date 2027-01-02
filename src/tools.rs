@@ -49,12 +49,13 @@ pub const GUIDE: &str = "\
 - claim {repo, topic, paths} : tell every other agent on this machine that you, or the agents under you, are changing these files. A claim covers everyone under the agent that made it. topic is a short lowercase name for the change. It lasts two hours; repeat it to renew it or add paths. release {repo, topic} : end it when the change is merged or given up.
 - github_clone {repo} : clone owner/name into your desk (or fetch it again).
 - github_push {path, branch, force?} : push a committed branch from a clone in your desk.
-- github_open_pr {repo, branch, title?, body?, base?, draft?} : open a pull request (returns the open one if it exists, and marks your team's draft ready when called without draft). A change to a LastDB app reaches people only when the version in its lastdb-app.json goes up: raise it in the pull request, or in one that follows for several changes.
-- github_pr {repo, number} : state, whose it is (everyone here and the owner share one GitHub account, so its author there says nothing), mergeability, required checks, reviews, comments (each marked from_lastcorp_agent when an agent posted it). For a merged one, installed_here says which signed release this computer runs and whether that release includes it.
+- github_open_pr {repo, branch, title?, body?, base?, draft?} : open a pull request (returns the open one if it exists, marks your team's draft ready when called without draft, and with draft true makes an open one of your team a draft again, which holds it: nobody merges a draft). A change to a LastDB app reaches people only when the version in its lastdb-app.json goes up: raise it in the pull request, or in one that follows for several changes.
+- github_pr {repo, number} : state, whose it is (everyone here and the owner share one GitHub account, so its author there says nothing), mergeability, required checks, reviews, open_review_comments (remarks on lines of the change that nobody has resolved), comments (each marked from_lastcorp_agent when an agent posted it). For a merged one, installed_here says which signed release this computer runs and whether that release includes it.
 - github_wait {repo, number, until?, what} : rest or do other work until a pull request needs you. until is checks (default: all checks passed, or one failed) or merged; it also ends when the pull request is closed. A wait for the merge of your own draft, or of one whose author under you has left, is refused: finish it instead. LastCorp looks once a minute and sends you one message. github_open_pr sets the wait for the checks by itself; after a later github_push set it again.
 - github_merge_plan {repo, number, expected_head?, acceptance_id?} : read-only pull request snapshot, with what you still have to do in `next`; it never reports merge eligibility.
 - github_merge {repo, number, expected_head?, acceptance_id?, method?} : always refuses without a GitHub mutation. The owner, or the repository's own merge automation, merges outside this company; no agent does, so do not look for one. Your part is to keep the pull request ready: github_merge_plan says what is missing. When an agent under you has left, its branches and pull requests are yours to finish: update, push or close them yourself.
 - github_close_pr {repo, number, reason} : close a pull request that you or an agent under you opened with github_open_pr, without a merge, for example to replace it. Yours to decide: do not ask the owner. The reason goes on the pull request as a comment; the branch stays, and it can be opened again.
+- github_answer_review {repo, number, thread, body, resolve?} : answer one of open_review_comments on your team's pull request and resolve it. thread is its id there. body says which commit repaired it, or why the code is right as it is; check that before you answer. resolve false only answers. A person's comment stays open for them.
 - github_comment {repo, number, body} : comment on a pull request or issue; the comment is marked as coming from a LastCorp agent and not the owner.
 - github_search {text} : find files in all of the company's repositories that mention these words, to see what is already built or documented.\n\
 - github_read {path} : one GitHub API read, for example repos/owner/name/issues?state=open.
@@ -1096,7 +1097,9 @@ If this worker does something that these did not, such as reviewing a new change
             let mut opened = crate::github::open_pr(me, &team, args).await?;
             let repo = opened["repo"].as_str().unwrap_or("").to_string();
             let number = opened["number"].as_u64().unwrap_or(0);
-            let what = if opened["marked_ready"] == true {
+            let what = if opened["held"] == true {
+                "the checks of the pull request that you hold as a draft"
+            } else if opened["marked_ready"] == true {
                 "the checks of the pull request that you marked ready"
             } else {
                 "the checks of the pull request that you opened"
@@ -1141,6 +1144,15 @@ If this worker does something that these did not, such as reviewing a new change
                 .collect();
             crate::github::close_pr(me, &team, args).await
         }
+        "github_answer_review" => {
+            let agents = rt.roster_snapshot().await?;
+            let team: Vec<String> = agents
+                .iter()
+                .filter(|a| a.id == me || is_under(&agents, &a.id, me))
+                .map(|a| crate::github::pull_mark(&a.id))
+                .collect();
+            crate::github::answer_review(me, &team, args).await
+        }
         "github_comment" => crate::github::comment(me, args).await,
         "github_read" => crate::github::read(args).await,
         "github_search" => crate::github::search(args).await,
@@ -1176,7 +1188,16 @@ fn merge_steps(mut reply: Value) -> Value {
             _ => "Not ready: a check or a review is pending or failing. Look in snapshot.checks and snapshot.reviews and fix what is yours.",
         }
     };
-    reply["next"] = json!(next);
+    let open = pr["open_review_comments"].as_array().map_or(0, Vec::len);
+    let next = if open > 0 && pr["state"] == "OPEN" {
+        json!(format!(
+            "Review comments that are not resolved: {open}, in snapshot.open_review_comments. {} {next}",
+            crate::github::OPEN_THREADS
+        ))
+    } else {
+        json!(next)
+    };
+    reply["next"] = next;
     reply
 }
 
