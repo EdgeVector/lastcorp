@@ -608,3 +608,9 @@ A pinned Codex model that OpenAI has retired no longer stops every Codex turn. W
 - Adds `POST /api/files/upload` with image format detection (`image/*`) and automatic staging of attached `/files/<64-hex>` deliverables into each recipient agent's `<desk>/inbox/` folder before a turn runs.
 - `LastCorp.app` `0.8.5` passes native macOS Finder and Photos file drops directly to the workspace webview (`dragDropEnabled: false`) and waits to reload while an unsent photo is attached or uploading.
 - No schema, key layout, stored data format, access grant or dependency changes.
+
+## 0.26.22
+
+- `github_open_pr` marks an existing draft pull request opened by the caller or an agent under the caller ready for review in place (`markPullRequestReadyForReview`) when called without `draft`, optionally updating `title` without altering `body` ownership history, and updates `YOUR_OWN_DRAFT` and `github_merge_plan` draft guidance. Foreign drafts are refused with `not_your_pull_request`.
+- Pins Rust and Clippy `1.96.1` in `rust-toolchain.toml` so local `scripts/ci.sh` and hosted CI run identical Clippy lints.
+- No schema, key layout, stored data format, access grant or dependency changes.
