@@ -290,7 +290,7 @@ dependencies = [
 
 [[package]]
 name = "lastcorp"
-version = "0.26.25"
+version = "0.26.26"
 dependencies = [
  "axum",
  "base64",

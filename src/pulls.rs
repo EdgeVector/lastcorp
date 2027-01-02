@@ -154,7 +154,15 @@ fn news(watch: &PullWatch, now: &PullBrief, twice: bool) -> Option<String> {
                 }
             )),
             "SUCCESS" if twice => Some(format!(
-                "All checks that ran on head {head} passed.{}",
+                "All checks that ran on head {head} passed.{}{}",
+                match now.open_threads {
+                    0 => String::new(),
+                    n => format!(
+                        " But {n} review comment{} on it not resolved: read open_review_comments in github_pr now. {}",
+                        if n == 1 { " is" } else { "s are" },
+                        github::OPEN_THREADS
+                    ),
+                },
                 if now.behind() {
                     " It cannot be merged as it is: github_merge_plan says what to do."
                 } else {
