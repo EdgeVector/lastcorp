@@ -684,7 +684,16 @@ pub async fn push(desk: &Path, args: &Value) -> Result<Value, LastDbError> {
     }
     .await;
     let _ = std::fs::remove_dir_all(&scratch);
-    result
+    let mut pushed = result?;
+    // A pull request also grows after it was opened, one repair after another.
+    let added = added_lines(&token, &repo, &base, &branch).await;
+    if let Some(added) = added.filter(|added| *added > LARGE_CHANGE) {
+        pushed["added_lines"] = json!(added);
+        pushed["large_change"] = json!(format!(
+            "This branch now adds {added} lines to {base}. {SPLIT}"
+        ));
+    }
+    Ok(pushed)
 }
 
 const COMMENT_MARK_PREFIX: &str = "<!-- lastcorp-comment-by ";
@@ -864,7 +873,51 @@ async fn hold(token: &str, repo: &str, pr: &Value, number: u64) -> Result<(), La
     Ok(())
 }
 
-/// `github_open_pr {repo, branch, title?, body?, base?, draft?}`.
+/// A change that adds more lines than this is asked for in parts. Most pull requests of agents add
+/// fewer than 500 and merge within the hour. In one of thousands each review finds something else,
+/// and everything that needs the same files waits for it.
+const LARGE_CHANGE: u64 = 1500;
+
+const SPLIT: &str = "Cut it into pull requests that each do one thing, leave the product working when merged alone, and can be read in one sitting: first what the rest builds on, then one part after another, switched off where it is of no use yet. Repairs of live defects go first, each by itself. Your branch stays as the source: make a new branch from the base for the first part and take only its changes over.";
+
+/// Files that a program writes, which nobody reviews line by line.
+fn written_by_a_program(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name.ends_with(".lock")
+        || name.ends_with(".snap")
+        || name.ends_with(".svg")
+        || matches!(
+            name,
+            "package-lock.json" | "npm-shrinkwrap.json" | "pnpm-lock.yaml" | "go.sum"
+        )
+}
+
+/// How many lines `branch` adds to `base`, without those a program wrote. None when GitHub did not
+/// say: then nothing is held up. GitHub lists 300 files at most, so a larger change counts as less.
+async fn added_lines(token: &str, repo: &str, base: &str, branch: &str) -> Option<u64> {
+    let reply = gh_json(
+        token,
+        &[
+            "api",
+            &format!("repos/{repo}/compare/{base}...{branch}"),
+            "--jq",
+            "[.files[]? | {path: .filename, added: .additions}]",
+        ],
+        None,
+    )
+    .await
+    .ok()?;
+    let files = reply.as_array()?;
+    Some(
+        files
+            .iter()
+            .filter(|f| !f["path"].as_str().is_some_and(written_by_a_program))
+            .filter_map(|f| f["added"].as_u64())
+            .sum(),
+    )
+}
+
+/// `github_open_pr {repo, branch, title?, body?, base?, draft?, one_piece?}`.
 pub async fn open_pr(me: &str, team: &[String], args: &Value) -> Result<Value, LastDbError> {
     let repo = repository(args)?;
     let branch = branch_name(args)?;
@@ -988,15 +1041,26 @@ pub async fn open_pr(me: &str, team: &[String], args: &Value) -> Result<Value, L
         }));
     }
     let title = text(args, "title", 300)?;
-    let body = format!(
-        "{}\n\n{}",
-        args["body"].as_str().unwrap_or("").trim_end(),
-        pull_mark(me)
-    );
+    let one_piece = optional(args, "one_piece", 500)?;
     let base = match args["base"].as_str() {
         Some(b) if !b.trim().is_empty() => b.trim().to_string(),
         _ => default_branch(&token, &repo).await?,
     };
+    let mut body = args["body"].as_str().unwrap_or("").trim_end().to_string();
+    match &one_piece {
+        Some(why) => body.push_str(&format!("\n\nWhy this is one pull request: {why}")),
+        None => {
+            let added = added_lines(&token, &repo, &base, &branch).await;
+            if let Some(added) = added.filter(|added| *added > LARGE_CHANGE) {
+                return Err(error(
+                    409,
+                    "large_change",
+                    format!("No pull request was opened: this branch adds {added} lines. {SPLIT} If you were told to deliver it as one, tell your boss which parts you make of it and go on. Only when no part can be merged alone, repeat the call with `one_piece`: why not, in one sentence, which the pull request then shows."),
+                ));
+            }
+        }
+    }
+    let body = format!("{body}\n\n{}", pull_mark(me));
     let created = gh_json(
         &token,
         &[

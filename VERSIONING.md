@@ -638,3 +638,9 @@ A pinned Codex model that OpenAI has retired no longer stops every Codex turn. W
 - Agents see and answer the review comments on the lines of a pull request. `github_pr` returns those that are not resolved as `open_review_comments`; `github_merge_plan` and the message that the checks passed name them. The new tool `github_answer_review` answers one on a pull request of the agent's own team and resolves it. A comment that a person wrote is answered and stays open.
 - `github_open_pr` with `draft: true` makes an open pull request of the agent's team a draft again, which holds it while a finding is repaired. Before, the call changed nothing and did not say so.
 - No schema, key layout, stored data format, access grant or dependency changes.
+
+## 0.26.27
+
+- Large changes are delivered in parts. `github_open_pr` refuses a new pull request, also a draft, that adds more than 1500 lines (lock files, snapshots and drawings do not count) and says how to cut it up. `one_piece` opens it anyway and puts the reason in the pull request. `github_push` says when a branch has grown past that size. When GitHub does not say how large the change is, nothing is refused.
+- The guide of every agent says to cut larger work into parts before anyone starts.
+- No schema, key layout, stored data format, access grant or dependency changes.
