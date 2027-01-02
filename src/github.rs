@@ -708,6 +708,7 @@ const MAX_COMMENT_BODY_BYTES: usize = 60_000;
 const GITHUB_COMMENT_MAX_CHARS: usize = 65_536;
 
 const PULL_MARK_PREFIX: &str = "<!-- lastcorp-opened-by ";
+const ONE_PIECE_PREFIX: &str = "Why this is one pull request: ";
 
 /// The last line of a pull request that `agent` opened: says to LastCorp whose it is, and to
 /// readers on GitHub no name of anyone in the company.
@@ -723,6 +724,33 @@ pub fn mark_in(body: &str) -> Option<String> {
         .map(str::trim)
         .rfind(|line| line.starts_with(PULL_MARK_PREFIX))
         .map(str::to_string)
+}
+
+fn strip_trailing_pull_marks(body: &str) -> &str {
+    let mut cur = body.trim_end();
+    while let Some(last) = cur.lines().next_back() {
+        let trimmed = last.trim();
+        if !(trimmed.starts_with(PULL_MARK_PREFIX) && trimmed.ends_with(" -->")) {
+            break;
+        }
+        cur = cur.strip_suffix(last).unwrap_or("").trim_end();
+    }
+    cur
+}
+
+fn split_one_piece(content: &str) -> (&str, Option<&str>) {
+    if let Some((before, why)) = content.rsplit_once("\n\nWhy this is one pull request: ") {
+        if !why.contains("\n\n") {
+            return (before, Some(why.trim()));
+        }
+    }
+    let trimmed = content.trim_start();
+    if let Some(why) = trimmed.strip_prefix(ONE_PIECE_PREFIX) {
+        if !why.contains("\n\n") {
+            return ("", Some(why.trim()));
+        }
+    }
+    (content, None)
 }
 
 /// The last line of a comment that `agent` posted: says to LastCorp that an agent wrote it, and
@@ -917,6 +945,31 @@ async fn added_lines(token: &str, repo: &str, base: &str, branch: &str) -> Optio
     )
 }
 
+async fn patch_pull(
+    token: &str,
+    repo: &str,
+    number: u64,
+    patch: serde_json::Map<String, Value>,
+) -> Result<(), LastDbError> {
+    if patch.is_empty() {
+        return Ok(());
+    }
+    gh_json(
+        token,
+        &[
+            "api",
+            "-X",
+            "PATCH",
+            &format!("repos/{repo}/pulls/{number}"),
+            "--input",
+            "-",
+        ],
+        Some(Value::Object(patch)),
+    )
+    .await?;
+    Ok(())
+}
+
 /// `github_open_pr {repo, branch, title?, body?, base?, draft?, one_piece?}`.
 pub async fn open_pr(me: &str, team: &[String], args: &Value) -> Result<Value, LastDbError> {
     let repo = repository(args)?;
@@ -933,10 +986,33 @@ pub async fn open_pr(me: &str, team: &[String], args: &Value) -> Result<Value, L
         }
     };
     let opt_title = optional(args, "title", 300)?;
+    let one_piece = optional(args, "one_piece", 500)?;
+    let opt_base = optional(args, "base", 200)?;
+    let opt_body = match args.get("body") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            if s.trim().is_empty() {
+                None
+            } else {
+                let trimmed = s.trim_end();
+                if trimmed.len() > MAX_COMMENT_BODY_BYTES {
+                    return Err(error(
+                        400,
+                        "invalid_arguments",
+                        format!("`body` is longer than {MAX_COMMENT_BODY_BYTES} bytes"),
+                    ));
+                }
+                Some(trimmed.to_string())
+            }
+        }
+        Some(_) => {
+            return Err(error(400, "invalid_arguments", "`body` must be a string"));
+        }
+    };
     let token = token().await?;
     // A pull request for this branch may already exist (a turn that opened it was
-    // interrupted before it wrote its note, or a finished draft is now ready for review):
-    // reuse that one instead of opening a second.
+    // interrupted before it wrote its note, a finished draft is now ready for review,
+    // or its title or description needs updating): reuse that one instead of opening a second.
     let (owner, _) = repo.split_once('/').unwrap_or((&repo, ""));
     let existing = gh_json(
         &token,
@@ -952,51 +1028,108 @@ pub async fn open_pr(me: &str, team: &[String], args: &Value) -> Result<Value, L
             .as_u64()
             .ok_or_else(|| error(502, "github_reply", "GitHub pull request had no number"))?;
         let is_draft = pr["draft"] == true;
-        if is_draft != want_draft {
-            let ours = opener_mark(&repo, pr_num)
-                .await?
-                .is_some_and(|mark| team.contains(&mark));
-            if !ours {
-                return Err(error(
-                    403,
-                    "not_your_pull_request",
-                    "Neither you nor an agent under you opened this pull request with github_open_pr, so it is not yours to mark ready or to make a draft. Write to the agent or person whose work it is; if it is nobody's here, leave it as it is.",
-                ));
+        let want_edit = opt_title.is_some() || opt_body.is_some() || one_piece.is_some();
+        let open_reply = |draft: bool, updated: bool| {
+            let mut r = json!({
+                "repo": repo, "number": pr_num, "url": pr["html_url"],
+                "base": pr["base"]["ref"], "branch": branch, "draft": draft, "already_open": true,
+            });
+            if updated {
+                r["updated"] = json!(true);
             }
+            r
+        };
+        if is_draft == want_draft && !want_edit {
+            return Ok(open_reply(is_draft, false));
         }
+        let Some(opener) = opener_mark(&repo, pr_num)
+            .await?
+            .filter(|mark| team.contains(mark))
+        else {
+            return Err(error(
+                403,
+                "not_your_pull_request",
+                "Neither you nor an agent under you opened this pull request with github_open_pr, so it is not yours to edit, mark ready, or make a draft. Write to the agent or person whose work it is; if it is nobody's here, leave it as it is.",
+            ));
+        };
+        let current_body = pr["body"].as_str().unwrap_or("");
+        let current_content = strip_trailing_pull_marks(current_body);
+        let (current_summary, existing_why) = split_one_piece(current_content);
+        let content = match &opt_body {
+            Some(raw_new_body) => {
+                let mut next = strip_trailing_pull_marks(raw_new_body).to_string();
+                if !next.contains(ONE_PIECE_PREFIX) {
+                    if let Some(why) = one_piece.as_deref().or(existing_why) {
+                        next.push_str(&format!("\n\n{ONE_PIECE_PREFIX}{why}"));
+                    }
+                }
+                Some(next)
+            }
+            None => one_piece.as_deref().map(|why| {
+                if existing_why == Some(why) {
+                    current_content.to_string()
+                } else if existing_why.is_some() {
+                    format!("{current_summary}\n\n{ONE_PIECE_PREFIX}{why}")
+                } else {
+                    format!("{current_content}\n\n{ONE_PIECE_PREFIX}{why}")
+                }
+            }),
+        };
+        let target_body = match content {
+            Some(c) => {
+                let full = format!("{c}\n\n{opener}");
+                if full.chars().count() > GITHUB_COMMENT_MAX_CHARS {
+                    return Err(error(
+                        400,
+                        "invalid_arguments",
+                        format!(
+                            "`body` exceeds GitHub's {GITHUB_COMMENT_MAX_CHARS}-character limit"
+                        ),
+                    ));
+                }
+                Some(full)
+            }
+            None => None,
+        };
+        let mut patch = serde_json::Map::new();
+        if let Some(new_title) = opt_title
+            .as_deref()
+            .filter(|&t| t != pr["title"].as_str().unwrap_or(""))
+        {
+            patch.insert("title".to_string(), json!(new_title));
+        }
+        if let Some(new_body) = target_body.as_deref().filter(|&b| b != current_body) {
+            patch.insert("body".to_string(), json!(new_body));
+        }
+        let updated = !patch.is_empty();
         if want_draft && !is_draft {
             hold(&token, &repo, pr, pr_num).await?;
-            return Ok(json!({
-                "repo": repo,
-                "number": pr_num,
-                "url": pr["html_url"],
-                "base": pr["base"]["ref"],
-                "branch": branch,
-                "draft": true,
-                "already_open": true,
-                "held": true,
-                "next": "It is a draft again, so nobody merges it. When it is repaired and reviewed, call github_open_pr for its branch without draft.",
-            }));
+            patch_pull(&token, &repo, pr_num, patch).await?;
+            let mut reply = open_reply(true, updated);
+            reply["held"] = json!(true);
+            reply["next"] = json!("It is a draft again, so nobody merges it. When it is repaired and reviewed, call github_open_pr for its branch without draft.");
+            return Ok(reply);
         }
         if is_draft && !want_draft {
-            if let Some(new_title) = opt_title
-                .as_deref()
-                .filter(|&t| t != pr["title"].as_str().unwrap_or(""))
+            if one_piece.is_none()
+                && !current_content.contains(ONE_PIECE_PREFIX)
+                && !opt_body
+                    .as_deref()
+                    .is_some_and(|b| b.contains(ONE_PIECE_PREFIX))
             {
-                gh_json(
-                    &token,
-                    &[
-                        "api",
-                        "-X",
-                        "PATCH",
-                        &format!("repos/{repo}/pulls/{pr_num}"),
-                        "--input",
-                        "-",
-                    ],
-                    Some(json!({"title": new_title})),
-                )
-                .await?;
+                let pr_base = pr["base"]["ref"].as_str().unwrap_or("");
+                if !pr_base.is_empty() {
+                    let added = added_lines(&token, &repo, pr_base, &branch).await;
+                    if let Some(added) = added.filter(|added| *added > LARGE_CHANGE) {
+                        return Err(error(
+                            409,
+                            "large_change",
+                            format!("The pull request was not marked ready: this branch adds {added} lines. {SPLIT} If you were told to deliver it as one, tell your boss which parts you make of it and go on. Only when no part can be merged alone, repeat the call with `one_piece`: why not, in one sentence, which the pull request then shows."),
+                        ));
+                    }
+                }
             }
+            patch_pull(&token, &repo, pr_num, patch).await?;
             let node_id = node_id(&token, &repo, pr, pr_num).await?;
             let ready = gh_json(
                 &token,
@@ -1019,36 +1152,30 @@ pub async fn open_pr(me: &str, team: &[String], args: &Value) -> Result<Value, L
                     "GitHub did not confirm that the pull request is ready for review. Read it with github_pr.",
                 ));
             }
-            return Ok(json!({
-                "repo": repo,
-                "number": pr_num,
-                "url": pr["html_url"],
-                "base": pr["base"]["ref"],
-                "branch": branch,
-                "draft": false,
-                "already_open": true,
-                "marked_ready": true,
-            }));
+            let mut reply = open_reply(false, updated);
+            reply["marked_ready"] = json!(true);
+            return Ok(reply);
         }
-        return Ok(json!({
-            "repo": repo,
-            "number": pr_num,
-            "url": pr["html_url"],
-            "base": pr["base"]["ref"],
-            "branch": branch,
-            "draft": is_draft,
-            "already_open": true,
-        }));
+        patch_pull(&token, &repo, pr_num, patch).await?;
+        return Ok(open_reply(is_draft, updated));
     }
-    let title = text(args, "title", 300)?;
-    let one_piece = optional(args, "one_piece", 500)?;
-    let base = match args["base"].as_str() {
-        Some(b) if !b.trim().is_empty() => b.trim().to_string(),
-        _ => default_branch(&token, &repo).await?,
+    let title =
+        opt_title.ok_or_else(|| error(400, "invalid_arguments", "`title` needs 1-300 bytes"))?;
+    let base = match opt_base {
+        Some(b) => b,
+        None => default_branch(&token, &repo).await?,
     };
-    let mut body = args["body"].as_str().unwrap_or("").trim_end().to_string();
+    let mut body = opt_body
+        .as_deref()
+        .map(strip_trailing_pull_marks)
+        .unwrap_or("")
+        .to_string();
     match &one_piece {
-        Some(why) => body.push_str(&format!("\n\nWhy this is one pull request: {why}")),
+        Some(why) => {
+            if !body.contains(ONE_PIECE_PREFIX) {
+                body.push_str(&format!("\n\n{ONE_PIECE_PREFIX}{why}"));
+            }
+        }
         None => {
             let added = added_lines(&token, &repo, &base, &branch).await;
             if let Some(added) = added.filter(|added| *added > LARGE_CHANGE) {
@@ -1061,6 +1188,13 @@ pub async fn open_pr(me: &str, team: &[String], args: &Value) -> Result<Value, L
         }
     }
     let body = format!("{body}\n\n{}", pull_mark(me));
+    if body.chars().count() > GITHUB_COMMENT_MAX_CHARS {
+        return Err(error(
+            400,
+            "invalid_arguments",
+            format!("`body` exceeds GitHub's {GITHUB_COMMENT_MAX_CHARS}-character limit"),
+        ));
+    }
     let created = gh_json(
         &token,
         &[

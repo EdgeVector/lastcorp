@@ -644,3 +644,9 @@ A pinned Codex model that OpenAI has retired no longer stops every Codex turn. W
 - Large changes are delivered in parts. `github_open_pr` refuses a new pull request, also a draft, that adds more than 1500 lines (lock files, snapshots and drawings do not count) and says how to cut it up. `one_piece` opens it anyway and puts the reason in the pull request. `github_push` says when a branch has grown past that size. When GitHub does not say how large the change is, nothing is refused.
 - The guide of every agent says to cut larger work into parts before anyone starts.
 - No schema, key layout, stored data format, access grant or dependency changes.
+
+## 0.26.28
+
+- `github_open_pr` updates `title` and `body` (and `one_piece`) on an already-open pull request of the caller's team while keeping the original opener attribution mark and existing `one_piece` explanation intact, and checks the 1500-line limit when marking a draft ready. Before, `body` was ignored for an open pull request and `title` was updated only when marking a draft ready, so agents had to close and reopen a pull request to revise its description.
+- Updates the `github_open_pr` tool guide so agents know it edits `title` and `body` on an open pull request of their team (with `draft: true` when a draft should stay a draft).
+- No schema, key layout, stored data format, access grant or dependency changes.
