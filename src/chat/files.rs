@@ -265,6 +265,9 @@ fn keep(dir: &Path, id: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
 
 /// The media type that the file's name extension says.
 fn media_type(name: &str) -> &'static str {
+    if let Some(image) = files::image_extension_media_type(name) {
+        return image;
+    }
     let extension = name.rsplit_once('.').map_or("", |(_, extension)| extension);
     match extension.to_ascii_lowercase().as_str() {
         "md" => "text/markdown",
@@ -272,11 +275,6 @@ fn media_type(name: &str) -> &'static str {
         "json" => "application/json",
         "html" => "text/html",
         "pdf" => "application/pdf",
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        "svg" => "image/svg+xml",
         "csv" => "text/csv",
         _ => "application/octet-stream",
     }

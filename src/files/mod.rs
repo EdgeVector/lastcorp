@@ -14,8 +14,8 @@ use sha2::{Digest, Sha256};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::PathBuf;
 
-pub use desk::{publish, report, snapshot};
-pub use web::{router, serve};
+pub use desk::{publish, report, snapshot, stage_inbox_file};
+pub use web::{index_response, router, serve};
 
 pub const MAX_BYTES: usize = 32 * 1024 * 1024;
 const BATCH: usize = 8;
@@ -45,6 +45,11 @@ impl Document {
         format!("[{label}](/files/{})", self.id())
     }
 
+    pub fn image_markdown(&self) -> String {
+        let label = self.name.replace(['[', ']', '\\', '`'], "_");
+        format!("![{label}](/files/{})", self.id())
+    }
+
     fn count(&self) -> usize {
         self.size.div_ceil(PART).max(1)
     }
@@ -56,6 +61,329 @@ fn valid_name(name: &str) -> bool {
         && !name.starts_with('.')
         && !name.contains(['/', '\\'])
         && !name.chars().any(char::is_control)
+}
+
+/// Supported image media type from a filename extension alone.
+pub fn image_extension_media_type(name: &str) -> Option<&'static str> {
+    let ext = name.rsplit_once('.').map_or("", |(_, ext)| ext);
+    match ext.to_ascii_lowercase().as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        "heic" => Some("image/heic"),
+        "heif" => Some("image/heif"),
+        "avif" => Some("image/avif"),
+        "svg" => Some("image/svg+xml"),
+        "bmp" => Some("image/bmp"),
+        "tif" | "tiff" => Some("image/tiff"),
+        _ => None,
+    }
+}
+
+fn normalized_image_content_type(content_type: Option<&str>) -> Option<&'static str> {
+    let raw = content_type?.split(';').next()?.trim();
+    match raw.to_ascii_lowercase().as_str() {
+        "image/png" => Some("image/png"),
+        "image/jpeg" | "image/jpg" => Some("image/jpeg"),
+        "image/gif" => Some("image/gif"),
+        "image/webp" => Some("image/webp"),
+        "image/heic" | "image/heic-sequence" => Some("image/heic"),
+        "image/heif" | "image/heif-sequence" => Some("image/heif"),
+        "image/avif" | "image/avif-sequence" => Some("image/avif"),
+        "image/svg+xml" => Some("image/svg+xml"),
+        "image/bmp" | "image/x-ms-bmp" => Some("image/bmp"),
+        "image/tiff" => Some("image/tiff"),
+        _ => None,
+    }
+}
+
+fn is_svg_bytes(data: &[u8]) -> bool {
+    if data.contains(&0) {
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(data) else {
+        return false;
+    };
+    let mut rest = text.trim_start_matches('\u{feff}').trim_start();
+    loop {
+        if let Some(after) = rest.strip_prefix("<?") {
+            let Some(end) = after.find("?>") else {
+                return false;
+            };
+            rest = after[end + 2..].trim_start();
+        } else if let Some(after) = rest.strip_prefix("<!--") {
+            let Some(end) = after.find("-->") else {
+                return false;
+            };
+            rest = after[end + 3..].trim_start();
+        } else if rest
+            .as_bytes()
+            .get(..9)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"<!doctype"))
+            && rest
+                .as_bytes()
+                .get(9)
+                .is_some_and(|b| b.is_ascii_whitespace() || *b == b'[' || *b == b'>')
+        {
+            let mut depth = 0usize;
+            let mut quote: Option<u8> = None;
+            let mut found = None;
+            for (i, b) in rest.bytes().enumerate() {
+                if let Some(q) = quote {
+                    if b == q {
+                        quote = None;
+                    }
+                    continue;
+                }
+                match b {
+                    b'"' | b'\'' => quote = Some(b),
+                    b'[' => depth += 1,
+                    b']' => depth = depth.saturating_sub(1),
+                    b'>' if depth == 0 => {
+                        found = Some(i);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            let Some(end) = found else {
+                return false;
+            };
+            rest = rest[end + 1..].trim_start();
+        } else {
+            break;
+        }
+    }
+    rest.as_bytes()
+        .get(..4)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"<svg"))
+        && rest
+            .as_bytes()
+            .get(4)
+            .is_some_and(|b| b.is_ascii_whitespace() || matches!(*b, b'>' | b'/' | b':'))
+}
+
+fn ftyp_image_media_type(
+    name: &str,
+    content_type: Option<&str>,
+    data: &[u8],
+) -> Option<&'static str> {
+    if data.len() < 12 || &data[4..8] != b"ftyp" {
+        return None;
+    }
+    let major = &data[8..12];
+    match major {
+        b"avif" | b"avis" | b"avio" => return Some("image/avif"),
+        b"heic" | b"heix" | b"hevc" | b"hevx" => return Some("image/heic"),
+        b"heif" | b"heim" | b"heis" | b"hevm" | b"hevs" => return Some("image/heif"),
+        b"mif1" | b"msf1" | b"miaf" => {}
+        _ => return None,
+    }
+    let declared = u32::from_be_bytes([data[0], data[1], data[2], data[3]]) as usize;
+    let end = if declared == 0 {
+        data.len().min(128)
+    } else {
+        declared.min(data.len()).min(128)
+    };
+    if end >= 16 {
+        let mut saw_heic = false;
+        for brand in data[16..end].as_chunks::<4>().0 {
+            if matches!(brand, b"avif" | b"avis" | b"avio") {
+                return Some("image/avif");
+            }
+            if matches!(brand, b"heic" | b"heix" | b"hevc" | b"hevx") {
+                saw_heic = true;
+            }
+        }
+        if saw_heic {
+            return Some("image/heic");
+        }
+    }
+    let hint =
+        normalized_image_content_type(content_type).or_else(|| image_extension_media_type(name));
+    match hint {
+        Some("image/avif") => Some("image/avif"),
+        Some("image/heic") => Some("image/heic"),
+        _ => Some("image/heif"),
+    }
+}
+
+fn binary_image_magic_media_type(
+    name: &str,
+    content_type: Option<&str>,
+    data: &[u8],
+) -> Option<&'static str> {
+    if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some("image/png");
+    }
+    if data.starts_with(b"\xff\xd8\xff") {
+        return Some("image/jpeg");
+    }
+    if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
+        return Some("image/gif");
+    }
+    if data.len() >= 12 && data.starts_with(b"RIFF") && &data[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    if let Some(ftyp) = ftyp_image_media_type(name, content_type, data) {
+        return Some(ftyp);
+    }
+    if data.len() >= 26
+        && data.starts_with(b"BM")
+        && data[6..10] == [0, 0, 0, 0]
+        && matches!(
+            u32::from_le_bytes([data[14], data[15], data[16], data[17]]),
+            12 | 16 | 40 | 52 | 56 | 64 | 108 | 124
+        )
+    {
+        return Some("image/bmp");
+    }
+    if data.len() >= 8 && (data.starts_with(b"II*\0") || data.starts_with(b"MM\0*")) {
+        return Some("image/tiff");
+    }
+    None
+}
+
+/// Detect and verify that uploaded bytes are a supported photo or image format.
+pub fn detect_uploaded_image(
+    name: &str,
+    content_type: Option<&str>,
+    data: &[u8],
+) -> Option<&'static str> {
+    if let Some(media) = binary_image_magic_media_type(name, content_type, data) {
+        return Some(media);
+    }
+    if !is_svg_bytes(data) {
+        return None;
+    }
+    let base = name.rsplit(['/', '\\']).next().unwrap_or("").trim();
+    let has_other_ext = base.rsplit_once('.').is_some_and(|(stem, ext)| {
+        !stem.is_empty() && !ext.is_empty() && !ext.eq_ignore_ascii_case("svg")
+    });
+    if !has_other_ext || normalized_image_content_type(content_type) == Some("image/svg+xml") {
+        return Some("image/svg+xml");
+    }
+    None
+}
+
+/// Supported image media type for a stored file, checking magic bytes and filename extension.
+pub fn image_media_type(name: &str, data: &[u8]) -> Option<&'static str> {
+    if let Some(media) = binary_image_magic_media_type(name, None, data) {
+        return Some(media);
+    }
+    match image_extension_media_type(name) {
+        Some("image/svg+xml") => is_svg_bytes(data).then_some("image/svg+xml"),
+        other => other,
+    }
+}
+
+/// Media type for serving or staging a stored file.
+/// A file without an image or PDF type is text unless its bytes contain NUL or invalid UTF-8.
+pub fn media_type(name: &str, data: &[u8]) -> &'static str {
+    if let Some(image) = image_media_type(name, data) {
+        return image;
+    }
+    let ext = name.rsplit_once('.').map_or("", |(_, ext)| ext);
+    if ext.eq_ignore_ascii_case("pdf") {
+        "application/pdf"
+    } else if !data.contains(&0) && std::str::from_utf8(data).is_ok() {
+        "text/plain; charset=utf-8"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+/// Sanitize an uploaded photo filename to a single safe name of at most 200 bytes with an
+/// extension that matches `media`.
+pub fn sanitize_image_filename(raw_name: Option<&str>, media: &str) -> String {
+    let (canonical_ext, allowed_exts): (&str, &[&str]) = match media {
+        "image/png" => ("png", &["png"]),
+        "image/jpeg" => ("jpg", &["jpg", "jpeg"]),
+        "image/gif" => ("gif", &["gif"]),
+        "image/webp" => ("webp", &["webp"]),
+        "image/heic" => ("heic", &["heic"]),
+        "image/heif" => ("heif", &["heif"]),
+        "image/avif" => ("avif", &["avif"]),
+        "image/svg+xml" => ("svg", &["svg"]),
+        "image/bmp" => ("bmp", &["bmp"]),
+        "image/tiff" => ("tiff", &["tif", "tiff"]),
+        _ => ("img", &[]),
+    };
+    let mut base = raw_name
+        .unwrap_or("")
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    while let Some(rest) = base.strip_prefix('.') {
+        base = rest.trim_start();
+    }
+    let bare_ext = !base.contains('.')
+        && matches!(
+            base.to_ascii_lowercase().as_str(),
+            "png"
+                | "jpg"
+                | "jpeg"
+                | "gif"
+                | "webp"
+                | "heic"
+                | "heif"
+                | "avif"
+                | "svg"
+                | "bmp"
+                | "tif"
+                | "tiff"
+        );
+    let (raw_stem, chosen_ext) =
+        if base.is_empty() || base.eq_ignore_ascii_case("clipboard") || bare_ext {
+            ("photo", canonical_ext.to_string())
+        } else {
+            match base.rsplit_once('.') {
+                Some((s, e)) => {
+                    let lower = e.to_ascii_lowercase();
+                    if allowed_exts.contains(&lower.as_str()) {
+                        (s, lower)
+                    } else if image_extension_media_type(base).is_some() {
+                        (s, canonical_ext.to_string())
+                    } else {
+                        (base, canonical_ext.to_string())
+                    }
+                }
+                None => (base, canonical_ext.to_string()),
+            }
+        };
+    let mut cleaned = String::new();
+    let mut prev_space = false;
+    for ch in raw_stem.chars() {
+        if ch.is_whitespace() {
+            if !prev_space && !cleaned.is_empty() {
+                cleaned.push(' ');
+                prev_space = true;
+            }
+        } else if ch.is_control()
+            || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+        {
+            cleaned.push('_');
+            prev_space = false;
+        } else {
+            cleaned.push(ch);
+            prev_space = false;
+        }
+    }
+    let mut stem = cleaned.trim_matches(['.', ' ']).to_string();
+    if stem.is_empty() || stem.eq_ignore_ascii_case("clipboard") {
+        stem = "photo".to_string();
+    }
+    let max_stem = 200usize.saturating_sub(chosen_ext.len() + 1);
+    if stem.len() > max_stem {
+        stem.truncate(stem.floor_char_boundary(max_stem));
+        stem = stem.trim_matches(['.', ' ']).to_string();
+        if stem.is_empty() {
+            stem = "photo".to_string();
+        }
+    }
+    format!("{stem}.{chosen_ext}")
 }
 
 fn invalid() -> LastDbError {
@@ -208,8 +536,8 @@ pub async fn contents(db: &LastDbClient, doc: &Document) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// One file by its ID, checked against its digest.
-pub async fn load(db: &LastDbClient, id: &str) -> Result<(Document, Vec<u8>)> {
+/// One file's verified directory entry by its ID, without fetching its binary parts.
+pub async fn load_metadata(db: &LastDbClient, id: &str) -> Result<Document> {
     let missing = || error(404, "file_missing", "File not found in this database");
     if id.len() != 64 || !id.bytes().all(|c| c.is_ascii_hexdigit()) {
         return Err(missing());
@@ -218,7 +546,12 @@ pub async fn load(db: &LastDbClient, id: &str) -> Result<(Document, Vec<u8>)> {
         .read_one(DOC, COMPANY, Some(&format!("file/{id}")))
         .await?
         .ok_or_else(missing)?;
-    let doc = metadata(&row)?;
+    metadata(&row)
+}
+
+/// One file by its ID, checked against its digest.
+pub async fn load(db: &LastDbClient, id: &str) -> Result<(Document, Vec<u8>)> {
+    let doc = load_metadata(db, id).await?;
     let bytes = contents(db, &doc).await?;
     Ok((doc, bytes))
 }

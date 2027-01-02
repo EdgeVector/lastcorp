@@ -28,7 +28,7 @@ pub const GUIDE: &str = "\
 - project_review {id, decision, why} : for a supervisor. complete: you checked the real result against done_when yourself. back: it is not done, and why says what is missing. drop: it will not be done; this also ends an active project. You may drop an active project that you started for yourself; your supervisor gets the reason.
 - save_file {name, text} : create a text deliverable directly in LastDB. Return the resulting link verbatim in mail, notes or reports.
 - publish_file {path} : save an existing binary or text output (up to 32 MiB) from your desk or its deliverables/ folder in LastDB. Use the returned link, never a local path.
-- read_file {id} : read a saved text file back (up to 128 KiB). id is the file's id or its /files/ link. Use it to check a deliverable instead of trusting a report.
+- read_file {id} : read a saved text file back (up to 128 KiB), or stage a binary/image file under inbox/ in your desk and return staged_path and media_type. id is the file's id or its /files/ link. Use it to check a deliverable instead of trusting a report.
 - send {to, subject?, body, priority?} : mail to an agent id, \"parent\" or \"owner\". priority is urgent, normal (default) or low: a hint to the recipient's secretary, which decides whether the mail interrupts. Mail always wakes a resting recipient.
 - ask_owner {question, needs, recommendation, meanwhile, search, lookup?, checked?, card?} : the only way to ask the owner something. needs is why only the owner can decide: spend, public, commitment, irreversible, against_decision, goal, or step: something that only the owner can do, such as a sign-in or a setting in an outside account, a payment, or an action on a device in their hands. For a step, question is what you need them to do, in one plain sentence; recommendation is how, with links, in the order to do it; and card is required. One call for one step or one decision: never put a step inside a question, because a yes to the question does not do the step. meanwhile is what goes on without the answer. search lists 2 to 4 short phrases for the subject. The first call sends nothing: it looks in Brain and the company's repositories and returns what it found. If that does not settle it, repeat the call with lookup and checked. card is the card that waits for the answer, on your board or on another board where it waits for you: it moves to Waiting for the owner with the question. Name it whenever work waits.\n\
 - mail {limit?} : your latest mail, read and unread.
@@ -728,22 +728,24 @@ If this worker does something that these did not, such as reviewing a new change
         }
         "read_file" => {
             let raw = text(args, "id", 1000)?;
-            let id = raw.rsplit('/').next().unwrap_or("").trim_end_matches(')');
+            let trimmed = raw.trim_end_matches(')').trim_end_matches("/download");
+            let id = trimmed.rsplit('/').next().unwrap_or("");
             let (doc, bytes) = crate::files::load(db, id).await?;
-            let content = String::from_utf8(bytes)
-                .ok()
-                .filter(|t| t.len() <= 128 * 1024)
-                .ok_or_else(|| {
-                    error(
-                        415,
-                        "file_not_text",
-                        format!(
-                            "{} exists and is intact ({} bytes), but it is not text of at most 128 KiB",
-                            doc.name, doc.size
-                        ),
-                    )
-                })?;
-            Ok(json!({"file": doc, "text": content}))
+            let inline_text = (bytes.len() <= 128 * 1024 && !bytes.contains(&0))
+                .then_some(bytes.as_slice())
+                .and_then(|s| std::str::from_utf8(s).ok());
+            if let Some(content) = inline_text {
+                return Ok(json!({"file": doc, "text": content}));
+            }
+            std::fs::create_dir_all(&desk).map_err(|e| error(500, "desk", e.to_string()))?;
+            let doc_id = doc.id();
+            let media = crate::files::media_type(&doc.name, &bytes);
+            let rel_path = crate::files::stage_inbox_file(&desk, &doc_id, &doc, &bytes)?;
+            Ok(json!({
+                "file": doc,
+                "media_type": media,
+                "staged_path": rel_path,
+            }))
         }
         "send" => {
             let to = text(args, "to", 64)?;
