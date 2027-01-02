@@ -171,7 +171,6 @@ impl Runtime {
         let cache = self.roster().await?;
         {
             let mut guard = cache.lock().await;
-            let preserve_newer = cursor.is_none();
             let next_cursor = cursor.unwrap_or_else(|| guard.cursor.clone());
             let mut all: Vec<_> = guard
                 .all
@@ -179,22 +178,7 @@ impl Runtime {
                 .filter(|a| !ids.contains(a.id.as_str()))
                 .cloned()
                 .collect();
-            let mut replacements: HashMap<String, Agent> = HashMap::with_capacity(updated.len());
-            for u in updated {
-                let candidate = match guard.get(&u.id) {
-                    Some(existing) if preserve_newer && existing.updated_at > u.updated_at => {
-                        existing.clone()
-                    }
-                    _ => u,
-                };
-                match replacements.get(&candidate.id) {
-                    Some(prev) if preserve_newer && prev.updated_at > candidate.updated_at => {}
-                    _ => {
-                        replacements.insert(candidate.id.clone(), candidate);
-                    }
-                }
-            }
-            all.extend(replacements.into_values());
+            all.extend(updated);
             // The initial scan resolves equal creation times in primary key order.
             all.sort_by(|a, b| {
                 a.created_at
@@ -207,14 +191,23 @@ impl Runtime {
         Ok(())
     }
 
+    /// Re-read mutated agent records under `roster_write` and publish them into the
+    /// cached roster. Serializing the point read with waker change ticks prevents an
+    /// out-of-order caller from overwriting a newer same-second mutation.
+    pub(crate) async fn publish_agent_ids(&self, ids: &HashSet<&str>) -> Result<(), LastDbError> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let _write = self.roster_write.lock().await;
+        let fresh = company::changed_agents(&self.db, ids).await?;
+        self.replace_agents(ids, fresh, None).await
+    }
+
     /// Reflect successful agent writes immediately. Keep the cursor so writes
     /// concurrent with these changes are also read on the next tick.
     pub(crate) async fn publish_agents(&self, updated: &[Agent]) -> Result<(), LastDbError> {
-        if !updated.is_empty() {
-            let ids = updated.iter().map(|a| a.id.as_str()).collect();
-            self.replace_agents(&ids, updated.to_vec(), None).await?;
-        }
-        Ok(())
+        let ids: HashSet<&str> = updated.iter().map(|a| a.id.as_str()).collect();
+        self.publish_agent_ids(&ids).await
     }
 
     pub(super) async fn publish_alarms(&self, updated: &[Agent]) -> Result<(), LastDbError> {
@@ -225,11 +218,13 @@ impl Runtime {
     /// page only after its agent reads succeed so the next tick can retry it.
     pub(super) async fn read_own_changes(&self) -> Result<bool, LastDbError> {
         self.adopt_boards().await;
+        let write_guard = self.roster_write.lock().await;
         let cache = self.roster().await?;
         let cursor = {
             let mut roster = cache.lock().await;
             if std::mem::take(&mut roster.first_tick) {
                 drop(roster);
+                drop(write_guard);
                 self.invalidate_all();
                 return Ok(true);
             }
@@ -250,6 +245,7 @@ impl Runtime {
                 self.sidebar.invalidate_mail();
                 let next = Roster::new(company::list_agents(&self.db).await?, head);
                 *cache.lock().await = next;
+                drop(write_guard);
                 self.chat.note_all();
                 return Ok(true);
             }
@@ -298,6 +294,7 @@ impl Runtime {
         } else {
             cache.lock().await.cursor = next_cursor;
         }
+        drop(write_guard);
         let mut dirty = self.dirty.lock().await;
         for change in &reply.changes {
             let (hash, range) = (change.key.hash.as_deref(), change.key.range.as_deref());

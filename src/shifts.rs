@@ -141,6 +141,7 @@ pub struct Runtime {
     /// Agents that would start a turn now but found every slot taken.
     waiting: Mutex<HashSet<String>>,
     roster: tokio::sync::OnceCell<Mutex<roster::Roster>>,
+    roster_write: Mutex<()>,
     pub sidebar: crate::web::sidebar::Badges,
     /// The old place of the boards may hold a card or project: see `board_store::adopt`.
     board_strays: std::sync::atomic::AtomicBool,
@@ -390,6 +391,7 @@ impl Runtime {
             owner_slot: Arc::new(Semaphore::new(1)),
             waiting: Mutex::new(HashSet::new()),
             roster: Default::default(),
+            roster_write: Mutex::new(()),
             sidebar: Default::default(),
             board_strays: true.into(),
             watch_cursor: Mutex::new(None),
@@ -1728,9 +1730,7 @@ Apps you can call with the `app` tool: {apps}.\n\
         let stopped = company::stop_tree(&self.db, id, by).await?;
         if !stopped.is_empty() {
             let ids: HashSet<&str> = stopped.iter().map(String::as_str).collect();
-            if let Ok(updated) = company::changed_agents(&self.db, &ids).await {
-                let _ = self.publish_agents(&updated).await;
-            }
+            let _ = self.publish_agent_ids(&ids).await;
         }
         let mut turns = self.turns.lock().await;
         for target in &stopped {
