@@ -20,6 +20,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 
 APP_ID = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 SHA40 = re.compile(r"^[0-9a-f]{40}$")
@@ -28,6 +29,10 @@ MAX_APPS = 64
 MAX_JSON_BYTES = 8 * 1024 * 1024
 MAX_REVIEW_BYTES = 256 * 1024
 PREFIX = ["lastdb", "dev", "exec", "owner", "--", "lastdb"]
+# Read-only catalog lookup: first attempt, then three retries with a short backoff.
+LOOKUP_RETRY_DELAYS = (2, 5, 10)
+TRANSIENT_HTTP = re.compile(r"\breturned (?:429|500|502|503|504)\b")
+REQUEST_TO_FAILED = re.compile(r"request to \S+ failed", re.IGNORECASE)
 
 
 def require(condition: bool, message: str) -> None:
@@ -65,6 +70,42 @@ def native_error(document: object) -> str:
     message = re.sub(r"https?://\S+", "[URL omitted]", message)
     message = re.sub(r"[A-Za-z0-9_-]{32,}", "[identifier omitted]", message)
     return f"{error.get('code', 'unknown')}: {message[:400]}"
+
+
+def native_error_message(document: object) -> str:
+    if not isinstance(document, dict) or document.get("kind") != "error":
+        return ""
+    error = document.get("error")
+    if not isinstance(error, dict):
+        return ""
+    return str(error.get("message", ""))
+
+
+def missing_released_self(app: str, code: int, failure: object) -> bool:
+    return (code == 3 and isinstance(failure, dict) and failure.get("kind") == "error"
+            and isinstance(failure.get("error"), dict)
+            and failure["error"].get("code") == "not_found"
+            and failure["error"].get("message", "").startswith(f"No app named '{app}' "))
+
+
+def transient_lookup_failure(message: str) -> bool:
+    text = message.lower()
+    if TRANSIENT_HTTP.search(message) or REQUEST_TO_FAILED.search(message):
+        return True
+    return any(token in text for token in (
+        "dns lookup failed", "dns error", "failed to lookup address",
+        "name or service not known", "nodename nor servname", "no such host",
+        "temporary failure in name resolution", "connection refused",
+        "connect failed", "connection failed", "timed out", "timeout",
+    ))
+
+
+def lookup_failure_detail(stdout: Path) -> tuple[object, str]:
+    try:
+        failure = read_json(stdout)
+    except (OSError, ValueError, KeyError):
+        return None, "unexpected native response"
+    return failure, native_error(failure)
 
 
 def dependencies(listing: dict) -> dict[str, str]:
@@ -238,26 +279,49 @@ def released_self_or_dependencies(candidate: dict, directory: Path, channel: str
     # The registry lists releases per app API. On the first release at a new app API this node
     # finds no released self: the command exits 3 with a not-found envelope. Then the
     # declared dependencies are the baseline. A registry that cannot be read fails the install
-    # that follows, so this route does not hide an outage.
-    code, stdout = run_native(
-        ["app", "list", app, "--catalog-entry", "--env", "prod", "--channel", channel, "--json"],
-        directory, "released")
+    # that follows, so this route does not hide an outage. A transient catalog read is retried;
+    # signature, verification, incompatible-format, and other errors still fail immediately.
+    lookup = ["app", "list", app, "--catalog-entry", "--env", "prod", "--channel", channel, "--json"]
     reason = "Candidate changes its dependency map"
-    if code == 0:
-        released = read_json(stdout)
-        require(isinstance(released, dict), "released self listing is not an object")
-        require(released.get("app_id") == app, "released self listing names another app")
-        require(released.get("channel") == channel, "released self uses another registry channel")
-        if dependencies(released) == dependencies(candidate):
-            return [app]
-    else:
-        failure = read_json(stdout)
-        require(code == 3 and isinstance(failure, dict) and failure.get("kind") == "error"
-                and isinstance(failure.get("error"), dict)
-                and failure["error"].get("code") == "not_found"
-                and failure["error"].get("message", "").startswith(f"No app named '{app}' "),
-                "released self lookup failed for a reason other than a missing app")
-        reason = "No released self is listed for this node's app API"
+    last_code = 1
+    last_detail = "unexpected native response"
+    resolved = False
+    for attempt in range(len(LOOKUP_RETRY_DELAYS) + 1):
+        phase = "released" if attempt == 0 else f"released-{attempt + 1}"
+        try:
+            code, stdout = run_native(lookup, directory, phase)
+        except subprocess.TimeoutExpired:
+            last_code, last_detail = 1, "timeout"
+            print(f"released self lookup failed (exit {last_code}: {last_detail})",
+                  file=sys.stderr, flush=True)
+            if attempt < len(LOOKUP_RETRY_DELAYS):
+                time.sleep(LOOKUP_RETRY_DELAYS[attempt])
+                continue
+            break
+        if code == 0:
+            released = read_json(stdout)
+            require(isinstance(released, dict), "released self listing is not an object")
+            require(released.get("app_id") == app, "released self listing names another app")
+            require(released.get("channel") == channel, "released self uses another registry channel")
+            if dependencies(released) == dependencies(candidate):
+                return [app]
+            resolved = True
+            break
+        failure, detail = lookup_failure_detail(stdout)
+        if missing_released_self(app, code, failure):
+            reason = "No released self is listed for this node's app API"
+            resolved = True
+            break
+        last_code, last_detail = code, detail
+        print(f"released self lookup failed (exit {code}: {detail})", file=sys.stderr, flush=True)
+        if (attempt < len(LOOKUP_RETRY_DELAYS)
+                and transient_lookup_failure(native_error_message(failure) or detail)):
+            time.sleep(LOOKUP_RETRY_DELAYS[attempt])
+            continue
+        require(False, "released self lookup failed for a reason other than a missing app "
+                f"(exit {code}: {detail})")
+    require(resolved, "released self lookup failed for a reason other than a missing app "
+            f"(exit {last_code}: {last_detail})")
     roots = sorted(dependencies(candidate))
     require(roots, "a changed dependency map with no dependencies needs no baseline")
     print(f"{reason}; installing the candidate's declared dependencies {roots}", flush=True)
