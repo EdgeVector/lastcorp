@@ -738,19 +738,150 @@ fn strip_trailing_pull_marks(body: &str) -> &str {
     cur
 }
 
-fn split_one_piece(content: &str) -> (&str, Option<&str>) {
-    if let Some((before, why)) = content.rsplit_once("\n\nWhy this is one pull request: ") {
-        if !why.contains("\n\n") {
-            return (before, Some(why.trim()));
-        }
+fn parse_fence(line: &str) -> Option<(u8, usize, &str)> {
+    let stripped = line.trim_start_matches(' ');
+    if line.len() - stripped.len() > 3 {
+        return None;
     }
-    let trimmed = content.trim_start();
-    if let Some(why) = trimmed.strip_prefix(ONE_PIECE_PREFIX) {
-        if !why.contains("\n\n") {
-            return ("", Some(why.trim()));
-        }
+    let ch = match stripped.as_bytes().first()? {
+        b'`' => b'`',
+        b'~' => b'~',
+        _ => return None,
+    };
+    let count = stripped.bytes().take_while(|&b| b == ch).count();
+    if count < 3 {
+        return None;
     }
-    (content, None)
+    Some((ch, count, &stripped[count..]))
+}
+
+fn is_atx_heading(line: &str) -> bool {
+    let stripped = line.trim_start_matches(' ');
+    if line.len() - stripped.len() > 3 {
+        return false;
+    }
+    let hashes = stripped.bytes().take_while(|&b| b == b'#').count();
+    (1..=6).contains(&hashes)
+        && matches!(stripped.as_bytes().get(hashes), None | Some(b' ' | b'\t'))
+}
+
+fn find_one_piece_range<'a>(content: &'a str) -> Option<(usize, usize, &'a str)> {
+    let bytes = content.as_bytes();
+    let mut pos = 0;
+    let mut in_fence: Option<(u8, usize)> = None;
+    let mut in_html_comment = false;
+    let mut at_para_start = true;
+    let mut active_para: Option<(usize, usize)> = None;
+    let mut found: Option<(usize, usize, &'a str)> = None;
+
+    let finish_para = |active: &mut Option<(usize, usize)>,
+                       out: &mut Option<(usize, usize, &'a str)>| {
+        if let Some((start, end)) = active.take() {
+            let why = content[start + ONE_PIECE_PREFIX.len()..end].trim();
+            if !why.is_empty() {
+                *out = Some((start, end, why));
+            }
+        }
+    };
+
+    while pos < bytes.len() {
+        let (raw_end, next_pos) = match content[pos..].find('\n') {
+            Some(i) => (pos + i, pos + i + 1),
+            None => (bytes.len(), bytes.len()),
+        };
+        let line_end = if raw_end > pos && bytes[raw_end - 1] == b'\r' {
+            raw_end - 1
+        } else {
+            raw_end
+        };
+        let line = &content[pos..line_end];
+
+        if let Some((fch, flen)) = in_fence {
+            if let Some((ch, count, rest)) = parse_fence(line) {
+                if ch == fch && count >= flen && rest.trim_matches([' ', '\t']).is_empty() {
+                    in_fence = None;
+                    at_para_start = true;
+                }
+            }
+            pos = next_pos;
+            continue;
+        }
+
+        if in_html_comment {
+            if let Some((_, after)) = line.rsplit_once("-->") {
+                if !after.contains("<!--") {
+                    in_html_comment = false;
+                    at_para_start = after.trim().is_empty();
+                }
+            }
+            pos = next_pos;
+            continue;
+        }
+
+        if let Some((ch, count, rest)) = parse_fence(line) {
+            if ch == b'~' || !rest.contains('`') {
+                finish_para(&mut active_para, &mut found);
+                in_fence = Some((ch, count));
+                at_para_start = false;
+                pos = next_pos;
+                continue;
+            }
+        }
+
+        if let Some(after_open) = line.trim_start().strip_prefix("<!--") {
+            finish_para(&mut active_para, &mut found);
+            if let Some((_, after)) = after_open.rsplit_once("-->") {
+                if !after.contains("<!--") {
+                    at_para_start = after.trim().is_empty();
+                } else {
+                    in_html_comment = true;
+                    at_para_start = false;
+                }
+            } else {
+                in_html_comment = true;
+                at_para_start = false;
+            }
+            pos = next_pos;
+            continue;
+        }
+
+        if line.trim().is_empty() || is_atx_heading(line) {
+            finish_para(&mut active_para, &mut found);
+            at_para_start = true;
+            pos = next_pos;
+            continue;
+        }
+
+        if let Some((_, end)) = &mut active_para {
+            *end = line_end;
+        } else if at_para_start && line.starts_with(ONE_PIECE_PREFIX) {
+            active_para = Some((pos, line_end));
+        }
+        at_para_start = false;
+        pos = next_pos;
+    }
+
+    finish_para(&mut active_para, &mut found);
+    found
+}
+
+fn apply_one_piece(text: &str, explicit: Option<&str>, fallback: Option<&str>) -> String {
+    if let Some((start, end, text_why)) = find_one_piece_range(text) {
+        return match explicit {
+            Some(new_why) if text_why != new_why => {
+                format!(
+                    "{}{ONE_PIECE_PREFIX}{new_why}{}",
+                    &text[..start],
+                    &text[end..]
+                )
+            }
+            _ => text.to_string(),
+        };
+    }
+    match explicit.or(fallback) {
+        Some(why) => format!("{text}\n\n{ONE_PIECE_PREFIX}{why}"),
+        None => text.to_string(),
+    }
 }
 
 /// The last line of a comment that `agent` posted: says to LastCorp that an agent wrote it, and
@@ -1054,26 +1185,16 @@ pub async fn open_pr(me: &str, team: &[String], args: &Value) -> Result<Value, L
         };
         let current_body = pr["body"].as_str().unwrap_or("");
         let current_content = strip_trailing_pull_marks(current_body);
-        let (current_summary, existing_why) = split_one_piece(current_content);
+        let existing_why = find_one_piece_range(current_content).map(|(_, _, why)| why);
         let content = match &opt_body {
-            Some(raw_new_body) => {
-                let mut next = strip_trailing_pull_marks(raw_new_body).to_string();
-                if !next.contains(ONE_PIECE_PREFIX) {
-                    if let Some(why) = one_piece.as_deref().or(existing_why) {
-                        next.push_str(&format!("\n\n{ONE_PIECE_PREFIX}{why}"));
-                    }
-                }
-                Some(next)
-            }
-            None => one_piece.as_deref().map(|why| {
-                if existing_why == Some(why) {
-                    current_content.to_string()
-                } else if existing_why.is_some() {
-                    format!("{current_summary}\n\n{ONE_PIECE_PREFIX}{why}")
-                } else {
-                    format!("{current_content}\n\n{ONE_PIECE_PREFIX}{why}")
-                }
-            }),
+            Some(raw_new_body) => Some(apply_one_piece(
+                strip_trailing_pull_marks(raw_new_body),
+                one_piece.as_deref(),
+                existing_why,
+            )),
+            None => one_piece
+                .as_deref()
+                .map(|why| apply_one_piece(current_content, Some(why), None)),
         };
         let target_body = match content {
             Some(c) => {
@@ -1112,10 +1233,10 @@ pub async fn open_pr(me: &str, team: &[String], args: &Value) -> Result<Value, L
         }
         if is_draft && !want_draft {
             if one_piece.is_none()
-                && !current_content.contains(ONE_PIECE_PREFIX)
-                && !opt_body
+                && existing_why.is_none()
+                && opt_body
                     .as_deref()
-                    .is_some_and(|b| b.contains(ONE_PIECE_PREFIX))
+                    .is_none_or(|b| find_one_piece_range(strip_trailing_pull_marks(b)).is_none())
             {
                 let pr_base = pr["base"]["ref"].as_str().unwrap_or("");
                 if !pr_base.is_empty() {
@@ -1172,9 +1293,7 @@ pub async fn open_pr(me: &str, team: &[String], args: &Value) -> Result<Value, L
         .to_string();
     match &one_piece {
         Some(why) => {
-            if !body.contains(ONE_PIECE_PREFIX) {
-                body.push_str(&format!("\n\n{ONE_PIECE_PREFIX}{why}"));
-            }
+            body = apply_one_piece(&body, Some(why), None);
         }
         None => {
             let added = added_lines(&token, &repo, &base, &branch).await;
