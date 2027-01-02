@@ -2057,12 +2057,33 @@ const SHAPES = [
 ];
 // What the lists call each agent, its color and its shape. Two agents never show the same short name:
 // the later one goes by its full name, as on the phone.
+const MAX_DEPARTED_WORKERS = 500;
 let faces = new Map();
 let present = new Map(), departed = new Map();
 const agentById = (id) => present.get(id) || departed.get(id);
+function rememberDeparted(a) {
+  if (!a || typeof a.id !== "string" || present.has(a.id)) return;
+  departed.delete(a.id);
+  departed.set(a.id, a);
+}
+function pruneDeparted() {
+  let returned = false;
+  for (const id of present.keys()) if (departed.delete(id)) returned = true;
+  let workers = 0;
+  for (const a of departed.values()) if (!a.employee) workers++;
+  for (const [id, a] of departed) {
+    if (workers <= MAX_DEPARTED_WORKERS) break;
+    if (!a.employee) {
+      departed.delete(id);
+      workers--;
+    }
+  }
+  return returned;
+}
 function setFaces() {
   faces = new Map();
   present = new Map(company.agents.map((a) => [a.id, a]));
+  const returned = pruneDeparted();
   const taken = new Set();
   let place = 0;
   for (const a of company.agents) {
@@ -2073,6 +2094,7 @@ function setFaces() {
     faces.set(a.id, { label: free ? short : a.name, fill: here ? FILLS[place % FILLS.length] : "#b9bfb6", place });
     if (here) place++;
   }
+  return returned;
 }
 const face = (a) => faces.get(a.id) || { label: a.name, fill: "#b9bfb6", place: 0 };
 // The first letters of the first two words, or the first two letters of the only word.
@@ -2118,8 +2140,12 @@ async function loadHistory() {
   historyError = "";
   loadingHistory = api("/api/company/history").then(({ agents }) => {
     if (!Array.isArray(agents)) throw new Error("History is unavailable");
-    for (const id of present.keys()) departed.delete(id);
-    for (const a of agents) if (!present.has(a.id)) departed.set(a.id, a);
+    const ordered = [...agents].sort((a, b) =>
+      String(a?.updated_at || "") < String(b?.updated_at || "") ? -1 :
+      String(a?.updated_at || "") > String(b?.updated_at || "") ? 1 : 0
+    );
+    for (const a of ordered) rememberDeparted(a);
+    pruneDeparted();
     historyLeftSeen = company.left ?? -1;
   }).catch((e) => {
     historyLeftSeen = -1;
@@ -2716,7 +2742,10 @@ function setupReply(card, m) {
         if (!agentById(m.from)) {
           if (m.from && m.from !== "runtime") {
             await api("/api/agents/" + encodeURIComponent(m.from)).then((d) => {
-              if (d?.agent && !present.has(d.agent.id)) departed.set(d.agent.id, d.agent);
+              if (d?.agent) {
+                rememberDeparted(d.agent);
+                pruneDeparted();
+              }
             }).catch(() => {});
             if (!card.isConnected) return;
           } else if (m.from === "runtime" && company.left && historyLeftSeen !== company.left) {
@@ -3969,9 +3998,7 @@ async function refresh() {
     refreshFailures = 0;
     const leftChanged = data.left !== company.left;
     company = data;
-    setFaces();
-    let returned = false;
-    for (const id of present.keys()) if (departed.delete(id)) returned = true;
+    const returned = setFaces();
     if (includeLeft && (leftChanged || returned)) loadHistory();
     renderTree();
     const failing = company.agents.filter((a) => a.failure && a.failure.times > 1);

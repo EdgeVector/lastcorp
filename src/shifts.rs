@@ -1177,10 +1177,11 @@ impl Runtime {
                     Ok(())
                 })
                 .await?;
+                let _ = self.publish_agents(std::slice::from_ref(&agent)).await;
                 if blocked && agent.last_error.is_some() {
                     self.continues.lock().await.remove(id);
                     let to = company::present_ancestor(
-                        &company::list_agents(&self.db).await?,
+                        &self.roster_snapshot().await?,
                         agent.parent.as_deref(),
                     );
                     // Owner notices identify the agent to reply to. Parent agents still see runtime mail.
@@ -1203,13 +1204,14 @@ impl Runtime {
                     if *n >= MAX_IDLE_CONTINUES {
                         continues.remove(id);
                         drop(continues);
-                        company::update_agent(&self.db, id, |a| {
+                        let agent = company::update_agent(&self.db, id, |a| {
                             a.state = RESTING.into();
                             Ok(())
                         })
                         .await?;
+                        let _ = self.publish_agents(std::slice::from_ref(&agent)).await;
                         let to = company::present_ancestor(
-                            &company::list_agents(&self.db).await?,
+                            &self.roster_snapshot().await?,
                             agent.parent.as_deref(),
                         );
                         let body = format!("{} ({}) worked several turns in a row with no new mail and did not rest. It rests now until {}. Its last words:\n\n{}", agent.name, agent.id, if agent.wake().is_some() { "a message or its next wake-up" } else { "a message arrives" }, agent.summary);
@@ -1724,6 +1726,12 @@ Apps you can call with the `app` tool: {apps}.\n\
     /// The unfinished cards and projects of the employees among them go to their boss.
     pub async fn stop(&self, id: &str, by: &str) -> Result<Value, LastDbError> {
         let stopped = company::stop_tree(&self.db, id, by).await?;
+        if !stopped.is_empty() {
+            let ids: HashSet<&str> = stopped.iter().map(String::as_str).collect();
+            if let Ok(updated) = company::changed_agents(&self.db, &ids).await {
+                let _ = self.publish_agents(&updated).await;
+            }
+        }
         let mut turns = self.turns.lock().await;
         for target in &stopped {
             if let Some(turn) = turns.get_mut(target) {

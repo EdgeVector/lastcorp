@@ -116,25 +116,34 @@ pub(super) async fn history(
     match rt.roster_snapshot().await {
         Ok(agents) => {
             let mut total_left = 0usize;
-            let mut left_workers = 0usize;
-            for a in agents.iter().filter(|a| a.state == LEFT) {
+            let mut include = vec![false; agents.len()];
+            let mut left_worker_indices = Vec::new();
+            for (idx, a) in agents.iter().enumerate() {
+                if a.state != LEFT {
+                    continue;
+                }
                 total_left += 1;
-                if !a.is_employee() {
-                    left_workers += 1;
-                }
-            }
-            let skip_workers = left_workers.saturating_sub(limit);
-            let mut skipped = 0usize;
-            let mut out = Vec::with_capacity(total_left.saturating_sub(skip_workers));
-            for a in agents.iter().filter(|a| a.state == LEFT) {
                 if a.is_employee() {
-                    out.push(row(a));
-                } else if skipped < skip_workers {
-                    skipped += 1;
+                    include[idx] = true;
                 } else {
-                    out.push(row(a));
+                    left_worker_indices.push(idx);
                 }
             }
+            left_worker_indices.sort_by(|&i, &j| {
+                let a = &agents[i];
+                let b = &agents[j];
+                (&b.updated_at, &b.created_at, &b.id).cmp(&(&a.updated_at, &a.created_at, &a.id))
+            });
+            left_worker_indices.truncate(limit);
+            for idx in left_worker_indices {
+                include[idx] = true;
+            }
+            let out: Vec<Value> = agents
+                .iter()
+                .enumerate()
+                .filter(|&(idx, _)| include[idx])
+                .map(|(_, a)| row(a))
+                .collect();
             ok(json!({
                 "agents": out,
                 "total_left": total_left,

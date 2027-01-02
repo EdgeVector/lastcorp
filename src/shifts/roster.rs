@@ -1,5 +1,6 @@
-//! The waker is the single writer after startup. HTTP requests and the chat
-//! bridge take a snapshot without waiting for change reads or an alarm write.
+//! The waker and agent-mutating handlers maintain the cached roster after startup.
+//! HTTP requests, tool calls and the chat bridge take a snapshot without waiting
+//! for change reads or database writes.
 use super::{company, Agent, LastDbError, Mutex, Runtime, LEFT, WORKING};
 use crate::schemas::{
     SCHEMA_AGENT_DOC, SCHEMA_CARD, SCHEMA_COMM_MESSAGE, SCHEMA_PROJECT, SCHEMA_PROVIDER_CREDIT,
@@ -159,30 +160,49 @@ impl Runtime {
         self.chat.note_all();
     }
 
-    /// Keep all reads outside the publication lock. The full and active lists
-    /// become visible together, before the bridge is told to use them.
+    /// Keep all database reads outside the publication lock. The full and active
+    /// lists become visible together, before the bridge is told to use them.
     async fn replace_agents(
         &self,
         ids: &HashSet<&str>,
         updated: Vec<Agent>,
-        cursor: Cursor,
+        cursor: Option<Cursor>,
     ) -> Result<(), LastDbError> {
         let cache = self.roster().await?;
-        let previous = cache.lock().await.all.clone();
-        let mut all: Vec<_> = previous
-            .iter()
-            .filter(|a| !ids.contains(a.id.as_str()))
-            .cloned()
-            .collect();
-        all.extend(updated);
-        // The initial scan resolves equal creation times in primary key order.
-        all.sort_by(|a, b| {
-            a.created_at
-                .cmp(&b.created_at)
-                .then_with(|| a.id.cmp(&b.id))
-        });
-        let next = Roster::new(all, cursor);
-        *cache.lock().await = next;
+        {
+            let mut guard = cache.lock().await;
+            let preserve_newer = cursor.is_none();
+            let next_cursor = cursor.unwrap_or_else(|| guard.cursor.clone());
+            let mut all: Vec<_> = guard
+                .all
+                .iter()
+                .filter(|a| !ids.contains(a.id.as_str()))
+                .cloned()
+                .collect();
+            let mut replacements: HashMap<String, Agent> = HashMap::with_capacity(updated.len());
+            for u in updated {
+                let candidate = match guard.get(&u.id) {
+                    Some(existing) if preserve_newer && existing.updated_at > u.updated_at => {
+                        existing.clone()
+                    }
+                    _ => u,
+                };
+                match replacements.get(&candidate.id) {
+                    Some(prev) if preserve_newer && prev.updated_at > candidate.updated_at => {}
+                    _ => {
+                        replacements.insert(candidate.id.clone(), candidate);
+                    }
+                }
+            }
+            all.extend(replacements.into_values());
+            // The initial scan resolves equal creation times in primary key order.
+            all.sort_by(|a, b| {
+                a.created_at
+                    .cmp(&b.created_at)
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            *guard = Roster::new(all, next_cursor);
+        }
         self.chat.note_agents();
         Ok(())
     }
@@ -192,8 +212,7 @@ impl Runtime {
     pub(crate) async fn publish_agents(&self, updated: &[Agent]) -> Result<(), LastDbError> {
         if !updated.is_empty() {
             let ids = updated.iter().map(|a| a.id.as_str()).collect();
-            let cursor = self.roster().await?.lock().await.cursor.clone();
-            self.replace_agents(&ids, updated.to_vec(), cursor).await?;
+            self.replace_agents(&ids, updated.to_vec(), None).await?;
         }
         Ok(())
     }
@@ -274,7 +293,8 @@ impl Runtime {
             self.chat.note_agents();
         } else if !ids.is_empty() {
             let updated = company::changed_agents(&self.db, &ids).await?;
-            self.replace_agents(&ids, updated, next_cursor).await?;
+            self.replace_agents(&ids, updated, Some(next_cursor))
+                .await?;
         } else {
             cache.lock().await.cursor = next_cursor;
         }

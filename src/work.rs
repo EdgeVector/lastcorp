@@ -334,13 +334,6 @@ async fn merged_worktrees(repo: &str, machine: &Value, wanted: &[String]) -> Vec
 }
 
 /// `work {repo, paths?}`.
-pub async fn look(db: &LastDbClient, agent: &str, args: &Value) -> Result<Value, LastDbError> {
-    crate::github::repository(args)?;
-    paths(args)?;
-    let agents = company::list_agents(db).await?;
-    look_with_agents(db, &agents, agent, args).await
-}
-
 pub async fn look_with_agents(
     db: &LastDbClient,
     agents: &[company::Agent],
