@@ -31,6 +31,26 @@ fn text(args: &Value, key: &str, max: usize) -> Result<String, LastDbError> {
     Ok(value.to_string())
 }
 
+fn optional(args: &Value, key: &str, max: usize) -> Result<Option<String>, LastDbError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => match s.trim() {
+            "" => Ok(None),
+            v if v.len() <= max => Ok(Some(v.to_string())),
+            _ => Err(error(
+                400,
+                "invalid_arguments",
+                format!("`{key}` is longer than {max} bytes"),
+            )),
+        },
+        Some(_) => Err(error(
+            400,
+            "invalid_arguments",
+            format!("`{key}` must be a string"),
+        )),
+    }
+}
+
 pub fn repository(args: &Value) -> Result<String, LastDbError> {
     let repo = text(args, "repo", 200)?;
     let repo = repo
@@ -791,24 +811,27 @@ fn annotate_pr_comments(nodes: &Value) -> Value {
     )
 }
 
-/// `github_open_pr {repo, branch, title, body, base?, draft?}`.
-pub async fn open_pr(me: &str, args: &Value) -> Result<Value, LastDbError> {
+/// `github_open_pr {repo, branch, title?, body?, base?, draft?}`.
+pub async fn open_pr(me: &str, team: &[String], args: &Value) -> Result<Value, LastDbError> {
     let repo = repository(args)?;
     let branch = branch_name(args)?;
-    let title = text(args, "title", 300)?;
-    let body = format!(
-        "{}\n\n{}",
-        args["body"].as_str().unwrap_or("").trim_end(),
-        pull_mark(me)
-    );
-    let token = token().await?;
-    let base = match args["base"].as_str() {
-        Some(b) if !b.trim().is_empty() => b.trim().to_string(),
-        _ => default_branch(&token, &repo).await?,
+    let want_draft = match args.get("draft") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => {
+            return Err(error(
+                400,
+                "invalid_arguments",
+                "`draft` must be true or false",
+            ));
+        }
     };
+    let opt_title = optional(args, "title", 300)?;
+    let token = token().await?;
     // A pull request for this branch may already exist (a turn that opened it was
-    // interrupted before it wrote its note): return that one instead of a second.
-    let owner = repo.split('/').next().unwrap_or("");
+    // interrupted before it wrote its note, or a finished draft is now ready for review):
+    // reuse that one instead of opening a second.
+    let (owner, name) = repo.split_once('/').unwrap_or((&repo, ""));
     let existing = gh_json(
         &token,
         &[
@@ -819,11 +842,121 @@ pub async fn open_pr(me: &str, args: &Value) -> Result<Value, LastDbError> {
     )
     .await?;
     if let Some(pr) = existing.as_array().and_then(|list| list.first()) {
-        return Ok(
-            json!({"repo": repo, "number": pr["number"], "url": pr["html_url"],
-            "base": pr["base"]["ref"], "branch": branch, "already_open": true}),
-        );
+        let pr_num = pr["number"]
+            .as_u64()
+            .ok_or_else(|| error(502, "github_reply", "GitHub pull request had no number"))?;
+        let is_draft = pr["draft"] == true;
+        if is_draft && !want_draft {
+            let ours = opener_mark(&repo, pr_num)
+                .await?
+                .is_some_and(|mark| team.contains(&mark));
+            if !ours {
+                return Err(error(
+                    403,
+                    "not_your_pull_request",
+                    "Neither you nor an agent under you opened this draft pull request with github_open_pr. Write to the agent or person whose work it is; if it is nobody's here, leave it as a draft.",
+                ));
+            }
+            if let Some(new_title) = opt_title
+                .as_deref()
+                .filter(|&t| t != pr["title"].as_str().unwrap_or(""))
+            {
+                gh_json(
+                    &token,
+                    &[
+                        "api",
+                        "-X",
+                        "PATCH",
+                        &format!("repos/{repo}/pulls/{pr_num}"),
+                        "--input",
+                        "-",
+                    ],
+                    Some(json!({"title": new_title})),
+                )
+                .await?;
+            }
+            let node_id = match pr["node_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(id) => id.to_string(),
+                None => {
+                    let lookup = gh_json(
+                        &token,
+                        &["api", "graphql", "--input", "-"],
+                        Some(json!({
+                            "query": "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){id}}}",
+                            "variables": {"owner": owner, "name": name, "number": pr_num}
+                        })),
+                    )
+                    .await?;
+                    lookup["data"]["repository"]["pullRequest"]["id"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .ok_or_else(|| {
+                            error(
+                                502,
+                                "github_reply",
+                                "GitHub pull request had no GraphQL node id",
+                            )
+                        })?
+                }
+            };
+            let ready = gh_json(
+                &token,
+                &["api", "graphql", "--input", "-"],
+                Some(json!({
+                    "query": "mutation($id:ID!){markPullRequestReadyForReview(input:{pullRequestId:$id}){pullRequest{isDraft}}}",
+                    "variables": {"id": node_id}
+                })),
+            )
+            .await?;
+            let ready_ok = ready
+                .get("errors")
+                .is_none_or(|e| e.as_array().is_some_and(Vec::is_empty))
+                && ready["data"]["markPullRequestReadyForReview"]["pullRequest"]["isDraft"]
+                    == false;
+            if !ready_ok {
+                return Err(error(
+                    502,
+                    "github_reply",
+                    "GitHub did not confirm that the pull request is ready for review. Read it with github_pr.",
+                ));
+            }
+            return Ok(json!({
+                "repo": repo,
+                "number": pr_num,
+                "url": pr["html_url"],
+                "base": pr["base"]["ref"],
+                "branch": branch,
+                "draft": false,
+                "already_open": true,
+                "marked_ready": true,
+            }));
+        }
+        return Ok(json!({
+            "repo": repo,
+            "number": pr_num,
+            "url": pr["html_url"],
+            "base": pr["base"]["ref"],
+            "branch": branch,
+            "draft": is_draft,
+            "already_open": true,
+        }));
     }
+    let title = text(args, "title", 300)?;
+    let body = format!(
+        "{}\n\n{}",
+        args["body"].as_str().unwrap_or("").trim_end(),
+        pull_mark(me)
+    );
+    let base = match args["base"].as_str() {
+        Some(b) if !b.trim().is_empty() => b.trim().to_string(),
+        _ => default_branch(&token, &repo).await?,
+    };
     let created = gh_json(
         &token,
         &[
@@ -834,15 +967,23 @@ pub async fn open_pr(me: &str, args: &Value) -> Result<Value, LastDbError> {
             "--input",
             "-",
         ],
-        Some(
-            json!({"title": title, "head": branch, "base": base, "body": body,
-            "draft": args["draft"].as_bool().unwrap_or(false)}),
-        ),
+        Some(json!({
+            "title": title,
+            "head": branch,
+            "base": base,
+            "body": body,
+            "draft": want_draft,
+        })),
     )
     .await?;
-    Ok(
-        json!({"repo": repo, "number": created["number"], "url": created["html_url"], "base": base, "branch": branch}),
-    )
+    Ok(json!({
+        "repo": repo,
+        "number": created["number"],
+        "url": created["html_url"],
+        "base": base,
+        "branch": branch,
+        "draft": created["draft"],
+    }))
 }
 
 const PR_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){number url title body state isDraft mergeable mergeStateStatus headRefName baseRefName headRefOid reviewDecision merged mergeCommit{oid} commits(last:1){nodes{commit{statusCheckRollup{state contexts(first:100){totalCount pageInfo{hasNextPage} nodes{__typename ... on CheckRun{name status conclusion isRequired(pullRequestNumber:$number) detailsUrl} ... on StatusContext{context state isRequired(pullRequestNumber:$number) targetUrl}}}}}}} comments(last:10){nodes{author{login} body createdAt}} reviews(last:10){nodes{author{login} state body}}}}}";
