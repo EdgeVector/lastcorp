@@ -1,11 +1,12 @@
 //! Each agent's secretary decides what new mail does to a running turn.
 //!
-//! Fixed rules come first and need no model: mail from the owner, urgent boss mail, an alarm
-//! or a watch interrupts at once, and so does mail from an agent the agent named. For other
-//! mail, one call to the provider's fast model reads the agent's job, the secretary's
-//! instructions and the messages, and puts each message in a queue: `interrupt` (now), or
-//! `high`, `normal` or `low`, which wait for the turn to end and then arrive in that order.
-//! If the model cannot answer, the mail waits as `normal`; the hold cap still applies.
+//! Fixed rules come first and need no model: mail from the owner, urgent boss mail, urgent
+//! mail from an agent the agent named, an alarm or a watch interrupts at once. Non-urgent
+//! mail from named senders and all other mail go to one call to the provider's fast model,
+//! which reads the agent's job, the secretary's instructions and the messages, and puts each
+//! message in a queue: `interrupt` (now), or `high`, `normal` or `low`, which wait for the
+//! turn to end and then arrive in that order. If the model cannot answer, the mail waits as
+//! `normal`; the hold cap still applies.
 use crate::company::{Agent, Mail};
 use crate::time_util::now_rfc3339;
 use serde::Serialize;
@@ -61,8 +62,8 @@ pub fn rule(agent: &Agent, mail: &Mail) -> Option<&'static str> {
         Some("an alarm or a watch")
     } else if agent.parent.as_deref() == Some(mail.from.as_str()) && mail.priority == "urgent" {
         Some("urgent mail from the boss")
-    } else if agent.secretary.interrupt_from.contains(&mail.from) {
-        Some("a sender the agent named")
+    } else if agent.secretary.interrupt_from.contains(&mail.from) && mail.priority == "urgent" {
+        Some("urgent mail from a sender the agent named")
     } else {
         None
     }
