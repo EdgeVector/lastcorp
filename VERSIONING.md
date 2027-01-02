@@ -614,3 +614,9 @@ A pinned Codex model that OpenAI has retired no longer stops every Codex turn. W
 - `github_open_pr` marks an existing draft pull request opened by the caller or an agent under the caller ready for review in place (`markPullRequestReadyForReview`) when called without `draft`, optionally updating `title` without altering `body` ownership history, and updates `YOUR_OWN_DRAFT` and `github_merge_plan` draft guidance. Foreign drafts are refused with `not_your_pull_request`.
 - Pins Rust and Clippy `1.96.1` in `rust-toolchain.toml` so local `scripts/ci.sh` and hosted CI run identical Clippy lints.
 - No schema, key layout, stored data format, access grant or dependency changes.
+
+## 0.26.23
+
+- Requires `urgent` priority for fixed-rule turn interruptions from senders listed in `secretary.interrupt_from` (`secretary::rule`) and for skipping the resting wake-up settle window (`Secretary::interrupts`, covering both `agent.parent` and `interrupt_from`), so non-urgent status messages from named senders are sorted by the secretary model during active turns and coalesce cleanly while resting.
+- Aligns agent system prompt and `secretary` tool documentation with urgent-only fixed-rule interruption for named senders.
+- No schema, key layout, stored data format, access grant or dependency changes.

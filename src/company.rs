@@ -113,8 +113,9 @@ pub struct PullWatch {
 }
 
 /// Each agent's secretary: it decides whether new mail interrupts a running turn or waits
-/// for the turn to end. Mail from the owner, the agent's boss (its parent), alarms and
-/// watches always interrupt; so does mail from the agents listed here.
+/// for the turn to end. Mail from the owner, urgent mail from the agent's boss (its parent)
+/// or from the senders listed here, alarms and watches interrupt immediately; other mail is
+/// sorted by the secretary.
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct Secretary {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -138,8 +139,8 @@ impl Secretary {
     pub fn interrupts(&self, agent: &Agent, mail: &Mail) -> bool {
         mail.from == OWNER
             || matches!(mail.kind.as_str(), "alarm" | "watch")
-            || agent.parent.as_deref() == Some(mail.from.as_str())
-            || self.interrupt_from.contains(&mail.from)
+            || (agent.parent.as_deref() == Some(mail.from.as_str()) && mail.priority == "urgent")
+            || (self.interrupt_from.contains(&mail.from) && mail.priority == "urgent")
     }
 
     pub fn max_hold(&self) -> u64 {
