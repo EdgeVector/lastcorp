@@ -627,3 +627,8 @@ A pinned Codex model that OpenAI has retired no longer stops every Codex turn. W
 - Publishes immediate agent writes (`spawn`, `assign`, `alarm`, `alarm_cancel`, `watch`, `unwatch`, `secretary`, `headline`, `rest`, `leave`, `Runtime::stop`, and turn-end rest transitions) into the cached roster via serialized LastDB point-read publication (`roster_write` + `changed_agents`) so snapshots reflect mutations immediately without regressing on out-of-order or same-second completions.
 - Bounds `GET /api/company/history` (`?limit=`, default `200`, max `500`) to all departed employees plus the newest `limit` departed workers by `(updated_at, created_at, id)`, and bounds the web workspace `departed` cache, reply recipient selector, and on-demand reply sender lookup so historical one-shot workers do not cause repeated history refetches or oversized dropdowns.
 - No schema, key layout, stored data format, access grant or dependency changes.
+
+## 0.26.25
+
+- The first agent's turn lists the known open defects from Papercuts: how many, by repository, and the newest of p0 and p1. It decides who takes a break, and its guide already said that nobody with known open defects does, but no turn showed them. When no card of the company is in Next or Doing, the turn also says to give a defect that needs no yes of the owner to the employee of its area.
+- No schema, key layout, stored data format, access grant or dependency changes.

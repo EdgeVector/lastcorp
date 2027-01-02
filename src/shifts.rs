@@ -1573,7 +1573,7 @@ Your desk, where you work, is the current directory.\n\n\
 # {heading}\n{instructions}\n\n\
 {role}\
 {projects}\
-{board}{papers}\
+{board}{papers}{defects}\
 # How you work\n\
 You live in turns. A turn starts when you have new mail (from the owner, an agent, your alarm or data you watch) or when you are still working. \
 Nothing carries over between turns except your notes, your mail and your desk, so write a note of what you did and what comes next before you end a turn. The owner reads your status on a phone: whenever what you are doing or last finished changes, say it with the `headline` tool in one plain sentence of at most 90 characters, with no code, hashes, revision ids or internal verdict words. If no company tool succeeds, report the exact blocker without secrets and stop. The runtime will rest you and notify your parent. \
@@ -1600,6 +1600,7 @@ Apps you can call with the `app` tool: {apps}.\n\
             projects = crate::project::prompt(&self.db, agent).await,
             board = crate::board::prompt(&self.db, agent, &everyone).await,
             papers = crate::board::papers(&self.db, agent).await,
+            defects = crate::defects::prompt(&self.db, agent).await,
             asking = DECIDE,
             reach = reach(),
             instructions = agent.instructions,
