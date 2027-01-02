@@ -1006,17 +1006,33 @@ function showViewError(error, target = view) {
 // Only local, content-addressed LastCorp file links are interactive.
 function prose(s) {
   const text = String(s ?? "");
-  let html = "", start = 0;
-  const re = /(!?)\[((?:\\[\[\]\\`]|[^\[\]\n])*)\]\(\/files\/([a-f0-9]{64})\)/g;
-  for (const m of text.matchAll(re)) {
-    const rawLabel = (m[2] || "").replace(/\\([\[\]\\`])/g, "$1");
+  let html = "", start = 0, afterBang = false;
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === "\\" && i + 1 < text.length && text[i + 1] !== "\n") { afterBang = false; i++; continue; }
+    if (text[i] !== "[") { afterBang = text[i] === "!"; continue; }
+    const bang = afterBang;
+    afterBang = false;
+    const open = bang ? i - 1 : i;
+    let close = -1, nextOpen = -1, innerBang = false, j = i + 1;
+    for (; j < text.length && text[j] !== "\n"; j++) {
+      if (text[j] === "\\" && j + 1 < text.length && text[j + 1] !== "\n") { innerBang = false; j++; continue; }
+      if (text[j] === "[") { nextOpen = j; break; }
+      if (text[j] === "]") { close = j; break; }
+      innerBang = text[j] === "!";
+    }
+    if (nextOpen !== -1) { afterBang = innerBang; i = nextOpen - 1; continue; }
+    if (close === -1) { i = j; continue; }
+    const tail = text.slice(close + 1, close + 74).match(/^\(\/files\/([a-f0-9]{64})\)$/);
+    if (!tail) { i = close; continue; }
+    const rawLabel = text.slice(i + 1, close).replace(/\\([\[\]\\`])/g, "$1");
     const label = rawLabel.trim() || "Photo";
-    const href = "/files/" + m[3];
-    const isImage = m[1] === "!" || PHOTO_EXT_RE.test(label);
-    html += plain(text.slice(start, m.index)) + (isImage
+    const href = "/files/" + tail[1];
+    const isImage = bang || PHOTO_EXT_RE.test(label);
+    html += plain(text.slice(start, open)) + (isImage
       ? `<span class="inlinePhoto"><a class="fileLink photoThumb" href="${href}" data-file-name="${esc(label)}" target="_blank" rel="noopener" aria-label="Open ${esc(label)}"><img src="${href}" alt="${esc(label)}" loading="lazy"></a><span class="photoMeta"><a class="fileLink" href="${href}" target="_blank" rel="noopener">${esc(label)}</a> <a class="fileSave" href="${href}/download" aria-label="Download ${esc(label)}">Download</a></span></span>`
       : `<a class="fileLink" href="${href}" target="_blank" rel="noopener">${esc(label)}</a> <a class="fileSave" href="${href}/download" aria-label="Download ${esc(label)}">Download</a>`);
-    start = m.index + m[0].length;
+    start = close + 74;
+    i = start - 1;
   }
   return html + plain(text.slice(start));
 }
@@ -2885,7 +2901,7 @@ function paintBoardReplyState(context, state) {
   close.disabled = busy;
   send.classList.toggle("sending", busy);
   send.textContent = state.sending ? "Sending…" : state.uploading ? "Uploading photo…" : "Send reply";
-  if (document.activeElement !== input && input.value !== state.text) input.value = state.text;
+  if (input.value !== state.text) input.value = state.text;
   paintAttachmentStrip(form, state);
   form.querySelector(".err").textContent = state.error || "";
   form.querySelector('[role="status"]').textContent = state.sent || "";
@@ -3257,6 +3273,8 @@ function bindWork(box) {
         if (state.text) drafts[key] = state.text;
         state.attachments = [...submittedAttachments, ...ensureAttachments(state)];
         syncPendingAttachmentsGuard();
+        const current = submittedForm()?.querySelector("textarea");
+        if (current) current.value = state.text;
         const chat = document.getElementById("write");
         if (chat?.dataset.draftKey === key) chat.querySelector("textarea").value = state.text;
       } else {
