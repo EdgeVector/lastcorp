@@ -43,11 +43,10 @@ const SIDE_HEX: usize = 8;
 /// How long a code can be used.
 const CODE_LIFE: Duration = Duration::from_secs(300);
 /// How long the grant of a code lasts before its phone says hello. Removing a member only
-/// stops renewal, so this is what ends the access of a code that nobody used. A phone's
-/// hello can take ten minutes to sync to this computer, which looks for new writers that
-/// seldom when it is idle, and one that comes after the trial is lost for good. So this is
-/// the longest trial that Devices gives and keeps on its list.
-const TRIAL_MINUTES: u64 = 60;
+/// stops renewal, so this is what ends the access of a code that nobody used. Each look for
+/// the phone's hello reads the chat database, which asks Direct Sync to check for new writers
+/// within seconds rather than waiting for its idle timer.
+const TRIAL_MINUTES: u64 = 10;
 const TRIAL_MS: u64 = TRIAL_MINUTES * 60 * 1000;
 /// A trial is not renewed in its last seconds: a renewal that is signed after the trial's
 /// end would be a new grant.
@@ -209,14 +208,15 @@ impl Phones {
             }
         };
         let id = self.0.codes.fetch_add(1, Ordering::Relaxed) + 1;
+        let expires_at_ms = shown.expires_at_ms;
         *self.stage() = Stage::Pending(Pending {
             id,
             node_key,
             side,
-            expires_at_ms: shown.expires_at_ms,
+            expires_at_ms,
             trial_ends_ms,
         });
-        tokio::spawn(self.clone().expire_later(id, trial_ends_ms));
+        tokio::spawn(self.clone().expire_later(id, expires_at_ms, trial_ends_ms));
         Ok(shown)
     }
 
@@ -249,13 +249,25 @@ impl Phones {
             .ok_or_else(|| error(502, "phone_connect", "The Devices app gave no usable code."))
     }
 
-    /// After the life of code `id`: the page is told that the code ended. Runs whether or
-    /// not a page asks for the state. The grant is not removed: it is a trial that ends by
-    /// itself, and a removal would only make a hello that arrives a little late count for
-    /// nothing. Until the trial ends it goes on looking, so that such a phone is kept soon
-    /// after its hello arrives, also when no page asks.
-    async fn expire_later(self, id: u64, trial_ends_ms: u64) {
-        tokio::time::sleep(CODE_LIFE).await;
+    /// Watch code `id` in the background, whether or not a page asks for the state. While the
+    /// code is still live, periodic reads of its hello wake Direct Sync so an idle Mac sees a
+    /// new phone soon. After the code's life ends, the page is told that the code ended; the
+    /// trial grant is not removed so a hello that arrives a little late still connects the
+    /// phone until the trial ends.
+    async fn expire_later(self, id: u64, expires_at_ms: u64, trial_ends_ms: u64) {
+        loop {
+            let left = Duration::from_millis(expires_at_ms.saturating_sub(now_epoch_ms()));
+            if left.is_zero() {
+                break;
+            }
+            tokio::time::sleep(left.min(LATE_LOOK)).await;
+            if now_epoch_ms() >= expires_at_ms {
+                break;
+            }
+            if !self.check_pending(id).await {
+                return;
+            }
+        }
         if !self.look(id, false).await {
             return;
         }
@@ -266,6 +278,26 @@ impl Phones {
             let last = now_epoch_ms() >= last_look;
             if !self.look(id, last).await {
                 return;
+            }
+        }
+    }
+
+    /// Look for the hello of a live code without expiring the code when none has arrived yet.
+    /// True while the code still waits for one.
+    async fn check_pending(&self, id: u64) -> bool {
+        let flow = self.0.flow.lock().await;
+        let Some(code) = self.waiting().filter(|code| code.id == id) else {
+            return false;
+        };
+        match self.connect(&flow, &code).await {
+            Ok(true) => false,
+            Ok(false) => true,
+            Err(e) => {
+                eprintln!(
+                    "lastcorp: phone: the hello of {} could not be answered ({})",
+                    code.side, e.code
+                );
+                true
             }
         }
     }
@@ -312,13 +344,20 @@ impl Phones {
     async fn keep(&self, _flow: &Flow<'_>, node_key: &str) -> Result<u64, LastDbError> {
         let until = now_epoch_ms() + RENEW_MS;
         let days = RENEW_DAYS.to_string();
-        if devices(&["confirm", node_key, "--renew-days", &days, "--json"])
-            .await
-            .is_ok()
-        {
-            return Ok(until);
+        match devices(&["confirm", node_key, "--renew-days", &days, "--json"]).await {
+            Ok(answer) => return Ok(confirmed_until(&answer).unwrap_or(until)),
+            Err(e) if e.code == "phone_connect" && !on_device_list(node_key).await? => {}
+            Err(e) => return Err(e),
         }
-        // A phone from before Devices kept the list is not on it.
+        // A phone from before Devices kept the list is not on it. Never renew a trial whose
+        // access has ended or is in its last seconds, or a grant that already has a renewal.
+        if !self.trial_in_force(node_key).await? {
+            return Err(error(
+                409,
+                "phone_trial_ended",
+                "This code's trial access has ended. Show a new code and scan it again.",
+            ));
+        }
         self.0
             .db
             .grant_write(node_key, None, Some(until))
@@ -329,12 +368,26 @@ impl Phones {
 
     async fn end_grant(&self, node_key: &str) -> Result<bool, LastDbError> {
         // Devices stops the grant and takes the phone off the owner's list.
-        if devices(&["remove", node_key, "--json"]).await.is_ok() {
-            return Ok(true);
+        match devices(&["remove", node_key, "--json"]).await {
+            Ok(_) => return Ok(true),
+            Err(e) if e.code == "phone_connect" && !on_device_list(node_key).await? => {}
+            Err(e) => return Err(e),
         }
         // A phone from before Devices kept the list is not on it. A key that holds no grant
         // needs no removal.
         self.0.db.remove_member(node_key).await.map_err(readable)
+    }
+
+    /// Whether `node_key` holds an unconfirmed trial grant on the chat database that is not
+    /// yet in its last seconds.
+    async fn trial_in_force(&self, node_key: &str) -> Result<bool, LastDbError> {
+        let now = now_epoch_ms();
+        let members = self.0.db.members().await.map_err(readable)?;
+        Ok(members.iter().any(|member| {
+            member.key == node_key
+                && member.renew_until_ms.is_none()
+                && member.until_ms.saturating_sub(TRIAL_MARGIN_MS) > now
+        }))
     }
 
     /// The time in the hello record of the phone with `node_key`. Only the record that the
@@ -370,11 +423,25 @@ impl Phones {
             members.retain(|member| member.key != own);
         }
         for member in &mut members {
-            // A renewal end, also one in the past (a removed member), is no trial.
-            if member.renew_until_ms.is_some() || self.hello(&member.key).await?.is_none() {
+            // A renewal end, also one in the past (a removed member), is no trial, and a trial
+            // in its last seconds is not renewed.
+            if member.renew_until_ms.is_some()
+                || member.until_ms.saturating_sub(TRIAL_MARGIN_MS) <= now_epoch_ms()
+                || self.hello(&member.key).await?.is_none()
+            {
                 continue;
             }
-            member.renew_until_ms = Some(self.keep(flow, &member.key).await?);
+            match self.keep(flow, &member.key).await {
+                Ok(until) => member.renew_until_ms = Some(until),
+                Err(e) => {
+                    eprintln!(
+                        "lastcorp: phone: the hello of {} could not be answered ({})",
+                        side_of(&member.key),
+                        e.code
+                    );
+                    continue;
+                }
+            }
             let mut stage = self.stage();
             let code = match &*stage {
                 Stage::Pending(code)
@@ -425,7 +492,12 @@ impl Phones {
                 // Again, now that nothing else can end the code.
                 if let Some(code) = self.waiting().filter(|now| now.id == code.id) {
                     // After a failure the next question of the page tries again.
-                    let _ = self.connect(&flow, &code).await;
+                    if let Err(e) = self.connect(&flow, &code).await {
+                        eprintln!(
+                            "lastcorp: phone: the hello of {} could not be answered ({})",
+                            code.side, e.code
+                        );
+                    }
                 }
             }
         }
@@ -563,6 +635,38 @@ impl Phones {
 fn hello_time(row: &StoredRecord, node_key: &str) -> Option<String> {
     (row.created_by.as_deref() == Some(node_key))
         .then(|| row.record["last_at"].as_str().unwrap_or("").to_string())
+}
+
+/// The renewal end in the JSON answer of `devices confirm`.
+fn confirmed_until(answer: &[u8]) -> Option<u64> {
+    #[derive(serde::Deserialize)]
+    struct Answer {
+        renew_until_ms: u64,
+    }
+    serde_json::from_slice::<Answer>(answer)
+        .ok()
+        .and_then(|a| (a.renew_until_ms > 0).then_some(a.renew_until_ms))
+}
+
+/// Whether the Devices app holds an entry with `node_key` on the owner's list.
+async fn on_device_list(node_key: &str) -> Result<bool, LastDbError> {
+    #[derive(serde::Deserialize)]
+    struct List {
+        devices: Vec<Entry>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Entry {
+        node_key: String,
+    }
+    let answer = devices(&["list", "--json"]).await?;
+    let list: List = serde_json::from_slice(&answer).map_err(|_| {
+        error(
+            502,
+            "phone_connect",
+            "The Devices app gave an unreadable list of devices.",
+        )
+    })?;
+    Ok(list.devices.iter().any(|entry| entry.node_key == node_key))
 }
 
 /// Run a command of the Devices app and give its answer.

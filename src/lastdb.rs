@@ -220,6 +220,8 @@ pub struct RangePage {
 pub struct Member {
     /// The node key: 64 lowercase hex characters.
     pub key: String,
+    /// When the current grant period ends, in milliseconds since the epoch.
+    pub until_ms: u64,
     /// Until when the grant is renewed, in milliseconds since the epoch. At or before now:
     /// the member is being removed.
     pub renew_until_ms: Option<u64>,
@@ -973,6 +975,7 @@ impl LastDbClient {
             .into_iter()
             .map(|member| Member {
                 key: member.signer,
+                until_ms: member.until_ms,
                 renew_until_ms: member.renew_until_ms,
             })
             .collect())
