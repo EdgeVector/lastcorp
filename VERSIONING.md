@@ -620,3 +620,10 @@ A pinned Codex model that OpenAI has retired no longer stops every Codex turn. W
 - Requires `urgent` priority for fixed-rule turn interruptions from senders listed in `secretary.interrupt_from` (`secretary::rule`) and for skipping the resting wake-up settle window (`Secretary::interrupts`, covering both `agent.parent` and `interrupt_from`), so non-urgent status messages from named senders are sorted by the secretary model during active turns and coalesce cleanly while resting.
 - Aligns agent system prompt and `secretary` tool documentation with urgent-only fixed-rule interruption for named senders.
 - No schema, key layout, stored data format, access grant or dependency changes.
+
+## 0.26.24
+
+- Replaces full-table `company::list_agents` LastDB scans across runtime tool calls (`agents`, `spawn`, `assign`, `board`, `projects`, `send`, `leave`, `stop`, `work`, `github_open_pr`, `github_close_pr`), turn-end rest notifications, and bug-report diagnostics with the cached `Runtime::roster_snapshot()` (`Arc<Vec<Agent>>`), and switches `work::bosses` and `work` claim cleanup to targeted point reads (`read_agent` parent-pointer walk and `changed_agents` for active claim owners).
+- Publishes immediate agent writes (`spawn`, `assign`, `alarm`, `alarm_cancel`, `watch`, `unwatch`, `secretary`, `headline`, `rest`, `leave`, `Runtime::stop`, and turn-end rest transitions) into the cached roster via serialized LastDB point-read publication (`roster_write` + `changed_agents`) so snapshots reflect mutations immediately without regressing on out-of-order or same-second completions.
+- Bounds `GET /api/company/history` (`?limit=`, default `200`, max `500`) to all departed employees plus the newest `limit` departed workers by `(updated_at, created_at, id)`, and bounds the web workspace `departed` cache, reply recipient selector, and on-demand reply sender lookup so historical one-shot workers do not cause repeated history refetches or oversized dropdowns.
+- No schema, key layout, stored data format, access grant or dependency changes.

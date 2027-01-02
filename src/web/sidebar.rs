@@ -103,10 +103,53 @@ fn row(a: &Agent) -> Value {
     v
 }
 
-pub(super) async fn history(State(rt): App) -> Response {
+#[derive(serde::Deserialize, Default)]
+pub(super) struct HistoryQuery {
+    limit: Option<usize>,
+}
+
+pub(super) async fn history(
+    State(rt): App,
+    axum::extract::Query(params): axum::extract::Query<HistoryQuery>,
+) -> Response {
+    let limit = params.limit.unwrap_or(200).clamp(1, 500);
     match rt.roster_snapshot().await {
-        Ok(agents) => ok(json!({"agents": agents.iter()
-            .filter(|a| a.state == LEFT).map(row).collect::<Vec<_>>()})),
+        Ok(agents) => {
+            let mut total_left = 0usize;
+            let mut include = vec![false; agents.len()];
+            let mut left_worker_indices = Vec::new();
+            for (idx, a) in agents.iter().enumerate() {
+                if a.state != LEFT {
+                    continue;
+                }
+                total_left += 1;
+                if a.is_employee() {
+                    include[idx] = true;
+                } else {
+                    left_worker_indices.push(idx);
+                }
+            }
+            left_worker_indices.sort_by(|&i, &j| {
+                let a = &agents[i];
+                let b = &agents[j];
+                (&b.updated_at, &b.created_at, &b.id).cmp(&(&a.updated_at, &a.created_at, &a.id))
+            });
+            left_worker_indices.truncate(limit);
+            for idx in left_worker_indices {
+                include[idx] = true;
+            }
+            let out: Vec<Value> = agents
+                .iter()
+                .enumerate()
+                .filter(|&(idx, _)| include[idx])
+                .map(|(_, a)| row(a))
+                .collect();
+            ok(json!({
+                "agents": out,
+                "total_left": total_left,
+                "truncated": total_left > out.len(),
+            }))
+        }
         Err(e) => fail(e),
     }
 }

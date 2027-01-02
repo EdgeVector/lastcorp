@@ -2,7 +2,7 @@
 //! message, inspect and stop the agents under it, and message anyone.
 use crate::board;
 use crate::company::{self, error, Alarm, Watch, LEFT, RESTING, WORKING};
-use crate::lastdb::{LastDbClient, LastDbError};
+use crate::lastdb::LastDbError;
 use crate::project;
 use crate::shifts::Runtime;
 use crate::time_util::now_epoch_secs;
@@ -128,13 +128,10 @@ fn own_board(agent: &company::Agent) -> Result<(), LastDbError> {
 }
 
 /// The open cards of an employee, one line each.
-async fn card_lines(
-    db: &LastDbClient,
-    id: &str,
-) -> Result<(Vec<String>, Option<String>), LastDbError> {
-    let cards = board::open_cards(db, id).await?;
-    let agents = company::list_agents(db).await?;
-    let dependencies = board::awaited(db, &cards).await;
+async fn card_lines(rt: &Runtime, id: &str) -> Result<(Vec<String>, Option<String>), LastDbError> {
+    let cards = board::open_cards(&rt.db, id).await?;
+    let agents = rt.roster_snapshot().await?;
+    let dependencies = board::awaited(&rt.db, &cards).await;
     let warning = dependencies.as_ref().err().map(|e| {
         format!("Waiting dependency validity is unknown: {}. Retry board and check dependencies before acting on waits.", e.message)
     });
@@ -187,7 +184,7 @@ pub async fn handle(
             const AGENTS_BYTE_BUDGET: usize = 240 * 1024;
             let include_left = args["include_left"].as_bool().unwrap_or(false);
             let max_left = limit(args, 100, 200);
-            let all_agents = company::list_agents(db).await?;
+            let all_agents = rt.roster_snapshot().await?;
             let active = rt.active().await;
             let wire_cost = |v: &Value| -> usize {
                 let raw = v.to_string();
@@ -300,7 +297,7 @@ If this worker does something that these did not, such as reviewing a new change
                     Some(id)
                 }
                 None => {
-                    let (cards, warning) = card_lines(db, me).await?;
+                    let (cards, warning) = card_lines(rt, me).await?;
                     let message = match cards.as_slice() {
                         [] => "Name the `card` that this worker is for. Your board has no open card: add one with `card` first".to_string(),
                         open => format!(
@@ -366,6 +363,7 @@ If this worker does something that these did not, such as reviewing a new change
             }
             // The worker and its first mail: both or none.
             db.write_list(start()?).await?;
+            let _ = rt.publish_agents(std::slice::from_ref(&child)).await;
             rt.nudge(Some(&id));
             Ok(
                 json!({"id": id, "name": name, "desk": child_desk, "state": WORKING, "employee": child.employee, "card": card}),
@@ -388,7 +386,7 @@ If this worker does something that these did not, such as reviewing a new change
             let allowed = if own {
                 agent.parent.is_none()
             } else {
-                is_under(&company::list_agents(db).await?, &id, me)
+                is_under(&rt.roster_snapshot().await?, &id, me)
             };
             if !allowed {
                 return Err(error(
@@ -430,6 +428,7 @@ If this worker does something that these did not, such as reviewing a new change
                 Ok(())
             })
             .await?;
+            let _ = rt.publish_agents(std::slice::from_ref(&changed)).await;
             let back = was_on_break && !changed.on_break;
             // A resting employee needs no mail about its break: the mail would wake it. A
             // working one does, because its running turn does not know about the break.
@@ -452,7 +451,7 @@ If this worker does something that these did not, such as reviewing a new change
                 "on_break": changed.on_break, "wake": changed.wake()});
             // What a break would leave lying.
             if changed.on_break {
-                match card_lines(db, &id).await {
+                match card_lines(rt, &id).await {
                     Ok((cards, warning)) => {
                         reply["open_cards"] = json!(cards);
                         if let Some(warning) = warning {
@@ -494,7 +493,7 @@ If this worker does something that these did not, such as reviewing a new change
                 board::check_state(state)?;
             }
             let project = optional(args, "project", 64)?;
-            let agents = company::list_agents(db).await?;
+            let agents = rt.roster_snapshot().await?;
             let done = limit(args, board::DONE_SHOWN, board::DONE_ALL);
             let mut cards = if id == "all" {
                 board::all(db, board::DONE_ALL).await?
@@ -648,7 +647,7 @@ If this worker does something that these did not, such as reviewing a new change
         }
         "projects" => {
             let id = optional(args, "id", 64)?.unwrap_or_else(|| me.to_string());
-            let agents = company::list_agents(db).await?;
+            let agents = rt.roster_snapshot().await?;
             if !agents.iter().any(|a| a.id == id && a.is_employee()) {
                 return Err(error(404, "no_projects", format!("No employee {id}")));
             }
@@ -750,10 +749,9 @@ If this worker does something that these did not, such as reviewing a new change
         "send" => {
             let to = text(args, "to", 64)?;
             let to = match to.as_str() {
-                "parent" => company::present_ancestor(
-                    &company::list_agents(db).await?,
-                    agent.parent.as_deref(),
-                ),
+                "parent" => {
+                    company::present_ancestor(&rt.roster_snapshot().await?, agent.parent.as_deref())
+                }
                 other => other.to_string(),
             };
             if to != company::OWNER {
@@ -825,7 +823,7 @@ If this worker does something that these did not, such as reviewing a new change
                 when,
             };
             let set = alarm.clone();
-            company::update_agent(db, me, |a| {
+            let updated = company::update_agent(db, me, |a| {
                 if a.alarms.len() >= 50 {
                     return Err(error(
                         409,
@@ -837,6 +835,7 @@ If this worker does something that these did not, such as reviewing a new change
                 Ok(())
             })
             .await?;
+            let _ = rt.publish_agents(std::slice::from_ref(&updated)).await;
             Ok(json!({"alarm": alarm, "next": company::when_label(next_at)}))
         }
         "alarm_cancel" => {
@@ -848,11 +847,12 @@ If this worker does something that these did not, such as reviewing a new change
                     "Your wake-up belongs to your role; your boss changes it with `assign`",
                 ));
             }
-            company::update_agent(db, me, |a| {
+            let updated = company::update_agent(db, me, |a| {
                 a.alarms.retain(|al| al.id != id);
                 Ok(())
             })
             .await?;
+            let _ = rt.publish_agents(std::slice::from_ref(&updated)).await;
             Ok(json!({"cancelled": id}))
         }
         "watch" => {
@@ -881,7 +881,7 @@ If this worker does something that these did not, such as reviewing a new change
                 what: text(args, "what", 1000)?,
             };
             let set = watch.clone();
-            company::update_agent(db, me, |a| {
+            let updated = company::update_agent(db, me, |a| {
                 if a.watches.len() >= 20 {
                     return Err(error(
                         409,
@@ -893,16 +893,18 @@ If this worker does something that these did not, such as reviewing a new change
                 Ok(())
             })
             .await?;
+            let _ = rt.publish_agents(std::slice::from_ref(&updated)).await;
             Ok(json!({"watch": watch}))
         }
         "unwatch" => {
             let id = text(args, "id", 64)?;
-            company::update_agent(db, me, |a| {
+            let updated = company::update_agent(db, me, |a| {
                 a.watches.retain(|w| w.id != id);
                 a.pulls.retain(|p| p.id != id);
                 Ok(())
             })
             .await?;
+            let _ = rt.publish_agents(std::slice::from_ref(&updated)).await;
             Ok(json!({"removed": id}))
         }
         "secretary" => {
@@ -935,7 +937,7 @@ If this worker does something that these did not, such as reviewing a new change
             let instructions = optional(args, "instructions", 2000)?;
             let agent = if interrupt_from.is_some() || max_hold.is_some() || instructions.is_some()
             {
-                company::update_agent(db, me, |a| {
+                let updated = company::update_agent(db, me, |a| {
                     if let Some(text) = &instructions {
                         a.secretary.instructions = text.trim().to_string();
                     }
@@ -947,7 +949,9 @@ If this worker does something that these did not, such as reviewing a new change
                     }
                     Ok(())
                 })
-                .await?
+                .await?;
+                let _ = rt.publish_agents(std::slice::from_ref(&updated)).await;
+                updated
             } else {
                 agent
             };
@@ -969,11 +973,12 @@ If this worker does something that these did not, such as reviewing a new change
                     "A headline is one line of at most 90 characters.",
                 ));
             }
-            company::update_agent(db, me, |a| {
+            let updated = company::update_agent(db, me, |a| {
                 a.headline = line.clone();
                 Ok(())
             })
             .await?;
+            let _ = rt.publish_agents(std::slice::from_ref(&updated)).await;
             Ok(json!({"headline": line}))
         }
         "rest" => {
@@ -981,7 +986,7 @@ If this worker does something that these did not, such as reviewing a new change
                 Some(when) => Some(company::parse_when(&when)?.0),
                 None => None,
             };
-            company::update_agent(db, me, |a| {
+            let updated = company::update_agent(db, me, |a| {
                 a.state = RESTING.into();
                 if let Some(at) = until {
                     a.alarms.retain(|al| al.id != "rest");
@@ -996,6 +1001,7 @@ If this worker does something that these did not, such as reviewing a new change
                 Ok(())
             })
             .await?;
+            let _ = rt.publish_agents(std::slice::from_ref(&updated)).await;
             Ok(
                 json!({"state": RESTING, "until": until.map(company::when_label),
                 "next": "End your turn now. Mail or an alarm starts your next turn."}),
@@ -1008,13 +1014,11 @@ If this worker does something that these did not, such as reviewing a new change
             }
             let result = crate::files::report(db, me, &desk, &result, None).await?;
             rt.left_itself(me).await;
-            let to = company::present_ancestor(
-                &company::list_agents(db).await?,
-                agent.parent.as_deref(),
-            );
+            let to =
+                company::present_ancestor(&rt.roster_snapshot().await?, agent.parent.as_deref());
             let parent = (to != company::OWNER).then(|| to.clone());
             let kept = result.clone();
-            company::update_agent(db, me, |a| {
+            let left_agent = company::update_agent(db, me, |a| {
                 a.state = LEFT.into();
                 a.result = Some(kept.clone());
                 a.alarms.clear();
@@ -1023,19 +1027,27 @@ If this worker does something that these did not, such as reviewing a new change
                 Ok(())
             })
             .await?;
+            let mut updated = vec![left_agent];
             crate::work::agents_left(db, &[me.to_string()]);
-            for child in company::list_agents(db)
+            let children: Vec<String> = rt
+                .roster_snapshot()
                 .await?
-                .into_iter()
+                .iter()
                 .filter(|a| a.parent.as_deref() == Some(me) && a.state != LEFT)
-            {
+                .map(|a| a.id.clone())
+                .collect();
+            for child_id in children {
                 let new_parent = parent.clone();
-                let _ = company::update_agent(db, &child.id, |a| {
+                if let Ok(reparented) = company::update_agent(db, &child_id, |a| {
                     a.parent = new_parent.clone();
                     Ok(())
                 })
-                .await;
+                .await
+                {
+                    updated.push(reparented);
+                }
             }
+            let _ = rt.publish_agents(&updated).await;
             company::send(
                 db,
                 me,
@@ -1052,7 +1064,7 @@ If this worker does something that these did not, such as reviewing a new change
         }
         "stop" => {
             let id = text(args, "id", 64)?;
-            if !is_under(&company::list_agents(db).await?, &id, me) {
+            if !is_under(&rt.roster_snapshot().await?, &id, me) {
                 return Err(error(
                     403,
                     "not_yours",
@@ -1069,13 +1081,13 @@ If this worker does something that these did not, such as reviewing a new change
         "screen_control" => crate::provider_host::screen_control(args.clone())
             .await
             .map_err(|message| error(503, "screen_control", message)),
-        "work" => crate::work::look(db, me, args).await,
+        "work" => crate::work::look_with_agents(db, &rt.roster_snapshot().await?, me, args).await,
         "claim" => crate::work::claim(db, me, args).await,
         "release" => crate::work::release(db, me, args).await,
         "github_clone" => crate::github::clone(&desk, me, args).await,
         "github_push" => crate::github::push(&desk, args).await,
         "github_open_pr" => {
-            let all_agents = company::list_agents(db).await?;
+            let all_agents = rt.roster_snapshot().await?;
             let team: Vec<String> = all_agents
                 .iter()
                 .filter(|a| a.id == me || is_under(&all_agents, &a.id, me))
@@ -1121,7 +1133,7 @@ If this worker does something that these did not, such as reviewing a new change
             .map(merge_steps),
         "github_merge" => crate::github::merge(args).await.map(merge_steps),
         "github_close_pr" => {
-            let agents = company::list_agents(db).await?;
+            let agents = rt.roster_snapshot().await?;
             let team: Vec<String> = agents
                 .iter()
                 .filter(|a| a.id == me || is_under(&agents, &a.id, me))

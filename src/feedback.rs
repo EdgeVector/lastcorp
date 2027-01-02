@@ -2690,7 +2690,7 @@ async fn collect_server_state(rt: &Runtime) -> Value {
     let failures_map = rt.failures().await;
     let failing_agents = failures_map.len();
 
-    let (agents_summary, failures_list) = match company::list_agents(&rt.db).await {
+    let (agents_summary, failures_list) = match rt.roster_snapshot().await {
         Ok(agents) => {
             let role_by_id: HashMap<&str, bool> = agents
                 .iter()
@@ -2856,12 +2856,13 @@ pub async fn save_settings(Json(body): Json<Value>) -> Response {
 
 /// Every name an agent goes by, longest first, so that a name inside another one goes last.
 async fn agent_names(rt: &Runtime) -> Result<Vec<String>, ()> {
-    let agents = company::list_agents(&rt.db).await.map_err(|_| ())?;
+    let agents = rt.roster_snapshot().await.map_err(|_| ())?;
     let mut names: Vec<String> = agents
-        .into_iter()
-        .flat_map(|a| [a.id, a.name, a.short_name])
-        .map(|name| name.trim().to_string())
+        .iter()
+        .flat_map(|a| [a.id.as_str(), a.name.as_str(), a.short_name.as_str()])
+        .map(str::trim)
         .filter(|name| name.chars().count() > 1)
+        .map(str::to_string)
         .collect();
     names.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
     names.dedup();

@@ -1,5 +1,6 @@
-//! The waker is the single writer after startup. HTTP requests and the chat
-//! bridge take a snapshot without waiting for change reads or an alarm write.
+//! The waker and agent-mutating handlers maintain the cached roster after startup.
+//! HTTP requests, tool calls and the chat bridge take a snapshot without waiting
+//! for change reads or database writes.
 use super::{company, Agent, LastDbError, Mutex, Runtime, LEFT, WORKING};
 use crate::schemas::{
     SCHEMA_AGENT_DOC, SCHEMA_CARD, SCHEMA_COMM_MESSAGE, SCHEMA_PROJECT, SCHEMA_PROVIDER_CREDIT,
@@ -159,54 +160,71 @@ impl Runtime {
         self.chat.note_all();
     }
 
-    /// Keep all reads outside the publication lock. The full and active lists
-    /// become visible together, before the bridge is told to use them.
+    /// Keep all database reads outside the publication lock. The full and active
+    /// lists become visible together, before the bridge is told to use them.
     async fn replace_agents(
         &self,
         ids: &HashSet<&str>,
         updated: Vec<Agent>,
-        cursor: Cursor,
+        cursor: Option<Cursor>,
     ) -> Result<(), LastDbError> {
         let cache = self.roster().await?;
-        let previous = cache.lock().await.all.clone();
-        let mut all: Vec<_> = previous
-            .iter()
-            .filter(|a| !ids.contains(a.id.as_str()))
-            .cloned()
-            .collect();
-        all.extend(updated);
-        // The initial scan resolves equal creation times in primary key order.
-        all.sort_by(|a, b| {
-            a.created_at
-                .cmp(&b.created_at)
-                .then_with(|| a.id.cmp(&b.id))
-        });
-        let next = Roster::new(all, cursor);
-        *cache.lock().await = next;
+        {
+            let mut guard = cache.lock().await;
+            let next_cursor = cursor.unwrap_or_else(|| guard.cursor.clone());
+            let mut all: Vec<_> = guard
+                .all
+                .iter()
+                .filter(|a| !ids.contains(a.id.as_str()))
+                .cloned()
+                .collect();
+            all.extend(updated);
+            // The initial scan resolves equal creation times in primary key order.
+            all.sort_by(|a, b| {
+                a.created_at
+                    .cmp(&b.created_at)
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            *guard = Roster::new(all, next_cursor);
+        }
         self.chat.note_agents();
         Ok(())
     }
 
-    /// Reflect successful alarm writes immediately. Keep the cursor so writes
-    /// concurrent with these changes are also read on the next tick.
-    pub(super) async fn publish_alarms(&self, updated: &[Agent]) -> Result<(), LastDbError> {
-        if !updated.is_empty() {
-            let ids = updated.iter().map(|a| a.id.as_str()).collect();
-            let cursor = self.roster().await?.lock().await.cursor.clone();
-            self.replace_agents(&ids, updated.to_vec(), cursor).await?;
+    /// Re-read mutated agent records under `roster_write` and publish them into the
+    /// cached roster. Serializing the point read with waker change ticks prevents an
+    /// out-of-order caller from overwriting a newer same-second mutation.
+    pub(crate) async fn publish_agent_ids(&self, ids: &HashSet<&str>) -> Result<(), LastDbError> {
+        if ids.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        let _write = self.roster_write.lock().await;
+        let fresh = company::changed_agents(&self.db, ids).await?;
+        self.replace_agents(ids, fresh, None).await
+    }
+
+    /// Reflect successful agent writes immediately. Keep the cursor so writes
+    /// concurrent with these changes are also read on the next tick.
+    pub(crate) async fn publish_agents(&self, updated: &[Agent]) -> Result<(), LastDbError> {
+        let ids: HashSet<&str> = updated.iter().map(|a| a.id.as_str()).collect();
+        self.publish_agent_ids(&ids).await
+    }
+
+    pub(super) async fn publish_alarms(&self, updated: &[Agent]) -> Result<(), LastDbError> {
+        self.publish_agents(updated).await
     }
 
     /// Return true when the waker must check every inbox. Advance through a
     /// page only after its agent reads succeed so the next tick can retry it.
     pub(super) async fn read_own_changes(&self) -> Result<bool, LastDbError> {
         self.adopt_boards().await;
+        let write_guard = self.roster_write.lock().await;
         let cache = self.roster().await?;
         let cursor = {
             let mut roster = cache.lock().await;
             if std::mem::take(&mut roster.first_tick) {
                 drop(roster);
+                drop(write_guard);
                 self.invalidate_all();
                 return Ok(true);
             }
@@ -227,6 +245,7 @@ impl Runtime {
                 self.sidebar.invalidate_mail();
                 let next = Roster::new(company::list_agents(&self.db).await?, head);
                 *cache.lock().await = next;
+                drop(write_guard);
                 self.chat.note_all();
                 return Ok(true);
             }
@@ -270,10 +289,12 @@ impl Runtime {
             self.chat.note_agents();
         } else if !ids.is_empty() {
             let updated = company::changed_agents(&self.db, &ids).await?;
-            self.replace_agents(&ids, updated, next_cursor).await?;
+            self.replace_agents(&ids, updated, Some(next_cursor))
+                .await?;
         } else {
             cache.lock().await.cursor = next_cursor;
         }
+        drop(write_guard);
         let mut dirty = self.dirty.lock().await;
         for change in &reply.changes {
             let (hash, range) = (change.key.hash.as_deref(), change.key.range.as_deref());
