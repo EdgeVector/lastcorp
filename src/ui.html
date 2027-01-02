@@ -2112,14 +2112,17 @@ function when(secs) {
   const d = new Date(secs * 1000);
   return d.toDateString() === new Date().toDateString() ? clock(secs) : d.toLocaleDateString([], { month: "short", day: "numeric" });
 }
-let includeLeft = false, loadingHistory = null, historyError = "";
+let includeLeft = false, loadingHistory = null, historyError = "", historyLeftSeen = -1;
 async function loadHistory() {
   if (loadingHistory) return loadingHistory;
   historyError = "";
   loadingHistory = api("/api/company/history").then(({ agents }) => {
     if (!Array.isArray(agents)) throw new Error("History is unavailable");
-    departed = new Map(agents.filter((a) => !present.has(a.id)).map((a) => [a.id, a]));
+    for (const id of present.keys()) departed.delete(id);
+    for (const a of agents) if (!present.has(a.id)) departed.set(a.id, a);
+    historyLeftSeen = company.left ?? -1;
   }).catch((e) => {
+    historyLeftSeen = -1;
     historyError = e.message;
   }).finally(() => {
     loadingHistory = null;
@@ -2710,9 +2713,16 @@ function setupReply(card, m) {
       box.querySelector("button").onclick = async () => {
         // A reply to a former employee can bring them back. Resolve historical
         // senders only when a reply actually needs one.
-        if (!agentById(m.from) && company.left && departed.size !== company.left) {
-          await loadHistory();
-          if (!card.isConnected) return;
+        if (!agentById(m.from)) {
+          if (m.from && m.from !== "runtime") {
+            await api("/api/agents/" + encodeURIComponent(m.from)).then((d) => {
+              if (d?.agent && !present.has(d.agent.id)) departed.set(d.agent.id, d.agent);
+            }).catch(() => {});
+            if (!card.isConnected) return;
+          } else if (m.from === "runtime" && company.left && historyLeftSeen !== company.left) {
+            await loadHistory();
+            if (!card.isConnected) return;
+          }
         }
         const to = replyRecipient(m)?.id;
         replies.set(m.id, { open: true, to, choose: !to, text: "", attachments: [], uploading: false });
@@ -2725,7 +2735,7 @@ function setupReply(card, m) {
     ensureAttachments(state);
     const agent = agentById(state.to);
     const recipient = agent && !state.choose ? `<b>${esc(agent.name)}</b> (${esc(agent.id)})` :
-      `<select required aria-label="Reply recipient"><option value="">Choose an agent</option>${[...company.agents, ...departed.values()].map(a =>
+      `<select required aria-label="Reply recipient"><option value="">Choose an agent</option>${[...company.agents, ...[...departed.values()].filter((a) => a.employee || a.id === state.to)].map(a =>
         `<option value="${esc(a.id)}">${esc(a.name)} (${esc(a.id)})</option>`).join("")}</select>`;
     box.innerHTML = `<form>
       <div class="row">Reply to ${recipient}</div>

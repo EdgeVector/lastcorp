@@ -6,6 +6,7 @@ use crate::company::{self, error};
 use crate::lastdb::{LastDbClient, LastDbError};
 use crate::time_util::{now_epoch_secs, parse_rfc3339_secs};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 const SITUATIONS: &str = "situations";
@@ -90,7 +91,20 @@ fn session(agent: &str) -> String {
 
 /// The sessions of everyone above an agent, its own boss first. Their claims cover the agent.
 async fn bosses(db: &LastDbClient, agent: &str) -> Result<Vec<String>, LastDbError> {
-    Ok(above(&company::list_agents(db).await?, agent))
+    let mut current = agent.to_string();
+    let mut seen = HashSet::from([current.clone()]);
+    let mut out = Vec::new();
+    while let Some((record, _)) = company::read_agent(db, &current).await? {
+        let Some(boss) = record.parent else {
+            break;
+        };
+        if !seen.insert(boss.clone()) {
+            break;
+        }
+        out.push(session(&boss));
+        current = boss;
+    }
+    Ok(out)
 }
 
 fn above(agents: &[company::Agent], agent: &str) -> Vec<String> {
@@ -156,22 +170,29 @@ async fn on_this_machine(db: &LastDbClient, repo: &str) -> Result<Option<Value>,
 /// changes nothing any more, and nobody else can end its claim. Its unfinished work still
 /// shows as a worktree or a pull request.
 async fn end_left_behind(db: &LastDbClient, claims: &mut Vec<Value>) {
-    let owner = |claim: &Value| claim["owner"].as_str().unwrap_or_default().to_string();
-    if !claims.iter().any(|c| owner(c).starts_with(SESSION_PREFIX)) {
-        return;
-    }
-    // Read after the claims, so that an agent that came back in between keeps its own.
-    let Ok(agents) = company::list_agents(db).await else {
-        return;
+    let left: HashSet<String> = {
+        let claim_owner_ids: HashSet<&str> = claims
+            .iter()
+            .filter_map(|c| c["owner"].as_str()?.strip_prefix(SESSION_PREFIX))
+            .filter(|id| !id.is_empty())
+            .collect();
+        if claim_owner_ids.is_empty() {
+            return;
+        }
+        // Read after the claims, so that an agent that came back in between keeps its own.
+        let Ok(agents) = company::changed_agents(db, &claim_owner_ids).await else {
+            return;
+        };
+        agents
+            .into_iter()
+            .filter(|a| a.state == company::LEFT)
+            .map(|a| session(&a.id))
+            .collect()
     };
-    let left: Vec<String> = agents
-        .iter()
-        .filter(|a| a.state == company::LEFT)
-        .map(|a| session(&a.id))
-        .collect();
     let mut kept = Vec::new();
     for claim in claims.drain(..) {
-        if !left.contains(&owner(&claim)) || !end_claim(&claim).await {
+        let owner = claim["owner"].as_str().unwrap_or_default();
+        if !left.contains(owner) || !end_claim(&claim).await {
             kept.push(claim);
         }
     }
@@ -314,10 +335,21 @@ async fn merged_worktrees(repo: &str, machine: &Value, wanted: &[String]) -> Vec
 
 /// `work {repo, paths?}`.
 pub async fn look(db: &LastDbClient, agent: &str, args: &Value) -> Result<Value, LastDbError> {
+    crate::github::repository(args)?;
+    paths(args)?;
+    let agents = company::list_agents(db).await?;
+    look_with_agents(db, &agents, agent, args).await
+}
+
+pub async fn look_with_agents(
+    db: &LastDbClient,
+    agents: &[company::Agent],
+    agent: &str,
+    args: &Value,
+) -> Result<Value, LastDbError> {
     let repo = crate::github::repository(args)?;
     let wanted = paths(args)?;
-    let agents = company::list_agents(db).await?;
-    let above = above(&agents, agent);
+    let above = above(agents, agent);
     let (situation, machine, pulls) = tokio::join!(
         situation(&repo),
         on_this_machine(db, &repo),
@@ -460,7 +492,7 @@ pub async fn look(db: &LastDbClient, agent: &str, args: &Value) -> Result<Value,
                         .filter(|_| opener_lookups < MAX_OPENER_LOOKUPS)
                     {
                         opener_lookups += 1;
-                        owner = answers_for(&agents, &repo, id).await;
+                        owner = answers_for(agents, &repo, id).await;
                     }
                     yours = owner.as_deref() == Some(agent);
                     covers = owner
@@ -482,7 +514,7 @@ pub async fn look(db: &LastDbClient, agent: &str, args: &Value) -> Result<Value,
                 if owner.is_none() && !bot {
                     let mark = pull["body"].as_str().and_then(crate::github::mark_in);
                     if let Some((_, holder)) =
-                        mark.and_then(|mark| crate::pulls::holder(&agents, &mark))
+                        mark.and_then(|mark| crate::pulls::holder(agents, &mark))
                     {
                         yours = holder.id == agent;
                         covers = above.contains(&session(&holder.id));

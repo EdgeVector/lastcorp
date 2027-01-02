@@ -187,15 +187,19 @@ impl Runtime {
         Ok(())
     }
 
-    /// Reflect successful alarm writes immediately. Keep the cursor so writes
+    /// Reflect successful agent writes immediately. Keep the cursor so writes
     /// concurrent with these changes are also read on the next tick.
-    pub(super) async fn publish_alarms(&self, updated: &[Agent]) -> Result<(), LastDbError> {
+    pub(crate) async fn publish_agents(&self, updated: &[Agent]) -> Result<(), LastDbError> {
         if !updated.is_empty() {
             let ids = updated.iter().map(|a| a.id.as_str()).collect();
             let cursor = self.roster().await?.lock().await.cursor.clone();
             self.replace_agents(&ids, updated.to_vec(), cursor).await?;
         }
         Ok(())
+    }
+
+    pub(super) async fn publish_alarms(&self, updated: &[Agent]) -> Result<(), LastDbError> {
+        self.publish_agents(updated).await
     }
 
     /// Return true when the waker must check every inbox. Advance through a

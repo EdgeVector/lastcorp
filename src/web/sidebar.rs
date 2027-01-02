@@ -103,10 +103,44 @@ fn row(a: &Agent) -> Value {
     v
 }
 
-pub(super) async fn history(State(rt): App) -> Response {
+#[derive(serde::Deserialize, Default)]
+pub(super) struct HistoryQuery {
+    limit: Option<usize>,
+}
+
+pub(super) async fn history(
+    State(rt): App,
+    axum::extract::Query(params): axum::extract::Query<HistoryQuery>,
+) -> Response {
+    let limit = params.limit.unwrap_or(200).clamp(1, 500);
     match rt.roster_snapshot().await {
-        Ok(agents) => ok(json!({"agents": agents.iter()
-            .filter(|a| a.state == LEFT).map(row).collect::<Vec<_>>()})),
+        Ok(agents) => {
+            let mut total_left = 0usize;
+            let mut left_workers = 0usize;
+            for a in agents.iter().filter(|a| a.state == LEFT) {
+                total_left += 1;
+                if !a.is_employee() {
+                    left_workers += 1;
+                }
+            }
+            let skip_workers = left_workers.saturating_sub(limit);
+            let mut skipped = 0usize;
+            let mut out = Vec::with_capacity(total_left.saturating_sub(skip_workers));
+            for a in agents.iter().filter(|a| a.state == LEFT) {
+                if a.is_employee() {
+                    out.push(row(a));
+                } else if skipped < skip_workers {
+                    skipped += 1;
+                } else {
+                    out.push(row(a));
+                }
+            }
+            ok(json!({
+                "agents": out,
+                "total_left": total_left,
+                "truncated": total_left > out.len(),
+            }))
+        }
         Err(e) => fail(e),
     }
 }
