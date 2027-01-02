@@ -49,7 +49,7 @@ pub const GUIDE: &str = "\
 - claim {repo, topic, paths} : tell every other agent on this machine that you, or the agents under you, are changing these files. A claim covers everyone under the agent that made it. topic is a short lowercase name for the change. It lasts two hours; repeat it to renew it or add paths. release {repo, topic} : end it when the change is merged or given up.
 - github_clone {repo} : clone owner/name into your desk (or fetch it again).
 - github_push {path, branch, force?} : push a committed branch from a clone in your desk.
-- github_open_pr {repo, branch, title, body, base?, draft?} : open a pull request (returns the open one if it exists). A change to a LastDB app reaches people only when the version in its lastdb-app.json goes up: raise it in the pull request, or in one that follows for several changes.
+- github_open_pr {repo, branch, title?, body?, base?, draft?} : open a pull request (returns the open one if it exists, and marks your team's draft ready when called without draft). A change to a LastDB app reaches people only when the version in its lastdb-app.json goes up: raise it in the pull request, or in one that follows for several changes.
 - github_pr {repo, number} : state, whose it is (everyone here and the owner share one GitHub account, so its author there says nothing), mergeability, required checks, reviews, comments (each marked from_lastcorp_agent when an agent posted it). For a merged one, installed_here says which signed release this computer runs and whether that release includes it.
 - github_wait {repo, number, until?, what} : rest or do other work until a pull request needs you. until is checks (default: all checks passed, or one failed) or merged; it also ends when the pull request is closed. A wait for the merge of your own draft, or of one whose author under you has left, is refused: finish it instead. LastCorp looks once a minute and sends you one message. github_open_pr sets the wait for the checks by itself; after a later github_push set it again.
 - github_merge_plan {repo, number, expected_head?, acceptance_id?} : read-only pull request snapshot, with what you still have to do in `next`; it never reports merge eligibility.
@@ -1075,15 +1075,20 @@ If this worker does something that these did not, such as reviewing a new change
         "github_clone" => crate::github::clone(&desk, me, args).await,
         "github_push" => crate::github::push(&desk, args).await,
         "github_open_pr" => {
-            let agents = rt.roster_snapshot().await?;
-            let mut opened = crate::github::open_pr(me, args).await?;
+            let all_agents = company::list_agents(db).await?;
+            let team: Vec<String> = all_agents
+                .iter()
+                .filter(|a| a.id == me || is_under(&all_agents, &a.id, me))
+                .map(|a| crate::github::pull_mark(&a.id))
+                .collect();
+            let mut opened = crate::github::open_pr(me, &team, args).await?;
             let repo = opened["repo"].as_str().unwrap_or("").to_string();
             let number = opened["number"].as_u64().unwrap_or(0);
             let what = "the checks of the pull request that you opened";
             // The pull request is open in any case; a wait that failed is only said.
             opened["wait"] = match crate::pulls::wait(
                 db,
-                &agents,
+                &all_agents,
                 me,
                 &repo,
                 number,

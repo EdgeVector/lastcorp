@@ -52,7 +52,7 @@ pub fn whose(agents: &[Agent], me: &str, mark: Option<&str>, open: bool) -> Valu
     json!({"belongs_to": holder.id, "yours": yours, "author_left": left, "note": note})
 }
 
-const YOUR_OWN_DRAFT: &str = "It is still a draft, which nobody merges, and it is yours: you opened it, or an agent under you did and has left. So nobody else ends this wait. Finish it on its own branch: update it, have it reviewed, then close the draft with github_close_pr and open the branch again without `draft`. Or close it, when something else replaces it. If it stays a draft because only the owner may allow the change, ask with `ask_owner` and the card that waits for it.";
+const YOUR_OWN_DRAFT: &str = "It is still a draft, which nobody merges, and it is yours: you opened it, or an agent under you did and has left. So nobody else ends this wait. Finish it on its own branch: update it, have it reviewed, then call github_open_pr for its branch without `draft` to mark it ready for review. Or close it with github_close_pr, when something else replaces it. If it stays a draft because only the owner may allow the change, ask with `ask_owner` and the card that waits for it.";
 
 /// Whether `me` waits for the merge of a draft that only `me` can finish.
 fn own_draft(agents: &[Agent], me: &str, until: &str, now: &PullBrief) -> bool {
