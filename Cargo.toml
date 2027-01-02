@@ -22,7 +22,7 @@ axum = "0.8"
 base64 = "0.22.1"
 # Keep the client and contract at the same release. SDK 7.9.0 uses app API 6.
 lastdb_api = "=7.9.0"
-lastdb_app_client = "=7.9.0"
+lastdb_app_client = "=7.10.0"
 libc = "0.2"
 sha2 = "0.10"
 # Connect a phone: the phone's node key, its seed and the QR code of the connect code.
