@@ -577,6 +577,17 @@ pub async fn waiting_for(db: &LastDbClient, whom: &str) -> Result<Vec<Card>, Las
     cards(db, "waiting_on", &[(whom, None, None)]).await
 }
 
+/// Whether any card of the company is in Next or Doing.
+pub async fn anything_moves(db: &LastDbClient) -> Result<bool, LastDbError> {
+    let moving = cards(
+        db,
+        "state",
+        &[(NEXT, None, Some(1)), (DOING, None, Some(1))],
+    )
+    .await?;
+    Ok(!moving.is_empty())
+}
+
 /// The unfinished cards and projects of agents that left go to the nearest boss who is here and
 /// has a board. Cards keep their column and their age. A boss who did not stop the agent (`by`) gets mail in
 /// the same write: on a break, nothing else would wake it. Returns the boss and what moved.

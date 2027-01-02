@@ -8,6 +8,7 @@ mod chat;
 mod company;
 mod config_env;
 mod culture;
+mod defects;
 mod deps;
 mod feedback;
 mod files;
